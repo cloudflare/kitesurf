@@ -6,20 +6,158 @@
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::ops::Range;
+use anyrender::PaintScene as _;
+#[cfg(feature = "blitz")]
+use kurbo::Shape as _;
 #[cfg(feature = "blitz")]
 use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "blitz")]
-use crate::resources::fonts::get_or_init_font_context;
+use crate::paint::scene_decode::build_filter;
+use crate::paint::scene_decode::{
+    affine, compose_from_u8, decoded_stroke, fill_bez_path, image_sampler, mix_from_u8,
+};
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const JPEG_444_QUALITY_THRESHOLD: u8 = 90;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const JPEG_420_MCU_EDGE_PIXELS: u32 = 16;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const JPEG_444_MCU_EDGE_PIXELS: u32 = 8;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const JPEG_MARKER_BYTES: usize = 2;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const RGBA_BYTES_PER_PIXEL: usize = 4;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const RGBA_SCAN_BLOCK_BYTES: usize = 64;
 
+// One RGBA frame must stay well inside wasm32's 32-bit address space and the worker's heap.
+const MAX_RENDER_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Copy, Clone)]
+pub(crate) struct RenderSize {
+    width: u32,
+    height: u32,
+    bytes: usize,
+}
+
+impl RenderSize {
+    pub(crate) fn new(width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("invalid render size {width}x{height}"));
+        }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .filter(|&p| p <= MAX_RENDER_PIXELS)
+            .ok_or_else(|| {
+                format!("render size {width}x{height} exceeds {MAX_RENDER_PIXELS} pixels")
+            })?;
+        let bytes = usize::try_from(pixels)
+            .ok()
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| format!("render size {width}x{height} overflows"))?;
+        Ok(Self {
+            width,
+            height,
+            bytes,
+        })
+    }
+
+    pub(crate) fn width(self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(self) -> u32 {
+        self.height
+    }
+
+    #[cfg(any(
+        feature = "blitz",
+        feature = "scene-rasterizer-wasm",
+        feature = "native-host",
+        test
+    ))]
+    pub(crate) fn pixels(self) -> usize {
+        self.bytes / RGBA_BYTES_PER_PIXEL
+    }
+
+    pub(crate) fn bytes(self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn stride(self) -> usize {
+        self.width as usize * 4
+    }
+
+    #[cfg(any(
+        feature = "blitz",
+        feature = "scene-rasterizer-wasm",
+        feature = "native-host",
+        test
+    ))]
+    fn jpeg_dimensions(self) -> Result<(u16, u16), String> {
+        let err = || {
+            format!(
+                "render size {}x{} exceeds JPEG limits",
+                self.width, self.height
+            )
+        };
+        let width = u16::try_from(self.width).map_err(|_| err())?;
+        let height = u16::try_from(self.height).map_err(|_| err())?;
+        Ok((width, height))
+    }
+
+    #[cfg(any(
+        feature = "blitz",
+        feature = "scene-rasterizer-wasm",
+        feature = "native-host",
+        test
+    ))]
+    fn check_buffer(self, buffer: &[u8]) -> Result<(), String> {
+        if buffer.len() < self.bytes {
+            return Err(format!(
+                "render buffer too small: {} bytes for {}x{}",
+                buffer.len(),
+                self.width,
+                self.height
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 #[derive(Copy, Clone)]
 pub(crate) enum ImageFormat {
     Png,
@@ -28,6 +166,12 @@ pub(crate) enum ImageFormat {
     Rgba,
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 impl ImageFormat {
     pub(crate) fn from_str(s: &str) -> ImageFormat {
         if s.eq_ignore_ascii_case("jpeg") || s.eq_ignore_ascii_case("jpg") {
@@ -44,7 +188,7 @@ impl ImageFormat {
 
 #[cfg(feature = "blitz")]
 pub(crate) fn paint_document_to_image(
-    document: &mut blitz_dom::BaseDocument,
+    document: &mut crate::wave_doc::WaveDoc,
     width: u32,
     height: u32,
     format: ImageFormat,
@@ -55,11 +199,10 @@ pub(crate) fn paint_document_to_image(
 
 /// Paint a viewport-sized slice of a resolved document.
 /// Scroll offsets are document-space CSS pixels; the painter translates the root
-/// by their negatives. Use `set_viewport_scroll` because `paint_scene_bounded`
-/// offsets move content the other way. Over-budget SVG layers are skipped, not errors.
+/// by their negatives. Over-budget SVG layers are skipped, not errors.
 #[cfg(feature = "blitz")]
 pub(crate) fn paint_document_to_image_scrolled(
-    document: &mut blitz_dom::BaseDocument,
+    document: &mut crate::wave_doc::WaveDoc,
     width: u32,
     height: u32,
     format: ImageFormat,
@@ -67,45 +210,61 @@ pub(crate) fn paint_document_to_image_scrolled(
     scroll: (u32, u32),
     omit_background: bool,
 ) -> Result<Vec<u8>, String> {
-    use anyrender::{ImageRenderer as _, PaintScene as _};
-    use anyrender_vello_cpu::VelloCpuImageRenderer;
-    use blitz_dom::util::Color;
-    use blitz_paint::paint_scene_bounded;
-    use peniko::kurbo::Rect;
-    use peniko::Fill;
+    use wave_layout::geometry::PhysicalRect;
 
-    let scale: f64 = 1.0;
-    let render_w = width;
-    let render_h = height;
+    use crate::paint::render::{has_evicted_inline, root_scroll};
+    use crate::paint::scene_record::RecordingScene;
+    use crate::wave_doc::WaveDoc;
+
+    let size = RenderSize::new(width, height)?;
+    let render_w = size.width();
+    let render_h = size.height();
     let (scroll_x, scroll_y) = scroll;
-
-    document.set_viewport_scroll(blitz_dom::Point {
-        x: scroll_x as f64,
-        y: scroll_y as f64,
-    });
-
     let effective_omit_bg =
         omit_background && matches!(format, ImageFormat::Png | ImageFormat::Webp);
 
-    let buffer_size = (render_w as usize) * (render_h as usize) * 4;
-    let mut buffer = vec![0u8; buffer_size];
-    let mut renderer = VelloCpuImageRenderer::new(render_w, render_h);
-    renderer.render(
-        |scene| {
-            if !effective_omit_bg {
-                scene.fill(
-                    Fill::NonZero,
-                    Default::default(),
-                    Color::WHITE,
-                    Default::default(),
-                    &Rect::new(0.0, 0.0, render_w as f64, render_h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
-            }
-            paint_scene_bounded(scene, document, scale, render_w, render_h, 0, 0);
-        },
-        &mut buffer,
-    );
+    let entry_scroll = root_scroll(document);
+    let entry_keep = document.layout.inline_keep_extent();
+    document
+        .layout
+        .set_inline_keep_extent(Some((0.0, f32::INFINITY)));
+    document
+        .layout
+        .set_page_scroll(scroll_x as f32, scroll_y as f32);
+    {
+        let WaveDoc {
+            dom, layout, text, ..
+        } = document;
+        if has_evicted_inline(layout.view()) || layout.auto_visibility_changed() {
+            layout.layout_document_incremental(dom, text);
+        }
+        layout.ensure_visible_inline_shaped(dom, text);
+    }
+
+    let mut recording = RecordingScene::for_replay();
+    // A local frame decodes its own images; an encoded image is a host resource.
+    recording.raw_images = true;
+    let clip = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: render_w as f32,
+        height: render_h as f32,
+    };
+    document.paint_into_recording_scene(&mut recording, clip, effective_omit_bg);
+    recording.set_viewport(render_w, render_h, scroll_x, scroll_y);
+    recording.set_render_region(scroll_y, render_h);
+
+    document
+        .layout
+        .set_page_scroll(entry_scroll.x, entry_scroll.y);
+    let auto_changed = document.layout.set_inline_keep_extent(entry_keep);
+    if auto_changed {
+        document.mark_damage(
+            wave_dom::Damage::CONSTRUCT_BOX | wave_dom::Damage::LAYOUT | wave_dom::Damage::PAINT,
+        );
+    }
+
+    let mut buffer = rasterize_recording(recording, size)?;
 
     match format {
         ImageFormat::Png => encode_png(&buffer, render_w, render_h),
@@ -113,6 +272,398 @@ pub(crate) fn paint_document_to_image_scrolled(
         ImageFormat::Webp => encode_webp(&buffer, render_w, render_h),
         ImageFormat::Rgba => encode_png(&buffer, render_w, render_h),
     }
+}
+
+/// The premultiplied RGBA pixels of a scene that holds its own images.
+pub(crate) fn rasterize_recording(
+    recording: crate::paint::scene_record::RecordingScene,
+    size: RenderSize,
+) -> Result<Vec<u8>, String> {
+    use anyrender::ImageRenderer as _;
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use kurbo::Affine;
+
+    let width = size.width();
+    let height = size.height();
+
+    #[cfg(feature = "blitz")]
+    let mut recording = recording;
+    #[cfg(feature = "blitz")]
+    let fonts = recording.drain_font_bytes();
+    let framed = recording.finish_framed();
+    #[cfg(feature = "blitz")]
+    let scene = build_screenshot_scene(&framed, &fonts)?;
+    #[cfg(not(feature = "blitz"))]
+    let scene = build_screenshot_scene(&framed)?;
+    // The decoded scene owns its fonts and images; free both staging buffers before pixels.
+    drop(framed);
+    #[cfg(feature = "blitz")]
+    drop(fonts);
+    let mut buffer = vec![0u8; size.bytes()];
+    let mut renderer = VelloCpuImageRenderer::new(width, height);
+    renderer.render(
+        |painter| scene.replay(painter, Affine::IDENTITY),
+        &mut buffer,
+    );
+    Ok(buffer)
+}
+
+fn build_screenshot_scene(
+    framed: &[u8],
+    #[cfg(feature = "blitz")] fonts: &[(u64, peniko::Blob<u8>, u32)],
+) -> Result<anyrender::Scene, String> {
+    #[cfg(feature = "blitz")]
+    use peniko::FontData;
+
+    use crate::paint::scene_decode;
+    use crate::paint::scene_replay::decode_inline_images;
+
+    let header = scene_decode::parse_header(framed).map_err(|e| e.to_string())?;
+    let mut resources =
+        scene_decode::parse_resources(framed, &header).map_err(|e| e.to_string())?;
+    let images = decode_inline_images(&mut resources);
+    #[cfg(feature = "blitz")]
+    let font_map: std::collections::HashMap<u64, FontData> = fonts
+        .iter()
+        .map(|(key, blob, index)| (*key, FontData::new(blob.clone(), *index)))
+        .collect();
+    let mut scene = anyrender::Scene::new();
+    let mut visitor = ScreenshotReplay {
+        scene: &mut scene,
+        images: &images,
+        #[cfg(feature = "blitz")]
+        fonts: &font_map,
+        #[cfg(feature = "blitz")]
+        font_meta: &resources.font_meta,
+        path: kurbo::BezPath::new(),
+        #[cfg(feature = "blitz")]
+        pending_filter: None,
+        #[cfg(feature = "blitz")]
+        pending_backdrop: None,
+        aliased: false,
+        even_odd_clip: false,
+    };
+    scene_decode::decode(framed, &mut visitor).map_err(|e| e.to_string())?;
+    Ok(scene)
+}
+
+struct ScreenshotReplay<'a> {
+    scene: &'a mut anyrender::Scene,
+    images: &'a std::collections::HashMap<u64, peniko::ImageData>,
+    #[cfg(feature = "blitz")]
+    fonts: &'a std::collections::HashMap<u64, peniko::FontData>,
+    #[cfg(feature = "blitz")]
+    font_meta: &'a std::collections::HashMap<u32, crate::paint::scene_decode::DecodedFontMeta>,
+    path: kurbo::BezPath,
+    #[cfg(feature = "blitz")]
+    pending_filter: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
+    #[cfg(feature = "blitz")]
+    pending_backdrop: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
+    aliased: bool,
+    even_odd_clip: bool,
+}
+
+enum ResolvedPaint {
+    Solid(peniko::Color),
+    Gradient(peniko::Gradient),
+    Image(peniko::ImageBrush),
+}
+
+impl ResolvedPaint {
+    fn resolve(
+        paint: &crate::paint::scene_decode::DecodedPaint,
+        images: &std::collections::HashMap<u64, peniko::ImageData>,
+    ) -> Option<Self> {
+        use crate::paint::scene_decode::DecodedPaint;
+        match paint {
+            DecodedPaint::Solid { r, g, b, a } => Some(ResolvedPaint::Solid(
+                peniko::Color::from_rgba8(*r, *g, *b, *a),
+            )),
+            DecodedPaint::Gradient(g) => Some(ResolvedPaint::Gradient(g.to_peniko_gradient())),
+            DecodedPaint::Image { content_hash } => images.get(content_hash).map(|image| {
+                ResolvedPaint::Image(peniko::ImageBrush {
+                    image: image.clone(),
+                    sampler: image_sampler(),
+                })
+            }),
+        }
+    }
+
+    fn as_ref(&self) -> anyrender::PaintRef<'_> {
+        match self {
+            ResolvedPaint::Solid(color) => anyrender::PaintRef::Solid(*color),
+            ResolvedPaint::Gradient(gradient) => anyrender::PaintRef::Gradient(gradient),
+            ResolvedPaint::Image(brush) => anyrender::PaintRef::Image(brush.as_ref()),
+        }
+    }
+
+    fn brush_transform(&self, transform: Option<kurbo::Affine>) -> Option<kurbo::Affine> {
+        match self {
+            ResolvedPaint::Solid(_) => None,
+            _ => transform,
+        }
+    }
+}
+
+impl ScreenshotReplay<'_> {
+    fn take_aa(&mut self) -> anyrender::AntiAliasing {
+        if std::mem::take(&mut self.aliased) {
+            anyrender::AntiAliasing::Disabled
+        } else {
+            anyrender::AntiAliasing::Enabled
+        }
+    }
+
+    fn take_fill(&mut self) -> peniko::Fill {
+        if std::mem::take(&mut self.even_odd_clip) {
+            peniko::Fill::EvenOdd
+        } else {
+            peniko::Fill::NonZero
+        }
+    }
+
+    fn fill_with_paint(
+        &mut self,
+        rule: peniko::Fill,
+        t: kurbo::Affine,
+        brush_transform: Option<kurbo::Affine>,
+        paint: &crate::paint::scene_decode::DecodedPaint,
+        path: &impl kurbo::Shape,
+        aa: anyrender::AntiAliasing,
+    ) {
+        let Some(brush) = ResolvedPaint::resolve(paint, self.images) else {
+            return;
+        };
+        let bt = brush.brush_transform(brush_transform);
+        self.scene.fill(rule, t, brush.as_ref(), bt, path, aa);
+    }
+}
+
+impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
+    #[cfg(feature = "blitz")]
+    fn on_layer_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
+        self.pending_filter = Some(effects.to_vec());
+    }
+
+    #[cfg(feature = "blitz")]
+    fn on_backdrop_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
+        self.pending_backdrop = Some(effects.to_vec());
+    }
+
+    fn on_push_layer(
+        &mut self,
+        blend_mix: u8,
+        blend_compose: u8,
+        alpha: f32,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        clip_path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use peniko::BlendMode;
+        let fill = self.take_fill();
+        let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
+        fill_bez_path(&mut self.path, clip_path);
+        #[cfg(feature = "blitz")]
+        let bounds = self.path.bounding_box();
+        #[cfg(feature = "blitz")]
+        let filter = self
+            .pending_filter
+            .take()
+            .and_then(|effects| build_filter(&effects, bounds))
+            .map(std::sync::Arc::new);
+        #[cfg(feature = "blitz")]
+        let backdrop = self
+            .pending_backdrop
+            .take()
+            .and_then(|effects| build_filter(&effects, bounds))
+            .map(std::sync::Arc::new);
+        #[cfg(not(feature = "blitz"))]
+        let (filter, backdrop): (
+            Option<std::sync::Arc<anyrender::Filter>>,
+            Option<std::sync::Arc<anyrender::Filter>>,
+        ) = (None, None);
+        self.scene.push_layer(
+            fill,
+            blend,
+            alpha,
+            affine(transform),
+            &self.path,
+            filter,
+            backdrop,
+        );
+    }
+
+    fn on_push_clip_layer(
+        &mut self,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        clip_path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        let fill = self.take_fill();
+        fill_bez_path(&mut self.path, clip_path);
+        self.scene
+            .push_clip_layer(fill, affine(transform), &self.path);
+    }
+
+    fn on_pop_layer(&mut self) {
+        self.scene.pop_layer();
+    }
+
+    fn on_fill(
+        &mut self,
+        fill_rule: crate::paint::scene_decode::DecodedFillRule,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        brush_transform: Option<crate::paint::scene_decode::DecodedTransform>,
+        paint: crate::paint::scene_decode::DecodedPaint,
+        path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use crate::paint::scene_decode::DecodedFillRule;
+        use peniko::Fill;
+        let rule = match fill_rule {
+            DecodedFillRule::NonZero => Fill::NonZero,
+            DecodedFillRule::EvenOdd => Fill::EvenOdd,
+        };
+        let aa = self.take_aa();
+        let mut p = std::mem::take(&mut self.path);
+        fill_bez_path(&mut p, path);
+        self.fill_with_paint(
+            rule,
+            affine(transform),
+            brush_transform.map(affine),
+            &paint,
+            &p,
+            aa,
+        );
+        self.path = p;
+    }
+
+    fn on_stroke(
+        &mut self,
+        width: f32,
+        miter_limit: f32,
+        cap: crate::paint::scene_decode::DecodedCap,
+        join: crate::paint::scene_decode::DecodedJoin,
+        dash_offset: f32,
+        dashes: &[f32],
+        transform: crate::paint::scene_decode::DecodedTransform,
+        brush_transform: Option<crate::paint::scene_decode::DecodedTransform>,
+        paint: crate::paint::scene_decode::DecodedPaint,
+        path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        let style = decoded_stroke(width, miter_limit, cap, join, dash_offset, dashes);
+        fill_bez_path(&mut self.path, path);
+        let t = affine(transform);
+        let aa = self.take_aa();
+        let Some(brush) = ResolvedPaint::resolve(&paint, self.images) else {
+            return;
+        };
+        let bt = brush.brush_transform(brush_transform.map(affine));
+        self.scene
+            .stroke(&style, t, brush.as_ref(), bt, &self.path, aa);
+    }
+
+    fn on_glyph_run(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: crate::paint::scene_decode::DecodedTransform,
+        paint: crate::paint::scene_decode::DecodedPaint,
+        glyphs: &[(u32, f32, f32)],
+    ) {
+        #[cfg(not(feature = "blitz"))]
+        let _ = (
+            font_id,
+            font_size,
+            normalized_coords,
+            transform,
+            paint,
+            glyphs,
+        );
+        #[cfg(feature = "blitz")]
+        {
+            use crate::paint::scene_decode::DecodedPaint;
+            use crate::paint::scene_record::font_data_key;
+            use anyrender::GlyphPixelSnap;
+            use peniko::Fill;
+            let Some(meta) = self.font_meta.get(&font_id) else {
+                return;
+            };
+            let Some(font) = self
+                .fonts
+                .get(&font_data_key(meta.blob_hash, meta.face_index))
+            else {
+                return;
+            };
+            let glyph_iter = glyphs.iter().map(|(id, x, y)| anyrender::Glyph {
+                id: *id,
+                x: *x,
+                y: *y,
+            });
+            let t = affine(transform);
+            let DecodedPaint::Solid { r, g, b, a } = paint else {
+                return;
+            };
+            self.scene.draw_glyphs(
+                font,
+                font_size,
+                GlyphPixelSnap::Hinted,
+                normalized_coords,
+                kurbo::Vec2::ZERO,
+                Fill::NonZero,
+                peniko::Color::from_rgba8(r, g, b, a),
+                1.0,
+                t,
+                None,
+                glyph_iter,
+                anyrender::AntiAliasing::Enabled,
+            );
+        }
+    }
+
+    #[cfg(feature = "blitz")]
+    fn on_box_shadow(
+        &mut self,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        shadow: &crate::paint::scene_decode::DecodedBoxShadow,
+    ) {
+        let (box_shape, kind) = crate::paint::scene_decode::box_shadow_geometry(shadow);
+        let (cr, cg, cb, ca) = shadow.rgba;
+        self.scene.draw_box_shadow(
+            affine(transform),
+            &box_shape,
+            kurbo::Vec2::new(f64::from(shadow.offset.0), f64::from(shadow.offset.1)),
+            f64::from(shadow.spread),
+            f64::from(shadow.std_dev),
+            peniko::Color::from_rgba8(cr, cg, cb, ca),
+            kind,
+        );
+    }
+
+    fn on_push_mask_layer(
+        &mut self,
+        mode: crate::paint::scene_decode::DecodedMaskMode,
+        transform: crate::paint::scene_decode::DecodedTransform,
+        clip_path: &[crate::paint::scene_decode::DecodedPathEl],
+    ) {
+        use crate::paint::scene_decode::DecodedMaskMode;
+        let fill = self.take_fill();
+        let mode = match mode {
+            DecodedMaskMode::Alpha => anyrender::MaskMode::Alpha,
+            DecodedMaskMode::Luminance => anyrender::MaskMode::Luminance,
+        };
+        fill_bez_path(&mut self.path, clip_path);
+        self.scene
+            .push_mask_layer(fill, mode, affine(transform), &self.path);
+    }
+
+    fn on_aliased(&mut self) {
+        self.aliased = true;
+    }
+
+    fn on_even_odd_clip(&mut self) {
+        self.even_odd_clip = true;
+    }
+
+    fn on_glyph_text(&mut self, _text: &str, _glyph_ranges: &[core::ops::Range<usize>]) {}
 }
 
 #[cfg(feature = "blitz")]
@@ -150,45 +701,53 @@ fn try_render(
     format: ImageFormat,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    use blitz_dom::DocumentConfig;
-    use blitz_traits::shell::{ColorScheme, Viewport};
-    use std::sync::Arc;
-
-    let scale: f32 = 1.0;
-
+    let size = RenderSize::new(width, height)?;
     let resolved_base = match url::Url::parse(base_url) {
         Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
         _ => "https://kitesurf.local/".to_string(),
     };
 
-    let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
-
     // The HTML comes from a page DOM whose scripts ran, so its <noscript> content is text
     // and must stay inert when it is parsed again here.
     let mut document = crate::parse_html_document(
         html,
-        DocumentConfig {
-            base_url: Some(resolved_base),
-            net_provider: Some(net_provider),
-            viewport: Some(Viewport::new(width, height, scale, ColorScheme::Light)),
-            font_ctx: Some(get_or_init_font_context()),
-            ..Default::default()
-        },
+        &resolved_base,
         true,
+        size.width(),
+        size.height(),
+        false,
     );
 
-    document.as_mut().handle_messages();
+    document.handle_messages();
     #[cfg(test)]
     let _cascade_guard = crate::STYLE_CASCADE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    document.as_mut().resolve(0.0);
-    document.as_mut().handle_messages();
-    document.as_mut().resolve(0.0);
-
-    paint_document_to_image(document.as_mut(), width, height, format, quality)
+    layout_and_paint(&mut document, size.width(), size.height(), format, quality)
 }
 
+/// Lay out a parsed document and encode one frame of it.
+#[cfg(feature = "blitz")]
+pub(crate) fn layout_and_paint(
+    document: &mut crate::wave_doc::WaveDoc,
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    document.resolve_layout(0.0);
+    document.handle_messages();
+    document.resolve_layout(0.0);
+
+    paint_document_to_image(document, width, height, format, quality)
+}
+
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use image::codecs::webp::WebPEncoder;
     use image::ExtendedColorType;
@@ -204,12 +763,20 @@ pub(crate) fn encode_png(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u
     crate::paint::png_fast::encode_png_rgba(buffer, width, height)
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn encode_jpeg(
     buffer: &mut [u8],
     width: u32,
     height: u32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
+    let size = RenderSize::new(width, height)?;
+    size.check_buffer(buffer)?;
     composite_rgba_over_white_in_place(buffer);
     encode_jpeg_rgba(buffer, width, height, quality)
 }
@@ -223,6 +790,8 @@ pub(crate) fn encode_jpeg_retained(
     opaque: bool,
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    let size = RenderSize::new(width, height)?;
+    size.check_buffer(buffer)?;
     if opaque {
         return encode_jpeg_rgba(buffer, width, height, quality);
     }
@@ -234,6 +803,12 @@ pub(crate) fn encode_jpeg_retained(
     encoded
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32, usize) {
     if quality < JPEG_444_QUALITY_THRESHOLD {
         (
@@ -250,6 +825,12 @@ fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32, usize) {
     }
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn encode_jpeg_rgba(
     buffer: &[u8],
     width: u32,
@@ -257,15 +838,18 @@ pub(crate) fn encode_jpeg_rgba(
     quality: u8,
 ) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder};
+    let size = RenderSize::new(width, height)?;
+    size.check_buffer(buffer)?;
+    let (enc_w, enc_h) = size.jpeg_dimensions()?;
     let (sampling, mcu, cap_divisor) = jpeg_sampling(quality);
-    let init_cap = ((width as usize * height as usize) / cap_divisor).max(8192);
+    let init_cap = (size.pixels() / cap_divisor).max(8192);
     let mut out = Vec::with_capacity(init_cap);
     let mut encoder = Encoder::new(&mut out, quality);
     encoder.set_sampling_factor(sampling);
-    encoder.set_restart_interval(width.div_ceil(mcu) as u16);
+    encoder.set_restart_interval(size.width().div_ceil(mcu) as u16);
     encoder
-        .encode(buffer, width as u16, height as u16, ColorType::Rgba)
-        .map_err(|e| format!("jpeg encode: {:?}", e))?;
+        .encode(buffer, enc_w, enc_h, ColorType::Rgba)
+        .map_err(|e| format!("jpeg encode: {}", e))?;
     Ok(out)
 }
 
@@ -290,6 +874,8 @@ impl JpegRowCache {
         opaque: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<(Vec<u8>, Self), String> {
+        let size = RenderSize::new(width, height)?;
+        size.check_buffer(buffer)?;
         let jpeg = encode_jpeg_retained(buffer, width, height, quality, opaque, scratch)?;
         let (header_len, rows) = split_jpeg_rows(&jpeg)?;
         if rows.len() != height.div_ceil(jpeg_sampling(quality).1) as usize {
@@ -316,7 +902,9 @@ impl JpegRowCache {
         opaque: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<Option<(Vec<u8>, Self)>, String> {
-        let hashes = row_hashes(buffer, width, quality);
+        let size = RenderSize::new(width, height)?;
+        size.check_buffer(buffer)?;
+        let hashes = row_hashes(buffer, size, quality);
         let sources: Vec<&Self> = sources
             .iter()
             .filter(|s| s.matches(width, height, quality) && s.hashes.len() == hashes.len())
@@ -337,7 +925,7 @@ impl JpegRowCache {
             return Ok(None);
         }
         let mcu = jpeg_sampling(quality).1 as usize;
-        let stride = width as usize * RGBA_BYTES_PER_PIXEL;
+        let stride = size.stride();
         let mut bands: Vec<(usize, Vec<u8>, Vec<Range<usize>>)> = Vec::new();
         let mut r = 0;
         while r < found.len() {
@@ -349,7 +937,7 @@ impl JpegRowCache {
             while r < found.len() && found[r].is_none() {
                 r += 1;
             }
-            let (py0, py1) = (r0 * mcu, (r * mcu).min(height as usize));
+            let (py0, py1) = (r0 * mcu, (r * mcu).min(size.height() as usize));
             let band = encode_jpeg_retained(
                 &mut buffer[py0 * stride..py1 * stride],
                 width,
@@ -390,7 +978,9 @@ impl JpegRowCache {
 
     pub(crate) fn hash_rows(&mut self, buffer: &[u8]) {
         if self.hashes.is_empty() {
-            self.hashes = row_hashes(buffer, self.width, self.quality);
+            if let Ok(size) = RenderSize::new(self.width, self.height) {
+                self.hashes = row_hashes(buffer, size, self.quality);
+            }
         }
     }
 
@@ -406,13 +996,15 @@ impl JpegRowCache {
         opaque: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<Vec<u8>, String> {
+        let size = RenderSize::new(self.width, self.height)?;
+        size.check_buffer(buffer)?;
         let mcu = jpeg_sampling(self.quality).1;
         let r0 = (y0 / mcu) as usize;
         let r1 = (y1.min(self.height).div_ceil(mcu) as usize).min(self.rows.len());
         if r0 >= r1 {
             return Ok(self.jpeg.clone());
         }
-        let stride = self.width as usize * RGBA_BYTES_PER_PIXEL;
+        let stride = size.stride();
         let py0 = r0 * mcu as usize;
         let py1 = (r1 * mcu as usize).min(self.height as usize);
         let band = encode_jpeg_retained(
@@ -469,9 +1061,9 @@ fn assemble_rows<'a>(
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn row_hashes(buffer: &[u8], width: u32, quality: u8) -> Vec<u64> {
+fn row_hashes(buffer: &[u8], size: RenderSize, quality: u8) -> Vec<u64> {
     use std::hash::BuildHasher;
-    let row_bytes = width as usize * RGBA_BYTES_PER_PIXEL * jpeg_sampling(quality).1 as usize;
+    let row_bytes = size.stride() * jpeg_sampling(quality).1 as usize;
     let state = foldhash::fast::FixedState::default();
     buffer
         .chunks(row_bytes)
@@ -585,6 +1177,28 @@ impl Drop for RetainedJpegInput<'_> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn stage_alpha_pixels(
+    pixels: &mut [[u8; RGBA_BYTES_PER_PIXEL]],
+    processed: usize,
+    backup: &mut Vec<u8>,
+    buffer_len: usize,
+) -> bool {
+    for (pixel, px) in pixels.iter_mut().enumerate() {
+        if px[3] == 255 {
+            continue;
+        }
+        if backup.len().saturating_add(JPEG_ALPHA_BACKUP_RECORD_BYTES) > buffer_len {
+            return false;
+        }
+        let byte_offset = processed + pixel * RGBA_BYTES_PER_PIXEL;
+        backup.extend_from_slice(&(byte_offset as u32).to_le_bytes());
+        backup.extend_from_slice(&px[..3]);
+        composite_rgba_pixel_over_white(px);
+    }
+    true
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> bool {
     let buffer_len = buffer.len();
     if buffer_len > u32::MAX as usize {
@@ -599,48 +1213,16 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
             processed += RGBA_SCAN_BLOCK_BYTES;
             continue;
         }
-        for (pixel, px) in block
-            .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            if px[3] == 255 {
-                continue;
-            }
-            if backup.len().saturating_add(JPEG_ALPHA_BACKUP_RECORD_BYTES) > buffer_len {
-                sparse = false;
-                break;
-            }
-            let byte_offset = processed + pixel * RGBA_BYTES_PER_PIXEL;
-            backup.extend_from_slice(&(byte_offset as u32).to_le_bytes());
-            backup.extend_from_slice(&px[..3]);
-            composite_rgba_pixel_over_white(px);
-        }
-        if !sparse {
+        let pixels = block.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0;
+        if !stage_alpha_pixels(pixels, processed, backup, buffer_len) {
+            sparse = false;
             break;
         }
         processed += RGBA_SCAN_BLOCK_BYTES;
     }
     if sparse {
-        for (pixel, px) in remainder
-            .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            if px[3] == 255 {
-                continue;
-            }
-            if backup.len().saturating_add(JPEG_ALPHA_BACKUP_RECORD_BYTES) > buffer_len {
-                sparse = false;
-                break;
-            }
-            let byte_offset = processed + pixel * RGBA_BYTES_PER_PIXEL;
-            backup.extend_from_slice(&(byte_offset as u32).to_le_bytes());
-            backup.extend_from_slice(&px[..3]);
-            composite_rgba_pixel_over_white(px);
-        }
+        let pixels = remainder.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0;
+        sparse = stage_alpha_pixels(pixels, processed, backup, buffer_len);
     }
 
     if !sparse {
@@ -650,6 +1232,12 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
     sparse
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 #[inline(always)]
 fn rgba_block_all_opaque(block: &[u8; RGBA_SCAN_BLOCK_BYTES]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -702,6 +1290,12 @@ fn restore_alpha_backup(buffer: &mut [u8], backup: &[u8]) {
     }
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 fn composite_rgba_over_white_in_place(buffer: &mut [u8]) {
     let (blocks, remainder) = buffer.as_chunks_mut::<RGBA_SCAN_BLOCK_BYTES>();
     for block in blocks {
@@ -721,6 +1315,12 @@ fn composite_rgba_over_white_in_place(buffer: &mut [u8]) {
     }
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 #[inline(always)]
 fn composite_rgba_pixel_over_white(px: &mut [u8]) {
     let a = px[3] as u32;
@@ -739,7 +1339,10 @@ fn composite_rgba_pixel_over_white(px: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, JpegRowCache, RetainedJpegInput};
+    use super::{
+        encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, JpegRowCache, RenderSize,
+        RetainedJpegInput,
+    };
 
     #[test]
     fn row_cache_splice_matches_full_encode() {
@@ -820,5 +1423,18 @@ mod tests {
 
         assert_eq!(actual, expected, "sparse alpha keeps JPEG output unchanged");
         assert_eq!(retained, original, "retained RGBA pixels are restored");
+    }
+
+    #[test]
+    fn render_size_rejects_overflowing_dimensions() {
+        assert!(RenderSize::new(65_536, 65_536).is_err());
+        assert!(RenderSize::new(0, 1).is_err());
+        assert!(RenderSize::new(1, 0).is_err());
+        let valid = RenderSize::new(2, 2).unwrap();
+        assert_eq!((valid.pixels(), valid.bytes()), (4, 16));
+        let mut pixels = vec![255u8; 16];
+        assert!(encode_jpeg_rgba(&mut pixels, 2, 2, 80).is_ok());
+        assert!(encode_jpeg_rgba(&mut vec![0u8; 65_536 * 4], 65_536, 1, 80).is_err());
+        assert!(encode_jpeg_rgba(&mut pixels, 65_536, 65_536, 80).is_err());
     }
 }

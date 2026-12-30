@@ -57,6 +57,7 @@ declare module "devtools-protocol" {
         _kitesurfReferrerPolicy?: string;
         /** What in the page started the navigation; absent when the client did. */
         _kitesurfStartedBy?: "input" | "script";
+        _kitesurfHistoryEntry?: number | "replace"; // the entry it takes, by id or the current one
       }
       interface StartScreencastRequest {
         minFrameIntervalMs?: integer;

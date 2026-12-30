@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 09:49:29 +0000
+Subject: [PATCH] Parse text-box-edge like browsers
+
+Browsers do not support the ideographic keywords, and only `text` may
+stand alone. Everything else needs one keyword for each edge.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ values/specified/text.rs | 67 ++++++++++++----------------------------
+ 1 file changed, 19 insertions(+), 48 deletions(-)
+
+diff --git a/values/specified/text.rs b/values/specified/text.rs
+index 9059816..ff4ed48 100644
+--- a/values/specified/text.rs
++++ b/values/specified/text.rs
+@@ -1454,24 +1454,14 @@ pub enum TextEdgeKeyword {
+
+ impl TextEdgeKeyword {
+     fn is_valid_for_over(&self) -> bool {
+-        match self {
+-            TextEdgeKeyword::Text
+-            | TextEdgeKeyword::Ideographic
+-            | TextEdgeKeyword::IdeographicInk
+-            | TextEdgeKeyword::Cap
+-            | TextEdgeKeyword::Ex => true,
+-            _ => false,
+-        }
++        matches!(
++            self,
++            TextEdgeKeyword::Text | TextEdgeKeyword::Cap | TextEdgeKeyword::Ex
++        )
+     }
+
+     fn is_valid_for_under(&self) -> bool {
+-        match self {
+-            TextEdgeKeyword::Text
+-            | TextEdgeKeyword::Ideographic
+-            | TextEdgeKeyword::IdeographicInk
+-            | TextEdgeKeyword::Alphabetic => true,
+-            _ => false,
+-        }
++        matches!(self, TextEdgeKeyword::Text | TextEdgeKeyword::Alphabetic)
+     }
+ }
+
+@@ -1494,9 +1484,9 @@ impl TextEdgeKeyword {
+ /// `text-box-edge` properties.
+ ///
+ /// The first value specifies the text over edge; the second value
+-/// specifies the text under edge. If only one value is specified,
+-/// both edges are assigned that same keyword if possible; else
+-/// text is assumed as the missing value.
++/// specifies the text under edge. Only `text` may stand alone, and
++/// then it is the value of both edges. The ideographic keywords are
++/// not supported.
+ ///
+ /// https://drafts.csswg.org/css-inline-3/#typedef-text-edge
+ pub struct TextEdge {
+@@ -1521,24 +1511,13 @@ impl Parse for TextEdge {
+             });
+         }
+
+-        // https://drafts.csswg.org/css-inline-3/#typedef-text-edge
+-        // > If only one value is specified, both edges are assigned that same
+-        // > keyword if possible; else 'text' is assumed as the missing value.
+-        match (first.is_valid_for_over(), first.is_valid_for_under()) {
+-            (true, true) => Ok(TextEdge {
+-                over: first,
+-                under: first,
+-            }),
+-            (true, false) => Ok(TextEdge {
+-                over: first,
+-                under: TextEdgeKeyword::Text,
+-            }),
+-            (false, true) => Ok(TextEdge {
+-                over: TextEdgeKeyword::Text,
+-                under: first,
+-            }),
+-            _ => unreachable!("Parsed keyword will be valid for at least one edge"),
++        if first != TextEdgeKeyword::Text {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
++        Ok(TextEdge {
++            over: first,
++            under: first,
++        })
+     }
+ }
+
+@@ -1547,19 +1526,11 @@ impl ToCss for TextEdge {
+     where
+         W: Write,
+     {
+-        match (self.over, self.under) {
+-            (over, TextEdgeKeyword::Text) if !over.is_valid_for_under() => over.to_css(dest),
+-            (TextEdgeKeyword::Text, under) if !under.is_valid_for_over() => under.to_css(dest),
+-            (over, under) => {
+-                over.to_css(dest)?;
+-
+-                if over != under {
+-                    dest.write_char(' ')?;
+-                    self.under.to_css(dest)?;
+-                }
+-
+-                Ok(())
+-            },
++        self.over.to_css(dest)?;
++        if self.over != self.under {
++            dest.write_char(' ')?;
++            self.under.to_css(dest)?;
+         }
++        Ok(())
+     }
+ }

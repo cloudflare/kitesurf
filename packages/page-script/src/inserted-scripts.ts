@@ -40,15 +40,6 @@ import {
 import { state } from "./state.ts";
 import { nativeDateNow } from "./internals.ts";
 
-// Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
-// apps insert ~70): the byte budget only applies after a fetch, and every element gets its
-// own fetch. One script is capped at 8 MiB; the page's total is higher, so a page with
-// several large bundles (an embedded agent plus its chunks) is not cut off partway.
-const MAX_INSERTED_SCRIPT_BYTES = 8 * 1024 * 1024;
-const MAX_INSERTED_TOTAL_BYTES = 32 * 1024 * 1024;
-const MAX_INSERTED_SCRIPTS = 1024;
-let insertedBytes = 0;
-let insertedCount = 0;
 // HTML's "already started" flag belongs to the script element, not its URL: a second
 // element for a URL that already ran still fetches and runs, while re-inserting the same
 // element does nothing. https://html.spec.whatwg.org/#already-started
@@ -442,15 +433,6 @@ async function fetchGatedModuleBodyOnce(
     reportBlocked(post);
     throw new Error(post.message ?? "module blocked by policy");
   }
-  // A module body costs the isolate what inserted classic source does, so it shares the budget.
-  // A refused fetch fails the graph, so the element gets error.
-  if (
-    response.bytes.length > MAX_INSERTED_SCRIPT_BYTES ||
-    insertedBytes + response.bytes.length > MAX_INSERTED_TOTAL_BYTES
-  ) {
-    throw new Error(`fetch(${url}) refused: byte budget exceeded (${response.bytes.length} bytes)`);
-  }
-  insertedBytes += response.bytes.length;
   return { source: response.source, moduleType: post.moduleType ?? "javascript" };
 }
 
@@ -460,13 +442,6 @@ async function fetchGatedModuleBodyOnce(
 function runInsertedModuleScript(info: InsertedScriptInfo): void {
   const url = resolveUrl(info.src);
   if (!url) return;
-  if (insertedCount >= MAX_INSERTED_SCRIPTS) {
-    console.warn(
-      `[ks-inserted-script] budget: skipping ${url} (cap ${MAX_INSERTED_SCRIPTS} per navigate)`,
-    );
-    return;
-  }
-  insertedCount++;
   const inflightKey =
     (state.loadEventFired ? "postload-module:" : "inserted-module:") + info.id + ":" + url;
   resourceInflight.add(inflightKey);
@@ -515,14 +490,7 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const url = resolveUrl(rawSrc);
   if (!url) return;
   if (info.id >= 0 && startedScriptIds.has(info.id)) return;
-  if (insertedCount >= MAX_INSERTED_SCRIPTS) {
-    console.warn(
-      `[ks-inserted-script] budget: skipping ${url} (cap ${MAX_INSERTED_SCRIPTS} per navigate)`,
-    );
-    return;
-  }
   if (info.id >= 0) startedScriptIds.add(info.id);
-  insertedCount++;
 
   const meta = {
     url,
@@ -577,14 +545,6 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
         throw new Error(post.reason ?? "blocked by policy");
       }
       const source = decodeClassicScriptSource(response.bytes, response.contentType);
-      if (
-        source.length > MAX_INSERTED_SCRIPT_BYTES ||
-        insertedBytes + source.length > MAX_INSERTED_TOTAL_BYTES
-      ) {
-        outcome = "silent";
-        throw new Error("byte budget exceeded (" + source.length + " bytes)");
-      }
-      insertedBytes += source.length;
       const baked = bakedByUrl.get(url);
       const bakedModule =
         baked && baked.digest === (await scriptSourceDigest(source)) ? baked.module : null;

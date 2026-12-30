@@ -49,10 +49,53 @@ pub(crate) fn declared_sfnt_size(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?))
 }
 
+/// Whether a woff1 directory is well formed and its padded sfnt output fits `cap`. Stored tables
+/// never call the inflate hook, so overlapping directories must be refused here.
+fn woff1_tables_fit(bytes: &[u8], cap: usize) -> bool {
+    if bytes.len() < 44 {
+        return false;
+    }
+    let num_tables = usize::from(u16::from_be_bytes([bytes[12], bytes[13]]));
+    let Some(dir_end) = num_tables
+        .checked_mul(20)
+        .and_then(|n| 44usize.checked_add(n))
+    else {
+        return false;
+    };
+    if dir_end > bytes.len() {
+        return false;
+    }
+    let field = |at: usize| -> u64 {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as u64
+    };
+    let mut total = SFNT_HEADER_BYTES + (num_tables as u64) * SFNT_TABLE_RECORD_BYTES;
+    for i in 0..num_tables {
+        let off = 44 + i * 20;
+        let offset = field(off + 4);
+        let comp_length = field(off + 8);
+        let orig_length = field(off + 12);
+        if comp_length > orig_length {
+            return false;
+        }
+        match offset.checked_add(comp_length) {
+            Some(end) if end <= bytes.len() as u64 => {}
+            _ => return false,
+        }
+        total += (orig_length + 3) & !3;
+        if total > cap as u64 {
+            return false;
+        }
+    }
+    true
+}
+
 fn inflate_woff1(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
     match declared_sfnt_size(bytes) {
         Some(n) if n as usize <= cap => {}
         _ => return None,
+    }
+    if !woff1_tables_fit(bytes, cap) {
+        return None;
     }
     // wuff passes each table's declared origLength as the buffer size; charge it first.
     let mut remaining = cap;
@@ -208,6 +251,50 @@ mod tests {
     fn inflate_font_container_refuses_a_woff1_table_declared_past_the_cap() {
         // A small file whose glyf claims 1 GiB: wuff would reserve that before inflating.
         let woff1 = woff1_from_sfnt(NOTO_SANS, |tag, n| if tag == b"glyf" { 1 << 30 } else { n });
+        assert!(matches!(
+            inflate_font_container(&woff1),
+            FontContainer::Refused
+        ));
+    }
+
+    /// A woff1 whose tables all point at the same stored bytes, so the sfnt repeats them.
+    fn overlapping_woff1(table_len: u32, num_tables: u16) -> Vec<u8> {
+        let dir_end = 44 + usize::from(num_tables) * 20;
+        let mut out = vec![0u8; dir_end];
+        out[0..4].copy_from_slice(b"wOFF");
+        out[4..8].copy_from_slice(&[0, 1, 0, 0]);
+        out[12..14].copy_from_slice(&num_tables.to_be_bytes());
+        out[16..20].copy_from_slice(&table_len.to_be_bytes());
+        for off in (44..dir_end).step_by(20) {
+            out[off..off + 4].copy_from_slice(b"cmap");
+            out[off + 4..off + 8].copy_from_slice(&(dir_end as u32).to_be_bytes());
+            out[off + 8..off + 12].copy_from_slice(&table_len.to_be_bytes());
+            out[off + 12..off + 16].copy_from_slice(&table_len.to_be_bytes());
+        }
+        out.resize(dir_end + table_len as usize, 0);
+        let len = out.len() as u32;
+        out[8..12].copy_from_slice(&len.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn inflate_font_container_refuses_a_woff1_with_overlapping_uncompressed_tables() {
+        let woff1 = overlapping_woff1(1 << 20, 40);
+        assert!(matches!(
+            inflate_font_container(&woff1),
+            FontContainer::Refused
+        ));
+    }
+
+    #[test]
+    fn inflate_font_container_refuses_a_woff1_table_longer_compressed_than_stored() {
+        let mut woff1 = woff1_from_sfnt(NOTO_SANS, |_, n| n);
+        let num_tables = usize::from(u16::from_be_bytes([woff1[12], woff1[13]]));
+        let index = (0..num_tables)
+            .find(|&i| u32::from_be_bytes(woff1[44 + i * 20 + 8..][..4].try_into().unwrap()) > 1)
+            .expect("a stored table");
+        let orig = 44 + index * 20 + 12;
+        woff1[orig..orig + 4].copy_from_slice(&1u32.to_be_bytes());
         assert!(matches!(
             inflate_font_container(&woff1),
             FontContainer::Refused

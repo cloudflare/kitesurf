@@ -6,6 +6,15 @@
 
 use crate::DomHandle;
 
+fn resolve(dom: &DomHandle, incremental: bool) {
+    if incremental {
+        dom.resolve_layout();
+    } else {
+        dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+        dom.layout_dirty.set(false);
+    }
+}
+
 const TWO_FLOATS: &str = r#"<!doctype html><html><head><style>
  html,body{margin:0;font:16px monospace}
  #wrap{width:200px}
@@ -23,16 +32,12 @@ fn a_grown_float_still_pushes_the_next_float_down() {
     let second_y = |incremental: bool| {
         let dom = DomHandle::new(TWO_FLOATS, "https://example.test/");
         dom.set_viewport(800, 600);
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
         let grow = dom.query_selector("#grow").unwrap_or(-1) as u32;
         let second = dom.query_selector("#second").unwrap_or(-1) as u32;
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         let (_, before, ..) = dom.test_get_inline_aware_rect(second);
         dom.set_attribute(grow, "style", "height:40px");
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         let (_, after, ..) = dom.test_get_inline_aware_rect(second);
         (before, after)
     };
@@ -50,7 +55,7 @@ fn a_grown_float_still_pushes_the_next_float_down() {
 }
 
 // The float and the paragraphs are siblings, as on Wikipedia, so the
-// paragraphs place no floats and keep their taffy cache entries.
+// paragraphs place no floats and keep their layout cache entries.
 const SIBLING_FLOAT: &str = r#"<!doctype html><html><head><style>
  html,body{margin:0;font:10px/10px monospace}
  #wrap{width:300px}
@@ -68,16 +73,12 @@ fn paragraphs_rewrap_when_a_sibling_float_resizes() {
     let heights = |incremental: bool, grow: &str| {
         let dom = DomHandle::new(SIBLING_FLOAT, "https://example.test/");
         dom.set_viewport(800, 600);
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
         let grow_id = dom.query_selector("#grow").unwrap_or(-1) as u32;
         let near = dom.query_selector("#near").unwrap_or(-1) as u32;
         let far = dom.query_selector("#far").unwrap_or(-1) as u32;
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         dom.set_attribute(grow_id, "style", grow);
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         let (.., near_height) = dom.test_get_inline_aware_rect(near);
         let (.., far_height) = dom.test_get_inline_aware_rect(far);
         (near_height, far_height)
@@ -116,15 +117,11 @@ fn a_cached_block_still_registers_its_floats() {
     let second_y = |incremental: bool| {
         let dom = DomHandle::new(HANGING_FLOAT, "https://example.test/");
         dom.set_viewport(800, 600);
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
         let second = dom.query_selector("#second").unwrap_or(-1) as u32;
         let last = dom.query_selector("#last").unwrap_or(-1) as u32;
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         dom.set_attribute(last, "style", "height:20px");
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         dom.test_get_inline_aware_rect(second).1
     };
 
@@ -164,15 +161,11 @@ fn a_size_only_pass_keeps_a_float_holder_out_of_the_cache() {
     let second_y = |html: &str, incremental: bool| {
         let dom = DomHandle::new(html, "https://example.test/");
         dom.set_viewport(800, 600);
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
         let second = dom.query_selector("#second").unwrap_or(-1) as u32;
         let last = dom.query_selector("#last").unwrap_or(-1) as u32;
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         dom.set_attribute(last, "style", "height:20px");
-        dom.resolve_layout();
+        resolve(&dom, incremental);
         dom.test_get_inline_aware_rect(second).1
     };
 
@@ -216,7 +209,6 @@ const ONE_FLOAT: &str = r#"<!doctype html><html><head><style>
 fn the_cache_bust_clears_once_the_float_is_gone() {
     let dom = DomHandle::new(ONE_FLOAT, "https://example.test/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     let c = dom.query_selector("#c").unwrap_or(-1) as u32;
     let f = dom.query_selector("#f").unwrap_or(-1) as u32;
 

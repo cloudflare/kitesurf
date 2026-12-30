@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 04:43:47 +0000
+Subject: [PATCH] Name the block-aligning text-align values -webkit-
+
+The -moz- names are not valid in browsers that lay out the web's pages with
+-webkit-left, -webkit-center and -webkit-right. They parse and serialize under
+those names now.
+---
+ values/specified/text.rs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/values/specified/text.rs b/values/specified/text.rs
+index bbe2210..9059816 100644
+--- a/values/specified/text.rs
++++ b/values/specified/text.rs
+@@ -567,10 +567,10 @@ pub enum TextAlignKeyword {
+     Center,
+     Justify,
+     End,
+-    #[parse(aliases = "-webkit-center")]
++    #[css(keyword = "-webkit-center")]
+     MozCenter,
+-    #[parse(aliases = "-webkit-left")]
++    #[css(keyword = "-webkit-left")]
+     MozLeft,
+-    #[parse(aliases = "-webkit-right")]
++    #[css(keyword = "-webkit-right")]
+     MozRight,
+ }

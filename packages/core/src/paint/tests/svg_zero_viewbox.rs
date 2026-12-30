@@ -4,12 +4,10 @@
 
 #![cfg(test)]
 
-use usvg::{Node, Tree};
+use usvg::{Node, Options, Resolvers, Tree};
 
-fn tree_of(src: &str) -> std::sync::Arc<Tree> {
-    blitz_dom::util::parse_svg_image(src.as_bytes())
-        .expect("parse")
-        .tree
+fn tree_of(src: &str) -> Tree {
+    usvg::Tree::from_str(src, &Options::default(), &Resolvers::default()).expect("parse")
 }
 
 fn painted_path_count(tree: &Tree) -> usize {

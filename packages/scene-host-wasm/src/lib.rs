@@ -37,7 +37,7 @@ pub extern "C" fn ks_alloc(len: u32) -> u32 {
 /// Call once per nonempty buffer; a zero length is a no-op.
 #[no_mangle]
 pub extern "C" fn ks_free(ptr: u32, len: u32) {
-    if len == 0 {
+    if len == 0 || ptr == 0 {
         return;
     }
     let layout = Layout::array::<u8>(len as usize).expect("guest allocation length fits a layout");
@@ -87,6 +87,9 @@ pub extern "C" fn ks_call(op: u32, ptr: u32, len: u32) -> u64 {
     const ANSI_PREFIX_BYTES: usize = 16;
     const PACKED_OUTPUT_LENGTH_SHIFT: u32 = 32;
 
+    if len != 0 && ptr == 0 {
+        return 0;
+    }
     let input = if len == 0 {
         &[]
     } else {

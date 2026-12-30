@@ -4,7 +4,7 @@
 
 // Coalesces slot-assignment checks and dispatches trusted events when assigned nodes change.
 
-import { dom, nodeFor } from "../state.js";
+import { dom, nodeFor, shadowRootModes } from "../state.js";
 import { KsEvent } from "./event.js";
 import { dispatchTrustedOnKey } from "./dispatch.js";
 
@@ -14,10 +14,7 @@ let scheduled = false;
 
 function affectedRoot(nodeId: number): number {
   try {
-    if (dom.shadowHostId(nodeId) >= 0) return nodeId;
-    const asHost = dom.shadowRootId(nodeId);
-    if (asHost >= 0) return asHost;
-    return dom.containingShadowRootId(nodeId);
+    return dom.affectedShadowRootId(nodeId);
   } catch {
     return -1;
   }
@@ -28,7 +25,7 @@ function affectedRoot(nodeId: number): number {
  * `slotchange` fires only when assigned-node IDs change.
  */
 export function maybeScheduleSlotchange(nodeId: number): void {
-  if (nodeId == null || nodeId < 0) return;
+  if (shadowRootModes.size === 0 || nodeId == null || nodeId < 0) return;
   const rootId = affectedRoot(nodeId);
   if (rootId < 0) return;
   pendingRoots.add(rootId);

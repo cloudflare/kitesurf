@@ -41,6 +41,18 @@ fn noise_of(side: u32, seed: u32) -> Vec<u8> {
 }
 
 #[test]
+fn a_staged_scene_is_gone_once_it_was_released() {
+    let dom = DomHandle::new("<!doctype html><p>text", "https://example.test/");
+    for _ in 0..100 {
+        let len = dom.render_scene_raw_staged(0, 0, 0, 0, false, false) as usize;
+        assert!(len > 0);
+        assert_eq!(dom.staged_scene.borrow().len(), len);
+        dom.release_staged_scene();
+        assert_eq!(dom.staged_scene.borrow().capacity(), 0);
+    }
+}
+
+#[test]
 fn raw_renderer_records_preserve_pixels_and_compressed_rbi_images() {
     let dom = DomHandle::new(
         "<!doctype html><body style=margin:0><canvas width=64 height=64></canvas>",

@@ -30,7 +30,6 @@ async function run() {
     target: "esnext",
     external: ["cloudflare:*", "node:*", "./wasm-glue.js", "./core_bg.wasm"],
     minify: true,
-    keepNames: true,
     sourcemap: false,
     logLevel: "warning",
     metafile: false,

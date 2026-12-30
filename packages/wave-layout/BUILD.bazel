@@ -1,0 +1,75 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+_DEPS = [
+    "//packages/sand",
+    "//packages/wave-dom:wave_dom",
+    "//packages/wave-text:wave_text",
+    "@crates//:app_units",
+    "@crates//:markup5ever",
+    "@crates//:rustc-hash",
+    "@crates//:smallvec",
+    "@crates//:stylo",
+    "@crates//:thin-vec",
+]
+
+# Exclude #[cfg(test)] files (including four test-only modules without a test
+# suffix) so test edits do not invalidate the library and wasm builds.
+_TEST_SRCS = [
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+    "src/fc/grid/subgrid_gaps.rs",
+    "src/fragment_visits.rs",
+    "src/lookup_steps.rs",
+    "src/sibling_visits.rs",
+]
+
+rust_library(
+    name = "wave_layout",
+    srcs = glob(["src/**/*.rs"], exclude = _TEST_SRCS),
+    crate_name = "wave_layout",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    rustc_flags = select({
+        "//scripts/hotpath:wasm_enabled": ["--cfg=hotpath_wasm"],
+        "//conditions:default": [],
+    }),
+    deps = _DEPS + select({
+        "//scripts/hotpath:wasm_enabled": ["//scripts/hotpath:wasm_backend"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "wave_layout_test",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_layout",
+    crate_root = "src/lib.rs",
+    data = ["//packages/engine:fonts"],
+    edition = "2021",
+    exec_properties = RUST,
+    deps = _DEPS,
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = ["wave_layout", "wave_layout_test"],
+)

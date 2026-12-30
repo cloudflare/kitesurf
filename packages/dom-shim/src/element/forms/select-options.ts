@@ -5,11 +5,14 @@
 // Resolves option lists and selectedness for select controls.
 
 import { dom, isElementNode } from "../../state.js";
-import { TEXT_NODE } from "../../constants.js";
-import { SelectednessWeakMap, optionSelected, selectednessWrites } from "../../registries.js";
-import { getInternalState } from "../../internal-state.js";
-import { bumpMutationSeq } from "../../mutations/seq.js";
-import { dropUnwrappedSubtrees } from "../../node-base.js";
+import {
+  SelectednessWeakMap,
+  optionSelected,
+  parsedOptionSelected,
+  type Selectedness,
+} from "../../registries.js";
+import { bumpMutationSeq, collectionSeq, noteParsedChange } from "../../mutations/seq.js";
+import { KEYED_BY_OBJECT } from "../../node-base.js";
 import { isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "./select.js";
@@ -43,9 +46,61 @@ function selectOptions(select: Element): HTMLOptionElement[] {
   walk(select);
   return out;
 }
+function selectOptionAt(select: Element, index: number): HTMLOptionElement | null {
+  if (index < 0) return null;
+  let seen = 0;
+  let found: HTMLOptionElement | null = null;
+  const walk = (node: Element): boolean => {
+    for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+      if (isHtmlTag(child, "option")) {
+        if (seen === index) {
+          found = child;
+          return true;
+        }
+        seen++;
+      } else if (isHtmlTag(child, "optgroup")) {
+        if (walk(child)) return true;
+      }
+    }
+    return false;
+  };
+  walk(select);
+  return found;
+}
+function selectOptionIndex(select: Element, target: HTMLOptionElement): number {
+  let seen = 0;
+  let found = -1;
+  const walk = (node: Element): boolean => {
+    for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+      if (isHtmlTag(child, "option")) {
+        if (child === target) {
+          found = seen;
+          return true;
+        }
+        seen++;
+      } else if (isHtmlTag(child, "optgroup")) {
+        if (walk(child)) return true;
+      }
+    }
+    return false;
+  };
+  walk(select);
+  return found;
+}
 const selectClearedWith = new SelectednessWeakMap<object, readonly object[]>();
+function storeSelectedness(option: HTMLOptionElement, state: Selectedness): void {
+  if (option[KEYED_BY_OBJECT]) parsedOptionSelected.set(option, state);
+  else optionSelected.set(option._id, state);
+}
+function clearOptionSelectedness(option: HTMLOptionElement): void {
+  const state = option[KEYED_BY_OBJECT]
+    ? parsedOptionSelected.get(option)
+    : optionSelected.get(option._id);
+  storeSelectedness(option, { selected: false, dirty: state?.dirty ?? false });
+}
 function explicitlySelected(option: HTMLOptionElement): boolean {
-  const state = optionSelected.get(option._id);
+  const isParsed = option[KEYED_BY_OBJECT];
+  const state = isParsed ? parsedOptionSelected.get(option) : optionSelected.get(option._id);
   return state ? state.selected : option.hasAttribute("selected");
 }
 function ownerSelectOf(option: Element): HTMLSelectElement | null {
@@ -69,17 +124,13 @@ function singleSelectChoice(
   for (const o of opts) if (!isOptionEffectivelyDisabled(o)) return o;
   return null;
 }
-// Selectedness writes do not advance mutationSeq, so cache invalidation also tracks them.
-const singleChoiceCache = new WeakMap<
-  object,
-  { seq: number; writes: number; choice: { _id?: number } | null }
->();
+const singleChoiceCache = new WeakMap<object, { seq: number; choice: { _id?: number } | null }>();
 function cachedSingleSelectChoice(select: HTMLSelectElement): { _id?: number } | null {
-  const seq = getInternalState().mutationSeq | 0;
+  const seq = collectionSeq("select");
   const hit = singleChoiceCache.get(select);
-  if (hit && hit.seq === seq && hit.writes === selectednessWrites) return hit.choice;
+  if (hit && hit.seq === seq) return hit.choice;
   const choice = singleSelectChoice(select);
-  singleChoiceCache.set(select, { seq, writes: selectednessWrites, choice });
+  singleChoiceCache.set(select, { seq, choice });
   return choice;
 }
 function selectedOptionsOf(
@@ -91,37 +142,32 @@ function selectedOptionsOf(
   return chosen ? [chosen] : [];
 }
 
-function resyncSelectLabel(select: Element | null): void {
+function resyncSelectLabel(select: Element | null, chosen?: HTMLOptionElement | null): void {
   if (!isHtmlTag(select, "select")) return;
-  const opts = selectOptions(select);
-  let chosen: HTMLOptionElement | null = null;
-  chosen = selectedOptionsOf(select, opts)[0] ?? null;
-  if (!chosen && opts.length > 0) chosen = opts[0];
-  const text = chosen ? chosen.textContent || "" : null;
-  let removedLabelId = -1;
-  if (!text) {
-    const ids = Array.from<number>(dom.childIds(select._id));
-    const lastId = ids.at(-1);
-    if (lastId !== undefined) {
-      try {
-        if (dom.nodeInfo(lastId)?.nodeType === TEXT_NODE) removedLabelId = lastId;
-      } catch {}
-    }
+  if (select[KEYED_BY_OBJECT]) {
+    noteParsedChange(false);
+    return;
   }
+  // A select without a selection shows no label, even when it has options.
+  const selected = chosen !== undefined ? chosen : (selectedOptionsOf(select)[0] ?? null);
+  const text = selected?.textContent ?? null;
   try {
     dom.setSelectLabel(select._id, text);
-    if (removedLabelId >= 0) dropUnwrappedSubtrees([removedLabelId]);
-    bumpMutationSeq();
+    bumpMutationSeq("style");
   } catch {}
 }
 
 export {
   cachedSingleSelectChoice,
+  clearOptionSelectedness,
   explicitlySelected,
   isOptionEffectivelyDisabled,
   ownerSelectOf,
   resyncSelectLabel,
   selectClearedWith,
+  selectOptionAt,
+  selectOptionIndex,
   selectOptions,
   selectedOptionsOf,
+  storeSelectedness,
 };

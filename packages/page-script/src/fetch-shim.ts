@@ -32,7 +32,13 @@ import {
 import { ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
-import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
+import { extractMimeType, mediaTypeEssence, serializeMimeType } from "@kitesurf/script-gate/mime";
+import { setBlobMimeType } from "./mime-type.ts";
+import {
+  isForbiddenRequestHeader,
+  isForbiddenRequestHeaderName,
+  isForbiddenResponseHeader,
+} from "@kitesurf/script-gate/forbidden-headers";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
 
 // Capture before page code can replace Reflect.apply.
@@ -59,64 +65,6 @@ export function pageOriginFromUrl(href: string): string {
   } catch {
     return "";
   }
-}
-
-const METHOD_OVERRIDE_HEADERS = new Set([
-  "x-http-method",
-  "x-http-method-override",
-  "x-method-override",
-]);
-
-// Fetch §forbidden-request-header: names a page may never set on an outgoing request.
-const FORBIDDEN_REQUEST_HEADER_NAMES = new Set([
-  "accept-charset",
-  "accept-encoding",
-  "access-control-request-headers",
-  "access-control-request-method",
-  "connection",
-  "content-length",
-  "cookie",
-  "cookie2",
-  "date",
-  "dnt",
-  "expect",
-  "host",
-  "keep-alive",
-  "origin",
-  "referer",
-  "set-cookie",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "via",
-]);
-
-const FETCH_FORBIDDEN_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
-
-function valueHasForbiddenMethod(value: string): boolean {
-  if (typeof value !== "string") return false;
-  const parts = value.split(",");
-  for (const raw of parts) {
-    const tok = raw.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "").toUpperCase();
-    if (FETCH_FORBIDDEN_METHODS.has(tok)) return true;
-  }
-  return false;
-}
-
-function isForbiddenRequestHeaderName(lowerName: string): boolean {
-  return (
-    FORBIDDEN_REQUEST_HEADER_NAMES.has(lowerName) ||
-    lowerName.startsWith("proxy-") ||
-    lowerName.startsWith("sec-")
-  );
-}
-
-// A method-override header is only forbidden when it names a method Fetch refuses.
-function isForbiddenRequestHeader(name: string, value: string): boolean {
-  const lowerName = name.toLowerCase();
-  if (isForbiddenRequestHeaderName(lowerName)) return true;
-  return METHOD_OVERRIDE_HEADERS.has(lowerName) && valueHasForbiddenMethod(value);
 }
 
 const MAX_HEADER_BYTE_STRING_CODE_POINT = 0xff;
@@ -357,8 +305,6 @@ function isTrustedUpgradeHeader(name: string, preserveUpgradeHeaders: boolean): 
   return preserveUpgradeHeaders && WEBSOCKET_UPGRADE_HEADER_NAMES.has(name.toLowerCase());
 }
 
-const FORBIDDEN_RESPONSE_HEADER_NAMES = new Set(["set-cookie", "set-cookie2"]);
-
 const CORS_SAFELISTED_REQUEST_HEADER_NAMES = new Set([
   "accept",
   "accept-language",
@@ -381,8 +327,8 @@ function isCorsSafelistedRequestHeader(name: string, value: string): boolean {
   if (!CORS_SAFELISTED_REQUEST_HEADER_NAMES.has(name)) return false;
   if (value.length > MAX_CORS_SAFELISTED_HEADER_VALUE_LENGTH) return false;
   if (name === "content-type") {
-    const essence = value.split(";")[0].trim().toLowerCase();
-    return CORS_SAFELISTED_CONTENT_TYPE_ESSENCES.has(essence);
+    const essence = mediaTypeEssence(value);
+    return essence !== null && CORS_SAFELISTED_CONTENT_TYPE_ESSENCES.has(essence);
   }
   return !CORS_UNSAFE_REQUEST_HEADER_BYTE.test(value);
 }
@@ -464,10 +410,6 @@ function captureHeadersMethods(proto: object): HeadersMethods | null {
     delete: remove,
     getSetCookie: typeof getSetCookie === "function" ? getSetCookie : undefined,
   };
-}
-
-function isForbiddenResponseHeader(name: string): boolean {
-  return FORBIDDEN_RESPONSE_HEADER_NAMES.has(name.toLowerCase());
 }
 
 function isRequestGuard(guard: HeadersGuard | undefined): boolean {
@@ -1918,7 +1860,7 @@ function patchFormDataRealmCrossing(prototype: any): void {
         : Reflect.get(this, "headers");
     if (headers instanceof Headers) {
       const contentType = hdrGet(headers, "content-type") ?? "";
-      const essence = contentType.split(";", 1)[0].trim().toLowerCase();
+      const essence = mediaTypeEssence(contentType);
       if (essence === "application/x-www-form-urlencoded") {
         const read: unknown = Reflect.get(this, "arrayBuffer");
         if (typeof read !== "function") {

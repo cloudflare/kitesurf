@@ -258,6 +258,65 @@ fn pinned_rects_scroll_misses_match_an_uncached_read() {
     assert!(saw_sticky, "a scroll offset must pin the sticky node");
 }
 
+fn pinned_list(rule: &str, class: &str) -> DomHandle {
+    let html = format!(
+        r#"<!DOCTYPE html><style>{rule}</style><body style="margin:0">
+<div id="p" class="{class}" style="position:fixed;top:100px;left:100px;width:300px;height:40px">
+<div id="list" style="overflow:auto;height:20px"><i style="display:block;height:200px">i</i></div>
+</div>"#
+    );
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom
+}
+
+fn set_pinned_class(dom: &DomHandle, class: &str) {
+    let pinned = dom.query_selector("#p").unwrap() as u32;
+    assert!(dom.set_attribute(pinned, "class", class));
+    dom.resolve_layout();
+}
+
+#[test]
+fn pinned_rects_match_an_uncached_read_after_a_restyle() {
+    for (rule, moves) in [
+        (".on{color:red}", false),
+        (".on{outline:10px solid red}", true),
+        (".on{box-shadow:0 0 0 9px red}", true),
+        (".on i{outline:9px solid red}", true),
+        (".on{filter:blur(4px)}", true),
+    ] {
+        let dom = pinned_list(rule, "");
+        let plain = dom.pinned_rects();
+        for class in ["on", ""] {
+            // A frame takes the damage before it reads the rects, so what is left of it does not
+            // tell that they are outdated.
+            set_pinned_class(&dom, class);
+            dom.take_damage_summary();
+            let rects = dom.pinned_rects();
+            let case = format!("class={class:?} with {rule}");
+            assert_eq!(rects, pinned_list(rule, class).pinned_rects(), "{case}");
+            assert_eq!(rects != plain, moves && class == "on", "{case}");
+        }
+    }
+}
+
+#[test]
+fn pinned_rects_follow_a_list_that_scrolled_before_a_restyle() {
+    let rule = ".on{color:red}";
+    let (dom, fresh) = (pinned_list(rule, ""), pinned_list(rule, "on"));
+    let plain = dom.pinned_rects();
+    dom.take_damage_summary();
+    for dom in [&dom, &fresh] {
+        let list = dom.query_selector("#list").unwrap() as u32;
+        assert!(dom.write_scroll_offset(list, 0.0, 50.0).is_some());
+    }
+    set_pinned_class(&dom, "on");
+    let rects = dom.pinned_rects();
+    assert_ne!(rects, plain, "the rows moved");
+    assert_eq!(rects, fresh.pinned_rects());
+}
+
 #[test]
 fn pinned_rects_rescans_when_a_node_becomes_fixed() {
     let dom = DomHandle::new(

@@ -23,7 +23,7 @@ test("abspos grid children anchor auto lines to the padding edge", async ({ page
       };
     }),
   ).toEqual({
-    auto: [6, 11],
+    auto: [4, 5],
     areaed: [46, 51],
   });
 }, 120_000);

@@ -80,6 +80,21 @@ fn layout_consumes_the_damage_a_style_only_flush_left() {
 }
 
 #[test]
+fn a_second_restyle_before_layout_keeps_inserted_boxes() {
+    let (dom, host) = laid_out("<!doctype html><div id=t contenteditable>xa</div>");
+    let line = dom.create_element("div");
+    let br = dom.create_element("br");
+    assert!(dom.append_child_node(host, line));
+    assert!(dom.append_child_node(line, br));
+    assert_eq!(
+        dom.computed_style_value(line, "display").as_deref(),
+        Some("block")
+    );
+    assert!(dom.set_attribute(line, "style", "height:auto;max-height:none;min-height:0"));
+    assert!(dom.test_bounding_rect(line).3 > 0.0);
+}
+
+#[test]
 fn animating_reads_share_one_style_pass_per_clock_sample() {
     let (dom, t) = laid_out(
         r#"<!DOCTYPE html><style>@keyframes s { to { opacity: 0 } }
@@ -176,10 +191,6 @@ fn flat_keyframe_animation_tick_keeps_layout_epoch_and_caches_warm() {
         epoch,
         "a zero-damage animation tick must not bust layout_epoch"
     );
-    assert!(
-        dom.root_scroll_excess.get().is_some(),
-        "root_scroll_excess must stay warm across zero-damage ticks"
-    );
     assert_eq!(
         dom.read_scroll_info(html).unwrap().scroll_height,
         before_scroll.scroll_height
@@ -187,7 +198,7 @@ fn flat_keyframe_animation_tick_keeps_layout_epoch_and_caches_warm() {
     assert_eq!(dom.pinned_rects(), before_pinned);
     assert_eq!(
         dom.take_damage_summary(),
-        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false}"
+        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false,\"area\":[]}"
     );
 }
 
@@ -265,7 +276,7 @@ fn anonymous_table_cells_do_not_leak_permanent_layout_damage_into_summary() {
     dom.resolve_layout();
     assert_eq!(
         dom.take_damage_summary(),
-        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false}",
+        "{\"layout\":[],\"paint\":[],\"ink\":[],\"layoutOverflow\":false,\"paintOverflow\":false,\"area\":[]}",
         "anonymous table cells must not keep reporting layout damage on every animation tick"
     );
 }
@@ -293,22 +304,33 @@ fn transform_only_resolve_keeps_pinned_candidates_epoch_while_updating_rects() {
 }
 
 #[test]
-fn inline_svg_color_change_still_rebuilds_via_propagated_construct_damage() {
-    let (dom, _t) = laid_out(
-        r#"<!DOCTYPE html><body style="margin:0">
-<div id="t" style="color: rgb(255, 0, 0)">
+fn an_inline_svg_gets_a_new_box_for_a_new_size_but_not_for_a_color() {
+    let html = |color: &str| {
+        format!(
+            r#"<!DOCTYPE html><body style="margin:0">
+<div id="t" style="color: {color}">
   <svg id="s" width="20" height="20"><rect width="20" height="20" fill="currentColor"/></svg>
-</div></body>"#,
-    );
-    let t = element(&dom, "#t");
+</div></body>"#
+        )
+    };
+    let scene = |dom: &DomHandle| dom.render_scene(0, 0, 0, 0, false, true);
+    let (dom, t) = laid_out(&html("rgb(255, 0, 0)"));
+    let red = scene(&dom);
     let epoch = dom.layout_epoch();
 
     assert!(dom.set_attribute(t, "style", "color: rgb(0, 128, 0)"));
     dom.resolve_layout();
-    assert!(
-        dom.layout_epoch() > epoch,
-        "propagated <svg> CONSTRUCT_BOX escalation must run construction and advance epoch"
-    );
+    assert_eq!(dom.layout_epoch(), epoch, "the box only knows the size");
+    let green = scene(&dom);
+    let (fresh, _) = laid_out(&html("rgb(0, 128, 0)"));
+    assert!(green != red, "the icon has the new color");
+    assert!(green == scene(&fresh), "as on a page that always had it");
+
+    let svg = element(&dom, "#s");
+    assert!(dom.set_attribute(svg, "width", "40"));
+    dom.resolve_layout();
+    assert!(dom.layout_epoch() > epoch, "a new size needs a new box");
+    assert_eq!(dom.test_bounding_rect(svg).2, 40.0);
 }
 
 #[test]
@@ -360,7 +382,7 @@ fn page_scroll_after_zero_damage_or_repaint_mutation_still_pins_sticky() {
 }
 
 #[test]
-fn zero_damage_restyles_do_not_grow_size_container_nodes() {
+fn zero_damage_restyles_do_not_grow_layout_arenas() {
     let (dom, _t) = laid_out(
         r#"<!DOCTYPE html><style>
 @keyframes same { from { transform: none } to { transform: none } }
@@ -368,33 +390,32 @@ fn zero_damage_restyles_do_not_grow_size_container_nodes() {
 </style><body style="margin:0"><div id="c"><div id="t">x</div></div></body>"#,
     );
     let c = element(&dom, "#c");
-    let before = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().size_container_node_count();
-        drop(doc);
-        count
+    let layout_sizes = |dom: &DomHandle| {
+        let doc = dom.doc_for_test().borrow();
+        let boxes = doc.layout.boxes();
+        (
+            boxes.len(),
+            boxes.style_count(),
+            doc.layout.fragments().len(),
+        )
     };
-    assert_eq!(before, 1);
+    let before = layout_sizes(&dom);
+    assert!(before.0 > 0 && before.2 > 0, "fixture must lay out");
 
     for i in 0..4 {
         assert!(dom.set_attribute(c, "data-noop", &i.to_string()));
         dom.last_resolve_now.set(0.0);
         dom.resolve_layout();
     }
-    let after = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().size_container_node_count();
-        drop(doc);
-        count
-    };
+    let after = layout_sizes(&dom);
     assert_eq!(
         after, before,
-        "zero-damage animation and attribute restyles must not grow size_container_nodes"
+        "zero-damage animation and attribute restyles must not grow layout arenas"
     );
 }
 
 #[test]
-fn animation_on_element_with_pseudo_and_pending_font_does_not_rescan_fonts() {
+fn animation_on_element_with_pseudo_and_pending_font_does_not_fetch_unused_font() {
     let (dom, _t) = laid_out(
         r#"<!DOCTYPE html><style>
 @font-face { font-family: "UnusedIcon"; src: url("https://example.com/unused.woff2"); }
@@ -403,25 +424,26 @@ fn animation_on_element_with_pseudo_and_pending_font_does_not_rescan_fonts() {
 #t::before { content: "x"; }
 </style><body><div id="t">hello</div></body>"#,
     );
-    let before = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().font_scan_count();
-        drop(doc);
-        count
+    let font_state = |dom: &DomHandle| {
+        let doc = dom.doc_for_test().borrow();
+        (
+            doc.pending_font_faces.len(),
+            doc.seen_font_faces.len(),
+            doc.net_provider
+                .as_ref()
+                .map_or(0, |provider| provider.pending_request_count()),
+        )
     };
+    let before = font_state(&dom);
+    assert_eq!(before.0, 1, "fixture must queue one unused face");
     for _ in 0..3 {
         dom.last_resolve_now.set(0.0);
         dom.resolve_layout();
     }
-    let after = {
-        let doc = dom.doc.borrow();
-        let count = doc.as_ref().font_scan_count();
-        drop(doc);
-        count
-    };
+    let after = font_state(&dom);
     assert_eq!(
         after, before,
-        "opacity animation on an element with ::before must not trigger font rescans"
+        "opacity animation on an element with ::before must not start unused font work"
     );
 }
 
@@ -501,8 +523,17 @@ body { margin: 0; }
     assert_eq!(abs_y1, abs_y0 + 40.0);
 }
 
+fn assert_rect_near(got: (f32, f32, f32, f32), want: (f32, f32, f32, f32)) {
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let same = near(got.0, want.0) && near(got.1, want.1);
+    assert!(
+        same && near(got.2, want.2) && near(got.3, want.3),
+        "got {got:?}, want {want:?}"
+    );
+}
+
 #[test]
-fn incremental_rounding_updates_horizontal_subtree_resized_in_vertical_placer() {
+fn incremental_layout_updates_horizontal_subtree_resized_in_vertical_placer() {
     let (dom, t) = laid_out(
         r#"<!DOCTYPE html><style>
 body { margin: 0; }
@@ -512,17 +543,16 @@ body { margin: 0; }
 </style><div id="v"><div id="h"><div id="t"></div></div></div>"#,
     );
     let h = element(&dom, "#h");
-    assert_eq!(dom.test_bounding_rect(t), (40.0, 0.0, 21.0, 11.0));
+    assert_rect_near(dom.test_bounding_rect(t), (40.2, 0.0, 20.4, 10.6));
 
-    // Resizing a horizontal box inside a vertical-rl placer shifts its physical x from
-    // 40.2 to 40.0, changing its child's rounded width from 21 to 20.
+    // Resizing a horizontal box inside a vertical-rl placer shifts its physical x.
     assert!(dom.set_attribute(h, "style", "width: 60.6px"));
     dom.resolve_layout();
-    assert_eq!(dom.test_bounding_rect(t), (40.0, 0.0, 20.0, 11.0));
+    assert_rect_near(dom.test_bounding_rect(t), (40.0, 0.0, 20.4, 10.6));
 }
 
 #[test]
-fn incremental_rounding_updates_inline_reparented_out_of_anonymous_block() {
+fn incremental_layout_updates_inline_reparented_out_of_anonymous_block() {
     let (dom, _t) = laid_out(
         r#"<!DOCTYPE html><style>
 body { margin: 0; }
@@ -532,13 +562,12 @@ body { margin: 0; }
     );
     let b = element(&dom, "#b");
     let t = element(&dom, "#t");
-    assert_eq!(dom.test_bounding_rect(t), (0.0, 25.0, 102.0, 45.0));
+    assert_rect_near(dom.test_bounding_rect(t), (0.0, 25.4, 102.0, 44.4));
 
-    // Hiding the block sibling removes the anonymous wrapper and reparents #t to body at y=0
-    // without changing #t's own unrounded_layout; rounded height must drop from 45 to 44.
+    // Hiding the block sibling removes the anonymous wrapper and reparents #t to body at y=0.
     assert!(dom.set_attribute(b, "style", "display: none"));
     dom.resolve_layout();
-    assert_eq!(dom.test_bounding_rect(t), (0.0, 0.0, 102.0, 44.0));
+    assert_rect_near(dom.test_bounding_rect(t), (0.0, 0.0, 102.0, 44.4));
 }
 
 #[test]
@@ -553,24 +582,21 @@ li { height: 20px; padding-left: 0.4px; }
     let u = element(&dom, "#u");
     let t = element(&dom, "#t");
     let subpixel = || {
-        let doc = dom.doc.borrow();
-        let node = doc
-            .as_ref()
-            .get_node(dom.resolve_node_id(t).unwrap())
-            .unwrap();
-        let off = node
-            .element_data()
-            .unwrap()
-            .list_item_data()
-            .unwrap()
-            .content_box_subpixel_offset;
-        drop(doc);
-        off
+        let doc = dom.doc_for_test().borrow();
+        let node = dom.resolve_node_id(t).expect("t maps to a node");
+        let tree = doc.layout.fragments();
+        let frag_id = tree
+            .fragments_for_node(node)
+            .first()
+            .copied()
+            .expect("list item has a fragment");
+        let fragment = tree.get(frag_id).expect("fragment exists");
+        fragment.content_rect(tree).x
     };
     let before = subpixel();
     assert!(
-        before.x.abs() > 0.1,
-        "test setup must produce a non-zero subpixel offset, got {before:?}"
+        before.fract().abs() > 0.1,
+        "test setup must produce a non-zero subpixel offset, got {before}"
     );
 
     let extra = dom.create_element("li");
@@ -579,6 +605,53 @@ li { height: 20px; padding-left: 0.4px; }
     assert_eq!(
         subpixel(),
         before,
-        "rebuilt list item must keep its rounded content_box_subpixel_offset"
+        "rebuilt list item must keep its content-box subpixel offset"
     );
+}
+
+#[test]
+fn checkbox_toggle_summary_names_only_the_checkbox_as_paint() {
+    let (dom, _t) = laid_out(
+        r#"<body style="margin:0;min-height:2000px;background:white"><div id="t"></div>
+<input id="check" type="checkbox" style="position:absolute;left:100px;top:100px;width:40px;height:40px">
+<div style="position:absolute;left:400px;width:20px;height:20px;background:blue"></div>"#,
+    );
+    let check = element(&dom, "#check");
+    let summary = |dom: &DomHandle| {
+        dom.resolve_layout();
+        dom.take_damage_summary()
+    };
+    assert!(!dom.render_scene(0, 0, 0, 0, false, false).is_empty());
+    dom.set_attribute(
+        check,
+        "style",
+        "position:absolute;left:101px;top:100px;width:40px;height:40px",
+    );
+    let moved = summary(&dom);
+    assert!(
+        moved.starts_with(&format!("{{\"layout\":[{check}]")),
+        "{moved}"
+    );
+    assert!(dom.set_checkbox_checked(check, true));
+    let toggled = summary(&dom);
+    let named = format!(
+        "{{\"layout\":[],\"paint\":[{check}],\"ink\":[],\"layoutOverflow\":false,\
+         \"paintOverflow\":false,\"area\":[1"
+    );
+    assert!(toggled.starts_with(&named), "{toggled}");
+}
+
+#[test]
+fn flushes_between_frames_log_each_restyled_node_once() {
+    let (dom, t) = laid_out(PLAIN_BOX);
+    for color in ["rgb(1, 2, 3)", "rgb(4, 5, 6)"] {
+        let style = format!("width:100px;height:10px;color:{color}");
+        assert!(dom.set_attribute(t, "style", &style));
+        let value = dom.computed_style_value(t, "color");
+        assert_eq!(value.as_deref(), Some(color));
+    }
+    let node = dom.resolve_node_id(t).expect("t maps to a node");
+    let doc = dom.doc_for_test().borrow();
+    let log = &doc.last_resolve_changed_nodes;
+    assert_eq!(log.iter().filter(|&&id| id == node).count(), 1);
 }

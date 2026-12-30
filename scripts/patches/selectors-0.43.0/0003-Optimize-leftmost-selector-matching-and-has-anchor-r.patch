@@ -502,7 +502,7 @@ index 475e776..d07d141 100644
              &AttrSelectorOperation::WithValue {
                  operator,
 diff --git a/parser.rs b/parser.rs
-index aa6d381..0c21c07 100644
+index 1b9c962..369e114 100644
 --- a/parser.rs
 +++ b/parser.rs
 @@ -1552,6 +1552,13 @@ impl<'a, Impl: 'a + SelectorImpl> SelectorIter<'a, Impl> {

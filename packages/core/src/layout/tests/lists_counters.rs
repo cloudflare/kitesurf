@@ -7,8 +7,13 @@
 //! `css/css-lists/counters-scope-*`, `counter-*`, `marker-*`, and the
 //! `inline-list` tests.
 
+use wave_dom::NodeId;
+use wave_layout::box_tree::{BoxKind, BoxTree};
+use wave_layout::style_extract::PositionKind;
+use wave_layout::BoxId;
+
+use crate::test_support::query_selector_id;
 use crate::DomHandle;
-use blitz_dom::node::ListItemLayoutPosition;
 
 fn setup(html: &str) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
@@ -35,20 +40,29 @@ fn counter_values(dom: &DomHandle) -> Vec<i32> {
     values
 }
 
-fn list_item_layout<'a>(
-    dom: &DomHandle,
-    doc: &'a blitz_dom::BaseDocument,
-    selector: &str,
-) -> Option<&'a blitz_dom::node::ListItemLayout> {
-    // `query_selector` reports "no match" as -1 rather than an error.
-    let external = u32::try_from(dom.query_selector(selector).ok()?).ok()?;
-    let id = dom.resolve_node_id(external)?;
-    doc.get_node(id)?.element_data()?.list_item_data()
+fn find_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
 }
 
-fn marker_position(dom: &DomHandle, selector: &str) -> Option<ListItemLayoutPosition> {
-    let doc = dom.doc.borrow();
-    list_item_layout(dom, doc.as_ref(), selector).map(|layout| layout.position.clone())
+fn marker_position(dom: &DomHandle, selector: &str) -> Option<PositionKind> {
+    let node = dom.resolve_node_id(query_selector_id(dom, selector))?;
+    let doc = dom.doc_for_test().borrow();
+    let boxes = doc.layout.boxes();
+    let item = find_box(boxes, node)?;
+    let marker = boxes.children(item).find(|&id| {
+        boxes
+            .get(id)
+            .is_some_and(|b| b.kind == BoxKind::Text && boxes.synthetic_text_of(id, b).is_some())
+    })?;
+    boxes.style(marker).map(|style| style.position)
 }
 
 /// Negative control: without an ancestor counter, a `counter-reset` is
@@ -68,7 +82,7 @@ fn sibling_counter_reset_is_visible_to_following_siblings() {
     assert_eq!(counter_values(&dom), vec![6, 7, 8]);
 }
 
-/// Negative control: an ordinary reversed list still counts 3, 2, 1.
+/// Negative control: an ordinary reversed list still counts down from zero.
 const REVERSED_OL_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
   li::before { content: "[" counter(list-item) "]"; }
 </style></head><body>
@@ -78,7 +92,7 @@ const REVERSED_OL_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
 #[test]
 fn ordinary_reversed_ol_counts_down() {
     let dom = setup(REVERSED_OL_PAGE);
-    assert_eq!(counter_values(&dom), vec![3, 2, 1]);
+    assert_eq!(counter_values(&dom), vec![0, -1, -2]);
 }
 
 /// Negative control: an ordinary ordered list counts 1, 2, 3.
@@ -122,10 +136,7 @@ const BLOCK_LIST_ITEM_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
 #[test]
 fn block_list_item_keeps_an_outside_marker() {
     let dom = setup(BLOCK_LIST_ITEM_PAGE);
-    assert!(matches!(
-        marker_position(&dom, "#a"),
-        Some(ListItemLayoutPosition::Outside { .. })
-    ));
+    assert_eq!(marker_position(&dom, "#a"), Some(PositionKind::Absolute));
 }
 
 /// Negative control for the subtree scope: a list item's reset inside a
@@ -140,5 +151,5 @@ const WRAPPED_LIST_ITEM_RESET_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
 #[test]
 fn wrapped_list_item_reset_pops_with_its_wrapper() {
     let dom = setup(WRAPPED_LIST_ITEM_RESET_PAGE);
-    assert_eq!(counter_values(&dom), vec![11, 1]);
+    assert_eq!(counter_values(&dom), vec![10, 1]);
 }

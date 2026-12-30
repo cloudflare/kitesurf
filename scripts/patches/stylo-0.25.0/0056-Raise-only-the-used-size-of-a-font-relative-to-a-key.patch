@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 11:54:46 +0000
+Subject: [PATCH] Raise only the used size of a font relative to a keyword
+
+em and rem lengths resolve against the computed font size, which has no minimum. Only the used size, the resolved value and unitless line heights see the smallest keyword size.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ device/servo.rs          |  2 +-
+ values/computed/font.rs  |  4 ++--
+ values/specified/font.rs | 20 ++++++++------------
+ 3 files changed, 11 insertions(+), 15 deletions(-)
+
+diff --git a/device/servo.rs b/device/servo.rs
+index 178e7d5..3574ae3 100644
+--- a/device/servo.rs
++++ b/device/servo.rs
+@@ -150,7 +150,7 @@ impl Device {
+         (match font.line_height {
+             // TODO: compute `normal` from the font metrics
+             LineHeight::Normal => CSSPixelLength::new(0.),
+-            LineHeight::Number(number) => font.font_size.computed_size() * number.0,
++            LineHeight::Number(number) => font.font_size.used_size() * number.0,
+             LineHeight::Length(length) => length.0,
+         })
+         .into()
+diff --git a/values/computed/font.rs b/values/computed/font.rs
+index 0e18a06..2489ad1 100644
+--- a/values/computed/font.rs
++++ b/values/computed/font.rs
+@@ -346,7 +346,7 @@ impl ToResolvedValue for FontSize {
+
+     #[inline]
+     fn to_resolved_value(self, context: &ResolvedContext) -> Self::ResolvedValue {
+-        self.computed_size.to_resolved_value(context)
++        self.used_size.to_resolved_value(context)
+     }
+
+     #[inline]
+@@ -1579,7 +1579,7 @@ impl ToResolvedValue for LineHeight {
+                     .style
+                     .get_font()
+                     .slow_clone_font_size()
+-                    .computed_size();
++                    .used_size();
+                 LineHeight::Length(NonNegativeLength::new(size.px() * num.0))
+             } else {
+                 self
+diff --git a/values/specified/font.rs b/values/specified/font.rs
+index bca76e0..91498d9 100644
+--- a/values/specified/font.rs
++++ b/values/specified/font.rs
+@@ -652,16 +652,13 @@ impl KeywordInfo {
+         debug_assert_ne!(self.kw, FontSizeKeyword::Math);
+         let base = context.maybe_zoom_text(self.kw.to_length(context).0);
+         let zoom_factor = context.style().effective_zoom.value();
+-        let size = CSSPixelLength::new(base.px() * self.factor * zoom_factor)
+-            + context.maybe_zoom_text(self.offset);
+-        if self.kw.is_math() {
+-            return size;
+-        }
+-        Self::raise_to_smallest_keyword(size, context)
++        CSSPixelLength::new(base.px() * self.factor * zoom_factor)
++            + context.maybe_zoom_text(self.offset)
+     }
+
+-    /// A size relative to a keyword-derived size is never below the smallest keyword size, unless
+-    /// it is zero.
++    /// The used size of a size relative to a keyword-derived one is never below the smallest
++    /// keyword size, unless it is zero. Font-relative lengths keep resolving against the
++    /// computed size.
+     fn raise_to_smallest_keyword(size: CSSPixelLength, context: &Context) -> CSSPixelLength {
+         const SMALLEST_KEYWORD_SIZE: f32 = 9.;
+         if size.px() <= 0. {
+@@ -1067,16 +1064,15 @@ impl FontSize {
+             },
+             _ => info.kw,
+         };
+-        let size = if relative_to_keyword == FontSizeKeyword::None || relative_to_keyword.is_math()
++        let used_size = if relative_to_keyword == FontSizeKeyword::None || relative_to_keyword.is_math()
+         {
+             size
+         } else {
+             KeywordInfo::raise_to_smallest_keyword(size, context)
+         };
+-        let size = NonNegative(Self::quantize_font_size(size));
+         computed::FontSize {
+-            computed_size: size,
+-            used_size: size,
++            computed_size: NonNegative(Self::quantize_font_size(size)),
++            used_size: NonNegative(Self::quantize_font_size(used_size)),
+             keyword_info: info,
+         }
+     }

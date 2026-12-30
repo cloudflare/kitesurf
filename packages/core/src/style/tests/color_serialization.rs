@@ -74,9 +74,8 @@ fn cascade_computed_color(value: &str) -> String {
     dom.resolve_layout();
     let id = dom.query_selector("#t").unwrap();
     assert!(id >= 0, "#t not found");
-    let doc = dom.doc.borrow();
-    let node = doc.get_node(crate::blitz_node_id(id as u32)).unwrap();
-    let styles = node.primary_styles().unwrap();
+    let doc = dom.doc_for_test().borrow();
+    let styles = doc.primary_styles(crate::wave_node_id(id as u32)).unwrap();
     let mut out = String::new();
     let mut ctx = Context {
         style: &styles,
@@ -131,9 +130,8 @@ fn cascade_cqw_resolves_against_container() {
         "color: hsla(calc(50deg + (sign(2cqw - 10px) * 10deg)), 100%, 37.5%, 52%)",
     );
     dom.resolve_layout();
-    let doc = dom.doc.borrow();
-    let node = doc.get_node(crate::blitz_node_id(id as u32)).unwrap();
-    let styles = node.primary_styles().unwrap();
+    let doc = dom.doc_for_test().borrow();
+    let styles = doc.primary_styles(crate::wave_node_id(id as u32)).unwrap();
     let mut out = String::new();
     let mut ctx = Context {
         style: &styles,
@@ -509,9 +507,8 @@ fn cascade_theme_attribute_flip_updates_var_color() {
     dom.resolve_layout();
     let read = |dom: &DomHandle| {
         let bid = dom.query_selector("body").unwrap();
-        let doc = dom.doc.borrow();
-        let node = doc.get_node(crate::blitz_node_id(bid as u32)).unwrap();
-        let styles = node.primary_styles().unwrap();
+        let doc = dom.doc_for_test().borrow();
+        let styles = doc.primary_styles(crate::wave_node_id(bid as u32)).unwrap();
         let mut out = String::new();
         let mut ctx = Context {
             style: &styles,

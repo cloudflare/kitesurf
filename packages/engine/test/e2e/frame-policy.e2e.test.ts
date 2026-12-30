@@ -168,6 +168,25 @@ test("the terminal response after a redirect decides embedding", async ({ page }
   }
 }, 90_000);
 
+test("a dynamic frame redirected to another origin exposes no document", async ({ page }) => {
+  await page.goto(HOST, { waitUntil: "load", timeout: 30_000 });
+  const readable = (to: string) =>
+    page.evaluate(
+      async (src) => {
+        const frame = document.createElement("iframe");
+        const loaded = new Promise((resolve) => frame.addEventListener("load", resolve));
+        frame.src = src;
+        document.body.append(frame);
+        await loaded;
+        return frame.contentDocument !== null;
+      },
+      `/__fixtures/cors-redirect?to=${encodeURIComponent(to)}`,
+    );
+  // The other origin allows every origin to fetch this file, so only the frame check hides it.
+  expect(await readable("https://ks-other.invalid/__fixtures/tracked.css")).toBe(false);
+  expect(await readable(urlWith(SAME_CHILD, { marker: "same", script: "0" }))).toBe(true);
+}, 60_000);
+
 test("a dynamically inserted same-origin frame is replaced by a blank document", async ({
   page,
 }) => {

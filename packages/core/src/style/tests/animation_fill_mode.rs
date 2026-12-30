@@ -13,11 +13,10 @@ use crate::DomHandle;
 const DURATION_MS: u64 = 100;
 
 fn computed(dom: &DomHandle, node_id: u32, longhand: LonghandId) -> String {
-    let doc = dom.doc.borrow();
-    let node = doc
-        .get_node(crate::blitz_node_id(node_id))
-        .expect("node exists");
-    let styles = node.primary_styles().expect("node has primary styles");
+    let doc = dom.doc_for_test().borrow();
+    let styles = doc
+        .primary_styles(crate::wave_node_id(node_id))
+        .expect("node has primary styles");
     let mut out = String::new();
     styles
         .computed_or_resolved_value(longhand, None, &mut out)
@@ -111,16 +110,13 @@ fn a_finished_animation_without_a_forwards_fill_stops_contributing() {
 fn re_triggering_a_settled_animation_through_the_retained_entry_restarts_it() {
     let (dom, id, _) = fading_dom("both");
     settle(&dom, id);
-    assert!(
-        !dom.doc.borrow().is_animating(),
-        "a settled fill must not need ticks"
-    );
+    assert!(!dom.is_animating(), "a settled fill must not need ticks");
 
     assert!(dom.set_attribute(id, "style", "animation-duration: 5000ms"));
     dom.resolve_layout();
 
     assert!(
-        dom.doc.borrow().is_animating(),
+        dom.is_animating(),
         "re-triggering through the retained entry must resume ticking"
     );
     let opacity: f32 = computed(&dom, id, LonghandId::Opacity)

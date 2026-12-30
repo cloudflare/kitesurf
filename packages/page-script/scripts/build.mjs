@@ -197,7 +197,8 @@ async function run() {
     inject: [resolve(PKG_ROOT, "../dom-shim/src/engine-url.ts")],
     define: CAPTURED_DEFINE,
     banner: { js: OWN_COLLECTIONS + memprofBanner() },
-    keepNames: true,
+    // Page-visible interface names are pinned at runtime by the modules that define them.
+    minify: true,
     sourcemap: false,
     logLevel: "warning",
     metafile: false,
@@ -225,7 +226,6 @@ async function run() {
     platform: "neutral",
     target: "esnext",
     minify: true,
-    keepNames: true,
     sourcemap: false,
     logLevel: "warning",
     conditions: ["workerd", "worker", "browser"],

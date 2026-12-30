@@ -4,7 +4,6 @@
 
 #![cfg(test)]
 
-use blitz_dom::node::NodeData;
 use serde_json::json;
 
 use crate::DomHandle;
@@ -38,10 +37,7 @@ fn element(dom: &DomHandle, selector: &str) -> Option<u32> {
 fn is_text(dom: &DomHandle, id: u32) -> bool {
     let doc = dom.doc.borrow();
     let internal = dom.resolve_node_id(id).expect("mapped node");
-    let text = matches!(
-        doc.get_node(internal).map(|n| &n.data),
-        Some(NodeData::Text(_))
-    );
+    let text = doc.is_text_node(internal);
     drop(doc);
     text
 }

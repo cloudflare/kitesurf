@@ -22,6 +22,7 @@ interface Entry {
   bytes: Uint8Array;
   connectionId: string;
   targetId: string;
+  pageOrigin: string;
 }
 
 interface Owner {
@@ -59,8 +60,9 @@ export function putAuthorFont(
   bytes: Uint8Array,
   connectionId: string,
   targetId: string,
+  pageOrigin = "",
 ): bigint | null {
-  return put(bytes, "font", connectionId, targetId);
+  return put(bytes, "font", connectionId, targetId, pageOrigin);
 }
 
 function put(
@@ -68,12 +70,13 @@ function put(
   kind: ResourceKind,
   connectionId: string,
   targetId: string,
+  pageOrigin = "",
 ): bigint | null {
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_ENTRY_BYTES) return null;
   const key = mintKey();
   const id = key.toString();
   const charge = chargeOf(bytes);
-  stores[kind].set(id, { bytes, connectionId, targetId });
+  stores[kind].set(id, { bytes, connectionId, targetId, pageOrigin });
   let owner = owners[kind].get(connectionId);
   if (!owner) {
     owner = { bytes: 0, ids: new Set() };
@@ -142,12 +145,50 @@ function evictOverBudget(kind: ResourceKind, connectionId: string, keepId: strin
   }
 }
 
+// Moves an image that was fetched again to the key it had, which scenes still name.
+// Its bytes are null if they are gone already, or are not of this connection.
+export function restoreImage(from: bigint, to: bigint, connectionId: string): Uint8Array | null {
+  const [fromId, toId] = [from.toString(), to.toString()];
+  const entry = stores.image.get(fromId);
+  if (entry?.connectionId === connectionId && !stores.image.has(toId)) {
+    stores.image.delete(fromId);
+    stores.image.set(toId, entry);
+    const ids = owners.image.get(connectionId)?.ids;
+    ids?.delete(fromId);
+    ids?.add(toId);
+  }
+  return getImageBytes(to, connectionId);
+}
+
 export function getImageBytes(key: bigint, connectionId: string): Uint8Array | null {
   return get(key, "image", connectionId);
 }
 
 export function getFontBytes(key: bigint, connectionId: string): Uint8Array | null {
   return get(key, "font", connectionId);
+}
+
+export function getFontBytesForPage(
+  key: bigint,
+  connectionId: string,
+  targetId: string,
+  pageOrigin: string,
+): Uint8Array | null {
+  if (!connectionId || !targetId || !pageOrigin || pageOrigin === "null") return null;
+  const id = key.toString();
+  const entry = stores.font.get(id);
+  if (
+    !entry ||
+    entry.connectionId !== connectionId ||
+    entry.targetId !== targetId ||
+    entry.pageOrigin !== pageOrigin
+  ) {
+    return null;
+  }
+  const owner = owners.font.get(connectionId);
+  owner?.ids.delete(id);
+  owner?.ids.add(id);
+  return entry.bytes;
 }
 
 function get(key: bigint, kind: ResourceKind, connectionId: string): Uint8Array | null {

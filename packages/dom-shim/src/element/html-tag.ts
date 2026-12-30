@@ -7,7 +7,7 @@
 // (MODULES.md "Initialization dependencies"). The tag comes from the same key resolveElementClass
 // picks the wrapper's class by, so the test and the class agree.
 
-import { elemNs, fragmentIds } from "../registries.js";
+import { elemNs, fragmentIds, hasParsedHandle } from "../registries.js";
 import { ELEMENT_NODE, HTML_NS } from "../constants.js";
 import { NodeBase } from "../node-base.js";
 import type { Element } from "./element.js";
@@ -68,11 +68,19 @@ function isElementWrapper(node: unknown): node is Element {
   return !!info && info.nodeType === ELEMENT_NODE;
 }
 
+// A parsed element names its tag itself, and the page's registries know nothing of it.
+// The form algorithms take one like any other.
+function parsedTagOf(node: unknown): string | null {
+  if (node === null || typeof node !== "object" || !hasParsedHandle(node)) return null;
+  if (Reflect.get(node, "nodeType") !== ELEMENT_NODE) return null;
+  const isHtml = Reflect.get(node, "namespaceURI") === HTML_NS;
+  return isHtml ? String(Reflect.get(node, "localName")).toLowerCase() : null;
+}
+
 // The interface tag of a shim element wrapper, from the inputs nodeFor gives resolveElementClass.
-// Null for anything else: parsed-document elements are not NodeBase wrappers, and a
-// DocumentFragment stand-in is an element only in wasm.
+// Null for a DocumentFragment stand-in, which is an element only in wasm.
 function htmlTagOf(node: unknown): string | null {
-  if (!isElementWrapper(node)) return null;
+  if (!isElementWrapper(node)) return parsedTagOf(node);
   const { _id, _info } = node;
   if (fragmentIds.has(_id)) return null;
   const entry = elemNs.get(_id);

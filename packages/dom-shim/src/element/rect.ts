@@ -129,4 +129,29 @@ function makeDomRectList(rects: readonly Idl.DOMRect[]): DOMRectList {
   return new DOMRectList(rects, DOMRectListToken);
 }
 
-export { makeDomRect, makeDomRectList };
+// A layout read returns its rects as flat `x, y, width, height` numbers, because making an object
+// for each in wasm costs more than the read.
+function domRectListOf(numbers: readonly number[]): DOMRectList {
+  const rects: DOMRect[] = [];
+  for (let i = 0; i < numbers.length; i += 4) {
+    rects.push(makeDomRect(numbers[i], numbers[i + 1], numbers[i + 2], numbers[i + 3]));
+  }
+  return makeDomRectList(rects);
+}
+
+// An empty rect, such as the caret of text that a range only touches, does not extend the bounds.
+// It gives them only if all others are empty too.
+function boundingRectOf(numbers: readonly number[]): DOMRect {
+  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < numbers.length; i += 4) {
+    const [x, y, width, height] = numbers.slice(i, i + 4);
+    if (!(width > 0 && height > 0)) continue;
+    [left, top] = [Math.min(left, x), Math.min(top, y)];
+    [right, bottom] = [Math.max(right, x + width), Math.max(bottom, y + height)];
+  }
+  if (left < right) return makeDomRect(left, top, right - left, bottom - top);
+  const [x = 0, y = 0, width = 0, height = 0] = numbers;
+  return makeDomRect(x, y, width, height);
+}
+
+export { boundingRectOf, domRectListOf, makeDomRect, makeDomRectList };

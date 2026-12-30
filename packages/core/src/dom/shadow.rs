@@ -4,10 +4,17 @@
 
 //! Shadow roots and slot assignment.
 
-use blitz_dom::node::ShadowRootMode;
+use rustc_hash::FxHashSet;
 use wasm_bindgen::prelude::*;
+use wave_dom::{NodeId, ShadowRootMode};
 
 use crate::DomHandle;
+
+impl DomHandle {
+    fn is_pending_declarative(&self, root: NodeId) -> bool {
+        self.pending_declarative_roots.borrow().contains(&root)
+    }
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -25,16 +32,27 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let is_element = doc
-            .get_node(host_id)
-            .map(|n| n.element_data().is_some())
-            .unwrap_or(false);
-        if !is_element {
+        if doc.element(host_id).is_none() {
             return -1;
         }
-        let mut mutr = doc.mutate();
-        let id = mutr.attach_shadow(host_id, mode);
-        drop(mutr);
+        if let Some(existing) = doc.attached_shadow_root_id(host_id) {
+            if self.is_pending_declarative(existing) {
+                let same_mode = doc
+                    .shadow_root_data(existing)
+                    .is_some_and(|data| data.mode == mode);
+                if !same_mode {
+                    return -1;
+                }
+                self.pending_declarative_roots
+                    .borrow_mut()
+                    .remove(&existing);
+            }
+            return self.external_node_id_i32(existing);
+        }
+        let Some(id) = doc.attach_shadow(host_id, mode) else {
+            return -1;
+        };
+        drop(doc);
         self.layout_dirty.set(true);
         self.external_node_id_i32(id)
     }
@@ -44,12 +62,11 @@ impl DomHandle {
         let Some(host_id) = self.resolve_node_id(host_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
-        doc.get_node(host_id)
-            .and_then(|n| n.attached_shadow_root_id())
+        doc.attached_shadow_root_id(host_id)
+            .filter(|&id| !self.is_pending_declarative(id))
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -62,25 +79,30 @@ impl DomHandle {
         let Some(start) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(doc) = self.borrow_doc() else {
+            return Vec::new();
         };
         let templates = self.template_contents.borrow();
         let mut roots = Vec::new();
         let mut stack = vec![start];
+        let mut visited: FxHashSet<NodeId> = FxHashSet::default();
         while let Some(id) = stack.pop() {
-            let Some(node) = doc.get_node(id) else {
+            if !visited.insert(id) || doc.links(id).is_none() {
                 continue;
-            };
-            if let Some(root) = node.attached_shadow_root_id() {
+            }
+            if let Some(root) = doc.attached_shadow_root_id(id) {
                 roots.push(root);
                 stack.push(root);
             }
             let contents = templates
                 .get(&id)
-                .and_then(|&contents| doc.get_node(contents));
-            stack.extend(contents.map_or(node.children(), |c| c.children()).iter());
+                .copied()
+                .filter(|&contents| doc.links(contents).is_some())
+                .or_else(|| {
+                    doc.template_contents(id)
+                        .filter(|&contents| doc.links(contents).is_some())
+                });
+            stack.extend(doc.children(contents.unwrap_or(id)));
         }
         drop(templates);
         drop(doc);
@@ -100,8 +122,7 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         doc.flush_slot_assignments();
-        doc.get_node(slot_id)
-            .and_then(|n| n.assigned_nodes())
+        doc.assigned_nodes(slot_id)
             .map(|v| {
                 v.iter()
                     .copied()
@@ -121,8 +142,7 @@ impl DomHandle {
             Err(_) => return -1,
         };
         doc.flush_slot_assignments();
-        doc.get_node(node_id)
-            .and_then(|n| n.assigned_slot())
+        doc.assigned_slot(node_id)
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -132,38 +152,62 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
-        doc.get_node(node_id)
-            .and_then(|n| n.containing_shadow_root_id())
+        doc.containing_shadow_root_id(node_id)
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
 
+    /// The shadow root whose slots a change to `node_id`'s children can fill: the node itself, the
+    /// root it hosts, or the root it is in. A page without shadow trees gets its -1 at once.
+    #[wasm_bindgen(js_name = "affectedShadowRootId")]
+    pub fn affected_shadow_root_id(&self, node_id: u32) -> i32 {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
+        };
+        if !doc.has_shadow_roots() {
+            return -1;
+        }
+        let is_root = doc.shadow_root_data(node_id).is_some();
+        let root = is_root
+            .then_some(node_id)
+            .or_else(|| {
+                doc.attached_shadow_root_id(node_id)
+                    .filter(|&id| !self.is_pending_declarative(id))
+            })
+            .or_else(|| doc.containing_shadow_root_id(node_id));
+        drop(doc);
+        root.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
     #[wasm_bindgen(js_name = "detachedRoots")]
     pub fn detached_roots(&self, node_ids: Vec<u32>) -> Vec<i32> {
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return vec![-1; node_ids.len()],
+        let Some(doc) = self.borrow_doc() else {
+            return vec![-1; node_ids.len()];
         };
-        let root = doc.root_node().id();
+        let root = doc.root();
         let mut out = Vec::with_capacity(node_ids.len());
         for external in node_ids {
             let Some(mut cur) = self.resolve_node_id(external) else {
                 out.push(-2);
                 continue;
             };
-            if doc.get_node(cur).is_none() {
+            if doc.links(cur).is_none() {
                 out.push(-2);
                 continue;
             }
             for _ in 0..100_000 {
-                let Some(node) = doc.get_node(cur) else { break };
-                if let Some(p) = node.parent_id() {
+                let Some(links) = doc.links(cur).cloned() else {
+                    break;
+                };
+                if let Some(p) = links.parent {
                     cur = p;
-                } else if let Some(d) = node.shadow_root_data() {
+                } else if let Some(d) = doc.shadow_root_data(cur) {
                     cur = d.host;
                 } else {
                     break;
@@ -184,12 +228,10 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
-        doc.get_node(node_id)
-            .and_then(|n| n.shadow_root_data())
+        doc.shadow_root_data(node_id)
             .map(|d| self.external_node_id_i32(d.host))
             .unwrap_or(-1)
     }

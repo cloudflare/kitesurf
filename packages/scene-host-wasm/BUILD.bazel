@@ -29,7 +29,7 @@ rust_shared_library(
     rustc_env_files = [":cargo_env"],
     rustc_flags = ["-Clto=fat"],
     tags = ["manual"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(normal = True) + ["@crates//:rustc-hash"],
 )
 
 js_binary(

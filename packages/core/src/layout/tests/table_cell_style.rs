@@ -167,18 +167,72 @@ fn cell_widths_do_not_hold_an_auto_table_wider_than_its_container() {
 }
 
 #[test]
-fn a_cell_width_does_not_cap_the_column_of_a_wider_cell() {
+fn a_cell_width_caps_the_column_of_a_wider_cell() {
     let table = |width: &str| {
         layout_page(&format!(
             "<table><tr><td style='{width}'>a</td></tr>\
              <tr><td id=b>words that fit on one line when there is room</td></tr></table>"
         ))
     };
+    let (fixed, free) = (rect(&table("width:50px"), "#b"), rect(&table(""), "#b"));
     assert_eq!(
-        rect(&table("width:50px"), "#b"),
-        rect(&table(""), "#b"),
-        "the column still grows to the max-content width of its other cells"
+        fixed.2, 50.0,
+        "the words of the other cell wrap in the width"
     );
+    assert!(
+        fixed.3 > 5.0 * free.3 && free.2 > 200.0,
+        "{fixed:?} {free:?}"
+    );
+}
+
+// A table cell's children use its used width from the columns, not the width it asks for.
+#[test]
+fn a_cell_child_uses_the_column_width_not_the_cell_width() {
+    let case = |table: &str, cell: &str| {
+        let dom = layout_page(&format!(
+            "<table style='width:{table}'><tr><td id=c style='{cell}'>\
+             <div id=d style='height:10px'></div></td></tr></table>"
+        ));
+        (rect(&dom, "#c").2, rect(&dom, "#d").2)
+    };
+    assert_eq!(
+        case("60px", "width:100px"),
+        (60.0, 60.0),
+        "a narrow table shrinks both"
+    );
+    assert_eq!(
+        case("200px", "width:100px"),
+        (200.0, 200.0),
+        "a wide table stretches both"
+    );
+    assert_eq!(
+        case("100px", "width:200px;padding:0 10px"),
+        (100.0, 80.0),
+        "the child fits inside the padding"
+    );
+    assert_eq!(
+        case("200px", "width:100px;max-width:80px"),
+        (200.0, 200.0),
+        "max-width does not shrink the child"
+    );
+
+    let dom = layout_page(
+        "<table style='width:100px'><tr><td id=a style='width:100px'>\
+         <div id=x style='height:10px'></div></td>\
+         <td id=b style='width:60px'><div id=y style='height:10px'></div></td></tr></table>",
+    );
+    let (a, b, x, y) = (
+        rect(&dom, "#a"),
+        rect(&dom, "#b"),
+        rect(&dom, "#x"),
+        rect(&dom, "#y"),
+    );
+    assert_eq!((x.2, y.2), (a.2, b.2), "each child fills its column");
+    assert!(
+        a.2 < 100.0 && b.2 < 60.0,
+        "the table shrinks both columns ({a:?} {b:?})"
+    );
+    assert_eq!(a.2 + b.2, 100.0, "the columns fill the table");
 }
 
 #[test]
@@ -236,23 +290,16 @@ fn a_cell_min_width_or_overflow_keeps_the_content_minimum() {
 // The cell's layout cache keeps the content measurement, so a change in the cell drops it.
 #[test]
 fn a_cell_content_minimum_follows_a_change_in_the_cell() {
-    let widths = |incremental: bool| {
-        let dom = layout_page(
-            "<div style='width:1px'><table><tr><td id=a style='width:100px'>\
-             <div id=inner style='width:10px;height:10px'></div></td><td>b</td></tr></table></div>",
-        );
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
-        let before = rect(&dom, "#a").2;
-        let inner = dom.query_selector("#inner").expect("query parses") as u32;
-        dom.set_attribute(inner, "style", "width:200px;height:10px");
-        dom.resolve_layout();
-        (before, rect(&dom, "#a").2)
-    };
-    assert_eq!(widths(false), (10.0, 200.0), "control");
-    assert_eq!(widths(true), widths(false));
+    let dom = layout_page(
+        "<div style='width:1px'><table><tr><td id=a style='width:100px'>\
+         <div id=inner style='width:10px;height:10px'></div></td><td>b</td></tr></table></div>",
+    );
+    let before = rect(&dom, "#a").2;
+    let inner = dom.query_selector("#inner").expect("query parses") as u32;
+    dom.set_attribute(inner, "style", "width:200px;height:10px");
+    dom.resolve_layout();
+    let after = rect(&dom, "#a").2;
+    assert_eq!((before, after), (10.0, 200.0), "control");
 }
 
 // css-tables-3 §3.9.4: the spare width of a table goes to the columns without a
@@ -282,15 +329,24 @@ fn a_cell_width_widens_a_column_that_has_a_min_width() {
     assert_eq!((rect(&dom, "#a").2, rect(&dom, "#b").0), (100.0, 100.0));
 }
 
-// Taffy keeps one sizing mode per layout cache and drops the entries when the
-// mode changes, so a cell must not be measured in a second mode through its cache.
+// Measuring the cell in a second mode must not drop its layout cache entries.
 #[cfg(debug_assertions)]
 #[test]
 fn measuring_a_cell_without_its_width_keeps_its_layout_cache() {
-    let evictions = taffy::tree::cache_mode_change_evictions();
-    layout_page(
+    let dom = layout_page(
         "<div style='width:300px'><table><tr><td style='width:100px'>a</td>\
          <td style='width:400px'><p>words that can wrap</p></td></tr></table></div>",
     );
-    assert_eq!(taffy::tree::cache_mode_change_evictions(), evictions);
+    let mut guard = dom.doc_for_test().borrow_mut();
+    let crate::wave_doc::WaveDoc {
+        dom: document,
+        text,
+        layout,
+        ..
+    } = &mut *guard;
+    layout.layout_document_incremental(document, text);
+    assert!(
+        layout.last_cache_hits() > 0,
+        "the cell's cached layout was dropped"
+    );
 }

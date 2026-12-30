@@ -112,7 +112,9 @@ test("burst-minted wrappers release under GC pressure (stranding regression)", a
     (globalThis as typeof globalThis & { __hammer(n: number): number }).__hammer(5000),
   );
   let released = 0;
-  for (let round = 0; round < 40 && released < 4500; round++) {
+  // V8 chooses when to collect, so a fixed number of rounds can end before it does.
+  const deadline = Date.now() + 20_000;
+  while (released < 4500 && Date.now() < deadline) {
     await page.evaluate(() =>
       (globalThis as typeof globalThis & { __pressure(): number }).__pressure(),
     );

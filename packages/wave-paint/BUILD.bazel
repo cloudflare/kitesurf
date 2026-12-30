@@ -1,0 +1,70 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+_DEPS = [
+    "//packages/wave-dom:wave_dom",
+    "//packages/wave-layout:wave_layout",
+    "//packages/wave-text:wave_text",
+    "@crates//:data-url",
+    "@crates//:kurbo",
+    "@crates//:roxmltree",
+    "@crates//:rustc-hash",
+    "@crates//:stylo",
+]
+
+# Exclude #[cfg(test)] files so test edits do not invalidate the library and
+# wasm builds; the test and lint targets keep the full glob below.
+_TEST_SRCS = [
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+]
+
+rust_library(
+    name = "wave_paint",
+    srcs = glob(["src/**/*.rs"], exclude = _TEST_SRCS),
+    crate_name = "wave_paint",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    rustc_flags = select({
+        "//scripts/hotpath:wasm_enabled": ["--cfg=hotpath_wasm"],
+        "//conditions:default": [],
+    }),
+    deps = _DEPS + select({
+        "//scripts/hotpath:wasm_enabled": ["//scripts/hotpath:wasm_backend"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "wave_paint_test",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_paint",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    exec_properties = RUST,
+    rustc_env = {"CARGO_MANIFEST_DIR": package_name()},
+    deps = _DEPS,
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = ["wave_paint", "wave_paint_test"],
+)

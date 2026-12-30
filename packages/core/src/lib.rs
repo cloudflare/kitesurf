@@ -9,22 +9,21 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use blitz_dom::{
-    BaseDocument, DocumentConfig, NodeData, UserAgentStylesheet, DEFAULT_CSS as BLITZ_DEFAULT_CSS,
-};
-use blitz_html::{HtmlDocument, HtmlProvider, ScriptingHtmlProvider};
-use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
+pub(crate) use wave_dom::NodeId;
+use wave_dom::{Damage, Document, NodeKind};
 
 use paint::render::{DamageFanout, RbiImageRecency};
 use style::transitions::{
     collect_animation_events, AnimationEvent, AnimationStates, TransitionEvent, TransitionStates,
 };
+use wave_doc::SvgUpdate;
 
 mod dom;
 mod js;
+mod json_js;
 #[cfg(any(target_arch = "wasm32", test))]
 mod small_alloc;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -42,235 +41,266 @@ mod layout;
 mod paint;
 mod resources;
 mod style;
+mod style_change;
+mod svg_snapshot;
 #[cfg(test)]
 mod test_assets;
 #[cfg(test)]
 mod test_support;
 mod text_encoding;
+#[cfg(test)]
 mod tty;
+pub(crate) mod wave_doc;
 mod zlib_text;
 
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
-/// Stable `u32` handles for nodes, as given out to JS. Seeded nodes take handle
-/// `slot - 1` (the root is handle 0), so only their versions are stored.
-/// `sparse_latest` and `latest_beyond` track later generations; older ones that
-/// still resolve stay in `displaced`.
+const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
+const _: () = assert!(std::mem::size_of::<[Option<NodeId>; 64]>() == 256);
+const _: () = assert!(std::mem::size_of::<[u32; 64]>() == 256);
+
+// Dynamic handles span [2^24, 2^30): disjoint from 24-bit slots, strictly greater than any
+// gen-1 handle, and within 31-bit signed small-integer range on every JS engine build.
+const DYNAMIC_BASE: u32 = 1 << 24;
+const MAX_EXTERNAL: u32 = (1 << 30) - 1;
+const IDENTITY_CHUNK_SLOTS: usize = 2048;
+const IDENTITY_CHUNK_SHIFT: u32 = 11;
+const IDENTITY_CHUNK_MASK: usize = IDENTITY_CHUNK_SLOTS - 1;
+const IDENTITY_CHUNK_WORDS: usize = IDENTITY_CHUNK_SLOTS / 16;
+const DYNAMIC_CHUNK_SLOTS: usize = 64;
+const DYNAMIC_CHUNK_SHIFT: u32 = 6;
+const DYNAMIC_CHUNK_MASK: usize = DYNAMIC_CHUNK_SLOTS - 1;
+const MAX_IDENTITY_GAP: usize = 1 << 20;
+
+const STATE_UNUSED: u32 = 0;
+const STATE_GEN1: u32 = 1;
+const STATE_RETIRED: u32 = 2;
+const STATE_OTHER: u32 = 3;
+
+// Stable u32 handles for nodes given out to JS: first-generation and seeded nodes take handle
+// `slot` in 2 bits/slot; later generations and outliers take monotonic slab-chunked handles.
 pub(crate) struct NodeHandleMap {
-    next_external: u32,
-    /// The version seeded handle `e` was given for slot `e + 1`; 0 for a slot
-    /// that was free when seeded, or once the handle is retired.
-    seeded_versions: SeededVersions,
-    dynamic_forward: HandleMap<u32, NodeId>,
-    /// Latest handle of each slot past the seeded range, from its first slot.
-    latest_beyond: Vec<u32>,
-    /// Latest handle of a seeded-range slot that has one besides its seeded
-    /// handle (`NO_EXTERNAL` once that one is retired), and of outlier slots.
-    sparse_latest: HandleMap<u32, u32>,
+    identity: IdentityHandles,
+    next_dynamic: u32,
+    dynamic_forward: HandleMap<u32, ForwardChunk>,
+    latest_dynamic: HandleMap<u32, LatestChunk>,
     displaced: HandleMap<NodeId, u32>,
 }
 
-/// [`NodeHandleMap::seeded_versions`] in about two bits a slot: almost every
-/// slot of a parsed tree holds its first version, so only the others are kept.
-struct SeededVersions {
-    len: usize,
-    /// Bit `e`: handle `e` is live.
-    live: Box<[u32]>,
-    /// Bit `e`: handle `e`'s version is in `other`, not [`Self::FIRST`].
-    has_other: Box<[u32]>,
-    other: HandleMap<u32, u32>,
+// 256-byte slab-allocated chunk of 64 dynamic forward entries; freed when `live` reaches zero
+// so memory stays bounded by live handles even when an ancient handle stays alive forever.
+struct ForwardChunk {
+    entries: Box<[Option<NodeId>; DYNAMIC_CHUNK_SLOTS]>,
+    live: u8,
 }
 
-impl SeededVersions {
-    /// The version a node tree gives a slot's first node.
-    const FIRST: u32 = 1;
-    /// The version of a handle that is no longer live.
-    const RETIRED: u32 = 0;
+// 256-byte slab-allocated chunk of 64 latest dynamic reverse entries, freed when `live` hits 0.
+// Keying by slot >> 6 also handles forged outlier slots without a separate sparse map.
+struct LatestChunk {
+    entries: Box<[u32; DYNAMIC_CHUNK_SLOTS]>,
+    live: u8,
+}
 
-    fn new(len: usize, versions: impl IntoIterator<Item = (usize, u32)>) -> Self {
-        let words = len.div_ceil(32);
-        let mut seeded = Self {
+// Chunked 2-bit state per slot (2,048 slots = 512 B/chunk, matching NodeArena::CHUNK_LEN);
+// untouched cloned or created slots remain STATE_UNUSED so existing_external answers None.
+struct IdentityHandles {
+    len: usize,
+    chunks: Vec<Option<Box<[u32; IDENTITY_CHUNK_WORDS]>>>,
+    other: HandleMap<u32, u8>,
+}
+
+impl IdentityHandles {
+    fn seeded(len: usize, versions: impl IntoIterator<Item = (usize, u8)>) -> Self {
+        let chunk_count = len.div_ceil(IDENTITY_CHUNK_SLOTS);
+        let mut handles = Self {
             len,
-            live: vec![0; words].into_boxed_slice(),
-            has_other: vec![0; words].into_boxed_slice(),
+            chunks: (0..chunk_count).map(|_| None).collect(),
             other: HandleMap::default(),
         };
-        for (index, version) in versions {
-            debug_assert_ne!(version, Self::RETIRED, "a live node's version is never 0");
-            Self::set(&mut seeded.live, index);
-            if version != Self::FIRST {
-                Self::set(&mut seeded.has_other, index);
-                seeded.other.insert(index as u32, version);
+        for (slot, generation) in versions {
+            debug_assert_ne!(generation, 0, "a live node's generation is never 0");
+            if generation == 1 {
+                handles.set_state(slot, STATE_GEN1);
+            } else {
+                handles.set_state(slot, STATE_OTHER);
+                handles.other.insert(slot as u32, generation);
             }
         }
-        seeded
+        handles
     }
 
-    fn dense_first(len: usize) -> Self {
-        let words = len.div_ceil(32);
-        let mut live = vec![u32::MAX; words];
-        let rem = len % 32;
-        if rem != 0 {
-            if let Some(last) = live.last_mut() {
-                *last = (1u32 << rem) - 1;
-            }
-        }
-        Self {
-            len,
-            live: live.into_boxed_slice(),
-            has_other: vec![0u32; words].into_boxed_slice(),
-            other: HandleMap::default(),
-        }
-    }
-
+    #[cfg(test)]
     #[inline]
     fn len(&self) -> usize {
         self.len
     }
 
-    /// Set bit `index` of `bits`, which packs 32 slots to a word.
     #[inline]
-    fn set(bits: &mut [u32], index: usize) {
-        bits[index / 32] |= 1 << (index % 32);
+    fn state(&self, slot: usize) -> u32 {
+        let Some(Some(chunk)) = self.chunks.get(slot >> IDENTITY_CHUNK_SHIFT) else {
+            return STATE_UNUSED;
+        };
+        let offset = slot & IDENTITY_CHUNK_MASK;
+        (chunk[offset >> 4] >> ((offset & 15) * 2)) & 3
     }
 
-    /// Clear bit `index` of `bits`.
-    #[inline]
-    fn clear(bits: &mut [u32], index: usize) {
-        bits[index / 32] &= !(1 << (index % 32));
+    fn set_state(&mut self, slot: usize, state: u32) {
+        let chunk_idx = slot >> IDENTITY_CHUNK_SHIFT;
+        if chunk_idx >= self.chunks.len() {
+            self.chunks.resize_with(chunk_idx + 1, || None);
+        }
+        let chunk =
+            self.chunks[chunk_idx].get_or_insert_with(|| Box::new([0u32; IDENTITY_CHUNK_WORDS]));
+        let offset = slot & IDENTITY_CHUNK_MASK;
+        let shift = (offset & 15) * 2;
+        let word = &mut chunk[offset >> 4];
+        *word = (*word & !(3 << shift)) | ((state & 3) << shift);
+        if slot + 1 > self.len {
+            self.len = slot + 1;
+        }
     }
 
     #[inline]
-    fn bit(bits: &[u32], index: usize) -> bool {
-        bits[index / 32] & (1 << (index % 32)) != 0
+    fn resolve(&self, external: u32) -> Option<NodeId> {
+        match self.state(external as usize) {
+            STATE_GEN1 => NodeId::from_parts(external, 1),
+            STATE_OTHER => NodeId::from_parts(external, *self.other.get(&external)?),
+            _ => None,
+        }
     }
-
-    /// Handle `index`'s version, [`Self::RETIRED`] once retired; `None` past the seeded range.
     #[inline]
-    fn get(&self, index: usize) -> Option<u32> {
-        if index >= self.len {
-            return None;
+    fn existing_external(&self, id: NodeId) -> Option<u32> {
+        let slot = slot_of(id);
+        let generation = id.generation();
+        match self.state(slot) {
+            STATE_GEN1 if generation == 1 => Some(slot as u32),
+            STATE_OTHER if self.other.get(&(slot as u32)) == Some(&generation) => Some(slot as u32),
+            _ => None,
         }
-        if !Self::bit(&self.live, index) {
-            return Some(Self::RETIRED);
-        }
-        if !Self::bit(&self.has_other, index) {
-            return Some(Self::FIRST);
-        }
-        Some(self.other[&(index as u32)])
     }
 
-    /// Retire handle `index`, returning whether it is in the seeded range.
-    fn retire(&mut self, index: usize) -> bool {
-        if index >= self.len {
-            return false;
+    fn retire(&mut self, external: u32) {
+        let slot = external as usize;
+        let prev = self.state(slot);
+        if prev == STATE_OTHER {
+            self.other.remove(&external);
         }
-        Self::clear(&mut self.live, index);
-        if Self::bit(&self.has_other, index) {
-            Self::clear(&mut self.has_other, index);
-            self.other.remove(&(index as u32));
+        if prev == STATE_GEN1 || prev == STATE_OTHER {
+            self.set_state(slot, STATE_RETIRED);
         }
-        true
     }
 }
 
 #[inline]
 fn slot_of(id: NodeId) -> usize {
-    id.as_u64() as u32 as usize
+    id.index() as usize
 }
 
+fn trim_chunk_map<V>(map: &mut HandleMap<u32, V>) {
+    if map.is_empty() {
+        *map = HandleMap::default();
+    } else if map.capacity() > 32 && map.len() * 4 < map.capacity() {
+        map.shrink_to_fit();
+    }
+}
 impl NodeHandleMap {
     const NO_EXTERNAL: u32 = u32::MAX;
+    const DYNAMIC_BASE: u32 = DYNAMIC_BASE;
+    const MAX_EXTERNAL: u32 = MAX_EXTERNAL;
 
-    fn seeded(doc: &BaseDocument) -> Self {
-        let root = doc.root_node().id();
-        assert_eq!(slot_of(root), 1, "the document root must be handle 0");
-        let (slots, seeded_versions) = if let Some(count) = doc.tree().dense_initial_count() {
-            (count, SeededVersions::dense_first(count))
-        } else {
-            let slots = doc
-                .tree()
-                .iter()
-                .map(|(id, _)| slot_of(id))
-                .max()
-                .unwrap_or(0);
-            let versions = SeededVersions::new(
-                slots,
-                doc.tree()
-                    .iter()
-                    .map(|(id, _)| (slot_of(id) - 1, (id.as_u64() >> 32) as u32)),
-            );
-            (slots, versions)
-        };
+    fn seeded(doc: &crate::wave_doc::WaveDoc) -> Self {
+        let root = doc.root();
+        assert_eq!(slot_of(root), 0, "the document root must be handle 0");
+        let slots = doc
+            .iter_nodes()
+            .map(|(id, _)| slot_of(id))
+            .max()
+            .map_or(1, |max| max + 1);
+        let identity = IdentityHandles::seeded(
+            slots,
+            doc.iter_nodes()
+                .map(|(id, _)| (slot_of(id), id.generation())),
+        );
         Self {
-            next_external: u32::try_from(slots).expect("external node handle space exhausted"),
-            seeded_versions,
+            identity,
+            next_dynamic: Self::DYNAMIC_BASE,
             dynamic_forward: HandleMap::default(),
-            latest_beyond: Vec::new(),
-            sparse_latest: HandleMap::default(),
+            latest_dynamic: HandleMap::default(),
             displaced: HandleMap::default(),
         }
     }
 
-    /// The live seeded handle for `slot`, if any (slot 0 is the node tree's sentinel).
     #[inline]
-    fn seeded_external(&self, slot: usize) -> Option<u32> {
-        let index = slot.checked_sub(1)?;
-        (self.seeded_versions.get(index)? != SeededVersions::RETIRED).then_some(index as u32)
+    pub(crate) fn max_new_external(&self, count: u32) -> u32 {
+        self.next_dynamic
+            .saturating_add(count)
+            .min(Self::MAX_EXTERNAL)
     }
 
     #[inline]
-    fn latest(&self, slot: usize) -> Option<u32> {
-        let seeded = self.seeded_versions.len();
-        let latest = match self.sparse_latest.get(&(slot as u32)) {
-            Some(&external) => external,
-            None if slot > seeded => *self.latest_beyond.get(slot - seeded - 1)?,
-            None => return self.seeded_external(slot),
-        };
-        (latest != Self::NO_EXTERNAL).then_some(latest)
+    fn latest_dynamic(&self, slot: usize) -> Option<u32> {
+        if self.latest_dynamic.is_empty() {
+            return None;
+        }
+        let chunk = self
+            .latest_dynamic
+            .get(&((slot >> DYNAMIC_CHUNK_SHIFT) as u32))?;
+        let external = chunk.entries[slot & DYNAMIC_CHUNK_MASK];
+        (external != Self::NO_EXTERNAL).then_some(external)
     }
 
     #[inline]
     pub(crate) fn resolve(&self, external: u32) -> Option<NodeId> {
-        let Some(version) = self.seeded_versions.get(external as usize) else {
-            return self.dynamic_forward.get(&external).copied();
-        };
-        (version != SeededVersions::RETIRED)
-            .then(|| NodeId::from_u64((u64::from(version) << 32) | u64::from(external + 1)))
+        if external < Self::DYNAMIC_BASE {
+            return self.identity.resolve(external);
+        }
+        if self.dynamic_forward.is_empty() {
+            return None;
+        }
+        let offset = (external - Self::DYNAMIC_BASE) as usize;
+        let chunk = self
+            .dynamic_forward
+            .get(&((offset >> DYNAMIC_CHUNK_SHIFT) as u32))?;
+        chunk.entries[offset & DYNAMIC_CHUNK_MASK]
     }
 
     #[inline]
     pub(crate) fn external_for_opaque(&self, opaque: usize) -> Option<u32> {
-        let id = NodeId::from_u64(opaque as u64);
-        // An opaque ID carries the generation on 64-bit, but not on wasm32, where
-        // the slot's latest handle is the only answer available.
-        if usize::BITS == 32 {
-            return self.latest(slot_of(id));
-        }
+        let id = NodeId::from_raw(opaque as u32)?;
         self.existing_external(id)
     }
 
     #[inline]
     pub(crate) fn existing_external(&self, id: NodeId) -> Option<u32> {
-        self.latest(slot_of(id))
-            .filter(|&external| self.resolve(external) == Some(id))
-            .or_else(|| self.displaced.get(&id).copied())
+        if let Some(external) = self.identity.existing_external(id) {
+            return Some(external);
+        }
+        if let Some(external) = self.latest_dynamic(slot_of(id)) {
+            if self.resolve(external) == Some(id) {
+                return Some(external);
+            }
+        }
+        if self.displaced.is_empty() {
+            return None;
+        }
+        self.displaced.get(&id).copied()
     }
 
-    fn external_for_live_opaque(&mut self, doc: &BaseDocument, opaque: usize) -> Option<u32> {
-        // OpaqueNode omits the NodeId generation on wasm32; check its slot against the live tree.
+    fn external_for_live_opaque(
+        &mut self,
+        doc: &crate::wave_doc::WaveDoc,
+        opaque: usize,
+    ) -> Option<u32> {
         if let Some(external) = self.external_for_opaque(opaque) {
             if self.resolve(external).is_some_and(|internal| {
-                internal.as_u64() as usize == opaque && doc.get_node(internal).is_some()
+                internal.raw() as usize == opaque && doc.links(internal).is_some()
             }) {
                 return Some(external);
             }
         }
-
         let internal = doc
-            .tree()
-            .iter()
-            .find_map(|(id, _)| (id.as_u64() as usize == opaque).then_some(id))?;
+            .iter_nodes()
+            .find_map(|(id, _)| (id.raw() as usize == opaque).then_some(id))?;
         Some(self.external_for(internal))
     }
 
@@ -279,15 +309,27 @@ impl NodeHandleMap {
         if let Some(external) = self.existing_external(internal) {
             return external;
         }
-        let external = self.next_external;
-        self.next_external = self
-            .next_external
-            .checked_add(1)
-            .expect("external node handle space exhausted");
-        self.dynamic_forward.insert(external, internal);
+        let slot = slot_of(internal);
+        if internal.generation() == 1
+            && self.identity.state(slot) == STATE_UNUSED
+            && slot <= self.identity.len.saturating_add(MAX_IDENTITY_GAP)
+        {
+            self.identity.set_state(slot, STATE_GEN1);
+            return slot as u32;
+        }
+        self.alloc_dynamic(internal)
+    }
 
-        if let Some(previous) = self.set_latest(slot_of(internal), external) {
-            // The older generation still resolves, so keep its handle reachable.
+    fn alloc_dynamic(&mut self, internal: NodeId) -> u32 {
+        let external = self.next_dynamic;
+        assert!(
+            external <= Self::MAX_EXTERNAL,
+            "external node handle space exhausted"
+        );
+        self.next_dynamic = external + 1;
+        self.insert_dynamic_forward(external, internal);
+        if let Some(previous) = self.set_latest_dynamic(slot_of(internal), external) {
+            // The older dynamic generation still resolves, so keep its handle reachable.
             if let Some(previous_id) = self.resolve(previous) {
                 self.displaced.insert(previous_id, previous);
             }
@@ -295,102 +337,116 @@ impl NodeHandleMap {
         external
     }
 
-    /// Make `external` the latest handle of `slot` and return the one it replaced.
-    fn set_latest(&mut self, slot: usize, external: u32) -> Option<u32> {
-        if slot <= self.seeded_versions.len() {
-            // Slots are reused rarely, so the seeded range keeps its other handles sparse.
-            self.sparse_latest
-                .insert(slot as u32, external)
-                .or_else(|| self.seeded_external(slot))
-        } else if slot > self.next_external as usize {
-            // A forged ID must not allocate a reverse vector up to its slot, so
-            // outliers take a sparse entry rather than grow the dense vector.
-            self.sparse_latest.insert(slot as u32, external)
-        } else {
-            self.set_latest_beyond(slot, external)
-        }
+    fn insert_dynamic_forward(&mut self, external: u32, internal: NodeId) {
+        let offset = (external - Self::DYNAMIC_BASE) as usize;
+        let chunk_id = (offset >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let chunk = self
+            .dynamic_forward
+            .entry(chunk_id)
+            .or_insert_with(|| ForwardChunk {
+                entries: Box::new([None; DYNAMIC_CHUNK_SLOTS]),
+                live: 0,
+            });
+        chunk.entries[offset & DYNAMIC_CHUNK_MASK] = Some(internal);
+        chunk.live += 1;
     }
 
-    /// Store `external` in the dense reverse index, growing it to cover the slot.
-    fn set_latest_beyond(&mut self, slot: usize, external: u32) -> Option<u32> {
-        let index = slot - self.seeded_versions.len() - 1;
-        if index >= self.latest_beyond.len() {
-            self.grow_latest_beyond(index);
+    fn set_latest_dynamic(&mut self, slot: usize, external: u32) -> Option<u32> {
+        let chunk_id = (slot >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let chunk = self
+            .latest_dynamic
+            .entry(chunk_id)
+            .or_insert_with(|| LatestChunk {
+                entries: Box::new([Self::NO_EXTERNAL; DYNAMIC_CHUNK_SLOTS]),
+                live: 0,
+            });
+        let entry = &mut chunk.entries[slot & DYNAMIC_CHUNK_MASK];
+        let previous = std::mem::replace(entry, external);
+        if previous == Self::NO_EXTERNAL {
+            chunk.live += 1;
+            return None;
         }
-
-        let previous = self
-            .sparse_latest
-            .remove(&(slot as u32))
-            .unwrap_or(self.latest_beyond[index]);
-        self.latest_beyond[index] = external;
         Some(previous)
-    }
-
-    /// Grow the dense reverse index to cover `index`, by an eighth of its length
-    /// per step: doubling for one new slot would hold megabytes of headroom on a
-    /// large document.
-    fn grow_latest_beyond(&mut self, index: usize) {
-        let len = self.latest_beyond.len();
-        if index >= self.latest_beyond.capacity() {
-            self.latest_beyond
-                .reserve_exact((index + 1 - len).max(len / 8));
-        }
-        self.latest_beyond.resize(index + 1, Self::NO_EXTERNAL);
     }
 
     fn retire(&mut self, internal: NodeId) {
         let Some(external) = self.existing_external(internal) else {
             return;
         };
-        let slot = slot_of(internal);
-        self.forget_handle(slot, external);
-        self.displaced.remove(&internal);
-        self.forget_latest(slot, external);
-    }
-
-    /// Drop `external` itself: a seeded version, or the dynamic forward entry.
-    fn forget_handle(&mut self, slot: usize, external: u32) {
-        if !self.seeded_versions.retire(external as usize) {
-            self.dynamic_forward.remove(&external);
+        if external < Self::DYNAMIC_BASE {
+            self.identity.retire(external);
             return;
         }
-        // The slot's tombstone only shadowed this handle.
-        if self.sparse_latest.get(&(slot as u32)) == Some(&Self::NO_EXTERNAL) {
-            self.sparse_latest.remove(&(slot as u32));
+        self.remove_dynamic_forward(external);
+        self.displaced.remove(&internal);
+        self.forget_latest_dynamic(slot_of(internal), external);
+    }
+
+    fn remove_dynamic_forward(&mut self, external: u32) {
+        let offset = (external - Self::DYNAMIC_BASE) as usize;
+        let chunk_id = (offset >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let Some(chunk) = self.dynamic_forward.get_mut(&chunk_id) else {
+            return;
+        };
+        if chunk.entries[offset & DYNAMIC_CHUNK_MASK].take().is_none() {
+            return;
+        }
+        chunk.live -= 1;
+        if chunk.live == 0 {
+            self.dynamic_forward.remove(&chunk_id);
+            trim_chunk_map(&mut self.dynamic_forward);
         }
     }
 
-    /// Leave the slot without a latest handle if `external` was it. A displaced
-    /// seeded handle must not become the slot's latest again.
-    fn forget_latest(&mut self, slot: usize, external: u32) {
-        if self.sparse_latest.get(&(slot as u32)) == Some(&external) {
-            if self.seeded_external(slot).is_some() {
-                self.sparse_latest.insert(slot as u32, Self::NO_EXTERNAL);
-            } else {
-                self.sparse_latest.remove(&(slot as u32));
-            }
+    fn forget_latest_dynamic(&mut self, slot: usize, external: u32) {
+        let chunk_id = (slot >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let Some(chunk) = self.latest_dynamic.get_mut(&chunk_id) else {
+            return;
+        };
+        let entry = &mut chunk.entries[slot & DYNAMIC_CHUNK_MASK];
+        if *entry != external {
+            return;
         }
+        *entry = Self::NO_EXTERNAL;
+        chunk.live -= 1;
+        if chunk.live == 0 {
+            self.latest_dynamic.remove(&chunk_id);
+            trim_chunk_map(&mut self.latest_dynamic);
+        }
+    }
 
-        let seeded = self.seeded_versions.len();
-        if let Some(current) = slot
-            .checked_sub(seeded + 1)
-            .and_then(|index| self.latest_beyond.get_mut(index))
-        {
-            if *current == external {
-                *current = Self::NO_EXTERNAL;
-            }
-        }
+    #[cfg(test)]
+    fn dynamic_bytes(&self) -> usize {
+        let map_bytes = |cap: usize, entry: usize| cap * (entry + 1);
+        let forward_chunks = self.dynamic_forward.len()
+            * std::mem::size_of::<[Option<NodeId>; DYNAMIC_CHUNK_SLOTS]>();
+        let latest_chunks =
+            self.latest_dynamic.len() * std::mem::size_of::<[u32; DYNAMIC_CHUNK_SLOTS]>();
+        forward_chunks
+            + latest_chunks
+            + map_bytes(
+                self.dynamic_forward.capacity(),
+                std::mem::size_of::<(u32, ForwardChunk)>(),
+            )
+            + map_bytes(
+                self.latest_dynamic.capacity(),
+                std::mem::size_of::<(u32, LatestChunk)>(),
+            )
+            + map_bytes(
+                self.displaced.capacity(),
+                std::mem::size_of::<(NodeId, u32)>(),
+            )
     }
 }
 
 #[cfg(test)]
-fn blitz_node_id(external: u32) -> NodeId {
-    NodeId::from_u64((1u64 << 32) | u64::from(external + 1))
+fn wave_node_id(external: u32) -> NodeId {
+    NodeId::from_parts(external, 1).expect("test handle fits")
 }
 
 #[cfg(test)]
 fn wasm_node_id(internal: NodeId) -> u32 {
-    (internal.as_u64() as u32) - 1
+    internal.index()
 }
 
 #[wasm_bindgen(start)]
@@ -400,6 +456,20 @@ pub fn start() {
     style::cssom::init_style_prefs();
     #[cfg(target_arch = "wasm32")]
     wind::set_seed_source(crate::js::wind_v8_host::hash_seed_source);
+}
+
+/// Start counting time and allocations per probed function, for the profiling build.
+#[cfg(hotpath_wasm)]
+#[wasm_bindgen]
+pub fn ks_profile_start() {
+    hotpath::start_totals(swap_alloc::alloc_counters);
+}
+
+/// End `ks_profile_start` and return its totals as JSON.
+#[cfg(hotpath_wasm)]
+#[wasm_bindgen]
+pub fn ks_profile_take() -> String {
+    hotpath::take_totals()
 }
 
 fn install_panic_hook() {
@@ -481,6 +551,15 @@ fn ks_panic_log(location: &str, msg: &str) {
     console_error(&full);
 }
 
+/// What a flush brings up to date. Matrices of SVG elements only depend on boxes, and scripts read
+/// one after each change of a chart.
+#[derive(Copy, Clone, PartialEq)]
+enum Flush {
+    Style,
+    Boxes,
+    All,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum LayoutMode {
     Full,
@@ -493,8 +572,7 @@ pub(crate) static STYLE_CASCADE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mut
 static DIMS_ONLY_IMAGES: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static TTY_UA_SHEET: RefCell<Option<UserAgentStylesheet>> =
-        const { RefCell::new(None) };
+    static TTY_UA_SHEET: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 #[wasm_bindgen(js_name = "setTtyUaCss")]
@@ -503,7 +581,7 @@ pub fn set_tty_ua_css(css: String) {
         *c.borrow_mut() = if css.trim().is_empty() {
             None
         } else {
-            Some(UserAgentStylesheet::parse(&css))
+            Some(css)
         };
     });
 }
@@ -518,47 +596,45 @@ pub fn set_tty_cell_grid(w: f32, h: f32) {
     TTY_CELL.with(|c| c.set(if ok(w) && ok(h) { Some((w, h)) } else { None }));
 }
 
-fn tty_ua_sheet() -> Option<UserAgentStylesheet> {
+fn tty_ua_sheet() -> Option<String> {
     TTY_UA_SHEET.with(|c| c.borrow().clone())
 }
 
-// Blitz hides <noscript> only under `@media (scripting)`, a feature servo's stylo build lacks,
-// so a document whose scripts run needs its own rule or every fallback paints over the page.
-static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
-    UserAgentStylesheet::parse(
-        "@namespace url(http://www.w3.org/1999/xhtml);\n\
-         noscript { display: none !important; }\n",
-    )
-});
-
-fn configure_html_parser(config: &mut DocumentConfig, scripting: bool) {
-    if scripting {
-        config.html_parser_provider = Some(Arc::new(ScriptingHtmlProvider));
-        config.ua_stylesheets.push(SCRIPTING_UA_SHEET.clone());
-    } else {
-        config.html_parser_provider = Some(Arc::new(HtmlProvider));
+// A page owns its provider, but its pending handlers hold an Arc back to the provider.
+// Dropping the last document drops those handlers so the provider itself can go.
+impl Drop for crate::wave_doc::WaveDoc {
+    fn drop(&mut self) {
+        if let Some(provider) = self.net_provider.as_ref() {
+            provider.clear_pending();
+        }
     }
 }
 
-/// Parses `html` with the parser's scripting flag set to `scripting`, for the whole document and
-/// every later fragment parse; with it on, `<noscript>` holds raw text and generates no box.
+/// Parse `html` into a wave document with the requested scripting flag and viewport.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn parse_html_document(
     html: &str,
-    mut config: DocumentConfig,
+    base_url: &str,
     scripting: bool,
-) -> HtmlDocument {
-    configure_html_parser(&mut config, scripting);
-    HtmlDocument::from_html_with_scripting(html, config, scripting)
-}
-
-fn parse_html_parts_deferred(
-    parts: &[&str],
-    mut config: DocumentConfig,
-    scripting: bool,
-) -> HtmlDocument {
-    configure_html_parser(&mut config, scripting);
-    HtmlDocument::from_html_parts_with_scripting_deferred(parts, config, scripting)
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> crate::wave_doc::WaveDoc {
+    let fonts = crate::resources::fonts::clone_wave_font_registry();
+    let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+    let pending_redraw = Arc::new(AtomicBool::new(false));
+    crate::wave_doc::WaveDoc::parse_html_parts(
+        &[html],
+        base_url,
+        scripting,
+        width,
+        height,
+        dark,
+        fonts,
+        net_provider,
+        pending_redraw,
+        renderer_mode(),
+    )
 }
 
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
@@ -693,13 +769,8 @@ pub(crate) fn dark_color_scheme() -> bool {
     DARK_COLOR_SCHEME.load(Ordering::Relaxed)
 }
 
-pub(crate) fn emulated_color_scheme() -> blitz_traits::shell::ColorScheme {
-    use blitz_traits::shell::ColorScheme;
-    if dark_color_scheme() {
-        ColorScheme::Dark
-    } else {
-        ColorScheme::Light
-    }
+pub(crate) fn emulated_color_scheme() -> bool {
+    dark_color_scheme()
 }
 
 #[wasm_bindgen(js_name = "setDimsOnlyImages")]
@@ -754,6 +825,7 @@ fn now_for_animations() -> f64 {
 struct LayoutDirty {
     layout: std::cell::Cell<bool>,
     style: std::cell::Cell<bool>,
+    pictures: std::cell::Cell<bool>,
 }
 
 impl LayoutDirty {
@@ -761,16 +833,24 @@ impl LayoutDirty {
         Self {
             layout: std::cell::Cell::new(true),
             style: std::cell::Cell::new(true),
+            pictures: std::cell::Cell::new(false),
         }
     }
 
     fn get(&self) -> bool {
+        self.layout.get() || self.pictures.get()
+    }
+
+    /// Whether boxes can be outdated, and not only the pictures of inline SVGs in them.
+    /// Those are left out of a flush for boxes.
+    fn boxes(&self) -> bool {
         self.layout.get()
     }
 
     fn set(&self, dirty: bool) {
         self.layout.set(dirty);
         self.style.set(dirty);
+        self.pictures.set(false);
     }
 }
 
@@ -779,21 +859,34 @@ pub(crate) struct PinnedRectsCacheEntry {
     pub(crate) rects: Option<Vec<f64>>,
 }
 
+/// What the rects on the screen followed from when `geometryEpoch` was last read. A scroll of a box
+/// inside the page starts no layout, so the offsets are compared.
+#[derive(Default)]
+struct SeenGeometry {
+    epoch: u32,
+    layout: u32,
+    moves: u32,
+    scroll: wave_layout::query::ScrollState,
+}
+
 type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
 
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
 /// Dropping the handle releases that state; Wind fast-path references hold only weak links.
 #[wasm_bindgen]
 pub struct DomHandle {
-    // Rc so the wind→blitz fast path (wind_dom_fastpath.rs) can hold a Weak
+    // Rc so the Wind fast path (wind_dom_fastpath.rs) can hold a Weak
     // and never dangle if JS frees the handle: upgrade fails → slow path.
-    doc: Rc<RefCell<HtmlDocument>>,
-    /// Maps blitz node IDs to the stable IDs JavaScript and CDP see. Shared with the Wind fast
+    doc: Rc<RefCell<crate::wave_doc::WaveDoc>>,
+    /// Maps Wave node IDs to the stable IDs JavaScript and CDP see. Shared with the Wind fast
     /// path, which mints IDs for nodes it returns.
     node_handles: Rc<RefCell<NodeHandleMap>>,
     /// Elements whose aria-hidden the accessibility tree dropped because they held focus. Chrome
     /// keeps such an element exposed after focus moves on, for as long as the document lives.
     pub(crate) ax_discarded_aria_hidden: RefCell<HashSet<u32>>,
+    /// Shadow roots that the parser attached from declarative templates. The DOM shim must claim
+    /// each one through `attachShadow`, which records its mode, before the page can see it.
+    pub(crate) pending_declarative_roots: RefCell<rustc_hash::FxHashSet<wave_dom::NodeId>>,
     /// The document URL; relative URLs resolve against it.
     base_url: String,
     /// Whether the page's scripts run in this document, which decides how `<noscript>` parses,
@@ -810,11 +903,11 @@ pub struct DomHandle {
     /// Bumped by every resolve that can change geometry or overflow, so caches and size
     /// polls can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
+    /// What `geometryEpoch` saw last. The epoch only moves when somebody asks for it, so a scroll
+    /// does not have to report itself.
+    seen_geometry: RefCell<SeenGeometry>,
     /// Bumped only when box construction (`position`) or `background-attachment: fixed` changes.
     pinned_candidates_epoch: Cell<u32>,
-    /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
-    /// scroll ticks do not re-walk the DOM tree while layout is unchanged.
-    root_scroll_excess: Cell<Option<(u32, u64, f32, f32)>>,
     /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
     pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
     /// Pinned candidates per `pinned_candidates_epoch`: `None` when a node has a fixed
@@ -850,9 +943,6 @@ pub struct DomHandle {
     sticky_collected: Cell<bool>,
     /// True when `set_page_scroll` deferred sticky pin updates while layout was dirty.
     sticky_scroll_dirty: Cell<bool>,
-    /// Sticky nodes from the previous layout, so a node that stops being sticky has its pin
-    /// offset cleared.
-    pinned_nodes: RefCell<Vec<NodeId>>,
     /// Page scroll position that sticky offsets are computed against.
     page_scroll: Cell<layout::sticky::PageScroll>,
     /// Resolved top, right, bottom, and left sticky insets per node, for computed style.
@@ -888,20 +978,169 @@ pub struct DomHandle {
     damage_fanout: RefCell<DamageFanout>,
 }
 
-// Pairs with blitz-dom's net/iframe ResourceLoad and NavigateIframe sends, which call
-// `request_redraw` after enqueuing; PendingFontFaces is drained on the next handle_messages.
-struct RedrawTrackingShellProvider(Arc<AtomicBool>);
-
-impl blitz_traits::shell::ShellProvider for RedrawTrackingShellProvider {
-    fn request_redraw(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 // wasm-bindgen requires this marker for exported receivers. The handle is
 // isolate-local, unwinding drops its RefCell guards, and layout recovery clears
 // style snapshots and rebuilds inline trees stranded by a panic.
 impl std::panic::RefUnwindSafe for DomHandle {}
+
+/// A document parse fed in pieces of UTF-8, so the source never sits in wasm memory whole. It
+/// becomes a [`DomHandle`] at `finish`, which consumes the parse.
+#[wasm_bindgen]
+pub struct DomParse {
+    stream: Option<crate::wave_doc::DocumentStream>,
+    resolved_base: String,
+    scripting: bool,
+}
+
+// wasm-bindgen requires this marker for exported receivers. The stream owns its document and
+// holds no borrows, so a panic cannot leave anything borrowed.
+impl std::panic::RefUnwindSafe for DomParse {}
+
+#[wasm_bindgen]
+impl DomParse {
+    /// Open a parse of a document served from `base_url`. Feed it bytes, then call `finish`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        base_url: &str,
+        scripting: bool,
+        xml: bool,
+        viewport_width: Option<u32>,
+        viewport_height: Option<u32>,
+    ) -> DomParse {
+        let vw = viewport_width
+            .filter(|&w| w > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_WIDTH);
+        let vh = viewport_height
+            .filter(|&h| h > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
+        let resolved_base = DomHandle::resolve_base_url(base_url);
+        let stream = crate::wave_doc::DocumentStream::open(
+            &resolved_base,
+            scripting,
+            xml,
+            vw,
+            vh,
+            emulated_color_scheme(),
+        );
+        DomParse {
+            stream: Some(stream),
+            resolved_base,
+            scripting,
+        }
+    }
+
+    /// Apply the HTTP `Default-Style` response header to the parsed document.
+    #[wasm_bindgen(js_name = "setDefaultStyle")]
+    pub fn set_default_style(&mut self, value: &str) {
+        let Some(stream) = self.stream.as_mut() else {
+            panic!("[DomParse] setDefaultStyle called after finish");
+        };
+        stream.set_default_style(value);
+    }
+
+    /// Feed the next bytes of the source, which may end inside a character.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let Some(stream) = self.stream.as_mut() else {
+            panic!("[DomParse] feed called after finish");
+        };
+        stream.feed(bytes);
+    }
+
+    /// Finish the parse and return the document handle. The parse is consumed.
+    pub fn finish(&mut self) -> DomHandle {
+        let Some(stream) = self.stream.take() else {
+            panic!("[DomParse] finish called twice");
+        };
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let doc = stream.finish(
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            renderer_mode(),
+        );
+        DomHandle::finish_build_doc(
+            doc,
+            self.resolved_base.clone(),
+            net_provider,
+            pending_redraw,
+            self.scripting,
+        )
+    }
+}
+
+impl DomHandle {
+    pub fn new(html: &str, base_url: &str) -> DomHandle {
+        Self::build(html, base_url, false, 1280, 720)
+    }
+
+    pub fn scripted(html: &str, base_url: &str) -> DomHandle {
+        Self::build(html, base_url, true, 1280, 720)
+    }
+
+    /// Marks every styled element for a subtree restyle, for a sheet that left the cascade.
+    pub(crate) fn force_full_restyle(&self) -> u32 {
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return 0,
+        };
+        let nodes: Vec<NodeId> = doc
+            .iter_nodes()
+            .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
+            .collect();
+        let mut count = 0u32;
+        for id in nodes {
+            if doc.primary_styles(id).is_some() {
+                doc.set_restyle_hint(
+                    id,
+                    ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+                );
+                count = count.saturating_add(1);
+            }
+        }
+        self.layout_dirty.set(true);
+        count
+    }
+}
+
+#[cfg(test)]
+impl DomHandle {
+    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
+    /// flattening a document-sized JS string that lives until the next major GC.
+    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
+        Self::build_parts(
+            &[head, insert, tail],
+            base_url,
+            false,
+            DEFAULT_VIEWPORT_WIDTH,
+            DEFAULT_VIEWPORT_HEIGHT,
+        )
+    }
+
+    /// Parse a UTF-8 document like [`DomHandle::new_spliced`], with `insert` at byte `insert_at`.
+    /// Bytes let PageScript free the source right away; a JS string lives until a major GC.
+    /// Optional viewport dimensions let responsive image selection (`sizes`, `<source media>`)
+    /// match the real viewport during HTML parse instead of the 1280x720 fallback.
+    pub fn new_utf8(
+        source: Vec<u8>,
+        insert_at: usize,
+        insert: &str,
+        base_url: &str,
+        viewport_width: Option<u32>,
+        viewport_height: Option<u32>,
+    ) -> DomHandle {
+        Self::from_utf8(
+            source,
+            insert_at,
+            insert,
+            base_url,
+            false,
+            viewport_width,
+            viewport_height,
+        )
+    }
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -920,17 +1159,16 @@ impl DomHandle {
         self.external_node_id(internal) as i32
     }
 
-    /// Parse `html` into a page document and use `base_url` for relative resources.
-    /// Invalid URLs and URLs that cannot serve as a base use `https://kitesurf.local/`.
-    #[wasm_bindgen(constructor)]
-    pub fn new(html: &str, base_url: &str) -> DomHandle {
-        Self::build(html, base_url, false, 1280, 720)
+    /// Parse owned `html` into a page document, releasing the buffer before styles settle.
+    #[wasm_bindgen(constructor, js_name = "new")]
+    pub fn new_owned(html: String, base_url: &str) -> DomHandle {
+        Self::parse_owned(html, base_url, false, 1280, 720)
     }
 
-    /// Like `new`, for a document whose scripts run: `<noscript>` content parses as text, in
-    /// fragments too, serializes unescaped and renders nothing.
-    pub fn scripted(html: &str, base_url: &str) -> DomHandle {
-        Self::build(html, base_url, true, 1280, 720)
+    /// Like `new`, for a document whose scripts run (see [`DomHandle::scripted`]).
+    #[wasm_bindgen(js_name = "scripted")]
+    pub fn scripted_owned(html: String, base_url: &str) -> DomHandle {
+        Self::parse_owned(html, base_url, true, 1280, 720)
     }
 
     fn build(
@@ -943,43 +1181,23 @@ impl DomHandle {
         Self::build_parts(&[html], base_url, scripting, viewport_w, viewport_h)
     }
 
-    fn document_config(
-        base_url: &str,
-        viewport_w: u32,
-        viewport_h: u32,
-    ) -> (
-        DocumentConfig,
-        String,
-        Arc<crate::resources::net::KitesurfNetProvider>,
-        Arc<AtomicBool>,
-    ) {
-        crate::style::cssom::init_style_prefs();
-        use blitz_traits::shell::Viewport;
-        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
-        let pending_redraw = Arc::new(AtomicBool::new(false));
-        let shell_provider: Arc<dyn blitz_traits::shell::ShellProvider> =
-            Arc::new(RedrawTrackingShellProvider(pending_redraw.clone()));
+    fn resolve_base_url(base_url: &str) -> String {
+        match url::Url::parse(base_url) {
+            Ok(url) if !url.cannot_be_a_base() => base_url.to_string(),
+            Ok(url) => Self::hierarchical_url(url).to_string(),
+            Err(_) => "https://kitesurf.local/".to_string(),
+        }
+    }
 
-        let resolved_base = match url::Url::parse(base_url) {
-            Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
-            _ => "https://kitesurf.local/".to_string(),
-        };
-
-        let config = DocumentConfig {
-            base_url: Some(resolved_base.clone()),
-            net_provider: Some(net_provider.clone()),
-            shell_provider: Some(shell_provider),
-            viewport: Some(Viewport::new(
-                viewport_w.max(1),
-                viewport_h.max(1),
-                1.0,
-                emulated_color_scheme(),
-            )),
-            font_ctx: Some(crate::resources::fonts::get_or_init_font_context()),
-            dims_only_images: DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
-            ..Default::default()
-        };
-        (config, resolved_base, net_provider, pending_redraw)
+    /// `url`, or for one that cannot be a base (`data:`, `about:`) the stand-in that such a
+    /// document resolves against, with the fragment of `url` because `:target` follows it.
+    pub(crate) fn hierarchical_url(url: url::Url) -> url::Url {
+        if !url.cannot_be_a_base() {
+            return url;
+        }
+        let mut stand_in = url::Url::parse("https://kitesurf.local/").expect("static URL parses");
+        stand_in.set_fragment(url.fragment());
+        stand_in
     }
 
     /// A handle for the document `parse` builds from the handle's configuration, out of a
@@ -991,13 +1209,31 @@ impl DomHandle {
         scripting: bool,
         viewport_w: u32,
         viewport_h: u32,
-        parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
+        parse: impl FnOnce(&str, bool, u32, u32) -> Document,
     ) -> DomHandle {
         let _ks_span =
             tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
-        let (config, resolved_base, net_provider, pending_redraw) =
-            Self::document_config(base_url, viewport_w, viewport_h);
-        let doc = parse(config);
+        crate::style::cssom::init_style_prefs();
+        let resolved_base = Self::resolve_base_url(base_url);
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let dom = parse(&resolved_base, scripting, viewport_w, viewport_h);
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let mut doc = crate::wave_doc::WaveDoc::from_document_with(
+            dom,
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
+        );
+        doc.set_viewport_with_scale(
+            viewport_w.max(1) as f32,
+            viewport_h.max(1) as f32,
+            1.0,
+            emulated_color_scheme(),
+        );
+        doc.scan_initial_resources();
+        doc.handle_messages();
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
@@ -1009,48 +1245,92 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> (
-        HtmlDocument,
+        crate::wave_doc::WaveDoc,
         String,
         Arc<crate::resources::net::KitesurfNetProvider>,
         Arc<AtomicBool>,
     ) {
         let html_bytes: usize = parts.iter().map(|s| s.len()).sum();
         let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
-        let (config, resolved_base, net_provider, pending_redraw) =
-            Self::document_config(base_url, viewport_w, viewport_h);
-        let doc = parse_html_parts_deferred(parts, config, scripting);
+        crate::style::cssom::init_style_prefs();
+        let resolved_base = Self::resolve_base_url(base_url);
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let doc = crate::wave_doc::WaveDoc::parse_html_parts(
+            parts,
+            &resolved_base,
+            scripting,
+            viewport_w,
+            viewport_h,
+            emulated_color_scheme(),
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
+        );
         (doc, resolved_base, net_provider, pending_redraw)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn parse_owned(
+        html: String,
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> DomHandle {
+        let html_bytes = html.len();
+        let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
+        crate::style::cssom::init_style_prefs();
+        let resolved_base = Self::resolve_base_url(base_url);
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let doc = crate::wave_doc::WaveDoc::parse_html_owned(
+            html,
+            &resolved_base,
+            scripting,
+            viewport_w,
+            viewport_h,
+            emulated_color_scheme(),
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
+        );
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn finish_build_doc(
-        mut doc: HtmlDocument,
+        mut doc: crate::wave_doc::WaveDoc,
         resolved_base: String,
         net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
         pending_redraw: Arc<AtomicBool>,
         scripting: bool,
     ) -> DomHandle {
-        doc.shrink_node_storage();
+        doc.dom.settle_parsed_pools();
         if let Some(sheet) = tty_ua_sheet() {
-            doc.add_user_agent_stylesheet(sheet);
+            doc.add_ua_stylesheet(&sheet);
         }
         if let Some((cw, ch)) = TTY_CELL.with(|c| c.get()) {
-            let base: &mut BaseDocument = doc.as_mut();
-            base.set_round_grid(cw, ch);
+            doc.set_round_grid(cw, ch);
         }
         let node_handles = NodeHandleMap::seeded(&doc);
         DomHandle {
             doc: Rc::new(RefCell::new(doc)),
             node_handles: Rc::new(RefCell::new(node_handles)),
             ax_discarded_aria_hidden: RefCell::default(),
+            pending_declarative_roots: RefCell::default(),
             base_url: resolved_base,
             scripting,
             layout_dirty: LayoutDirty::new(),
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
             layout_epoch: Cell::new(0),
+            seen_geometry: RefCell::default(),
             pinned_candidates_epoch: Cell::new(0),
-            root_scroll_excess: Cell::new(None),
             pinned_rects_cache: RefCell::new(None),
             pinned_candidates_cache: RefCell::new(None),
             resolve_counts: Cell::new([0, 0]),
@@ -1065,7 +1345,6 @@ impl DomHandle {
             sticky_nodes: RefCell::new(Vec::new()),
             sticky_collected: Cell::new(false),
             sticky_scroll_dirty: Cell::new(false),
-            pinned_nodes: RefCell::new(Vec::new()),
             page_scroll: Cell::new(Default::default()),
             sticky_insets: RefCell::new(HashMap::new()),
             template_contents: RefCell::new(HashMap::new()),
@@ -1097,63 +1376,7 @@ impl DomHandle {
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
-    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
-    /// flattening a document-sized JS string that lives until the next major GC.
-    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
-        Self::build_parts(
-            &[head, insert, tail],
-            base_url,
-            false,
-            DEFAULT_VIEWPORT_WIDTH,
-            DEFAULT_VIEWPORT_HEIGHT,
-        )
-    }
-
-    /// Parse a UTF-8 document like [`DomHandle::new_spliced`], with `insert` at byte `insert_at`.
-    /// Bytes let PageScript free the source right away; a JS string lives until a major GC.
-    /// Optional viewport dimensions let responsive image selection (`sizes`, `<source media>`)
-    /// match the real viewport during HTML parse instead of the 1280x720 fallback.
-    #[wasm_bindgen(js_name = "newUtf8")]
-    pub fn new_utf8(
-        source: Vec<u8>,
-        insert_at: usize,
-        insert: &str,
-        base_url: &str,
-        viewport_width: Option<u32>,
-        viewport_height: Option<u32>,
-    ) -> DomHandle {
-        Self::from_utf8(
-            source,
-            insert_at,
-            insert,
-            base_url,
-            false,
-            viewport_width,
-            viewport_height,
-        )
-    }
-
-    /// Like `newUtf8`, for a document whose scripts run (see [`DomHandle::scripted`]).
-    #[wasm_bindgen(js_name = "scriptedUtf8")]
-    pub fn scripted_utf8(
-        source: Vec<u8>,
-        insert_at: usize,
-        insert: &str,
-        base_url: &str,
-        viewport_width: Option<u32>,
-        viewport_height: Option<u32>,
-    ) -> DomHandle {
-        Self::from_utf8(
-            source,
-            insert_at,
-            insert,
-            base_url,
-            true,
-            viewport_width,
-            viewport_height,
-        )
-    }
-
+    #[cfg(test)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn from_utf8(
         source: Vec<u8>,
@@ -1170,25 +1393,21 @@ impl DomHandle {
         let vh = viewport_height
             .filter(|&h| h > 0)
             .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
-        let (doc, resolved_base, net_provider, pending_redraw) = {
-            let text = simd_from_utf8_lossy(&source);
-            if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
-                Self::parse_parts(&[&text], base_url, scripting, vw, vh)
-            } else {
-                let (head, tail) = text.split_at(insert_at);
-                Self::parse_parts(&[head, insert, tail], base_url, scripting, vw, vh)
-            }
-        };
-        // Release the owned UTF-8 input buffer before handle seeding so peak linear memory does
-        // not hold the raw HTML alongside the finished handle map.
-        drop(source);
+        let text = String::from_utf8(source)
+            .unwrap_or_else(|error| simd_from_utf8_lossy(error.as_bytes()).into_owned());
+        if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
+            return Self::parse_owned(text, base_url, scripting, vw, vh);
+        }
+        let (head, tail) = text.split_at(insert_at);
+        let (doc, resolved_base, net_provider, pending_redraw) =
+            Self::parse_parts(&[head, insert, tail], base_url, scripting, vw, vh);
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
     #[wasm_bindgen(js_name = "nodeCount")]
     pub fn node_count(&self) -> usize {
         match self.doc.try_borrow() {
-            Ok(d) => d.tree().len(),
+            Ok(d) => d.node_count(),
             Err(_) => 0,
         }
     }
@@ -1218,33 +1437,6 @@ impl DomHandle {
         }
     }
 
-    #[wasm_bindgen(js_name = "forceFullRestyle")]
-    pub fn force_full_restyle(&self) -> u32 {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
-        };
-        let root_id = doc.root_node().id();
-        let count = Cell::new(0u32);
-        let count_ref = &count;
-        doc.iter_subtree_mut(root_id, move |node_id, d| {
-            if let Some(node) = d.get_node_mut(node_id) {
-                if node
-                    .try_stylo_element_data()
-                    .is_some_and(|data| data.get().is_some())
-                {
-                    node.set_restyle_hint(
-                        ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(
-                        ),
-                    );
-                    count_ref.set(count_ref.get().saturating_add(1));
-                }
-            }
-        });
-        self.layout_dirty.set(true);
-        count.get()
-    }
-
     #[wasm_bindgen(js_name = "documentNodeId")]
     pub fn document_node_id(&self) -> u32 {
         0
@@ -1252,17 +1444,18 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "prepareForPaint")]
     pub fn prepare_for_paint(&self, width: u32, height: u32) -> u32 {
-        use blitz_traits::shell::Viewport;
         let _ks_span = tracing::info_span!("wasm.prepare_for_paint", width, height).entered();
 
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return 0;
         };
         let mut changed = false;
-        let current = doc.as_ref().viewport();
-        if current.window_size != (width, height) || current.scale_f64() != 1.0 {
-            doc.as_mut()
-                .set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
+        let current = doc.viewport();
+        if current.width != width as f32
+            || current.height != height as f32
+            || current.hidpi_scale != 1.0
+        {
+            doc.set_viewport_with_scale(width as f32, height as f32, 1.0, emulated_color_scheme());
             changed = true;
         }
         if self.layout_mode.get() != LayoutMode::Full {
@@ -1283,14 +1476,24 @@ impl DomHandle {
 
     fn flush_slot_assignments(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.flush_slot_assignments();
+            doc.dom.flush_slot_assignments();
+            doc.dom.refresh_form_validity();
         }
     }
 
     fn resolve_until_images_settle(&self) {
+        self.resolve_until_images_settle_with(Flush::All);
+    }
+
+    /// Like `resolve_until_images_settle`, but leaves inline SVG pictures for the clip to refresh.
+    fn resolve_until_images_settle_boxes(&self) {
+        self.resolve_until_images_settle_with(Flush::Boxes);
+    }
+
+    fn resolve_until_images_settle_with(&self, flush: Flush) {
         const MAX_RESOURCE_SETTLE_PASSES: usize = 3;
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
-            self.ensure_layout();
+            self.flush_resolve(flush);
             let sync_image_urls = self.net_provider.take_sync_image_urls();
             let mut layout_image_applied = false;
             if let Ok(mut d) = self.doc.try_borrow_mut() {
@@ -1298,10 +1501,10 @@ impl DomHandle {
                 // mask layers do not. Check waiters before draining, which consumes them.
                 layout_image_applied = sync_image_urls
                     .iter()
-                    .any(|url| !d.as_ref().pending_image_nodes(url).is_empty());
+                    .any(|url| !d.pending_image_nodes(url).is_empty());
                 // Drain synchronous data: URI responses queued during resolve or before a clean
                 // ensure_layout that returned without draining them.
-                self.drain_document_messages(d.as_mut());
+                self.drain_document_messages(&mut *d);
             }
             if !layout_image_applied && !self.net_provider.take_sync_layout_resource_delivered() {
                 break;
@@ -1310,8 +1513,8 @@ impl DomHandle {
         }
     }
 
-    /// Clear the redraw flag and drain blitz's document message queue as one atomic step.
-    pub(crate) fn drain_document_messages(&self, doc: &mut blitz_dom::BaseDocument) {
+    /// Clear the redraw flag and drain queued resource deliveries as one atomic step.
+    pub(crate) fn drain_document_messages(&self, doc: &mut crate::wave_doc::WaveDoc) {
         self.pending_redraw.store(false, Ordering::Relaxed);
         doc.handle_messages();
     }
@@ -1323,22 +1526,66 @@ impl DomHandle {
         }
     }
 
+    /// Lay out the descendants of the offscreen `content-visibility: auto` boxes that hold
+    /// `internal`, so a geometry read inside a skipped box matches the browser.
+    pub(crate) fn materialize_skipped_ancestors(&self, internal: Option<NodeId>) {
+        let Some(node) = internal else {
+            return;
+        };
+        self.ensure_layout();
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        let crate::wave_doc::WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        layout.ensure_skipped_descendant_laid_out(dom, text, node);
+        // A script can read all of a long page between two frames.
+        layout.evict_far_text();
+        layout.ensure_block_materialized(dom, text, node);
+    }
+
+    /// Lay out freed blocks whose box meets the visible band, so paint and hit tests see them.
+    pub(crate) fn materialize_visible_blocks(&self) {
+        if self.layout_mode.get() == LayoutMode::Off {
+            return;
+        }
+        self.ensure_layout();
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        let crate::wave_doc::WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        layout.ensure_visible_inline_shaped(dom, text);
+    }
+
     fn ensure_layout(&self) {
-        self.flush_resolve(false);
+        self.flush_resolve(Flush::All);
+    }
+
+    /// For readers of boxes only. The inline SVGs that changed get their pictures with the next
+    /// paint or read of what is in them.
+    fn ensure_boxes(&self) {
+        self.flush_resolve(Flush::Boxes);
     }
 
     /// For readers of computed values only: restyles without layout, which waits for the next
     /// geometry read or paint.
     fn ensure_style(&self) {
-        self.flush_resolve(true);
+        self.flush_resolve(Flush::Style);
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn flush_resolve(&self, requested_style_only: bool) {
+    fn flush_resolve(&self, flush: Flush) {
         if self.layout_mode.get() == LayoutMode::Off {
             return;
         }
-        let dirty = self.layout_dirty.get();
+        let requested_style_only = flush == Flush::Style;
+        let dirty = match flush {
+            Flush::Boxes => self.layout_dirty.boxes(),
+            Flush::Style | Flush::All => self.layout_dirty.get(),
+        };
         if !dirty && !self.animating.get() {
             return;
         }
@@ -1367,81 +1614,119 @@ impl DomHandle {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let waapi_running = {
                 let mut waapi = self.waapi.borrow_mut();
-                !waapi.is_empty() && waapi.sample(doc.as_mut(), now * 1000.0)
+                !waapi.is_empty() && waapi.sample(&mut doc.dom, now * 1000.0)
             };
-            // blitz's resolve_style and resolve both call handle_messages() at entry.
             self.pending_redraw.store(false, Ordering::Relaxed);
-            let laid_out = !style_only || !doc.as_mut().resolve_style(now);
+            if doc.dom.has_size_container() {
+                let _ = sync_container_sizes(&mut doc);
+            }
+            let svg_update = match flush {
+                _ if doc.dom.has_size_container() => SvgUpdate::Draw,
+                Flush::Style if style_only => SvgUpdate::None,
+                Flush::Boxes => SvgUpdate::Size,
+                Flush::Style | Flush::All => SvgUpdate::Draw,
+            };
+            let mut style_done = doc.flush_style(now, svg_update);
+            // Apply data: deliveries queued by style and font demand before layout, so the
+            // first layout sees their bytes and a settle pass does not relayout after paint.
+            for _ in 0..3 {
+                if !self.net_provider.has_pending_sync_image()
+                    && !self.net_provider.has_pending_sync_layout_resource()
+                {
+                    break;
+                }
+                let epoch = doc.dom.style_text_epoch();
+                let font_pending = doc.pending_font_invalidation;
+                let replaced = doc.replaced_layout_dirty;
+                self.drain_document_messages(&mut doc);
+                let _ = self.net_provider.take_sync_image_urls();
+                let _ = self.net_provider.take_sync_layout_resource_delivered();
+                let restyle = doc.dom.style_text_epoch() != epoch
+                    || (!font_pending && doc.pending_font_invalidation)
+                    || (!replaced && doc.replaced_layout_dirty);
+                if !restyle {
+                    break;
+                }
+                style_done = doc.flush_style(now, svg_update);
+            }
+            let has_container = doc.dom.has_size_container();
+            let laid_out = !style_only || !style_done || has_container;
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
                 }
+                if svg_update == SvgUpdate::None {
+                    let _ = doc.resolve_style_only(now);
+                }
                 self.pending_redraw.store(false, Ordering::Relaxed);
-                doc.as_mut().resolve(now);
+                doc.layout_only();
+                if has_container {
+                    let main_damage = doc.last_resolve_damage;
+                    let main_layout = doc.last_resolve_layout_changed;
+                    let main_construct = doc.last_resolve_had_construct_damage;
+                    let (settle_damage, settle_layout, settle_construct) =
+                        settle_container_queries(&mut doc, now);
+                    doc.last_resolve_damage = main_damage.union(settle_damage);
+                    doc.last_resolve_layout_changed = main_layout || settle_layout;
+                    doc.last_resolve_had_construct_damage = main_construct || settle_construct;
+                }
+            } else if doc.last_resolve_had_construct_damage || doc.last_resolve_layout_changed {
+                doc.dom.keep_damage();
             }
-            // Inside the same borrow: stylo retires a finished
-            // transition during resolve, so the diff has to run before
-            // anything else can touch the document.
-            let animating = doc.as_ref().has_active_animations() || waapi_running;
+            // Inside the same borrow: stylo retires a finished transition
+            // during resolve, so the diff has to run before anything else.
+            let animating = doc.dom.has_active_animations() || waapi_running;
             // Mint the external handle while the target's live generation is
-            // still available. TransitionStates then keeps that handle if the
-            // slot is removed and reused before the event is drained.
+            // still available, so removed slots keep their event handles.
             let mut states = self.transition_states.borrow_mut();
             let mut events = self.transition_events.borrow_mut();
             let mut node_handles = self.node_handles.borrow_mut();
-            style::transitions::collect_events(
-                doc.as_ref(),
-                now,
-                &mut states,
-                &mut events,
-                |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
-            );
+            style::transitions::collect_events(&doc.dom, now, &mut states, &mut events, |opaque| {
+                node_handles.external_for_live_opaque(&doc, opaque)
+            });
             struct ResolveOutcome {
                 animating: bool,
                 laid_out: bool,
-                damage: ::style::selector_parser::RestyleDamage,
+                damage: Damage,
                 layout_changed: bool,
                 had_construct_damage: bool,
                 bg_attachment_changed: bool,
+                may_reach_further: bool,
+                has_outdated_svgs: bool,
             }
             let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
             {
-                let doc_ref = doc.as_ref();
-                let damage = doc_ref.last_resolve_damage();
-                let layout_changed = doc_ref.last_resolve_layout_changed();
-                let construct = doc_ref.last_resolve_had_construct_damage();
-                let bg_att = doc.as_mut().take_background_attachment_changed();
-                (damage, layout_changed, construct, bg_att)
-            } else {
                 (
-                    ::style::selector_parser::RestyleDamage::empty(),
-                    false,
-                    false,
-                    false,
+                    doc.last_resolve_damage,
+                    doc.last_resolve_layout_changed,
+                    doc.last_resolve_had_construct_damage,
+                    doc.dom.take_background_attachment_changed(),
                 )
+            } else {
+                (Damage::NONE, false, false, false)
             };
             let mut animation_states = self.animation_states.borrow_mut();
             if self.animation_events_requested.get() {
                 let mut animation_events = self.animation_events.borrow_mut();
                 collect_animation_events(
-                    doc.as_ref(),
+                    &doc.dom,
                     now,
                     &mut animation_states,
                     true,
                     had_construct_damage || !laid_out,
                     &mut animation_events,
-                    |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
+                    |opaque| node_handles.external_for_live_opaque(&doc, opaque),
                 );
             } else {
                 let mut discard = Vec::new();
                 collect_animation_events(
-                    doc.as_ref(),
+                    &doc.dom,
                     now,
                     &mut animation_states,
                     false,
                     false,
                     &mut discard,
-                    |opaque| node_handles.external_for_live_opaque(doc.as_ref(), opaque),
+                    |opaque| node_handles.external_for_live_opaque(&doc, opaque),
                 );
             }
             ResolveOutcome {
@@ -1451,6 +1736,8 @@ impl DomHandle {
                 layout_changed,
                 had_construct_damage,
                 bg_attachment_changed,
+                may_reach_further: doc.may_reach_further(),
+                has_outdated_svgs: svg_update == SvgUpdate::Size && doc.has_outdated_svgs(),
             }
         }));
         drop(doc);
@@ -1467,10 +1754,13 @@ impl DomHandle {
             // overflow, or box construction could have changed.
             Ok(outcome) => {
                 self.layout_dirty.set(false);
+                self.layout_dirty.pictures.set(outcome.has_outdated_svgs);
                 self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
-                let repaint_bits = ::style::selector_parser::RestyleDamage::REPAINT.bits();
-                let has_non_repaint = (outcome.damage.bits() & !repaint_bits) != 0;
+                let has_non_repaint = outcome.damage.contains(Damage::LAYOUT)
+                    || outcome.damage.contains(Damage::CONSTRUCT_BOX)
+                    || outcome.damage.contains(Damage::SLOTS)
+                    || outcome.damage.contains(Damage::COUNTERS);
                 let initial_resolve = self.layout_epoch.get() == 0;
                 if initial_resolve || outcome.had_construct_damage || outcome.bg_attachment_changed
                 {
@@ -1480,7 +1770,7 @@ impl DomHandle {
                 if initial_resolve || outcome.layout_changed || has_non_repaint {
                     self.layout_epoch
                         .set(self.layout_epoch.get().wrapping_add(1));
-                } else if !outcome.damage.is_empty() || outcome.bg_attachment_changed {
+                } else if outcome.may_reach_further || outcome.bg_attachment_changed {
                     // Paint-only resolves keep layout_epoch warm so scroll excess survives
                     // spinners; refresh pinned ink rects for outline/box-shadow/filter edits.
                     if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
@@ -1503,8 +1793,7 @@ impl DomHandle {
             Err(_) => {
                 self.cascade_panicked.set(true);
                 if let Ok(mut d) = self.doc.try_borrow_mut() {
-                    d.as_mut().clear_style_snapshots();
-                    d.as_mut().recover_from_layout_panic();
+                    d.recover_from_layout_panic();
                 }
             }
         }
@@ -1516,22 +1805,6 @@ impl DomHandle {
         let slot = usize::from(animation_only);
         counts[slot] = counts[slot].saturating_add(1);
         self.resolve_counts.set(counts);
-    }
-
-    fn connected_node_id(&self, node_id: u32) -> Option<NodeId> {
-        let internal_id = self.resolve_node_id(node_id)?;
-        let Ok(doc) = self.doc.try_borrow() else {
-            return None;
-        };
-        let root_id = doc.root_node().id();
-        let mut current = Some(internal_id);
-        while let Some(id) = current {
-            if id == root_id {
-                return Some(internal_id);
-            }
-            current = doc.get_node(id).and_then(|node| node.parent_id());
-        }
-        None
     }
 
     /// Restyles without layout when styles are dirty, starting any pending `@font-face` fetches.
@@ -1548,8 +1821,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "loadFontFaces")]
     pub fn load_font_faces(&self, families: Vec<String>, italic: bool, weight: u16, text: &str) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.as_mut()
-                .demand_font_faces(&families, italic, weight, text);
+            doc.demand_font_faces(&families, italic, weight, text);
         }
     }
 
@@ -1576,6 +1848,28 @@ impl DomHandle {
         self.layout_epoch.get()
     }
 
+    /// Another number after any layout, scroll or clip that can move a rect or what of it shows.
+    /// Like `layoutEpoch` it never resolves, so a caller can skip its reads while it stays.
+    #[wasm_bindgen(js_name = "geometryEpoch")]
+    pub fn geometry_epoch(&self) -> u32 {
+        let mut seen = self.seen_geometry.borrow_mut();
+        let Ok(doc) = self.doc.try_borrow() else {
+            seen.epoch = seen.epoch.wrapping_add(1);
+            return seen.epoch;
+        };
+        let (layout, moves) = (self.layout_epoch.get(), doc.moves_without_layout);
+        let scroll = doc.layout.scroll();
+        if (seen.layout, seen.moves) != (layout, moves) || seen.scroll != *scroll {
+            *seen = SeenGeometry {
+                epoch: seen.epoch.wrapping_add(1),
+                layout,
+                moves,
+                scroll: scroll.clone(),
+            };
+        }
+        seen.epoch
+    }
+
     /// Deliberately does NOT resolve: IntersectionObserver samples the last committed layout.
     #[wasm_bindgen(js_name = "layoutClean")]
     pub fn layout_clean(&self) -> bool {
@@ -1583,40 +1877,119 @@ impl DomHandle {
     }
 
     #[cfg(test)]
-    pub(crate) fn doc_for_test(&self) -> &RefCell<HtmlDocument> {
+    pub(crate) fn doc_for_test(&self) -> &RefCell<crate::wave_doc::WaveDoc> {
         &self.doc
     }
 }
 
-fn clear_unstyled_cascade(doc: &mut BaseDocument) -> u32 {
-    let root_id = doc.root_node().id();
-    let count = Cell::new(0u32);
-    let count_ref = &count;
-    doc.iter_subtree_mut(root_id, move |node_id, d| {
-        if node_id == root_id {
-            return;
+/// Update recorded query-container sizes from the laid-out fragments.
+fn sync_container_sizes(doc: &mut crate::wave_doc::WaveDoc) -> Vec<NodeId> {
+    let nodes = doc.dom.size_container_nodes();
+    let mut entries = Vec::with_capacity(nodes.len());
+    {
+        let tree = doc.layout.fragments();
+        for node in nodes {
+            let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+                continue;
+            };
+            let Some(fragment) = tree.get(frag_id) else {
+                continue;
+            };
+            let rect = fragment.content_rect(tree);
+            entries.push((node, rect.width.max(0.0), rect.height.max(0.0)));
         }
-        let Some(node) = d.get_node(node_id) else {
-            return;
-        };
-        if !matches!(
-            node.data,
-            NodeData::Element(_) | NodeData::AnonymousBlock(_)
-        ) {
-            return;
+    }
+    doc.dom.set_container_sizes(&entries)
+}
+
+/// Sizes that size containers had in the passes of one settle loop.
+#[derive(Default)]
+struct ContainerSizeHistory(rustc_hash::FxHashMap<NodeId, Vec<(f32, f32)>>);
+
+impl ContainerSizeHistory {
+    /// Record the sizes of `changed`. A size seen in an earlier pass means that the query changes
+    /// its own container, so the container gets the largest of its sizes and this returns true.
+    fn record(&mut self, doc: &mut crate::wave_doc::WaveDoc, changed: &[NodeId]) -> bool {
+        let mut largest = rustc_hash::FxHashMap::default();
+        for &node in changed {
+            let Some(size) = doc.dom.container_size(node) else {
+                continue;
+            };
+            let seen = self.0.entry(node).or_default();
+            if seen.contains(&size) {
+                let best = seen
+                    .iter()
+                    .copied()
+                    .fold(size, |a, b| if b > a { b } else { a });
+                largest.insert(node, best);
+            } else {
+                seen.push(size);
+            }
         }
-        let unstyled = node.stylo_element_data().has_data()
-            && node.stylo_element_data().primary_styles().is_none();
+        if largest.is_empty() {
+            return false;
+        }
+        let sizes: Vec<(NodeId, f32, f32)> = doc
+            .dom
+            .size_container_nodes()
+            .into_iter()
+            .filter_map(|node| {
+                let size = largest.get(&node).copied();
+                let (width, height) = size.or_else(|| doc.dom.container_size(node))?;
+                Some((node, width, height))
+            })
+            .collect();
+        let _ = doc.dom.set_container_sizes(&sizes);
+        true
+    }
+}
+
+/// Restyle and lay out until every query container matches the size it was styled against.
+fn settle_container_queries(doc: &mut crate::wave_doc::WaveDoc, now: f64) -> (Damage, bool, bool) {
+    const MAX_SETTLE_PASSES: usize = 8;
+    let mut damage = Damage::NONE;
+    let mut layout_changed = false;
+    let mut construct_changed = false;
+    let mut history = ContainerSizeHistory::default();
+    for _ in 0..MAX_SETTLE_PASSES {
+        let changed = sync_container_sizes(doc);
+        if changed.is_empty() {
+            break;
+        }
+        let repeats = history.record(doc, &changed);
+        if !doc.dom.restyle_for_container_sizes(&changed) {
+            break;
+        }
+        let _ = doc.resolve_style_only(now);
+        damage = damage.union(doc.last_resolve_damage);
+        layout_changed |= doc.last_resolve_layout_changed;
+        construct_changed |= doc.last_resolve_had_construct_damage;
+        doc.layout_only();
+        if repeats {
+            break;
+        }
+    }
+    (damage, layout_changed, construct_changed)
+}
+
+fn clear_unstyled_cascade(doc: &mut crate::wave_doc::WaveDoc) -> u32 {
+    let nodes: Vec<NodeId> = doc
+        .iter_nodes()
+        .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
+        .collect();
+    let mut count = 0u32;
+    for id in nodes {
+        let unstyled = doc
+            .stylo_data(id)
+            .is_some_and(|data| data.borrow().styles.primary.is_none());
         if !unstyled {
-            return;
+            continue;
         }
-        // SAFETY: we hold a &mut BaseDocument, and stylo's traversal
-        // is not active — callers run BEFORE the next scene record.
-        unsafe {
-            node.stylo_element_data().clear();
+        if let Some(data) = doc.stylo_data(id) {
+            *data.borrow_mut() = Default::default();
         }
-        node.mark_ancestors_dirty();
-        count_ref.set(count_ref.get().saturating_add(1));
-    });
-    count.get()
+        doc.mark_node_dirty(id, true, true);
+        count = count.saturating_add(1);
+    }
+    count
 }

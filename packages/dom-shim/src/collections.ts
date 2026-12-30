@@ -8,9 +8,11 @@ import type * as Idl from "./idl/types.generated.js";
 import { markPageProxy } from "./page-proxy-hooks.js";
 import {
   CSSStyleDeclarationCls,
-  makeStyleDeclaration,
+  EditableStyle,
+  IN_FONT_FACE_RULE,
+  IN_PAGE_RULE,
+  IN_STYLE_RULE,
   type StyleDeclaration,
-  type StyleDeclarationBackend,
 } from "./style-declaration.js";
 import {
   ksGlobal,
@@ -32,18 +34,31 @@ import {
   createElementInternal,
   createDocumentFragmentInternal,
   type RuleStyleDeclarationStore,
-  type NodeListSeqKey,
+  nodeFor,
+  isElementNode,
+  type CollectionSeqKind,
 } from "./state.js";
 import { recordOp } from "./record.js";
 import {
+  cache,
   elemNs,
   elementOwnerIsHtml,
+  hasParsedHandle,
   fragmentIds,
-  nodeListGetters,
+  nodeListSources,
+  type NodeListSource,
+  pinnedChildren,
+  pinnedNodeLists,
   sheetCache,
   hasLiveWrapper,
   nodeOwnerDoc,
+  registerFinalizationHeld,
   type NodeOwnerDocument,
+  classListCache,
+  relListCache,
+  htmlForCache,
+  sandboxCache,
+  sizesCache,
 } from "./registries.js";
 import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
@@ -51,17 +66,26 @@ import {
   asciiLowercase,
   cssPropCamelToKebab,
   cssPropToCamel,
-  styleDeclKey,
   parseCssTextInto,
   serializeStyleData,
   cssEscape,
   cssString,
 } from "./util/strings.js";
-import { bumpMutationSeq } from "./mutations/seq.js";
-import { recordAttributeMutation } from "./mutations/observer.js";
+import { bumpMutationSeq, collectionSeq, exposedNamesSeq } from "./mutations/seq.js";
+import {
+  hasChildListObserver,
+  queueEngineMicrotask,
+  recordAttributeMutation,
+} from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
-import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
+import {
+  Element,
+  getHTMLOf,
+  HTMLInputElement,
+  selectOptionAt,
+  setHTMLUnsafeOn,
+} from "./element/index.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -70,7 +94,12 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
+import {
+  cloneSubtreeNode,
+  cloneWrapper,
+  dropUnwrappedSubtrees,
+  stampOwnerDocument,
+} from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 // Captured once so a page that replaces Object.create/Object.assign cannot change how the
@@ -242,11 +271,10 @@ class NodeListCls<T extends Idl.Node = Idl.Node> implements Idl.NodeList {
   declare reduce: T[]["reduce"];
   declare concat: T[]["concat"];
   item(index: number): Idl.Node | null {
-    const list = nodeListGetters.get(this);
-    if (!list) return null;
-    const arr = list();
+    const src = nodeListSources.get(this);
+    if (!src) return null;
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < arr.length ? arr[idx] : null;
+    return src.itemAt ? (src.itemAt(idx) ?? null) : (src.items()[idx] ?? null);
   }
 }
 NodeListCls.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
@@ -266,15 +294,35 @@ NodeListCls.prototype.every = Array.prototype.every;
 NodeListCls.prototype.reduce = Array.prototype.reduce;
 NodeListCls.prototype.concat = Array.prototype.concat;
 
-function readNodeList(target: NodeListCls): NodeBase[] {
-  const getList = nodeListGetters.get(target);
-  if (getList === undefined) throw new TypeError("dom-shim: NodeList target has no getter");
-  return getList();
+// No array has this index or a greater one. Wasm would take a greater one modulo 2^32 and answer
+// with some other child.
+const MAX_ARRAY_LENGTH = 4294967295;
+
+// Wasm just named the child, so a wrapper of that id is still the right one. nodeFor would ask for
+// the parent again to make sure.
+function childFor(id: number): NodeBase | undefined {
+  return id < 0 ? undefined : (cache.get(id) ?? nodeFor(id) ?? undefined);
+}
+
+const ownHas = (obj: object, prop: PropertyKey): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, prop);
+
+function indexOfKey(prop: PropertyKey): number {
+  if (typeof prop !== "string") return -1;
+  const len = prop.length;
+  if (len === 0) return -1;
+  let value = 0;
+  for (let i = 0; i < len; i++) {
+    const digit = prop.charCodeAt(i) - 48;
+    if (digit < 0 || digit > 9) return -1;
+    value = value * 10 + digit;
+  }
+  return value;
 }
 
 // A property key naming an array index. Live collections report these as read-only elements.
 function isIndexKey(prop: PropertyKey): prop is string {
-  return typeof prop === "string" && /^\d+$/.test(prop);
+  return indexOfKey(prop) >= 0;
 }
 
 // A live collection property: read-only and configurable, re-reported on every read.
@@ -286,103 +334,221 @@ function hiddenDescriptor(value: unknown): PropertyDescriptor {
   return { value, writable: false, enumerable: false, configurable: true };
 }
 
-const nodeListHandler: ProxyHandler<NodeListCls> = {
-  // The indexes and length are read-only; false makes a strict-mode write
-  // throw. Any other write is an ordinary set, so RadioNodeList's value
-  // setter runs and an expando lands on the target.
-  set(t, prop, value, receiver) {
-    if (prop === "length" || isIndexKey(prop)) return false;
-    return Reflect.set(t, prop, value, receiver);
-  },
+// A loop that inserts and reads in turn would list all children again after every insertion. The
+// first reads after a change therefore ask the tree, and only a loop over the children lists them.
+const MAX_TREE_READS = 4;
+interface TreeReads {
+  treeReadsSeq: number;
+  treeReads: number;
+}
+function takeTreeRead(reads: TreeReads, seq: number): boolean {
+  if (reads.treeReadsSeq !== seq) {
+    reads.treeReadsSeq = seq;
+    reads.treeReads = 0;
+  }
+  return reads.treeReads++ < MAX_TREE_READS;
+}
+
+function pinNodeList(owner: object, proxy: NodeListCls): void {
+  let set = pinnedNodeLists.get(owner);
+  if (!set) {
+    set = new Set();
+    pinnedNodeLists.set(owner, set);
+  }
+  set.add(proxy as NodeListCls<NodeBase>);
+}
+
+// What a live NodeList lists, and the traps of its proxy. Frameworks read `childNodes` of every
+// element, so one object does both and there is no closure for each list.
+abstract class LiveNodeListBase implements NodeListSource, ProxyHandler<NodeListCls> {
+  readonly owner: object | null;
+  proxy: NodeListCls | null = null;
+  cachedList: NodeBase[] | null = null;
+  cachedSeq = -1;
+  constructor(owner: object | null = null) {
+    this.owner = owner;
+  }
+  abstract items(): NodeBase[];
+  length(): number {
+    return this.items().length;
+  }
+  itemAt(index: number): NodeBase | undefined {
+    return this.items()[index];
+  }
+  pin(): void {
+    if (this.owner !== null && this.proxy !== null) pinNodeList(this.owner, this.proxy);
+  }
+  get(target: NodeListCls, prop: string | symbol, receiver: unknown): unknown {
+    if (prop === "length") return this.length();
+    const index = indexOfKey(prop);
+    if (index < 0) return Reflect.get(target, prop, receiver);
+    return index < MAX_ARRAY_LENGTH ? this.itemAt(index) : undefined;
+  }
+  has(target: NodeListCls, prop: string | symbol): boolean {
+    if (prop === "length") return true;
+    const index = indexOfKey(prop);
+    return index >= 0 ? index < this.length() : prop in target;
+  }
+  set(target: NodeListCls, prop: string | symbol, value: unknown, receiver: unknown): boolean {
+    if (prop === "length" || indexOfKey(prop) >= 0) return false;
+    return Reflect.set(target, prop, value, receiver);
+  }
+  defineProperty(
+    target: NodeListCls,
+    prop: string | symbol,
+    descriptor: PropertyDescriptor,
+  ): boolean {
+    if (prop === "length" || indexOfKey(prop) >= 0) return false;
+    const ok = Reflect.defineProperty(target, prop, descriptor);
+    if (ok) this.pin();
+    return ok;
+  }
+  setPrototypeOf(target: NodeListCls, proto: object | null): boolean {
+    const ok = Reflect.setPrototypeOf(target, proto);
+    if (ok) this.pin();
+    return ok;
+  }
+  preventExtensions(target: NodeListCls): boolean {
+    const ok = Reflect.preventExtensions(target);
+    if (ok) this.pin();
+    return ok;
+  }
   // The target's own keys are the page's expandos. A Proxy must list them,
   // since Object.defineProperty makes them non-configurable by default.
-  ownKeys(t) {
-    const list = readNodeList(t);
+  ownKeys(target: NodeListCls): Array<string | symbol> {
+    const list = this.items();
     const keys: (string | symbol)[] = [];
     for (let i = 0; i < list.length; i++) keys.push(String(i));
     keys.push("length");
     const seen = new Set(keys);
-    for (const key of Reflect.ownKeys(t)) {
+    for (const key of Reflect.ownKeys(target)) {
       if (!seen.has(key)) keys.push(key);
     }
     return keys;
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    if (prop === "length") return hiddenDescriptor(readNodeList(t).length);
-    if (isIndexKey(prop)) {
-      const index = Number(prop);
-      const list = readNodeList(t);
-      if (index < list.length) return indexDescriptor(list[index]);
+  }
+  getOwnPropertyDescriptor(
+    target: NodeListCls,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (prop === "length") return hiddenDescriptor(this.length());
+    const index = indexOfKey(prop);
+    if (index >= 0 && index < MAX_ARRAY_LENGTH) {
+      const item = this.itemAt(index);
+      if (item !== undefined) return indexDescriptor(item);
     }
-    return Reflect.getOwnPropertyDescriptor(t, prop);
-  },
-};
+    return Reflect.getOwnPropertyDescriptor(target, prop);
+  }
+}
 
-// Child lists pass seqKey "childSeq" so attribute writes do not force a rebuild.
-// cls picks the list's interface: NodeList, or a subclass such as
-// RadioNodeList.
-/**
- * Creates a live NodeList; contents refresh when the selected mutation sequence changes.
- */
+class ChildNodeList extends LiveNodeListBase implements TreeReads {
+  readonly parentId: number;
+  treeReadsSeq = -1;
+  treeReads = 0;
+  constructor(parentId: number, owner: object | null = null) {
+    super(owner);
+    this.parentId = parentId;
+  }
+  private refresh(seq: number): NodeBase[] {
+    if (this.cachedList === null || this.cachedSeq !== seq) {
+      this.cachedList = childrenOf(this.parentId);
+      this.cachedSeq = seq;
+    }
+    return this.cachedList;
+  }
+  items(): NodeBase[] {
+    const seq = ksState().childSeq | 0;
+    if (this.cachedList !== null && this.cachedSeq === seq) return this.cachedList;
+    return this.refresh(seq);
+  }
+  override length(): number {
+    const seq = ksState().childSeq | 0;
+    if (this.cachedList !== null && this.cachedSeq === seq) return this.cachedList.length;
+    if (takeTreeRead(this, seq)) return dom.childCount(this.parentId);
+    return this.refresh(seq).length;
+  }
+  override itemAt(index: number): NodeBase | undefined {
+    const seq = ksState().childSeq | 0;
+    if (this.cachedList !== null && this.cachedSeq === seq) return this.cachedList[index];
+    if (takeTreeRead(this, seq)) return childFor(dom.childIdAt(this.parentId, index));
+    return this.refresh(seq)[index];
+  }
+}
+
+class LiveNodeList extends LiveNodeListBase {
+  readonly source: () => NodeBase[];
+  constructor(source: () => NodeBase[], owner: object | null = null) {
+    super(owner);
+    this.source = source;
+  }
+  currentSeq(): number {
+    return ksState().mutationSeq | 0;
+  }
+  items(): NodeBase[] {
+    const seq = this.currentSeq();
+    if (this.cachedList === null || this.cachedSeq !== seq) {
+      this.cachedList = this.source();
+      this.cachedSeq = seq;
+    }
+    return this.cachedList;
+  }
+}
+
+class ScopedNodeList extends LiveNodeList {
+  readonly seqKind: CollectionSeqKind;
+  constructor(source: () => NodeBase[], seqKind: CollectionSeqKind, owner: object | null = null) {
+    super(source, owner);
+    this.seqKind = seqKind;
+  }
+  override currentSeq(): number {
+    return collectionSeq(this.seqKind);
+  }
+}
+
+function childrenOf(id: number): NodeBase[] {
+  const children: NodeBase[] = [];
+  for (const childId of dom.childIds(id)) {
+    const child = childFor(childId);
+    if (child) children.push(child);
+  }
+  return children;
+}
+
+// `source` is the id of the node whose children to list, or a function that makes the list.
 function makeNodeList<T extends NodeBase = NodeBase>(
-  getList: () => T[],
-  seqKey?: NodeListSeqKey,
-): NodeListCls<T>;
-function makeNodeList<L extends NodeListCls>(
-  getList: () => NodeBase[],
-  seqKey: NodeListSeqKey,
-  cls: { prototype: L },
-): L;
-function makeNodeList(
-  getList: () => NodeBase[],
-  seqKey: NodeListSeqKey = "mutationSeq",
-  cls: { prototype: NodeListCls } = NodeListCls,
-): NodeListCls {
-  const target: NodeListCls = Object.create(cls.prototype);
-  // Cache contents per mutation sequence so `.length` plus indexed reads
-  // share one wasm call and wrapper walk; the next mutation invalidates it.
-  let cachedList: NodeBase[] | null = null;
-  let cachedSeq = -1;
-  // Concise methods avoid esbuild keepNames name redefinitions and the property
-  // array each redefined closure would retain.
-  const { memoGetList } = {
-    memoGetList() {
-      const curSeq = ksState()[seqKey] | 0;
-      if (cachedList !== null && cachedSeq === curSeq) return cachedList;
-      cachedList = getList();
-      cachedSeq = curSeq;
-      return cachedList;
-    },
-  };
-  // Keep frequent reads closure-local; only reflection needs a registry lookup.
-  const proxy = new Proxy(target, {
-    ...nodeListHandler,
-    get(t, prop, receiver) {
-      if (prop === "length") return memoGetList().length;
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const i = +prop;
-        const list = memoGetList();
-        return i < list.length ? list[i] : undefined;
-      }
-      return Reflect.get(t, prop, receiver);
-    },
-    has(t, prop) {
-      if (prop === "length") return true;
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        return +prop < memoGetList().length;
-      }
-      return prop in t;
-    },
-  });
-  markPageProxy(proxy);
-  nodeListGetters.set(target, memoGetList);
-  nodeListGetters.set(proxy, memoGetList);
+  source: number | (() => T[]),
+  owner: object | null = null,
+  seqKind?: CollectionSeqKind,
+): NodeListCls<T> {
+  const live =
+    typeof source === "number"
+      ? new ChildNodeList(source, owner)
+      : seqKind !== undefined
+        ? new ScopedNodeList(source, seqKind, owner)
+        : new LiveNodeList(source, owner);
+  const target: NodeListCls<T> = Object.create(NodeListCls.prototype);
+  const proxy = markPageProxy(new Proxy<NodeListCls<T>>(target, live));
+  live.proxy = proxy;
+  nodeListSources.set(proxy, live);
+  return proxy;
+}
+
+function makeRadioNodeList(source: () => NodeBase[], seqKind: CollectionSeqKind): RadioNodeListCls {
+  const live = new ScopedNodeList(source, seqKind, null);
+  const target: RadioNodeListCls = Object.create(RadioNodeListCls.prototype);
+  const proxy = new Proxy<RadioNodeListCls>(target, live);
+  live.proxy = proxy;
+  nodeListSources.set(proxy, live);
   return proxy;
 }
 
 // DocumentFragment wrappers use a detached div as backing storage and track
 // its ID so nodeFor recreates the fragment wrapper.
 class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
+  static [Symbol.hasInstance](v: unknown): boolean {
+    if (typeof v !== "object" || v === null) return false;
+    if (this.prototype.isPrototypeOf(v)) return true;
+    return this === DocumentFragmentImpl && Reflect.get(v, "__ks_isParsedFragment") === true;
+  }
   // A page-created fragment needs its own backing div. Without this
   // constructor, Element's `(nodeId, info)` setup reads node 0 (`<html>`) as
   // its first child instead of the fragment child.
@@ -405,13 +571,16 @@ class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
   get nodeName() {
     return "#document-fragment";
   }
-  cloneNode(deep?: boolean) {
+  cloneNode(deep?: boolean): DocumentFragmentImpl {
+    if (!deep) return createDocumentFragmentInternal();
+    if (this._id >= 0) {
+      const copy = cloneSubtreeNode(this, false);
+      if (copy instanceof DocumentFragmentImpl) return copy;
+    }
     const clone = createDocumentFragmentInternal();
-    if (deep) {
-      for (const child of Array.from(this.childNodes)) {
-        if (child && typeof child.cloneNode === "function") {
-          clone.appendChild(cloneWrapper(child, true));
-        }
+    for (const child of Array.from(this.childNodes)) {
+      if (child && typeof child.cloneNode === "function") {
+        clone.appendChild(cloneWrapper(child, true));
       }
     }
     return clone;
@@ -700,7 +869,7 @@ function mintShadowRoot(nodeId: number, info: WrapperInfo): ShadowRootImpl {
 
 // HTMLCollection exposes IDs for all elements and names for HTML elements.
 // Its live state stays in a WeakMap so proxy reflection never exposes it.
-function htmlCollectionState(target: object, name: string): HtmlCollectionState {
+function htmlCollectionState(target: object, name: string): LiveHtmlCollection {
   const state = htmlCollectionStates.get(target);
   if (!state) {
     throw new TypeError(
@@ -710,34 +879,24 @@ function htmlCollectionState(target: object, name: string): HtmlCollectionState 
   return state;
 }
 function htmlCollectionList(target: object, name: string): Element[] {
-  return memoGetList(htmlCollectionState(target, name));
+  return htmlCollectionState(target, name).list();
 }
 // The proxy in makeHtmlCollection serves the indexed and named reads.
 class HtmlCollectionCls implements Idl.HTMLCollection {
   readonly [index: number]: Element;
   item(index: number): Element | null {
-    const list = htmlCollectionList(this, "item");
     // WebIDL unsigned long: NaN and other non-numbers become 0.
-    const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return htmlCollectionState(this, "item").itemAt(Number(index) >>> 0) ?? null;
   }
   // The first element whose id is name, else the first exposing that name.
   // The empty string is never a supported name.
   namedItem(name: string): Element | null {
     const key = String(name);
     if (key === "") return null;
-    const list = htmlCollectionList(this, "namedItem");
-    for (const el of list) {
-      if (el.getAttribute && el.getAttribute("id") === key) return el;
-    }
-    for (const el of list) {
-      if (!htmlCollectionExposesName(el)) continue;
-      if (el.getAttribute && el.getAttribute("name") === key) return el;
-    }
-    return null;
+    return namedElement(htmlCollectionState(this, "namedItem").list(), key);
   }
   get length() {
-    return htmlCollectionList(this, "length").length;
+    return htmlCollectionState(this, "length").length();
   }
   [Symbol.iterator](): ArrayIterator<Element> {
     return htmlCollectionList(this, "@@iterator")[Symbol.iterator]();
@@ -780,22 +939,9 @@ class HTMLFormControlsCollectionCls
   namedItem(name: string): Element | null;
   namedItem(name: string): Idl.RadioNodeList | Element | null;
   namedItem(name: string): Idl.RadioNodeList | Element | null {
-    const key = String(name);
-    if (key === "") return null;
-    const state = htmlCollectionState(this, "namedItem");
-    const matches = namedMatches(memoGetList(state), key);
-    if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
-    // A RadioNodeList even when the matches aren't all radios.
-    return makeNodeList(
-      () => namedMatches(memoGetList(state), key),
-      "mutationSeq",
-      RadioNodeListCls,
-    );
+    return formControlsNamedValue(htmlCollectionState(this, "namedItem"), String(name));
   }
 }
-// The named property read uses this even if the page replaces the method.
-const formControlsNamedItem = HTMLFormControlsCollectionCls.prototype.namedItem;
 
 // select.options stores its owner under a hidden symbol; length and indexed
 // writes resize, replace, or remove options through the capped setter.
@@ -810,11 +956,12 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   // The IDL redeclares length with a setter. The proxy's traps answer
   // reads and writes on a collection; these serve the prototype.
   get length() {
-    return htmlCollectionList(this, "length").length;
+    return htmlCollectionState(this, "length").length();
   }
   set length(v: number) {
     const select = this[OPTIONS_OWNER_SYM];
-    if (select) optionsCollectionSet(select, "length", v, htmlCollectionList(this, "length"));
+    if (select)
+      optionsCollectionSet(select, "length", v, htmlCollectionState(this, "length").list());
   }
   get selectedIndex(): number {
     const select = this[OPTIONS_OWNER_SYM];
@@ -841,12 +988,8 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
     if (before == null) {
       refNode = null;
     } else if (typeof before === "number") {
-      let idx = Number(before) | 0;
-      const state = htmlCollectionStates.get(this);
-      const list = state ? memoGetList(state) : undefined;
-      if (Array.isArray(list) && idx >= 0 && idx < list.length) {
-        refNode = list[idx];
-      }
+      const idx = Number(before) | 0;
+      refNode = idx >= 0 ? selectOptionAt(select, idx) : null;
     } else {
       refNode = before;
     }
@@ -877,13 +1020,8 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   remove(index: number): void {
     const select = this[OPTIONS_OWNER_SYM];
     if (!select) return;
-    const i = Number(index) | 0;
-    const state = htmlCollectionStates.get(this);
-    const list = state ? memoGetList(state) : undefined;
-    if (Array.isArray(list) && i >= 0 && i < list.length) {
-      const o = list[i];
-      if (o && o.parentNode) o.parentNode.removeChild(o);
-    }
+    const o = selectOptionAt(select, Number(index) | 0);
+    if (o && o.parentNode) o.parentNode.removeChild(o);
   }
 }
 
@@ -1001,30 +1139,295 @@ function exposedNames(list: Element[]): string[] {
   return names;
 }
 
-// form.elements shares named RadioNodeLists; other collections prefer an id match.
-function namedValue(
-  target: object,
-  name: string,
-  list: Element[],
-  protoCls: HtmlCollectionProto | undefined,
-) {
-  if (protoCls?.prototype === HTMLFormControlsCollectionCls.prototype)
-    return formControlsNamedItem.call(target, name);
+/**
+ * Creates a live HTMLCollection; contents refresh when the DOM mutation sequence changes.
+ */
+function makeHtmlCollection(
+  getList: () => Element[],
+  protoCls?: undefined,
+  extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
+): HtmlCollectionProxyTarget;
+function makeHtmlCollection<T extends HtmlCollectionProxyTarget>(
+  getList: () => Element[],
+  protoCls: { prototype: T },
+  extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
+): T;
+function makeHtmlCollection(
+  getList: () => Element[],
+  protoCls?: HtmlCollectionProto,
+  extras?: Record<string | symbol, unknown>,
+  seqKind: CollectionSeqKind = "mutation",
+): HtmlCollectionProxyTarget {
+  return makeQueryHtmlCollection(getList, seqKind, protoCls, extras);
+}
+
+// For a list that only the tree decides. Pages write attributes of its items in a loop by index,
+// and each write would make the next read search the tree again.
+function makeTreeCollection(
+  getList: () => Element[],
+  owner: object | null = null,
+): HtmlCollectionProxyTarget {
+  return makeQueryHtmlCollection(getList, "tree", undefined, undefined, owner);
+}
+
+const htmlCollectionStates = new WeakMap<object, LiveHtmlCollection>();
+
+// A named id lookup returns the first id match, else the first HTML name match.
+function namedElement(list: Element[], key: string): Element | null {
   for (const el of list) {
-    if (el.getAttribute && el.getAttribute("id") === name) return el;
+    if (el.getAttribute && el.getAttribute("id") === key) return el;
   }
   for (const el of list) {
     if (!htmlCollectionExposesName(el)) continue;
-    if (el.getAttribute && el.getAttribute("name") === name) return el;
+    if (el.getAttribute && el.getAttribute("name") === key) return el;
   }
   return null;
 }
 
-function makeHtmlCollectionFromState(
-  getList: (() => Element[]) | null,
-  childrenParentId: number,
+interface CollectionExtra {
+  shadow: Record<PropertyKey, unknown> | null;
+  cachedNames: string[] | null;
+  cachedNamesSeq: number;
+}
+
+// Lean per-collection handler for live HTMLCollections; the proxy is its only registry key.
+abstract class LiveHtmlCollection implements ProxyHandler<HtmlCollectionProxyTarget> {
+  readonly owner: object | null;
+  proxy: HtmlCollectionProxyTarget | null = null;
+  cachedList: Element[] | null = null;
+  cachedSeq = -1;
+  extra: CollectionExtra | null = null;
+  constructor(owner: object | null = null) {
+    this.owner = owner;
+  }
+  abstract list(): Element[];
+  abstract namesSeq(): number;
+  length(): number {
+    return this.list().length;
+  }
+  itemAt(index: number): Element | undefined {
+    return this.list()[index];
+  }
+  namedValue(name: string): Idl.RadioNodeList | Element | null {
+    return namedElement(this.list(), name);
+  }
+  pin(): void {
+    if (this.owner !== null && this.proxy !== null) pinnedChildren.set(this.owner, this.proxy);
+  }
+  hasShadowProp(prop: PropertyKey): boolean {
+    return this.extra?.shadow != null && ownHas(this.extra.shadow, prop);
+  }
+  exposedNames(): string[] {
+    const extra = (this.extra ??= { shadow: null, cachedNames: null, cachedNamesSeq: -1 });
+    const curSeq = this.namesSeq();
+    if (extra.cachedNames !== null && extra.cachedNamesSeq === curSeq) return extra.cachedNames;
+    extra.cachedNames = exposedNames(this.list());
+    extra.cachedNamesSeq = curSeq;
+    return extra.cachedNames;
+  }
+  isVisibleName(t: object, prop: PropertyKey): prop is string {
+    if (typeof prop !== "string") return false;
+    const index = indexOfKey(prop);
+    if (index >= 0 && index < MAX_ARRAY_LENGTH) return false;
+    if (this.hasShadowProp(prop) || prop in t) return false;
+    return this.exposedNames().includes(prop);
+  }
+  get(t: HtmlCollectionProxyTarget, prop: string | symbol, receiver: unknown): unknown {
+    const isOwn = receiver === this.proxy;
+    if (isOwn && this.extra?.shadow != null && ownHas(this.extra.shadow, prop)) {
+      return this.extra.shadow[prop];
+    }
+    if (isOwn) {
+      if (prop === "length") return this.length();
+      const index = indexOfKey(prop);
+      if (index >= 0 && index < MAX_ARRAY_LENGTH) return this.itemAt(index);
+    }
+    if (isOwn && typeof prop !== "symbol" && ownHas(t, prop)) {
+      return Reflect.get(t, prop, receiver);
+    }
+    if (this.isVisibleName(t, prop)) {
+      const found = this.namedValue(prop);
+      if (found) return found;
+    }
+    return Reflect.get(t, prop, receiver);
+  }
+  set(
+    t: HtmlCollectionProxyTarget,
+    prop: string | symbol,
+    value: unknown,
+    receiver: unknown,
+  ): boolean {
+    if (receiver !== this.proxy) return Reflect.set(t, prop, value, receiver);
+    if (prop === "length" || indexOfKey(prop) >= 0) return false;
+    if (typeof prop === "string" && this.exposedNames().includes(prop)) return false;
+    if (!this.hasShadowProp(prop) && !Reflect.isExtensible(t)) return false;
+    const extra = (this.extra ??= { shadow: null, cachedNames: null, cachedNamesSeq: -1 });
+    if (extra.shadow === null) extra.shadow = Object.create(null) as Record<PropertyKey, unknown>;
+    extra.shadow[prop] = value;
+    this.pin();
+    return true;
+  }
+  has(t: HtmlCollectionProxyTarget, prop: string | symbol): boolean {
+    if (this.hasShadowProp(prop)) return true;
+    if (prop === "length") return true;
+    const index = indexOfKey(prop);
+    if (index >= 0) return index < this.length();
+    if (typeof prop === "string" && this.exposedNames().includes(prop)) return true;
+    return prop in t;
+  }
+  deleteProperty(t: HtmlCollectionProxyTarget, prop: string | symbol): boolean {
+    if (this.extra?.shadow != null && ownHas(this.extra.shadow, prop)) {
+      delete this.extra.shadow[prop];
+      return true;
+    }
+    const index = indexOfKey(prop);
+    if (index >= 0 && index < this.length()) return false;
+    if (this.isVisibleName(t, prop)) return false;
+    return Reflect.deleteProperty(t, prop);
+  }
+  defineProperty(
+    t: HtmlCollectionProxyTarget,
+    prop: string | symbol,
+    desc: PropertyDescriptor,
+  ): boolean {
+    if (typeof prop === "string") {
+      const index = indexOfKey(prop);
+      if (index >= 0 && index < MAX_ARRAY_LENGTH) return false;
+      if (this.exposedNames().includes(prop)) return false;
+    }
+    const ok = Reflect.defineProperty(t, prop, desc);
+    if (ok) this.pin();
+    return ok;
+  }
+  setPrototypeOf(t: HtmlCollectionProxyTarget, proto: object | null): boolean {
+    const ok = Reflect.setPrototypeOf(t, proto);
+    if (ok) this.pin();
+    return ok;
+  }
+  preventExtensions(t: HtmlCollectionProxyTarget): boolean {
+    const ok = Reflect.preventExtensions(t);
+    if (ok) this.pin();
+    return ok;
+  }
+  ownKeys(t: HtmlCollectionProxyTarget): Array<string | symbol> {
+    const list = this.list();
+    const keys: (string | symbol)[] = [];
+    for (let i = 0; i < list.length; i++) keys.push(String(i));
+    for (const n of this.exposedNames()) {
+      if (this.isVisibleName(t, n)) keys.push(n);
+    }
+    const seen = new Set(keys);
+    const shadow = this.extra?.shadow ?? null;
+    const extras = shadow
+      ? [...Object.keys(shadow), ...Object.getOwnPropertyNames(t)]
+      : Object.getOwnPropertyNames(t);
+    for (const k of extras) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    t: HtmlCollectionProxyTarget,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    const shadow = this.extra?.shadow;
+    if (shadow != null && ownHas(shadow, prop)) {
+      return { value: shadow[prop], writable: true, enumerable: true, configurable: true };
+    }
+    if (prop === "length") return hiddenDescriptor(this.length());
+    if (typeof prop === "string") {
+      const index = indexOfKey(prop);
+      if (index >= 0) {
+        const list = this.list();
+        if (index < list.length) return indexDescriptor(list[index]);
+      }
+      if (this.isVisibleName(t, prop)) {
+        const named = this.namedValue(prop);
+        if (named) return hiddenDescriptor(named);
+      }
+    }
+    return Reflect.getOwnPropertyDescriptor(t, prop);
+  }
+}
+
+function formControlsNamedValue(
+  collection: LiveHtmlCollection,
+  name: string,
+): Idl.RadioNodeList | Element | null {
+  if (name === "") return null;
+  const matches = namedMatches(collection.list(), name);
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  // A RadioNodeList even when the matches aren't all radios.
+  return makeRadioNodeList(() => namedMatches(collection.list(), name), "form");
+}
+
+class QueryHtmlCollection extends LiveHtmlCollection {
+  readonly getList: () => Element[];
+  readonly seqKind: CollectionSeqKind;
+  readonly isFormControls: boolean;
+  constructor(
+    getList: () => Element[],
+    seqKind: CollectionSeqKind,
+    isFormControls: boolean,
+    owner: object | null = null,
+  ) {
+    super(owner);
+    this.getList = getList;
+    this.seqKind = seqKind;
+    this.isFormControls = isFormControls;
+  }
+  override list(): Element[] {
+    const curSeq = collectionSeq(this.seqKind);
+    if (this.cachedList !== null && this.cachedSeq === curSeq) return this.cachedList;
+    this.cachedList = this.getList();
+    this.cachedSeq = curSeq;
+    return this.cachedList;
+  }
+  override namesSeq(): number {
+    return exposedNamesSeq(this.seqKind);
+  }
+  override namedValue(name: string): Idl.RadioNodeList | Element | null {
+    if (this.isFormControls) return formControlsNamedValue(this, name);
+    return super.namedValue(name);
+  }
+  override set(
+    t: HtmlCollectionProxyTarget,
+    prop: string | symbol,
+    value: unknown,
+    receiver: unknown,
+  ): boolean {
+    if (receiver === this.proxy) {
+      const optionsOwner = t[OPTIONS_OWNER_SYM];
+      if (optionsOwner && isIndexKey(prop) && (value === null || value === undefined)) {
+        const o = selectOptionAt(optionsOwner, Number(prop) >>> 0);
+        if (o && o.parentNode) o.parentNode.removeChild(o);
+        return true;
+      }
+      if (optionsOwner && (prop === "length" || isIndexKey(prop))) {
+        // Only makeHtmlCollection's extras put a <select> under this symbol.
+        return optionsCollectionSet(optionsOwner, prop, value, this.list());
+      }
+      // selectedIndex is the prototype's setter, not an expando.
+      if (optionsOwner && prop === "selectedIndex") {
+        return Reflect.set(t, prop, value, receiver);
+      }
+    }
+    return super.set(t, prop, value, receiver);
+  }
+}
+
+function makeQueryHtmlCollection(
+  getList: () => Element[],
+  seqKind: CollectionSeqKind,
   protoCls?: HtmlCollectionProto,
   extras?: Record<string | symbol, unknown>,
+  owner: object | null = null,
 ): HtmlCollectionProxyTarget {
   // The selected prototype preserves subclass `instanceof`. Keep the live
   // state in the WeakMap; a target property would leak into `ownKeys`.
@@ -1041,281 +1444,236 @@ function makeHtmlCollectionFromState(
       });
     }
   }
-  const state: HtmlCollectionState = {
-    getList,
-    childrenParentId,
-    protoCls,
-    shadow: null,
-    proxy: null,
-    cachedList: null,
-    cachedSeq: -1,
-    cachedNames: null,
-    cachedNamesSeq: -1,
-  };
-  htmlCollectionStates.set(target, state);
-  const proxy = markPageProxy(new Proxy(target, htmlCollectionHandler));
-  state.proxy = proxy;
-  htmlCollectionStates.set(proxy, state);
+  const isFormControls = protoCls?.prototype === HTMLFormControlsCollectionCls.prototype;
+  const handler = new QueryHtmlCollection(getList, seqKind, isFormControls, owner);
+  const proxy = markPageProxy(new Proxy(target, handler));
+  handler.proxy = proxy;
+  htmlCollectionStates.set(proxy, handler);
   return proxy;
 }
 
-/**
- * Creates a live HTMLCollection; contents refresh when the DOM mutation sequence changes.
- */
-function makeHtmlCollection(
-  getList: () => Element[],
-  protoCls?: undefined,
-  extras?: Record<string | symbol, unknown>,
-): HtmlCollectionProxyTarget;
-function makeHtmlCollection<T extends HtmlCollectionProxyTarget>(
-  getList: () => Element[],
-  protoCls: { prototype: T },
-  extras?: Record<string | symbol, unknown>,
-): T;
-function makeHtmlCollection(
-  getList: () => Element[],
-  protoCls?: HtmlCollectionProto,
-  extras?: Record<string | symbol, unknown>,
-): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(getList, -1, protoCls, extras);
+class ChildrenCollection extends LiveHtmlCollection implements TreeReads {
+  readonly parentId: number;
+  treeReadsSeq = -1;
+  treeReads = 0;
+  constructor(parentId: number, owner: object | null = null) {
+    super(owner);
+    this.parentId = parentId;
+  }
+  private refresh(seq: number): Element[] {
+    if (this.cachedList === null || this.cachedSeq !== seq) {
+      this.cachedList = elementChildrenList(this.parentId);
+      this.cachedSeq = seq;
+    }
+    return this.cachedList;
+  }
+  list(): Element[] {
+    const seq = ksState().childSeq | 0;
+    if (this.cachedList !== null && this.cachedSeq === seq) return this.cachedList;
+    return this.refresh(seq);
+  }
+  override length(): number {
+    const seq = ksState().childSeq | 0;
+    if (this.cachedList !== null && this.cachedSeq === seq) return this.cachedList.length;
+    if (takeTreeRead(this, seq)) return dom.childElementCount(this.parentId);
+    return this.refresh(seq).length;
+  }
+  override itemAt(index: number): Element | undefined {
+    const seq = ksState().childSeq | 0;
+    if (this.cachedList !== null && this.cachedSeq === seq) return this.cachedList[index];
+    if (takeTreeRead(this, seq)) {
+      const child = childFor(dom.elementChildIdAt(this.parentId, index));
+      return isElementNode(child) ? child : undefined;
+    }
+    return this.refresh(seq)[index];
+  }
+  namesSeq(): number {
+    return exposedNamesSeq("tree");
+  }
 }
 
 // Element and Document `.children` share this id-based path so thousands of cached collections
 // do not allocate a closure and V8 context each.
-function makeChildrenCollection(parentId: number): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(null, parentId);
-}
-
-// One record per collection, read by a handler every collection shares: a handler and its
-// trap closures per collection cost about 400 bytes, and pages keep thousands of `children`.
-interface HtmlCollectionState {
-  getList: (() => Element[]) | null;
-  childrenParentId: number;
-  protoCls: HtmlCollectionProto | undefined;
-  // Expandos live apart so a property can shadow a live name added later; allocated on first write.
-  shadow: Record<PropertyKey, unknown> | null;
-  proxy: HtmlCollectionProxyTarget | null;
-  // Reused per mutation sequence so reads do not rerun childIds and the nodeFor wrapper walk.
-  cachedList: Element[] | null;
-  cachedSeq: number;
-  cachedNames: string[] | null;
-  cachedNamesSeq: number;
-}
-const htmlCollectionStates = new WeakMap<object, HtmlCollectionState>();
-
-function collectionState(target: object): HtmlCollectionState {
-  const state = htmlCollectionStates.get(target);
-  if (!state) throw new TypeError("Illegal invocation");
-  return state;
-}
-
-function hasShadowProp(s: HtmlCollectionState, prop: PropertyKey): boolean {
-  return s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop);
+function makeChildrenCollection(
+  parentId: number,
+  owner: object | null = null,
+): HtmlCollectionProxyTarget {
+  const target = Object.create(HtmlCollectionCls.prototype) as HtmlCollectionProxyTarget;
+  const handler = new ChildrenCollection(parentId, owner);
+  const proxy = new Proxy(target, handler);
+  handler.proxy = proxy;
+  htmlCollectionStates.set(proxy, handler);
+  return proxy;
 }
 
 function elementChildrenList(parentId: number): Element[] {
   const ids = dom.elementChildIds(parentId);
   const out: Element[] = [];
   for (let i = 0; i < ids.length; i++) {
-    const n = elementFor(ids[i]);
-    if (n) out.push(n);
+    const n = childFor(ids[i]);
+    if (isElementNode(n)) out.push(n);
   }
   return out;
 }
 
-function memoGetList(s: HtmlCollectionState): Element[] {
-  const curSeq = ksState().mutationSeq | 0;
-  if (s.cachedList !== null && s.cachedSeq === curSeq) return s.cachedList;
-  s.cachedList = s.getList !== null ? s.getList() : elementChildrenList(s.childrenParentId);
-  s.cachedSeq = curSeq;
-  return s.cachedList;
+// ----- DOMTokenList: live tokenized view for classList and reflected attributes.
+// Empty removals preserve absent attributes; expandos pin the list to its element.
+const pinnedTokenLists = new WeakMap<object, Set<DOMTokenListCls>>();
+
+function tokenListCacheFor(attr: string): WeakMap<object, WeakRef<DOMTokenListCls>> | null {
+  switch (attr) {
+    case "class":
+      return classListCache;
+    case "rel":
+      return relListCache;
+    case "for":
+      return htmlForCache;
+    case "sandbox":
+      return sandboxCache;
+    case "sizes":
+      return sizesCache;
+    default:
+      return null;
+  }
 }
 
-function memoExposedNames(s: HtmlCollectionState, list: Element[]): string[] {
-  const curSeq = ksState().mutationSeq | 0;
-  if (s.cachedNames !== null && s.cachedNamesSeq === curSeq) return s.cachedNames;
-  s.cachedNames = exposedNames(list);
-  s.cachedNamesSeq = curSeq;
-  return s.cachedNames;
+function pinTokenList(el: Element, proxy: DOMTokenListCls): void {
+  let set = pinnedTokenLists.get(el);
+  if (!set) {
+    set = new Set();
+    pinnedTokenLists.set(el, set);
+  }
+  set.add(proxy);
 }
 
-// Supported names exclude indexes and own/prototype properties, as WebIDL
-// specifies for named-property visibility:
-// https://webidl.spec.whatwg.org/#legacy-platform-object-named-property-visibility
-function isVisibleName(s: HtmlCollectionState, t: object, prop: PropertyKey): prop is string {
-  if (typeof prop !== "string") return false;
-  if (isIndexKey(prop) && Number(prop) < 4294967295) return false;
-  if (hasShadowProp(s, prop) || prop in t) return false;
-  return memoExposedNames(s, memoGetList(s)).includes(prop);
-}
-
-const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
-  get(t, prop, receiver) {
-    const s = collectionState(t);
-    const isOwn = receiver === s.proxy;
-    if (isOwn && s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
-      return s.shadow[prop];
-    }
-    if (isOwn) {
-      if (prop === "length") return memoGetList(s).length;
-      if (isIndexKey(prop)) {
-        const index = Number(prop);
-        if (index < 4294967295) {
-          const list = memoGetList(s);
-          return index < list.length ? list[index] : undefined;
-        }
-      }
-    }
-    if (isOwn && typeof prop !== "symbol" && Object.prototype.hasOwnProperty.call(t, prop)) {
-      return Reflect.get(t, prop, receiver);
-    }
-    // Named lookup: visible names act as own properties, and they also
-    // answer reads through a derived object (`Object.create(coll).named`,
-    // WPT HTMLCollection-as-prototype). Anything else falls through to the
-    // prototype.
-    if (isVisibleName(s, t, prop)) {
-      const found = namedValue(t, prop, memoGetList(s), s.protoCls);
-      if (found) return found;
+// One-field handler for classList; reflected lists subclass to store attribute and tokens.
+class TokenListHandler implements ProxyHandler<DOMTokenListCls> {
+  readonly el: Element;
+  constructor(el: Element) {
+    this.el = el;
+  }
+  get attr(): string {
+    return "class";
+  }
+  get supported(): ReadonlySet<string> | undefined {
+    return undefined;
+  }
+  readAttr(): string | null {
+    const value = this.el.getAttribute(this.attr);
+    return value == null ? null : value;
+  }
+  writeAttr(value: string): void {
+    this.el.setAttribute(this.attr, value);
+  }
+  tokens(): string[] {
+    return parseTokens(this.readAttr());
+  }
+  get(t: DOMTokenListCls, prop: string | symbol, receiver: unknown): unknown {
+    if (prop === "length") return this.tokens().length;
+    // WPT DOMTokenList-iteration checks these are Array.prototype's own functions.
+    if (prop === "values") return Array.prototype.values;
+    if (prop === "keys") return Array.prototype.keys;
+    if (prop === "entries") return Array.prototype.entries;
+    if (prop === "forEach") return Array.prototype.forEach;
+    if (isIndexKey(prop)) {
+      const index = Number(prop);
+      const tokens = this.tokens();
+      return index < tokens.length ? tokens[index] : undefined;
     }
     return Reflect.get(t, prop, receiver);
-  },
-  set(t, prop, value, receiver) {
-    const s = collectionState(t);
-    if (receiver !== s.proxy) {
-      return Reflect.set(t, prop, value, receiver);
-    }
-    const optionsOwner = t[OPTIONS_OWNER_SYM];
-    if (optionsOwner && (prop === "length" || isIndexKey(prop))) {
-      // Only makeHtmlCollection's extras put a <select> under this symbol.
-      return optionsCollectionSet(optionsOwner, prop, value, memoGetList(s));
-    }
-    // selectedIndex is the prototype's setter, not an expando.
-    if (optionsOwner && prop === "selectedIndex") {
-      return Reflect.set(t, prop, value, receiver);
-    }
-    // Numeric indexes are read-only. Returning false causes strict-mode
-    // assignment to throw and sloppy-mode assignment to fail silently.
-    // Other names may shadow unless they resolve to a named property,
-    // whose WebIDL descriptor is non-configurable.
+  }
+  set(t: DOMTokenListCls, prop: string | symbol, value: unknown, receiver: unknown): boolean {
     if (isIndexKey(prop)) return false;
-    if (typeof prop === "string" && memoExposedNames(s, memoGetList(s)).includes(prop)) {
-      return false;
-    }
-    if (s.shadow === null) s.shadow = Object.create(null) as Record<PropertyKey, unknown>;
-    s.shadow[prop] = value;
-    return true;
-  },
-  has(t, prop) {
-    const s = collectionState(t);
-    if (hasShadowProp(s, prop)) return true;
+    return Reflect.set(t, prop, value, receiver);
+  }
+  pin(): void {
+    const proxy = tokenListCacheFor(this.attr)?.get(this.el)?.deref();
+    if (proxy) pinTokenList(this.el, proxy);
+  }
+  defineProperty(
+    t: DOMTokenListCls,
+    prop: string | symbol,
+    descriptor: PropertyDescriptor,
+  ): boolean {
+    if (prop === "length" || isIndexKey(prop)) return false;
+    const ok = Reflect.defineProperty(t, prop, descriptor);
+    if (ok) this.pin();
+    return ok;
+  }
+  setPrototypeOf(t: DOMTokenListCls, proto: object | null): boolean {
+    const ok = Reflect.setPrototypeOf(t, proto);
+    if (ok) this.pin();
+    return ok;
+  }
+  preventExtensions(t: DOMTokenListCls): boolean {
+    const ok = Reflect.preventExtensions(t);
+    if (ok) this.pin();
+    return ok;
+  }
+  has(t: DOMTokenListCls, prop: string | symbol): boolean {
     if (prop === "length") return true;
-    if (isIndexKey(prop)) return Number(prop) < memoGetList(s).length;
-    if (typeof prop === "string" && memoExposedNames(s, memoGetList(s)).includes(prop)) return true;
-    return prop in t;
-  },
-  deleteProperty(t, prop) {
-    const s = collectionState(t);
-    if (s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
-      delete s.shadow[prop];
+    if (prop === "values" || prop === "keys" || prop === "entries" || prop === "forEach") {
       return true;
     }
-    if (isIndexKey(prop) && Number(prop) < memoGetList(s).length) return false;
-    if (isVisibleName(s, t, prop)) return false;
-    return Reflect.deleteProperty(t, prop);
-  },
-  defineProperty(t, prop, desc) {
-    const s = collectionState(t);
-    if (typeof prop === "string") {
-      if (isIndexKey(prop) && Number(prop) < 4294967295) {
-        return false;
-      }
-      if (memoExposedNames(s, memoGetList(s)).includes(prop)) return false;
-    }
-    return Reflect.defineProperty(t, prop, desc);
-  },
-  ownKeys(t) {
-    const s = collectionState(t);
-    // Expose indexes, visible names, and string expandos, but omit `length`,
-    // prototype methods, and hidden symbols. Live-key descriptors stay
-    // configurable so the proxy can report the current collection.
-    const list = memoGetList(s);
-    const keys: (string | symbol)[] = [];
-    for (let i = 0; i < list.length; i++) keys.push(String(i));
-    for (const n of memoExposedNames(s, list)) {
-      if (isVisibleName(s, t, n)) keys.push(n);
-    }
-    const seen = new Set(keys);
-    const extras = s.shadow
-      ? [...Object.keys(s.shadow), ...Object.getOwnPropertyNames(t)]
-      : Object.getOwnPropertyNames(t);
-    for (const k of extras) {
-      if (!seen.has(k)) {
-        seen.add(k);
-        keys.push(k);
+    if (isIndexKey(prop)) return Number(prop) < this.tokens().length;
+    return prop in t;
+  }
+  ownKeys(t: DOMTokenListCls): Array<string | symbol> {
+    const tokens = this.tokens();
+    const keys: Array<string | symbol> = [];
+    for (let i = 0; i < tokens.length; i++) keys.push(String(i));
+    keys.push("length");
+    for (const key of Reflect.ownKeys(t)) {
+      if (key !== "length" && !(isIndexKey(key) && Number(key) < tokens.length)) {
+        keys.push(key);
       }
     }
     return keys;
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    const s = collectionState(t);
-    if (s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
-      return {
-        value: s.shadow[prop],
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      };
-    }
-    if (prop === "length") return hiddenDescriptor(memoGetList(s).length);
-    if (typeof prop === "string") {
-      if (isIndexKey(prop)) {
-        const index = Number(prop);
-        const list = memoGetList(s);
-        if (index < list.length) return indexDescriptor(list[index]);
-      }
-      if (isVisibleName(s, t, prop)) {
-        const named = namedValue(t, prop, memoGetList(s), s.protoCls);
-        if (named) return hiddenDescriptor(named);
-      }
+  }
+  getOwnPropertyDescriptor(
+    t: DOMTokenListCls,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (prop === "length") return hiddenDescriptor(this.tokens().length);
+    if (isIndexKey(prop)) {
+      const index = Number(prop);
+      const tokens = this.tokens();
+      if (index < tokens.length) return indexDescriptor(tokens[index]);
     }
     return Reflect.getOwnPropertyDescriptor(t, prop);
-  },
-};
-
-// ----- DOMTokenList -------------------------------------------------------
-// Live tokenized view for classList and reflected attributes:
-// https://dom.spec.whatwg.org/#interface-domtokenlist
-// Empty removals preserve an absent backing attribute.
-interface TokenListState {
-  el: Element;
-  attr: string;
-  // Undefined for lists without supported tokens (classList), whose
-  // supports() throws.
-  supported: ReadonlySet<string> | undefined;
+  }
 }
-const tokenListStates = new WeakMap<object, TokenListState>();
 
-function tokenListState(list: object): TokenListState {
+class ReflectedTokenListHandler extends TokenListHandler {
+  readonly #attr: string;
+  readonly #supported: ReadonlySet<string> | undefined;
+  constructor(el: Element, attr: string, supported?: ReadonlySet<string>) {
+    super(el);
+    this.#attr = attr;
+    this.#supported = supported;
+  }
+  override get attr(): string {
+    return this.#attr;
+  }
+  override get supported(): ReadonlySet<string> | undefined {
+    return this.#supported;
+  }
+}
+
+const tokenListStates = new WeakMap<object, TokenListHandler>();
+
+function tokenListState(list: object): TokenListHandler {
   const state = tokenListStates.get(list);
   if (!state) throw new TypeError("Illegal invocation");
   return state;
 }
 
-function readTokenAttr(state: TokenListState): string | null {
-  return state.el.hasAttribute(state.attr) ? state.el.getAttribute(state.attr) || "" : null;
-}
-
-function writeTokenAttr(state: TokenListState, value: string): void {
-  state.el.setAttribute(state.attr, value);
-}
-
 function tokensOf(list: object): string[] {
-  const state = tokenListStates.get(list);
-  return state ? parseTokens(readTokenAttr(state)) : [];
+  return tokenListStates.get(list)?.tokens() ?? [];
 }
 
-function writeTokens(state: TokenListState, tokens: string[]): void {
-  writeTokenAttr(state, tokens.join(" "));
+function writeTokens(state: TokenListHandler, tokens: string[]): void {
+  state.writeAttr(tokens.join(" "));
 }
 
 const ASCII_WHITESPACE = /[\u0009\u000a\u000c\u000d\u0020]/;
@@ -1336,15 +1694,15 @@ class DOMTokenListCls implements Idl.DOMTokenList {
     return tokensOf(this).length;
   }
   get value() {
-    return readTokenAttr(tokenListState(this)) || "";
+    return tokenListState(this).readAttr() || "";
   }
   set value(v: string) {
-    writeTokenAttr(tokenListState(this), String(v ?? ""));
+    tokenListState(this).writeAttr(String(v ?? ""));
   }
   add(...tokens: string[]) {
     const state = tokenListState(this);
     const validated = tokens.map((t) => validateToken(t, "add"));
-    const cur = parseTokens(readTokenAttr(state));
+    const cur = state.tokens();
     const seen = new Set(cur);
     for (const t of validated) {
       if (!seen.has(t)) {
@@ -1357,18 +1715,17 @@ class DOMTokenListCls implements Idl.DOMTokenList {
   remove(...tokens: string[]) {
     const state = tokenListState(this);
     const validated = new Set(tokens.map((t) => validateToken(t, "remove")));
-    const before = readTokenAttr(state);
+    const before = state.readAttr();
     const after = parseTokens(before).filter((t) => !validated.has(t));
-    // An absent attribute stays absent when no tokens remain; otherwise
-    // the write also normalizes the serialization.
+    // An absent attribute stays absent when no tokens remain; otherwise the write normalizes it.
     // https://dom.spec.whatwg.org/#concept-dtl-update
-    if (readTokenAttr(state) === null && after.length === 0) return;
+    if (before === null && after.length === 0) return;
     writeTokens(state, after);
   }
   toggle(token: string, force?: boolean) {
     const state = tokenListState(this);
     const v = validateToken(token, "toggle");
-    const cur = parseTokens(readTokenAttr(state));
+    const cur = state.tokens();
     const has = cur.includes(v);
     const want = typeof force === "boolean" ? force : !has;
     if (want && !has) {
@@ -1397,7 +1754,7 @@ class DOMTokenListCls implements Idl.DOMTokenList {
         "InvalidCharacterError",
       );
     }
-    const cur = parseTokens(readTokenAttr(state));
+    const cur = state.tokens();
     const idx = cur.indexOf(o);
     if (idx < 0) return false;
     // Replace in place; a later copy of newToken is dropped.
@@ -1413,7 +1770,7 @@ class DOMTokenListCls implements Idl.DOMTokenList {
     return supported.has(String(token).toLowerCase());
   }
   toString() {
-    return readTokenAttr(tokenListState(this)) || "";
+    return tokenListState(this).readAttr() || "";
   }
 }
 // WebIDL iterable<DOMString>: WPT DOMTokenList-iteration checks that
@@ -1437,7 +1794,8 @@ interface ParsedRuleList extends Array<ParsedRuleChunk> {
   unbalanced: boolean;
 }
 
-// A rule's declaration object (makeRuleStyleDeclaration).
+// A rule's declaration object (ruleStyleOf). Its rule keeps it, and it finds the declarations
+// through the rule.
 type RuleStyleDecl = StyleDeclaration;
 
 interface FeatureValuesMap {
@@ -1458,14 +1816,27 @@ type AnyCssRule = CSSRuleInterface & { keyText?: unknown };
 type ItemList<T extends object> = T[] & { item(index: number): T | null };
 type RuleList = ItemList<AnyCssRule>;
 
-interface RuleState {
-  kind: string;
-  typeNum: number;
+type RuleStyleContext = "style" | "keyframe" | "font-face" | "page";
+
+type RuleListener = (changed: CSSRuleInterface) => void;
+
+// What a rule takes from where it was parsed. The base URL has to be the one of that moment: the
+// page can read the rule much later, after a `<base>` changed.
+interface RuleOwner {
   parentRule: CSSRuleInterface | null;
   parentSheet: CSSStyleSheetCtor | null;
-  onMutate: (() => void) | null;
-  serialize(): string;
-  serializeForCascade?(): string;
+  onMutate: RuleListener | null;
+  baseUrl: string;
+}
+
+interface RuleState extends RuleOwner {
+  kind: string;
+  typeNum: number;
+  // Work that waits until something looks inside the rule. Scripts often want only the length of
+  // a large sheet, or a few of its rules.
+  build?: ((rule: CSSRuleInterface, state: RuleState) => void) | null;
+  serialize(this: RuleState, rule: CSSRuleInterface): string;
+  serializeForCascade?(this: RuleState, rule: CSSRuleInterface): string;
   selectorText?: string;
   conditionText?: string;
   containerName?: string;
@@ -1478,6 +1849,8 @@ interface RuleState {
   prefix?: string;
   namespaceURI?: string;
   nameList?: readonly string[];
+  declText?: string;
+  declContext?: RuleStyleContext;
   style?: RuleStyleDecl;
   media?: MediaListCls;
   styleSheet?: CSSStyleSheetCtor | null;
@@ -1487,11 +1860,37 @@ interface RuleState {
   descriptors?: Map<string, string>;
 }
 const ruleState = new WeakMap<object, RuleState>();
+// Style rules whose declText still holds unsplit nested syntax; counter skips WeakSet probes.
+const unsplitStyleBodies = new WeakSet<RuleState>();
+let unsplitBodyCount = 0;
+
+// Ordered cascade entries kept only when a block holds unexposed at-rules or rejected items.
+type CascadeEntry = AnyCssRule | string | { readonly lead: string };
+const cascadeEntries = new WeakMap<RuleState, CascadeEntry[]>();
+
 const RULE_TOKEN = Symbol("ks-rule-internal");
 type RuleStateWith<K extends keyof RuleState> = RuleState & Required<Pick<RuleState, K>>;
-function rs<K extends keyof RuleState = never>(self: object): RuleStateWith<K> {
+function unbuiltRuleState(self: object): RuleState {
   const s = ruleState.get(self);
   if (!s) throw new TypeError("Illegal invocation");
+  return s;
+}
+function isNestedInStyleRule(s: RuleState): boolean {
+  let parent = s.parentRule;
+  while (parent) {
+    const ps = unbuiltRuleState(parent);
+    if (ps.kind === "style") return true;
+    parent = ps.parentRule;
+  }
+  return false;
+}
+function rs<K extends keyof RuleState = never>(self: object): RuleStateWith<K> {
+  const s = unbuiltRuleState(self);
+  const { build } = s;
+  if (build) {
+    s.build = null;
+    build(self as CSSRuleInterface, s);
+  }
   return s as RuleStateWith<K>;
 }
 
@@ -1567,8 +1966,13 @@ function sheetNamespacePrefixes(sheet: unknown): Record<string, string> | null {
     for (let i = 0; i < rules.length; i++) {
       const rule = rules.item(i) as { type?: number; prefix?: string; namespaceURI?: string };
       if (rule && rule.type === 10 && typeof rule.namespaceURI === "string") {
-        out = out || {};
-        out[typeof rule.prefix === "string" ? rule.prefix : ""] = rule.namespaceURI;
+        out = out || Object.create(null);
+        Object.defineProperty(out, typeof rule.prefix === "string" ? rule.prefix : "", {
+          value: rule.namespaceURI,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
     }
     return out;
@@ -1595,6 +1999,306 @@ function canonicalizeSelectorOrNull(sel: unknown, sheet?: unknown): string | nul
   return s;
 }
 
+function skipWsAndComments(text: string, i: number, skipSemicolons: boolean): number {
+  let pos = i;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === "\f" ||
+      (skipSemicolons && ch === ";")
+    ) {
+      pos++;
+      continue;
+    }
+    if (ch === "/" && text[pos + 1] === "*") {
+      const close = text.indexOf("*/", pos + 2);
+      if (close < 0) return text.length;
+      pos = close + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+function hasParentSelectorToken(selector: string): boolean {
+  let bracket = 0;
+  let quote = "";
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && selector[i + 1] === "*") {
+      const close = selector.indexOf("*/", i + 2);
+      if (close < 0) return false;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) bracket--;
+    else if (ch === "&" && bracket === 0) return true;
+  }
+  return false;
+}
+
+function canonicalizeNestedSelectorOrNull(
+  sel: string,
+  sheet?: CSSStyleSheetCtor | null,
+): string | null {
+  const parts: string[] = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && sel[i + 1] === "*") {
+      const close = sel.indexOf("*/", i + 2);
+      if (close < 0) return null;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "(") paren++;
+    else if (ch === ")") {
+      if (paren === 0) return null;
+      paren--;
+    } else if (ch === "[") bracket++;
+    else if (ch === "]") {
+      if (bracket === 0) return null;
+      bracket--;
+    } else if (ch === "," && paren === 0 && bracket === 0) {
+      parts.push(sel.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote || paren !== 0 || bracket !== 0) return null;
+  parts.push(sel.slice(start));
+  const rewritten: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) return null;
+    const first = skipWsAndComments(trimmed, 0, false);
+    if (first >= trimmed.length) return null;
+    const ch = trimmed[first];
+    if (ch === ">" || ch === "+" || ch === "~" || !hasParentSelectorToken(trimmed)) {
+      rewritten.push("& " + trimmed);
+    } else {
+      rewritten.push(trimmed);
+    }
+  }
+  return canonicalizeSelectorOrNull(rewritten.join(", "), sheet);
+}
+
+type StyleBlockItem =
+  | { kind: "decl"; text: string }
+  | { kind: "at"; prelude: string; block: string; raw: string }
+  | { kind: "qualified"; prelude: string; block: string; raw: string };
+
+// Sticky regex tests at offset i without slicing the rest of the body.
+const CUSTOM_PROP_START = /--(?:\\.|[^\s:;{}()[\]"'/])+[\t\n\r\f ]*:/y;
+const BLOCK_VALUE_NAME = /^[-\w]+\s*:$/;
+
+function scanBraceBlockEnd(text: string, braceOpen: number): number {
+  let depth = 0;
+  let quote = "";
+  for (let i = braceOpen; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0) return text.length;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length;
+}
+
+function scanCustomPropertyEnd(body: string, start: number): number {
+  let depth = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  for (let i = start; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && body[i + 1] === "*") {
+      const close = body.indexOf("*/", i + 2);
+      if (close < 0) return body.length;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}" && depth > 0) depth--;
+    else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    else if (ch === "[") bracket++;
+    else if (ch === "]" && bracket > 0) bracket--;
+    else if (ch === ";" && depth === 0 && paren === 0 && bracket === 0) return i;
+  }
+  return body.length;
+}
+
+function scanStatementEnd(
+  body: string,
+  start: number,
+): { end: number; braceOpen: number; endedBySemi: boolean } {
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  for (let i = start; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "/" && body[i + 1] === "*") {
+      const close = body.indexOf("*/", i + 2);
+      if (close < 0) return { end: body.length, braceOpen: -1, endedBySemi: false };
+      i = close + 1;
+      continue;
+    }
+    if (ch === "(") {
+      paren++;
+      continue;
+    }
+    if (ch === ")" && paren > 0) {
+      paren--;
+      continue;
+    }
+    if (ch === "[") {
+      bracket++;
+      continue;
+    }
+    if (ch === "]" && bracket > 0) {
+      bracket--;
+      continue;
+    }
+    if (paren === 0 && bracket === 0) {
+      if (ch === ";") return { end: i, braceOpen: -1, endedBySemi: true };
+      if (ch === "{") return { end: i, braceOpen: i, endedBySemi: false };
+    }
+  }
+  return { end: body.length, braceOpen: -1, endedBySemi: false };
+}
+
+function scanStyleBlockItems(body: string): StyleBlockItem[] {
+  const items: StyleBlockItem[] = [];
+  const n = body.length;
+  let i = 0;
+  while (i < n) {
+    i = skipWsAndComments(body, i, true);
+    if (i >= n) break;
+    const start = i;
+    if (body[i] === "-" && body[i + 1] === "-") {
+      CUSTOM_PROP_START.lastIndex = i;
+      const m = CUSTOM_PROP_START.exec(body);
+      if (m) {
+        const end = scanCustomPropertyEnd(body, CUSTOM_PROP_START.lastIndex);
+        const text = body.slice(start, end).trim();
+        if (text) items.push({ kind: "decl", text });
+        i = body[end] === ";" ? end + 1 : end;
+        continue;
+      }
+    }
+    const stmt = scanStatementEnd(body, start);
+    if (stmt.braceOpen >= 0) {
+      const braceClose = scanBraceBlockEnd(body, stmt.braceOpen);
+      const prelude = body.slice(start, stmt.braceOpen).trim();
+      // `color: {var(--x)}` is a declaration whose whole value is a block; `color:` is no selector.
+      if (BLOCK_VALUE_NAME.test(prelude)) {
+        const after = skipWsAndComments(body, braceClose + 1, false);
+        if (after >= n || body[after] === ";" || body[after] === "!") {
+          const { end } = scanStatementEnd(body, after);
+          items.push({ kind: "decl", text: body.slice(start, end).trim() });
+          i = end;
+          continue;
+        }
+      }
+      const block = body.slice(stmt.braceOpen + 1, braceClose < n ? braceClose : n).trim();
+      const raw =
+        braceClose < n ? body.slice(start, braceClose + 1).trim() : body.slice(start).trim() + "}";
+      items.push({ kind: body[start] === "@" ? "at" : "qualified", prelude, block, raw });
+      i = braceClose < n ? braceClose + 1 : n;
+      continue;
+    }
+    const text = body.slice(start, stmt.end).trim();
+    if (body[start] === "@") {
+      items.push({ kind: "at", prelude: "", block: "", raw: stmt.endedBySemi ? text + ";" : text });
+    } else {
+      items.push({ kind: "decl", text });
+    }
+    i = stmt.endedBySemi ? stmt.end + 1 : stmt.end;
+  }
+  return items;
+}
+
 function canonicalizePageSelectorListOrNull(prelude: unknown): string | null {
   const s = String(prelude == null ? "" : prelude);
   const cap =
@@ -1615,18 +2319,18 @@ class CSSRuleInterface implements Idl.CSSRule {
     if (tok !== RULE_TOKEN) throw new TypeError("Illegal constructor");
   }
   get type() {
-    return rs(this).typeNum;
+    return unbuiltRuleState(this).typeNum;
   }
   get cssText() {
-    return rs(this).serialize();
+    return rs(this).serialize(this);
   }
   // https://drafts.csswg.org/cssom/#dom-cssrule-csstext: setting does nothing.
   set cssText(_v: string) {}
   get parentRule(): CSSRuleInterface | null {
-    return rs(this).parentRule || null;
+    return unbuiltRuleState(this).parentRule || null;
   }
   get parentStyleSheet() {
-    return rs(this).parentSheet || null;
+    return unbuiltRuleState(this).parentSheet || null;
   }
 }
 const RULE_CONSTANTS: Record<string, number> = {
@@ -1753,9 +2457,17 @@ function makeRuleList(arr: AnyCssRule[]): RuleList {
   return arr as RuleList;
 }
 
+// Only a few style rules ever get children, so the empty list waits for the first use. Once made
+// it stays: `cssRules` is the same object on every read.
+function childRulesOf(rule: object): RuleList {
+  const s = rs(rule);
+  ensureStyleBodyParsed(rule as CSSRuleInterface, s);
+  return (s.childRules ??= makeRuleList([]));
+}
+
 class CSSGroupingRuleCls extends CSSRuleInterface implements Idl.CSSGroupingRule {
   get cssRules(): RuleList | undefined {
-    return rs<"childRules">(this).childRules;
+    return childRulesOf(this);
   }
   insertRule(text: string, index?: number) {
     if (arguments.length === 0) {
@@ -1763,8 +2475,8 @@ class CSSGroupingRuleCls extends CSSRuleInterface implements Idl.CSSGroupingRule
         "Failed to execute 'insertRule': 1 argument required, but only 0 present.",
       );
     }
-    const s = rs<"childRules">(this);
-    const rules = s.childRules;
+    const s = rs(this);
+    const rules = childRulesOf(this);
     const i = index === undefined ? 0 : Number(index) >>> 0;
     if (i > rules.length) {
       throw new DOMException("Index out of bounds", "IndexSizeError");
@@ -1774,10 +2486,10 @@ class CSSGroupingRuleCls extends CSSRuleInterface implements Idl.CSSGroupingRule
     if (kind === "import" || kind === "namespace") {
       throw new DOMException("Rule not allowed inside a grouping rule", "HierarchyRequestError");
     }
-    const rule = constructRule(parsed, s.parentSheet, this, s.onMutate);
+    const rule = constructRule(parsed, ruleOwner(s.parentSheet, this, s.onMutate));
     if (!rule) throw ruleSyntaxError(text);
     rules.splice(i, 0, rule);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
     return i;
   }
   deleteRule(index: number) {
@@ -1786,14 +2498,14 @@ class CSSGroupingRuleCls extends CSSRuleInterface implements Idl.CSSGroupingRule
         "Failed to execute 'deleteRule': 1 argument required, but only 0 present.",
       );
     }
-    const s = rs<"childRules">(this);
-    const rules = s.childRules;
+    const s = rs(this);
+    const rules = childRulesOf(this);
     const i = Number(index) >>> 0;
     if (i >= rules.length) {
       throw new DOMException("Index out of bounds", "IndexSizeError");
     }
     rules.splice(i, 1);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
 }
 
@@ -1906,15 +2618,15 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
     if (canon === null) return;
     const s = rs(this);
     s.selectorText = canon;
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get style() {
-    return rs<"style">(this).style;
+    return ruleStyleOf(this);
   }
   // [PutForwards=cssText]: the page assigns a string, typed here as the
   // attribute's type; String() converts whatever arrives.
   set style(v: Idl.CSSPageDescriptors) {
-    rs<"style">(this).style.cssText = String(v == null ? "" : v);
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
   }
   // @page can only ever contain margin at-rules (css-page-3 §4.3) —
   // not the generic grouping-rule grammar CSSGroupingRuleCls.insertRule
@@ -1926,8 +2638,8 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
         "Failed to execute 'insertRule': 1 argument required, but only 0 present.",
       );
     }
-    const s = rs<"childRules">(this);
-    const rules = s.childRules;
+    const s = rs(this);
+    const rules = childRulesOf(this);
     const i = index === undefined ? 0 : Number(index) >>> 0;
     if (i > rules.length) {
       throw new DOMException("Index out of bounds", "IndexSizeError");
@@ -1943,9 +2655,10 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
         "SyntaxError",
       );
     }
-    const rule = constructMarginRule(split[0], name, s.parentSheet, this, s.onMutate);
+    const owner = ruleOwner(s.parentSheet, this, s.onMutate);
+    const rule = constructMarginRule(split[0], name, owner);
     rules.splice(i, 0, rule);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
     return i;
   }
 }
@@ -1958,46 +2671,24 @@ class CSSMarginRuleCls extends CSSRuleInterface implements Idl.CSSMarginRule {
     return rs(this).name || "";
   }
   get style() {
-    return rs<"style">(this).style;
+    return ruleStyleOf(this);
   }
   set style(v: Idl.CSSStyleDeclaration) {
-    rs<"style">(this).style.cssText = String(v == null ? "" : v);
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
   }
 }
-function constructMarginRule(
-  parsed: ParsedRuleChunk,
-  name: string,
-  parentSheet: CSSStyleSheetCtor | null,
-  parentRule: CSSRuleInterface | null,
-  onMutate: (() => void) | null,
-): AnyCssRule {
+function constructMarginRule(parsed: ParsedRuleChunk, name: string, owner: RuleOwner): AnyCssRule {
   const rule: CSSMarginRuleCls = Object.create(CSSMarginRuleCls.prototype);
-  const style = makeRuleStyleDeclaration(
-    parsed.declText || "",
-    "style",
-    ruleStyleBaseUrl(parentSheet),
-  );
-  const st: RuleState = {
+  ruleState.set(rule, {
     kind: "margin",
     typeNum: 9,
-    parentRule: parentRule || null,
-    parentSheet: parentSheet || null,
-    onMutate: onMutate || null,
+    ...owner,
     name,
-    style,
-    serialize() {
-      const d = style.cssText;
-      return "@" + name + (d ? " { " + d + " }" : " { }");
-    },
-    serializeForCascade() {
-      const d = ruleStyleCascadeText(style);
-      return "@" + name + (d ? " { " + d + " }" : " { }");
-    },
-  };
-  attachRuleStyle(style, rule, () => {
-    if (st.onMutate) st.onMutate();
+    declText: parsed.declText || "",
+    declContext: "style",
+    serialize: serializeDeclarationRule,
+    serializeForCascade: serializeDeclarationRuleForCascade,
   });
-  ruleState.set(rule, st);
   return rule;
 }
 
@@ -2006,28 +2697,37 @@ class CSSStyleRuleCls extends CSSGroupingRuleCls implements Idl.CSSStyleRule {
     return rs<"selectorText">(this).selectorText;
   }
   set selectorText(v: string) {
-    // CSSOM: parse the new selector; on failure leave the rule
-    // untouched (no throw). Canonical text comes from stylo.
-    const canon = canonicalizeSelectorOrNull(v, rs(this).parentSheet);
-    if (canon === null) return;
     const s = rs(this);
+    const canon = isNestedInStyleRule(s)
+      ? canonicalizeNestedSelectorOrNull(String(v), s.parentSheet)
+      : canonicalizeSelectorOrNull(v, s.parentSheet);
+    if (canon === null) return;
     s.selectorText = canon;
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get style() {
-    return rs<"style">(this).style;
+    return ruleStyleOf(this);
   }
   get styleMap() {
     let map = ruleStyleMaps.get(this);
     if (!map) {
-      map = makeStylePropertyMap(rs<"style">(this).style);
+      map = makeStylePropertyMap(ruleStyleOf(this));
       ruleStyleMaps.set(this, map);
     }
     return map;
   }
   // [PutForwards=cssText]: `rule.style = "a: b"` writes cssText.
   set style(v: Idl.CSSStyleProperties) {
-    rs<"style">(this).style.cssText = String(v == null ? "" : v);
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
+  }
+}
+
+class CSSNestedDeclarationsCls extends CSSRuleInterface {
+  get style(): RuleStyleDecl {
+    return ruleStyleOf(this);
+  }
+  set style(v: string) {
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
   }
 }
 
@@ -2056,10 +2756,10 @@ class CSSImportRuleCls extends CSSRuleInterface implements Idl.CSSImportRule {
 }
 class CSSFontFaceRuleCls extends CSSRuleInterface {
   get style(): RuleStyleDecl {
-    return rs<"style">(this).style;
+    return ruleStyleOf(this);
   }
   set style(v: string) {
-    rs<"style">(this).style.cssText = String(v == null ? "" : v);
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
   }
 }
 class CSSFontPaletteValuesRuleCls extends CSSRuleInterface {
@@ -2081,7 +2781,9 @@ class CSSFontFeatureValuesRuleCls extends CSSRuleInterface {
     return rs(this).name || "";
   }
   set fontFamily(v: string) {
-    rs(this).name = String(v == null ? "" : v);
+    const s = rs(this);
+    s.name = String(v == null ? "" : v);
+    if (s.onMutate) s.onMutate(this);
   }
   get annotation(): FeatureValuesMap {
     return rs<"features">(this).features.annotation;
@@ -2117,13 +2819,13 @@ class CSSKeyframeRuleCls extends CSSRuleInterface implements Idl.CSSKeyframeRule
   set keyText(v: string) {
     const s = rs(this);
     s.keyText = String(v == null ? "" : v);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get style() {
-    return rs<"style">(this).style;
+    return ruleStyleOf(this);
   }
   set style(v: Idl.CSSStyleProperties) {
-    rs<"style">(this).style.cssText = String(v == null ? "" : v);
+    ruleStyleOf(this).cssText = String(v == null ? "" : v);
   }
 }
 class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRule {
@@ -2133,7 +2835,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
   set name(v: string) {
     const s = rs(this);
     s.name = String(v == null ? "" : v);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get cssRules(): RuleList {
     return rs<"childRules">(this).childRules;
@@ -2150,9 +2852,9 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     if (split.unbalanced || split.length !== 1 || split.trailingGarbage) return;
     const parsed = split[0];
     if (!parsed.selectorText) return;
-    s.childRules.push(constructKeyframe(parsed, s.parentSheet, this, s.onMutate));
+    s.childRules.push(constructKeyframe(parsed, ruleOwner(s.parentSheet, this, s.onMutate)));
     syncKeyframeIndexes(this, s.childRules);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   deleteRule(select: string) {
     const s = rs<"childRules">(this);
@@ -2160,7 +2862,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     if (i >= 0) {
       s.childRules.splice(i, 1);
       syncKeyframeIndexes(this, s.childRules);
-      if (s.onMutate) s.onMutate();
+      if (s.onMutate) s.onMutate(this);
     }
   }
   findRule(select: string) {
@@ -2266,10 +2968,10 @@ defineCounterStyleAttribute(
   (self) => rs(self).name || "",
   (self, v) => {
     const st = rs(self);
-    const parsed = parseCounterStyle(st.serialize(), "name", String(v));
+    const parsed = parseCounterStyle(st.serialize(self), "name", String(v));
     if (!parsed) return;
     st.name = parsed.name;
-    if (st.onMutate) st.onMutate();
+    if (st.onMutate) st.onMutate(self);
   },
 );
 for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
@@ -2285,7 +2987,7 @@ for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
       const st = rs(self);
       const descriptors = st.descriptors;
       if (!descriptors) throw new TypeError("Illegal invocation");
-      const parsed = parseCounterStyle(st.serialize(), descName, String(v));
+      const parsed = parseCounterStyle(st.serialize(self), descName, String(v));
       if (!parsed) return;
       const next = parsed.descriptors.find((descriptor) => descriptor.name === descName);
       if (!next) return;
@@ -2293,16 +2995,14 @@ for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
       for (const descriptor of parsed.descriptors) {
         descriptors.set(descriptor.name, descriptor.value);
       }
-      if (st.onMutate) st.onMutate();
+      if (st.onMutate) st.onMutate(self);
     },
   );
 }
 
 function constructCounterStyleRule(
   parsed: ParsedRuleChunk,
-  parentSheet: CSSStyleSheetCtor | null,
-  parentRule: CSSRuleInterface | null,
-  onMutate: (() => void) | null,
+  owner: RuleOwner,
 ): CSSCounterStyleRuleCls | null {
   const parsedRule = parseCounterStyle(String(parsed.cssText || ""));
   if (!parsedRule) return null;
@@ -2315,9 +3015,7 @@ function constructCounterStyleRule(
   const st: RuleState = {
     kind: "counter-style",
     typeNum: 11,
-    parentRule: parentRule || null,
-    parentSheet: parentSheet || null,
-    onMutate: onMutate || null,
+    ...owner,
     name: parsedRule.name,
     descriptors,
     serialize() {
@@ -2450,196 +3148,292 @@ function pagePreludeOf(parsed: ParsedRuleChunk): string {
     .trim();
 }
 
-// Rule declarations use PageScript's wasm store when available, otherwise a
-// plain camel-case bag. Hooks connect writes to parentRule and cascade text.
-interface RuleStyleHooks {
-  onChange: (() => void) | null;
-  parentRule: CSSRuleInterface | null;
-  cascadeText(): string;
-}
-const ruleStyleHooks = new WeakMap<object, RuleStyleHooks>();
-
-function ruleStyleHooksOf(style: RuleStyleDecl): RuleStyleHooks {
-  const hooks = ruleStyleHooks.get(style);
-  if (!hooks) throw new TypeError("not a rule style declaration");
-  return hooks;
+function ruleStyleStoreFactory() {
+  return opts && typeof opts.createRuleStyleDeclaration === "function"
+    ? opts.createRuleStyleDeclaration
+    : null;
 }
 
-// Ties a rule's declaration to the rule: its parentRule, and the callback
-// a write through it runs.
-function attachRuleStyle(style: RuleStyleDecl, rule: CSSRuleInterface, onChange: () => void): void {
-  const hooks = ruleStyleHooksOf(style);
-  hooks.parentRule = rule;
-  hooks.onChange = onChange;
+// Stands in for the engine's parsed block where that is missing or cannot read the text. It splits
+// the declarations and checks no value.
+class PlainBlock implements RuleStyleDeclarationStore {
+  #data: Record<string, string> = Object.create(null);
+  constructor(text: string) {
+    this.setCssText(text);
+  }
+  setCssText(text: string): void {
+    this.#data = Object.create(null);
+    parseCssTextInto(text, this.#data);
+  }
+  cssText(): string {
+    return serializeStyleData(this.#data);
+  }
+  cascadeText(): string {
+    return this.cssText();
+  }
+  getPropertyValue(name: string): string {
+    return this.#data[cssPropToCamel(name)] ?? "";
+  }
+  getPropertyPriority(): string {
+    return "";
+  }
+  hasProperty(name: string): boolean {
+    return cssPropToCamel(name) in this.#data;
+  }
+  setProperty(name: string, value: string): boolean {
+    if (value === "") delete this.#data[cssPropToCamel(name)];
+    else this.#data[cssPropToCamel(name)] = value;
+    return true;
+  }
+  removeProperty(name: string): string {
+    const old = this.getPropertyValue(name);
+    delete this.#data[cssPropToCamel(name)];
+    return old;
+  }
+  length(): number {
+    return Object.keys(this.#data).length;
+  }
+  item(index: number): string {
+    const key = Object.keys(this.#data)[index];
+    return key === undefined ? "" : cssPropCamelToKebab(key);
+  }
+  free(): void {}
 }
 
-function ruleStyleCascadeText(style: RuleStyleDecl): string {
-  return ruleStyleHooksOf(style).cascadeText();
+// Scripts that look at all rules read many properties of one and go on to the next. The blocks of
+// the last few stay parsed, and none outlives the task, as each would keep its whole sheet.
+const OPEN_BLOCKS_MAX = 32;
+const openBlocks = new Map<RuleState, RuleStyleDeclarationStore>();
+// The blocks that the page changed. They cannot come from the text again: a block writes its
+// declarations in another order than it lists them.
+const changedBlocks = new WeakMap<RuleState, RuleStyleDeclarationStore>();
+
+function closeBlocks(): void {
+  for (const block of openBlocks.values()) block.free();
+  openBlocks.clear();
 }
 
-function makeRuleStyleDeclaration(
-  initialDeclText: string,
-  context: "style" | "keyframe" | "font-face" | "page" = "style",
-  baseUrl = opts?.pageUrl || "about:blank",
-): RuleStyleDecl {
-  const data: Record<string, string> = Object.create(null);
-  // wasm-bindgen's FinalizationRegistry owns the store. The handler keeps it
-  // alive while detached rules remain readable through `.style`; never free it
-  // eagerly in deleteRule. Creation waits for the first read or write.
-  let made: RuleStyleDeclarationStore | null = null;
-  const createStore =
-    opts && typeof opts.createRuleStyleDeclaration === "function"
-      ? opts.createRuleStyleDeclaration
-      : null;
-  let pending = createStore !== null;
-  function storeFor(): RuleStyleDeclarationStore | null {
-    if (pending) {
-      pending = false;
-      if (createStore) {
-        try {
-          made = createStore(context, String(initialDeclText || ""), baseUrl);
-        } catch {}
+function parsedBlock(s: RuleState): RuleStyleDeclarationStore | undefined {
+  return changedBlocks.get(s) ?? openBlocks.get(s);
+}
+
+function ruleBlock(rule: CSSRuleInterface): RuleStyleDeclarationStore {
+  const s = unbuiltRuleState(rule);
+  ensureStyleBodyParsed(rule, s);
+  const parsed = parsedBlock(s);
+  if (parsed) return parsed;
+  if (openBlocks.size === 0) queueEngineMicrotask?.(closeBlocks);
+  for (const [oldest, block] of openBlocks) {
+    if (openBlocks.size < OPEN_BLOCKS_MAX) break;
+    openBlocks.delete(oldest);
+    block.free();
+  }
+  const block = openRuleStyleStore(s) ?? new PlainBlock(s.declText || "");
+  openBlocks.set(s, block);
+  return block;
+}
+
+function changeRuleBlock(
+  rule: CSSRuleInterface,
+  change: (block: RuleStyleDeclarationStore) => boolean,
+): void {
+  const s = unbuiltRuleState(rule);
+  const block = ruleBlock(rule);
+  if (!change(block)) return;
+  changedBlocks.set(s, block);
+  openBlocks.delete(s);
+  if (s.onMutate) s.onMutate(rule);
+}
+
+// What `rule.style` shows. A page can hold one for each of thousands of rules, so it only knows its
+// rule and looks up the rest.
+class RuleStyle extends EditableStyle {
+  readonly #rule: CSSRuleInterface;
+  constructor(rule: CSSRuleInterface) {
+    super();
+    this.#rule = rule;
+  }
+  kind(): number {
+    const { declContext } = unbuiltRuleState(this.#rule);
+    if (declContext === "font-face") return IN_FONT_FACE_RULE;
+    return declContext === "page" ? IN_PAGE_RULE : IN_STYLE_RULE;
+  }
+  cssText(): string {
+    return ruleBlock(this.#rule).cssText();
+  }
+  setCssText(text: unknown): void {
+    changeRuleBlock(this.#rule, (block) => {
+      block.setCssText(String(text == null ? "" : text));
+      return true;
+    });
+  }
+  length(): number {
+    return ruleBlock(this.#rule).length();
+  }
+  item(index: number): string {
+    return ruleBlock(this.#rule).item(index);
+  }
+  getPropertyValue(name: unknown): string {
+    return ruleBlock(this.#rule).getPropertyValue(String(name));
+  }
+  getPropertyPriority(name: unknown): string {
+    return ruleBlock(this.#rule).getPropertyPriority(String(name));
+  }
+  setProperty(name: unknown, value: unknown, priority?: unknown): void {
+    const text = value == null ? "" : String(value);
+    const flag = priority == null ? "" : String(priority);
+    changeRuleBlock(this.#rule, (block) => block.setProperty(String(name), text, flag));
+  }
+  removeProperty(name: unknown): string {
+    let old = "";
+    changeRuleBlock(this.#rule, (block) => {
+      const had = block.hasProperty(String(name));
+      old = block.removeProperty(String(name));
+      return had;
+    });
+    return old;
+  }
+  parentRule(): CSSRuleInterface {
+    return this.#rule;
+  }
+}
+
+// The rule keeps the object, so expandos and maps keyed by it last as long as the rule. It is
+// small, and a rule has none until the page reads `rule.style`.
+function ruleStyleOf(rule: CSSRuleInterface): RuleStyleDecl {
+  const s = rs(rule);
+  if (!s.style) s.style = new RuleStyle(rule).declaration();
+  return s.style;
+}
+
+function openRuleStyleStore(s: RuleState): RuleStyleDeclarationStore | null {
+  const createStore = ruleStyleStoreFactory();
+  if (!createStore) return null;
+  try {
+    return createStore(s.declContext || "style", s.declText || "", s.baseUrl);
+  } catch {
+    return null;
+  }
+}
+
+// Scripts that copy a page read the text of every rule once, so a block that is parsed for it goes
+// right away.
+function declarationCssText(s: RuleState): string {
+  const parsed = parsedBlock(s);
+  if (parsed) return parsed.cssText();
+  if (!s.declText) return "";
+  const block = openRuleStyleStore(s) ?? new PlainBlock(s.declText || "");
+  const text = block.cssText();
+  block.free();
+  return text;
+}
+
+// The author text is current until the page changes a declaration. Without the engine's parser the
+// cascade gets the same reading of it that the page has.
+function declarationCascadeText(s: RuleState): string {
+  const changed = changedBlocks.get(s);
+  if (changed) return changed.cascadeText();
+  const text = s.declText || "";
+  return ruleStyleStoreFactory() ? text : new PlainBlock(text).cascadeText();
+}
+
+function declarationRuleText(s: RuleState, declarations: string): string {
+  let prelude = s.selectorText || "";
+  if (s.kind === "keyframe") prelude = s.keyText || "";
+  else if (s.kind === "margin") prelude = "@" + s.name;
+  else if (s.kind === "font-face") prelude = "@font-face";
+  return prelude + (declarations ? " { " + declarations + " }" : " { }");
+}
+
+// Shared by all rules through `this`: a closure per rule would keep the whole parsed chunk and
+// cost more than the rule's own text.
+function serializeDeclarationRule(this: RuleState): string {
+  return declarationRuleText(this, declarationCssText(this));
+}
+function serializeDeclarationRuleForCascade(this: RuleState): string {
+  return declarationRuleText(this, declarationCascadeText(this));
+}
+
+function ensureTrailingSemicolon(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  return trimmed.endsWith(";") ? trimmed : trimmed + ";";
+}
+
+function serializeNestedDeclarations(this: RuleState): string {
+  return declarationCssText(this);
+}
+function serializeNestedDeclarationsForCascade(this: RuleState): string {
+  return ensureTrailingSemicolon(declarationCascadeText(this));
+}
+
+function serializeStyleRule(this: RuleState, rule: CSSRuleInterface): string {
+  ensureStyleBodyParsed(rule, this);
+  const decls = declarationCssText(this);
+  const lines: string[] = [];
+  for (const c of this.childRules ?? []) {
+    const text = String(c.cssText);
+    if (text) lines.push(text);
+  }
+  const selector = this.selectorText || "";
+  if (lines.length > 0) {
+    const body = decls ? decls + "\n  " + lines.join("\n  ") : lines.join("\n  ");
+    return selector + " {\n  " + body + "\n}";
+  }
+  return selector + (decls ? " { " + decls + " }" : " { }");
+}
+
+function serializeStyleRuleForCascade(this: RuleState): string {
+  const selector = this.selectorText || "";
+  if (unsplitBodyCount > 0 && unsplitStyleBodies.has(this)) {
+    return selector + (this.declText ? " { " + this.declText + " }" : " { }");
+  }
+  const entries = cascadeEntries.get(this);
+  if (entries) return serializeCascadeBlock(selector, this, entries, false);
+  const decls = declarationCascadeText(this);
+  const lines: string[] = [];
+  for (const c of this.childRules ?? []) {
+    const text = ruleTextForCascade(c);
+    if (text) lines.push(text);
+  }
+  if (lines.length > 0) {
+    const lead = ensureTrailingSemicolon(decls);
+    const body = lead ? lead + "\n  " + lines.join("\n  ") : lines.join("\n  ");
+    return selector + " {\n  " + body + "\n}";
+  }
+  return selector + (decls ? " { " + decls + " }" : " { }");
+}
+
+function serializeCascadeBlock(
+  header: string,
+  s: RuleState,
+  entries: CascadeEntry[],
+  isGroup: boolean,
+): string {
+  const mutatedLead = !isGroup && changedBlocks.has(s);
+  let emittedLead = false;
+  const lines: string[] = [];
+  for (const entry of entries) {
+    let text = "";
+    if (typeof entry === "string") {
+      text = entry;
+    } else if ("lead" in entry) {
+      if (!mutatedLead) text = entry.lead;
+      else if (!emittedLead) {
+        emittedLead = true;
+        text = ensureTrailingSemicolon(declarationCascadeText(s));
       }
-      if (!made && initialDeclText) parseCssTextInto(initialDeclText, data);
+    } else {
+      text = ruleTextForCascade(entry);
     }
-    return made;
+    if (text) lines.push(text);
   }
-  if (!pending && initialDeclText) parseCssTextInto(initialDeclText, data);
-  // Hooks live beside the data bag, not in it: bag keys serialize as CSS
-  // declarations and count toward length, item and iteration.
-  const hooks: RuleStyleHooks = {
-    onChange: null,
-    parentRule: null,
-    // Untouched rules keep their author text without allocating a declaration store.
-    cascadeText() {
-      if (pending) return String(initialDeclText || "");
-      return storeFor()?.cascadeText() ?? serializeStyleData(data);
-    },
-  };
-  function notify() {
-    if (hooks.onChange) hooks.onChange();
+  if (mutatedLead && !emittedLead) {
+    const text = ensureTrailingSemicolon(declarationCascadeText(s));
+    if (text) lines.unshift(text);
   }
-  const backend: StyleDeclarationBackend = {
-    cssText: () => storeFor()?.cssText() ?? serializeStyleData(data),
-    setCssText(text) {
-      const store = storeFor();
-      if (store) {
-        store.setCssText(String(text == null ? "" : text));
-        notify();
-        return;
-      }
-      for (const k of Object.keys(data)) delete data[k];
-      parseCssTextInto(String(text == null ? "" : text), data);
-      notify();
-    },
-    length: () => storeFor()?.length() ?? Object.keys(data).length,
-    item(idx) {
-      const store = storeFor();
-      if (store) return store.item(idx);
-      const k = Object.keys(data)[idx];
-      return k != null ? cssPropCamelToKebab(k) : "";
-    },
-    getPropertyValue(name) {
-      const store = storeFor();
-      if (store) return store.getPropertyValue(String(name));
-      const key = cssPropToCamel(String(name));
-      return data[key] != null ? String(data[key]) : "";
-    },
-    getPropertyPriority: (name) => storeFor()?.getPropertyPriority(String(name)) ?? "",
-    setProperty(name, value, priority = "") {
-      const store = storeFor();
-      if (store) {
-        if (store.setProperty(String(name), value == null ? "" : String(value), String(priority))) {
-          notify();
-        }
-        return;
-      }
-      const key = cssPropToCamel(String(name));
-      const v = value == null ? "" : String(value);
-      if (v === "") delete data[key];
-      else data[key] = v;
-      notify();
-    },
-    removeProperty(name) {
-      const store = storeFor();
-      if (store) {
-        const had = store.hasProperty(String(name));
-        const prev = store.removeProperty(String(name));
-        if (had) notify();
-        return prev;
-      }
-      const key = cssPropToCamel(String(name));
-      const prev = data[key] != null ? String(data[key]) : "";
-      delete data[key];
-      notify();
-      return prev;
-    },
-    parentRule: () => hooks.parentRule,
-    *names() {
-      const store = storeFor();
-      if (store) {
-        for (let i = 0; i < store.length(); i++) yield store.item(i);
-        return;
-      }
-      for (const k of Object.keys(data)) yield cssPropCamelToKebab(k);
-    },
-  };
-  // The CSS properties, camelCase or kebab-case.
-  const handler: ProxyHandler<object> = {
-    get(_t, prop) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return undefined;
-      const store = storeFor();
-      if (store) return store.getPropertyValue(cssPropCamelToKebab(key));
-      return data[key] !== undefined ? data[key] : "";
-    },
-    set(_t, prop, value) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return false;
-      const v = value == null ? "" : String(value);
-      const store = storeFor();
-      if (store) {
-        if (store.setProperty(cssPropCamelToKebab(key), v, "")) notify();
-        return true;
-      }
-      if (v === "") delete data[key];
-      else data[key] = v;
-      notify();
-      return true;
-    },
-    has(_t, prop) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return false;
-      const store = storeFor();
-      if (store) return store.hasProperty(cssPropCamelToKebab(key));
-      return key in data;
-    },
-    deleteProperty(_t, prop) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return Reflect.deleteProperty(_t, prop);
-      const store = storeFor();
-      if (store) {
-        const name = cssPropCamelToKebab(key);
-        const had = store.hasProperty(name);
-        store.removeProperty(name);
-        if (had) notify();
-        return true;
-      }
-      const had = key in data;
-      delete data[key];
-      if (had) notify();
-      return true;
-    },
-    // The bag's keys stay the declaration's own keys.
-    ownKeys: () => (storeFor() ? [] : Object.keys(data)),
-    getOwnPropertyDescriptor(_t, prop) {
-      if (storeFor() || typeof prop !== "string" || !(prop in data)) return undefined;
-      return { value: data[prop], writable: true, enumerable: true, configurable: true };
-    },
-  };
-  const style = makeStyleDeclaration(backend, handler);
-  ruleStyleHooks.set(style, hooks);
-  return style;
+  if (lines.length === 0) return header + (isGroup ? " {\n}" : " { }");
+  return header + " {\n  " + lines.join("\n  ") + "\n}";
 }
 
 const KNOWN_AT_RULES = new Set([
@@ -2705,32 +3499,121 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
 }
 
 function ruleTextForCascade(rule: AnyCssRule): string {
-  const state = ruleState.get(rule);
-  return state?.serializeForCascade ? state.serializeForCascade() : String(rule.cssText);
+  const state = rs(rule);
+  return state.serializeForCascade ? state.serializeForCascade(rule) : state.serialize(rule);
 }
 
 function serializeChildBlock(children: AnyCssRule[] | undefined, forCascade = false): string {
   if (!children || children.length === 0) return " {\n}";
-  return (
-    " {\n  " +
-    children.map((c) => (forCascade ? ruleTextForCascade(c) : String(c.cssText))).join("\n  ") +
-    "\n}"
-  );
+  const lines: string[] = [];
+  for (const c of children) {
+    const text = forCascade ? ruleTextForCascade(c) : String(c.cssText);
+    if (text) lines.push(text);
+  }
+  if (lines.length === 0) return " {\n}";
+  return " {\n  " + lines.join("\n  ") + "\n}";
 }
 
-function parseChildRules(
-  declText: unknown,
-  parentSheet: CSSStyleSheetCtor | null,
-  parentRule: CSSRuleInterface | null,
-  onMutate: (() => void) | null,
-): RuleList {
+function parseChildRules(declText: string | undefined, owner: RuleOwner): RuleList {
   const out = makeRuleList([]);
-  for (const p of splitStylesheetRules(String(declText || ""))) {
+  for (const p of splitStylesheetRules(declText || "")) {
     if (!isConstructibleRuleKind(classifyRuleKind(p))) continue;
-    const rule = constructRule(p, parentSheet, parentRule, onMutate);
+    const rule = constructRule(p, owner);
     if (rule) out.push(rule);
   }
   return out;
+}
+
+function parseStyleBlockItems(
+  body: string,
+  childOwner: RuleOwner,
+  declarationsAsNestedRules: boolean,
+): { leadingDeclText: string; childRules: RuleList; cascade: CascadeEntry[] | null } {
+  const leadingDecls: string[] = [];
+  const pendingDecls: string[] = [];
+  const childRules = makeRuleList([]);
+  const cascade: CascadeEntry[] = [];
+  let hasNested = declarationsAsNestedRules;
+  let hasUnexposed = false;
+  let pendingCascadeAt = -1;
+  const flushLeading = () => {
+    if (pendingDecls.length === 0) return;
+    leadingDecls.push(...pendingDecls);
+    cascade.push({ lead: ensureTrailingSemicolon(pendingDecls.join("; ")) });
+    pendingDecls.length = 0;
+    pendingCascadeAt = -1;
+  };
+  const flushPending = () => {
+    if (pendingDecls.length === 0) return;
+    if (!hasNested) {
+      flushLeading();
+      return;
+    }
+    const joined = pendingDecls.join("; ");
+    pendingDecls.length = 0;
+    const nd = constructNestedDeclarations(joined, childOwner);
+    if (nd) childRules.push(nd);
+    else hasUnexposed = true;
+    const entry: CascadeEntry = nd ?? ensureTrailingSemicolon(joined);
+    if (pendingCascadeAt >= 0 && pendingCascadeAt < cascade.length) {
+      cascade.splice(pendingCascadeAt, 0, entry);
+    } else {
+      cascade.push(entry);
+    }
+    pendingCascadeAt = -1;
+  };
+  for (const item of scanStyleBlockItems(body)) {
+    if (item.kind === "decl") {
+      if (pendingDecls.length === 0) pendingCascadeAt = cascade.length;
+      pendingDecls.push(item.text);
+      continue;
+    }
+    let child: AnyCssRule | null = null;
+    if (item.kind === "qualified") {
+      const canon = canonicalizeNestedSelectorOrNull(item.prelude, childOwner.parentSheet);
+      if (canon !== null) child = constructNestedStyleRule(canon, item.block, childOwner);
+    } else {
+      const chunk: ParsedRuleChunk = {
+        cssText: item.raw,
+        selectorText: item.prelude,
+        declText: item.block,
+      };
+      const kind = classifyRuleKind(chunk);
+      const group = GROUP_RULES[kind];
+      if (group) child = constructGroupRule(group, chunk, { ...childOwner, kind });
+    }
+    if (!child) {
+      if (!hasNested) flushLeading();
+      hasUnexposed = true;
+      cascade.push(item.raw);
+      continue;
+    }
+    flushPending();
+    hasNested = true;
+    childRules.push(child);
+    cascade.push(child);
+  }
+  flushPending();
+  return {
+    leadingDeclText: leadingDecls.join("; "),
+    childRules,
+    cascade: hasUnexposed ? cascade : null,
+  };
+}
+
+function ensureStyleBodyParsed(rule: CSSRuleInterface, s: RuleState): void {
+  if (unsplitBodyCount === 0 || !unsplitStyleBodies.delete(s)) return;
+  unsplitBodyCount--;
+  const childOwner: RuleOwner = {
+    parentRule: rule,
+    parentSheet: s.parentSheet,
+    onMutate: s.onMutate,
+    baseUrl: s.baseUrl,
+  };
+  const parsed = parseStyleBlockItems(s.declText || "", childOwner, false);
+  s.declText = parsed.leadingDeclText;
+  if (parsed.childRules.length > 0) s.childRules = parsed.childRules;
+  if (parsed.cascade !== null) cascadeEntries.set(s, parsed.cascade);
 }
 
 function isConstructibleRuleKind(kind: string): boolean {
@@ -2744,6 +3627,14 @@ function ruleStyleBaseUrl(parentSheet: CSSStyleSheetCtor | null): string {
   const href = parentSheet && (parentSheet as { href?: unknown }).href;
   if (typeof href === "string" && href) return href;
   return documentBaseUrl() || "about:blank";
+}
+
+function ruleOwner(
+  parentSheet: CSSStyleSheetCtor | null,
+  parentRule: CSSRuleInterface | null,
+  onMutate: RuleListener | null,
+): RuleOwner {
+  return { parentRule, parentSheet, onMutate, baseUrl: ruleStyleBaseUrl(parentSheet) };
 }
 
 function documentBaseUrl(): string | undefined {
@@ -2863,39 +3754,214 @@ function cssTextWithResolvedUrls(cssText: string, baseUrl: string): string {
   return out;
 }
 
-function constructKeyframe(
-  parsed: ParsedRuleChunk,
-  parentSheet: CSSStyleSheetCtor | null,
-  parentRule: CSSRuleInterface | null,
-  onMutate: (() => void) | null,
-): CSSKeyframeRuleCls {
+// Whether author text can stand between other rules: a bracket, string or comment it leaves open
+// would take in the rules behind it. Unsure cases count as open, which only costs a parse.
+function closesWhatItOpens(text: string): boolean {
+  const closers: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") i++;
+    else if (ch === '"' || ch === "'") {
+      const end = cssStringEnd(text, i);
+      if (end === text.length || /[\n\r\f]/.test(text.slice(i, end))) return false;
+      i = end - 1;
+    } else if (ch === "/" && text[i + 1] === "*") return false;
+    else if (ch === "(") closers.push(")");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "{") closers.push("}");
+    else if ((ch === ")" || ch === "]" || ch === "}") && closers.pop() !== ch) return false;
+  }
+  return closers.length === 0;
+}
+
+// Canonical text parses the rule, so it is only for text that cannot stand alone, or that hides a
+// URL from cssTextWithResolvedUrls: behind an escape, or as a plain string in image-set().
+function ruleTextForMirror(rule: AnyCssRule, baseUrl: string | null): string {
+  const text = ruleTextForCascade(rule);
+  const hidesUrl = baseUrl !== null && /\\|image-set\(/i.test(text);
+  const own = hidesUrl || !closesWhatItOpens(text) ? rule.cssText : text;
+  return baseUrl === null ? own : cssTextWithResolvedUrls(own, baseUrl);
+}
+
+function constructKeyframe(parsed: ParsedRuleChunk, owner: RuleOwner): CSSKeyframeRuleCls {
   const rule: CSSKeyframeRuleCls = Object.create(CSSKeyframeRuleCls.prototype);
-  const style = makeRuleStyleDeclaration(
-    parsed.declText || "",
-    "keyframe",
-    ruleStyleBaseUrl(parentSheet),
-  );
-  const st: RuleState = {
+  ruleState.set(rule, {
     kind: "keyframe",
     typeNum: 8,
-    parentRule: parentRule || null,
-    parentSheet: parentSheet || null,
-    onMutate: onMutate || null,
+    ...owner,
     keyText: String(parsed.selectorText || "").trim(),
-    style,
-    serialize() {
-      const d = style.cssText;
-      return st.keyText + (d ? " { " + d + " }" : " { }");
-    },
-    serializeForCascade() {
-      const d = ruleStyleCascadeText(style);
-      return st.keyText + (d ? " { " + d + " }" : " { }");
-    },
-  };
-  attachRuleStyle(style, rule, () => {
-    if (st.onMutate) st.onMutate();
+    declText: parsed.declText || "",
+    declContext: "keyframe",
+    serialize: serializeDeclarationRule,
+    serializeForCascade: serializeDeclarationRuleForCascade,
   });
+  return rule;
+}
+
+function canonicalizeRuleSelector(_rule: CSSRuleInterface, s: RuleState): void {
+  s.selectorText = canonicalizeSelectorOrNull(s.selectorText) ?? s.selectorText;
+}
+
+function constructNestedDeclarations(
+  declText: string,
+  owner: RuleOwner,
+): CSSNestedDeclarationsCls | null {
+  const trimmed = declText.trim();
+  if (!trimmed) return null;
+  const st: RuleState = {
+    kind: "nested-declarations",
+    typeNum: 0,
+    ...owner,
+    declText: trimmed,
+    declContext: "style",
+    style: undefined,
+    serialize: serializeNestedDeclarations,
+    serializeForCascade: serializeNestedDeclarationsForCascade,
+  };
+  const block = openRuleStyleStore(st) ?? new PlainBlock(trimmed);
+  const count = block.length();
+  block.free();
+  if (count === 0) return null;
+  const rule: CSSNestedDeclarationsCls = Object.create(CSSNestedDeclarationsCls.prototype);
   ruleState.set(rule, st);
+  return rule;
+}
+
+// Spelled out, not spread: a sheet has thousands of these, and an object made with a spread
+// keeps its fields in a second allocation.
+function constructStyleRule(parsed: ParsedRuleChunk, owner: RuleOwner): CSSStyleRuleCls {
+  const rule: CSSStyleRuleCls = Object.create(CSSStyleRuleCls.prototype);
+  const body = parsed.declText || "";
+  const state: RuleState = {
+    kind: "style",
+    typeNum: 1,
+    parentRule: owner.parentRule,
+    parentSheet: owner.parentSheet,
+    onMutate: owner.onMutate,
+    baseUrl: owner.baseUrl,
+    build: canonicalizeRuleSelector,
+    selectorText: parsed.selectorText || "",
+    declText: body,
+    declContext: "style",
+    style: undefined,
+    childRules: undefined,
+    serialize: serializeStyleRule,
+    serializeForCascade: serializeStyleRuleForCascade,
+  };
+  ruleState.set(rule, state);
+  if (body.indexOf("{") >= 0) {
+    unsplitStyleBodies.add(state);
+    unsplitBodyCount++;
+  }
+  return rule;
+}
+
+function constructNestedStyleRule(
+  selector: string,
+  body: string,
+  owner: RuleOwner,
+): CSSStyleRuleCls {
+  const rule: CSSStyleRuleCls = Object.create(CSSStyleRuleCls.prototype);
+  const state: RuleState = {
+    kind: "style",
+    typeNum: 1,
+    parentRule: owner.parentRule,
+    parentSheet: owner.parentSheet,
+    onMutate: owner.onMutate,
+    baseUrl: owner.baseUrl,
+    build: null,
+    selectorText: selector,
+    declText: body,
+    declContext: "style",
+    style: undefined,
+    childRules: undefined,
+    serialize: serializeStyleRule,
+    serializeForCascade: serializeStyleRuleForCascade,
+  };
+  ruleState.set(rule, state);
+  if (body.indexOf("{") >= 0) {
+    unsplitStyleBodies.add(state);
+    unsplitBodyCount++;
+  }
+  return rule;
+}
+
+interface GroupRuleClass {
+  cls: { prototype: CSSGroupingRuleCls };
+  typeNum: number;
+}
+const GROUP_RULES: Partial<Record<string, GroupRuleClass>> = {
+  media: { cls: CSSMediaRuleCls, typeNum: 4 },
+  supports: { cls: CSSSupportsRuleCls, typeNum: 12 },
+  container: { cls: CSSContainerRuleCls, typeNum: 0 },
+  "layer-block": { cls: CSSLayerBlockRuleCls, typeNum: 0 },
+};
+
+function groupRuleText(s: RuleState, forCascade: boolean): string {
+  const prelude = s.media ? s.media.mediaText : s.conditionText;
+  const keyword = s.kind === "layer-block" ? "layer" : s.kind;
+  if (forCascade) {
+    const entries = cascadeEntries.get(s);
+    if (entries) {
+      return serializeCascadeBlock(
+        "@" + keyword + (prelude ? " " + prelude : ""),
+        s,
+        entries,
+        true,
+      );
+    }
+  }
+  const children = serializeChildBlock(s.childRules, forCascade);
+  return "@" + keyword + (prelude ? " " + prelude : "") + children;
+}
+function serializeGroupRule(this: RuleState): string {
+  return groupRuleText(this, false);
+}
+function serializeGroupRuleForCascade(this: RuleState): string {
+  return groupRuleText(this, true);
+}
+
+function buildGroupRule(rule: CSSRuleInterface, s: RuleState): void {
+  const prelude = s.conditionText || "";
+  const { parentSheet, onMutate, baseUrl } = s;
+  if (s.kind === "media") s.media = makeMediaList(prelude, onMutate && (() => onMutate(rule)));
+  if (s.kind === "container") {
+    // An optional container name precedes the query, which starts with "(". Without a name, the
+    // whole prelude is the query.
+    const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
+    s.containerName = named ? named[1] : "";
+    s.containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
+  }
+  const childOwner = { parentRule: rule, parentSheet, onMutate, baseUrl };
+  if (isNestedInStyleRule(s)) {
+    const parsed = parseStyleBlockItems(s.declText || "", childOwner, true);
+    s.childRules = parsed.childRules;
+    if (parsed.cascade) cascadeEntries.set(s, parsed.cascade);
+  } else {
+    s.childRules = parseChildRules(s.declText, childOwner);
+  }
+  s.declText = undefined;
+}
+
+function constructGroupRule(
+  group: GroupRuleClass,
+  parsed: ParsedRuleChunk,
+  base: RuleOwner & { kind: string },
+): AnyCssRule {
+  const rule: CSSGroupingRuleCls = Object.create(group.cls.prototype);
+  const prelude = String(parsed.selectorText || "")
+    .replace(/^@[a-z-]+/i, "")
+    .trim();
+  ruleState.set(rule, {
+    ...base,
+    typeNum: group.typeNum,
+    build: buildGroupRule,
+    conditionText: prelude,
+    name: prelude,
+    declText: parsed.declText,
+    serialize: serializeGroupRule,
+    serializeForCascade: serializeGroupRuleForCascade,
+  });
   return rule;
 }
 
@@ -2970,122 +4036,17 @@ function serializeKeyframesName(name: string): string {
   return RESERVED_KEYFRAMES_NAMES.has(name.toLowerCase()) ? cssString(name) : name;
 }
 
-function constructRule(
-  parsed: ParsedRuleChunk,
-  parentSheet: CSSStyleSheetCtor | null,
-  parentRule: CSSRuleInterface | null,
-  onMutate: (() => void) | null,
-): AnyCssRule | null {
+function constructRule(parsed: ParsedRuleChunk, owner: RuleOwner): AnyCssRule | null {
   const kind = classifyRuleKind(parsed);
+  if (kind === "style") return constructStyleRule(parsed, owner);
+  const base = { kind, ...owner };
+  const group = GROUP_RULES[kind];
+  if (group) return constructGroupRule(group, parsed, base);
+
+  const { parentSheet, onMutate } = owner;
   const sel = String(parsed.selectorText || "");
   const raw = String(parsed.cssText || "");
-  const base = {
-    kind,
-    parentRule: parentRule || null,
-    parentSheet: parentSheet || null,
-    onMutate: onMutate || null,
-  };
   const mk = <T extends object>(cls: { prototype: T }): T => Object.create(cls.prototype);
-
-  if (kind === "style") {
-    const rule = mk(CSSStyleRuleCls);
-    const style = makeRuleStyleDeclaration(
-      parsed.declText || "",
-      "style",
-      ruleStyleBaseUrl(parentSheet),
-    );
-    const canon = canonicalizeSelectorOrNull(sel);
-    const st: RuleState = {
-      ...base,
-      typeNum: 1,
-      selectorText: canon !== null ? canon : sel,
-      style,
-      childRules: makeRuleList([]),
-      serialize() {
-        const d = style.cssText;
-        return st.selectorText + (d ? " { " + d + " }" : " { }");
-      },
-      serializeForCascade() {
-        const d = ruleStyleCascadeText(style);
-        return st.selectorText + (d ? " { " + d + " }" : " { }");
-      },
-    };
-    attachRuleStyle(style, rule, () => {
-      if (st.onMutate) st.onMutate();
-    });
-    ruleState.set(rule, st);
-    return rule;
-  }
-
-  if (kind === "media" || kind === "supports") {
-    const rule = mk(kind === "media" ? CSSMediaRuleCls : CSSSupportsRuleCls);
-    const cond = sel.replace(/^@(media|supports)/i, "").trim();
-    const st: RuleState = {
-      ...base,
-      typeNum: kind === "media" ? 4 : 12,
-      conditionText: cond,
-      media: kind === "media" ? makeMediaList(cond, onMutate) : undefined,
-      childRules: undefined,
-      serialize() {
-        const c = st.media ? st.media.mediaText : st.conditionText;
-        return "@" + kind + (c ? " " + c : "") + serializeChildBlock(st.childRules);
-      },
-      serializeForCascade() {
-        const c = st.media ? st.media.mediaText : st.conditionText;
-        return "@" + kind + (c ? " " + c : "") + serializeChildBlock(st.childRules, true);
-      },
-    };
-    ruleState.set(rule, st);
-    st.childRules = parseChildRules(parsed.declText, parentSheet, rule, onMutate);
-    return rule;
-  }
-
-  if (kind === "container") {
-    const rule = mk(CSSContainerRuleCls);
-    const prelude = sel.replace(/^@container/i, "").trim();
-    // An optional container name precedes the query, which starts with "(".
-    const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
-    const containerName = named ? named[1] : "";
-    const containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
-    const st: RuleState = {
-      ...base,
-      typeNum: 0,
-      conditionText: prelude,
-      containerName,
-      containerQuery,
-      childRules: undefined,
-      serialize() {
-        return "@container" + (prelude ? " " + prelude : "") + serializeChildBlock(st.childRules);
-      },
-      serializeForCascade() {
-        return (
-          "@container" + (prelude ? " " + prelude : "") + serializeChildBlock(st.childRules, true)
-        );
-      },
-    };
-    ruleState.set(rule, st);
-    st.childRules = parseChildRules(parsed.declText, parentSheet, rule, onMutate);
-    return rule;
-  }
-
-  if (kind === "layer-block") {
-    const rule = mk(CSSLayerBlockRuleCls);
-    const st: RuleState = {
-      ...base,
-      typeNum: 0,
-      name: sel.replace(/^@layer/i, "").trim(),
-      childRules: undefined,
-      serialize() {
-        return "@layer" + (st.name ? " " + st.name : "") + serializeChildBlock(st.childRules);
-      },
-      serializeForCascade() {
-        return "@layer" + (st.name ? " " + st.name : "") + serializeChildBlock(st.childRules, true);
-      },
-    };
-    ruleState.set(rule, st);
-    st.childRules = parseChildRules(parsed.declText, parentSheet, rule, onMutate);
-    return rule;
-  }
 
   if (kind === "layer-statement") {
     const rule = mk(CSSLayerStatementRuleCls);
@@ -3121,8 +4082,8 @@ function constructRule(
         m[1] ?? m[2] ?? (m[3] !== undefined ? m[3].trim() : undefined) ?? m[4] ?? m[5] ?? "";
       const layerName = m[6] ? (m[7] !== undefined ? m[7].trim() : "") : null;
       const supportsText = sup.supportsText ?? (m[8] !== undefined ? m[8].trim() : null);
-      const media = makeMediaList((m[9] || "").trim(), onMutate);
       const rule = mk(CSSImportRuleCls);
+      const media = makeMediaList((m[9] || "").trim(), onMutate && (() => onMutate(rule)));
       // An @import rule's styleSheet is not constructable: replace() and
       // replaceSync() must reject with NotAllowedError even though the sheet
       // can still be inspected and mutated through insertRule.
@@ -3174,28 +4135,14 @@ function constructRule(
 
   if (kind === "font-face") {
     const rule = mk(CSSFontFaceRuleCls);
-    const style = makeRuleStyleDeclaration(
-      parsed.declText || "",
-      "font-face",
-      ruleStyleBaseUrl(parentSheet),
-    );
-    const st: RuleState = {
+    ruleState.set(rule, {
       ...base,
       typeNum: 5,
-      style,
-      serialize() {
-        const d = style.cssText;
-        return "@font-face" + (d ? " { " + d + " }" : " { }");
-      },
-      serializeForCascade() {
-        const d = ruleStyleCascadeText(style);
-        return "@font-face" + (d ? " { " + d + " }" : " { }");
-      },
-    };
-    attachRuleStyle(style, rule, () => {
-      if (st.onMutate) st.onMutate();
+      declText: parsed.declText || "",
+      declContext: "font-face",
+      serialize: serializeDeclarationRule,
+      serializeForCascade: serializeDeclarationRuleForCascade,
     });
-    ruleState.set(rule, st);
     return rule;
   }
 
@@ -3246,7 +4193,7 @@ function constructRule(
         if (name && nums.length) target.set(name, nums);
       }
     }
-    onMutateRef.fn = onMutate || null;
+    onMutateRef.fn = onMutate && (() => onMutate(rule));
     const st: RuleState = {
       ...base,
       typeNum: 14,
@@ -3295,7 +4242,7 @@ function constructRule(
     ruleState.set(rule, st);
     for (const p of splitStylesheetRules(String(parsed.declText || ""))) {
       if (!p.selectorText) continue;
-      st.childRules.push(constructKeyframe(p, parentSheet, rule, onMutate));
+      st.childRules.push(constructKeyframe(p, { ...owner, parentRule: rule }));
     }
     syncKeyframeIndexes(rule, st.childRules);
     return rule;
@@ -3311,7 +4258,7 @@ function constructRule(
     for (const part of pageBody) {
       const marginName = marginRuleNameOf(part.selectorText);
       if (marginName) {
-        childRules.push(constructMarginRule(part, marginName, parentSheet, rule, onMutate));
+        childRules.push(constructMarginRule(part, marginName, { ...owner, parentRule: rule }));
       } else if (!part.selectorText && !/^@/.test(String(part.cssText || "").trim())) {
         declParts.push(String(part.cssText));
       }
@@ -3319,11 +4266,6 @@ function constructRule(
     if (pageBody.trailingGarbage && !/^@/.test(pageBody.trailingGarbage)) {
       declParts.push(pageBody.trailingGarbage);
     }
-    const style = makeRuleStyleDeclaration(
-      declParts.join(" "),
-      "page",
-      ruleStyleBaseUrl(parentSheet),
-    );
     const pageText = (declText: string, forCascade: boolean): string => {
       const parts: string[] = [];
       if (declText) parts.push(declText);
@@ -3340,24 +4282,22 @@ function constructRule(
       ...base,
       typeNum: 6,
       selectorText: canonSel,
-      style,
+      declText: declParts.join(" "),
+      declContext: "page",
       childRules,
       serialize() {
-        return pageText(style.cssText, false);
+        return pageText(declarationCssText(st), false);
       },
       serializeForCascade() {
-        return pageText(ruleStyleCascadeText(style), true);
+        return pageText(declarationCascadeText(st), true);
       },
     };
-    attachRuleStyle(style, rule, () => {
-      if (st.onMutate) st.onMutate();
-    });
     ruleState.set(rule, st);
     return rule;
   }
 
   if (kind === "counter-style") {
-    return constructCounterStyleRule(parsed, parentSheet, parentRule, onMutate);
+    return constructCounterStyleRule(parsed, owner);
   }
 
   const rule = mk(CSSUnknownRuleCls);
@@ -3449,7 +4389,7 @@ function insertSheetRule(
   }
   const parsed = parseSingleRuleOrThrow(text);
   assertRuleOrder(rules, i, classifyRuleKind(parsed), rejectImport);
-  const rule = constructRule(parsed, sheet, null, onMutate);
+  const rule = constructRule(parsed, ruleOwner(sheet, null, onMutate));
   if (!rule) throw ruleSyntaxError(text);
   rules.splice(i, 0, rule);
   if (onMutate) onMutate();
@@ -3469,12 +4409,11 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   const id = ownerNode && typeof ownerNode._id === "number" ? ownerNode._id : -1;
   if (ownerNode && id >= 0) {
     const cached = sheetCache.get(ownerNode);
-    if (cached) return cached;
+    if (cached && !isReplacedSheet(cached)) return cached;
   }
   const isStyleEl = !!(ownerNode && ownerNode.tagName === "STYLE");
   const isLinkEl = !!(ownerNode && ownerNode.tagName === "LINK");
   const rules: AnyCssRule[] = [];
-  const ruleTexts: string[] = [];
   Object.defineProperty(rules, "item", {
     value: function item(index: unknown) {
       const i = typeof index === "number" ? index : 0;
@@ -3501,24 +4440,24 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       return "";
     }
   }
-  // Stylo reads <style> text, so CSSOM edits must be mirrored into the wasm child.
-  function mirrorRuleTexts() {
+  // Made from the rules when an edit needs it: a text kept per rule would build every rule of a
+  // sheet that is only read.
+  function rulesText() {
+    return rules.map((rule) => ruleTextForCascade(rule)).join("\n");
+  }
+  // Stylo reads <style> text, so CSSOM edits must be mirrored into the wasm child. The rules are
+  // read outside the try block, so an error in one of them is not lost.
+  function mirrorRules() {
     if (!(isStyleEl && id >= 0)) return;
+    const text = rulesText();
+    const wasDisabled = disabledToKeep();
     try {
-      const joined = ruleTexts.join("\n");
-      writeMirrorText(joined);
-      lastParsedText = joined;
+      writeMirrorText(text);
+      lastParsedText = text;
       lastStyleEpoch = readStyleEpoch();
       bumpMutationSeq();
     } catch {}
-  }
-  function remirror() {
-    if (!(isStyleEl && id >= 0)) return;
-    for (let idx = 0; idx < rules.length; idx++) {
-      ruleTexts[idx] = ruleTextForCascade(rules[idx]);
-    }
-    ruleTexts.length = rules.length;
-    mirrorRuleTexts();
+    keepDisabled(wasDisabled);
   }
   function writeMirrorText(text: string) {
     // Reuse the unwrapped mirror node to avoid leaving detached nodes in Blitz's slab.
@@ -3546,23 +4485,85 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       dom.appendChildNode(id, mirrorTextId);
     }
   }
+  function writeDisabled(disabled: boolean) {
+    if (id < 0 || typeof dom.setStyleSheetDisabled !== "function") return;
+    try {
+      if (dom.setStyleSheetDisabled(id, disabled)) bumpMutationSeq("style");
+    } catch {}
+  }
+  function readDisabled(): boolean | undefined {
+    if (id < 0 || typeof dom.styleSheetDisabled !== "function") return undefined;
+    try {
+      return dom.styleSheetDisabled(id);
+    } catch {
+      return undefined;
+    }
+  }
+  // To the engine a new text is a new sheet with a state of its own, but an edit through the CSSOM
+  // changes this one. Null for most sheets: asking makes the engine parse, which edits put off.
+  function disabledToKeep(): boolean | null {
+    const { disabled, title } = styleSheetFields(sheet);
+    return disabled || title ? (readDisabled() ?? disabled) : null;
+  }
+  function keepDisabled(state: boolean | null) {
+    if (state !== null) writeDisabled(state);
+  }
+  function readLinkLoad() {
+    return typeof dom.linkedSheetLoad === "function" ? dom.linkedSheetLoad(id) : 0;
+  }
+  let ownLoad = isLinkEl ? readLinkLoad() : 0;
+  // Every load of a link makes a new sheet, and the link has none before the first and while it is
+  // disabled. The page can hold the old one, which then is out of use.
+  function isReplaced(): boolean {
+    if (!isLinkEl) return false;
+    const load = readLinkLoad();
+    if (ownLoad === 0) ownLoad = load;
+    return load !== 0 && load !== ownLoad;
+  }
+  let hasLinkRules = false;
+  // The page has no text of a linked sheet to write to, so the engine gets the one rule that
+  // changed. It asks for all rules on the first edit, because it keeps none until then.
+  function sendLinkedEdit(index: number, removed: number, rule: AnyCssRule | null) {
+    // The list belongs to a sheet that is out of use, or is empty as its text never arrived. Both
+    // would replace the rules that the link has now.
+    if (!hasLinkRules || isReplaced()) return;
+    const text = rule ? ruleTextForMirror(rule, null) : undefined;
+    let isSent = false;
+    try {
+      isSent = dom.spliceLinkedRule(id, index, removed, text);
+    } catch {}
+    if (!isSent) {
+      const texts = rules.map((each) => ruleTextForMirror(each, null));
+      try {
+        isSent = dom.setLinkedRules(id, texts);
+      } catch {}
+    }
+    if (isSent) bumpMutationSeq("style");
+  }
+  function linkedRuleChanged(changed: CSSRuleInterface) {
+    let top = changed;
+    let parent = unbuiltRuleState(top).parentRule;
+    while (parent) {
+      top = parent;
+      parent = unbuiltRuleState(top).parentRule;
+    }
+    const index = rules.indexOf(top);
+    if (index >= 0) sendLinkedEdit(index, 1, top);
+  }
+  const onRuleChange: RuleListener = isLinkEl ? linkedRuleChanged : mirrorRules;
   function reparseFromText(text: string) {
     rules.length = 0;
-    ruleTexts.length = 0;
     mirrorTextId = -1;
+    const owner = ruleOwner(sheet, null, onRuleChange);
     for (const p of splitStylesheetRules(text)) {
       if (!isConstructibleRuleKind(classifyRuleKind(p))) continue;
-      const rule = constructRule(p, sheet, null, remirror);
-      if (rule) {
-        rules.push(rule);
-        ruleTexts.push(ruleTextForCascade(rule));
-      }
+      const rule = constructRule(p, owner);
+      if (rule) rules.push(rule);
     }
     lastParsedText = text;
   }
-  let linkRulesLoaded = false;
   function syncFromLink(strict: boolean) {
-    if (linkRulesLoaded || id < 0 || !getExternalSheetRules) return;
+    if (id < 0 || !getExternalSheetRules || hasLinkRules || isReplaced()) return;
     let res;
     try {
       res = getExternalSheetRules(id);
@@ -3581,7 +4582,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
     if (res.state !== "clean") return;
     reparseFromText(String(res.text || ""));
-    linkRulesLoaded = true;
+    hasLinkRules = true;
   }
   function syncFromDom(strict = false) {
     if (isLinkEl) return syncFromLink(strict);
@@ -3589,7 +4590,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     const epoch = readStyleEpoch();
     if (lastStyleEpoch >= 0 && epoch === lastStyleEpoch) return;
     const cur = readNodeText();
-    const expected = lastParsedText ?? ruleTexts.join("\n");
+    const expected = lastParsedText ?? rulesText();
     if (cur !== expected) {
       reparseFromText(cur);
     } else {
@@ -3611,9 +4612,8 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       return raw;
     }
   })();
-  // Mutators mirror all rules into `<style>` text; `<link>` remains network-backed.
-  // Sync first to see direct style-text edits and preserve SecurityError for
-  // opaque linked sheets.
+  // Mutators write all rules to the text of a `<style>`, and send the changed one of a `<link>`.
+  // They sync first, to see direct text edits and to keep the SecurityError of opaque sheets.
   const backend: CSSStyleSheetBackend = {
     cssRules() {
       syncFromDom();
@@ -3629,12 +4629,14 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       }
       const parsed = parseSingleRuleOrThrow(text);
       assertRuleOrder(rules, i, classifyRuleKind(parsed), false);
-      const rule = constructRule(parsed, sheet, null, remirror);
+      const rule = constructRule(parsed, ruleOwner(sheet, null, onRuleChange));
       if (!rule) throw ruleSyntaxError(text);
-      const serialized = ruleTextForCascade(rule);
       const isAppend = i === rules.length;
       rules.splice(i, 0, rule);
-      ruleTexts.splice(i, 0, serialized);
+      if (isLinkEl) {
+        sendLinkedEdit(i, 0, rule);
+        return i;
+      }
       if (
         isAppend &&
         isStyleEl &&
@@ -3643,17 +4645,20 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         !hasLiveWrapper(mirrorTextId) &&
         typeof dom.appendNodeText === "function"
       ) {
+        const serialized = ruleTextForCascade(rule);
+        const wasDisabled = disabledToKeep();
         try {
           const suffix = rules.length > 1 ? "\n" + serialized : serialized;
           if (dom.appendNodeText(mirrorTextId, suffix)) {
             lastParsedText = null;
             lastStyleEpoch = readStyleEpoch();
             bumpMutationSeq();
+            keepDisabled(wasDisabled);
             return i;
           }
         } catch {}
       }
-      mirrorRuleTexts();
+      mirrorRules();
       return i;
     },
     deleteRule(index) {
@@ -3663,9 +4668,14 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         throw new DOMException("Index out of bounds", "IndexSizeError");
       }
       rules.splice(i, 1);
-      ruleTexts.splice(i, 1);
-      mirrorRuleTexts();
+      if (isLinkEl) sendLinkedEdit(i, 1, null);
+      else mirrorRules();
     },
+    disabledChanged() {
+      if (!isReplaced()) writeDisabled(styleSheetFields(sheet).disabled);
+    },
+    isDisabled: () => (isReplaced() ? undefined : readDisabled()),
+    isReplaced,
     // CSSOM: replaceSync() and replace() are only allowed on constructed stylesheets.
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync
     replaceSync(_text) {
@@ -3753,6 +4763,12 @@ interface CSSStyleSheetBackend {
   attachMirror?(styleEl: Element): void;
   detachMirror?(styleEl: Element): void;
   disabledChanged?(): void;
+  // The state that the engine has, undefined while the owner has no sheet there. It is not always
+  // the one that a script set: a sheet can start out disabled.
+  isDisabled?(): boolean | undefined;
+  // Whether the owner has another sheet by now, which only happens to links. Each load gives them
+  // a new one.
+  isReplaced?(): boolean;
 }
 interface SheetRecord {
   fields: StyleSheetFields;
@@ -3773,8 +4789,12 @@ function styleSheetFields(sheet: object): StyleSheetFields {
   return sheetRecord(sheet).fields;
 }
 
-// A <link disabled> keeps its sheet object but is no longer associated with
-// the document, so StyleSheet.ownerNode reports null until it is re-enabled.
+function isReplacedSheet(sheet: object): boolean {
+  return sheetRecord(sheet).backend.isReplaced?.() ?? false;
+}
+
+// The sheet of a link that was disabled is no longer associated with the document. The page may
+// hold it, but its ownerNode is null, and the link gets a new one when it is enabled again.
 interface DisabledLinkOwner {
   tagName: string;
   hasAttribute(name: string): boolean;
@@ -3836,7 +4856,7 @@ class StyleSheetCls implements Idl.StyleSheet {
   }
   get ownerNode(): StyleSheetFields["ownerNode"] {
     const owner = styleSheetFields(this).ownerNode;
-    return isDisabledLinkOwner(owner) ? null : owner;
+    return isDisabledLinkOwner(owner) || isReplacedSheet(this) ? null : owner;
   }
   get parentStyleSheet() {
     return styleSheetFields(this).parentStyleSheet;
@@ -3854,14 +4874,63 @@ class StyleSheetCls implements Idl.StyleSheet {
     styleSheetFields(this).media.mediaText = String(v == null ? "" : v);
   }
   get disabled() {
-    return styleSheetFields(this).disabled;
+    const { backend, fields } = sheetRecord(this);
+    return backend.isDisabled?.() ?? fields.disabled;
   }
   set disabled(v: boolean) {
     const record = sheetRecord(this);
-    if (record.fields.disabled === !!v) return;
+    if (this.disabled === !!v) return;
     record.fields.disabled = !!v;
     record.backend.disabledChanged?.();
   }
+}
+
+interface SheetMirror {
+  element: WeakRef<Element>;
+  // The text node that the sheet wrote, or -1 while the mirror is empty. A tail insert appends to
+  // it, so the rules that are there do not cross to the engine again.
+  textId: number;
+}
+type SheetMirrors = Map<number, SheetMirror>;
+
+// A sheet outlives the components that adopt it. Holding a mirror would keep the removed tree
+// around it, so a sheet only knows the mirrors that something else keeps.
+const mirrorFinalizer =
+  typeof FinalizationRegistry !== "undefined"
+    ? new FinalizationRegistry(({ mirrors, id }: { mirrors: SheetMirrors; id: number }) => {
+        mirrors.delete(id);
+      })
+    : null;
+
+function writeMirror(mirror: SheetMirror, text: string, mediaText: string): void {
+  const styleEl = mirror.element.deref();
+  if (!styleEl) return;
+  try {
+    styleEl.textContent = text;
+    mirror.textId = text ? (dom.childIds(styleEl._id)[0] ?? -1) : -1;
+    if ((styleEl.getAttribute("media") ?? "") === mediaText) return;
+    if (mediaText) styleEl.setAttribute("media", mediaText);
+    else styleEl.removeAttribute("media");
+  } catch {}
+}
+
+// Whether the text could go behind the mirror's own. A page that changed the mirror, holds its
+// text node or observes it gets the full write instead, with the nodes and records it had before.
+function appendToMirror(mirror: SheetMirror, text: string): boolean {
+  const styleEl = mirror.element.deref();
+  if (!styleEl) return true;
+  const { textId } = mirror;
+  if (textId < 0 || typeof dom.appendNodeText !== "function") return false;
+  if (hasLiveWrapper(textId) || hasChildListObserver(styleEl._id)) return false;
+  try {
+    const children = dom.childIds(styleEl._id);
+    if (children.length !== 1 || children[0] !== textId) return false;
+    if (!dom.appendNodeText(textId, text)) return false;
+  } catch {
+    return false;
+  }
+  bumpMutationSeq("text");
+  return true;
 }
 
 // Constructed sheets have no owner; adoption mirrors them into hidden
@@ -3873,7 +4942,7 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
     super(STYLE_SHEET_TOKEN);
     const rules = makeRuleList([]);
     const ruleTexts: string[] = [];
-    const mirrors = new Set<Element>();
+    const mirrors: SheetMirrors = new Map();
     const fields: StyleSheetFields = {
       ownerNode: null,
       href: null,
@@ -3888,29 +4957,26 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       parentStyleSheet: null,
       baseUrl: resolveConstructedBaseUrl(options && options.baseURL),
     };
-    // A disabled sheet stays adopted but leaves the cascade, so its mirrors hold no rules.
-    // Relative url() tokens are made absolute against the sheet's baseURL because
-    // the mirror is parsed against the document base URL.
-    const mirrorText = () =>
-      fields.disabled
-        ? ""
-        : fields.baseUrl
-          ? cssTextWithResolvedUrls(ruleTexts.join("\n"), fields.baseUrl)
-          : ruleTexts.join("\n");
+    // A disabled sheet stays adopted but leaves the cascade, so its mirrors hold no rules. The rule
+    // texts have absolute URLs: a mirror is parsed against the document's base URL, not baseURL.
+    const mirrorText = () => (fields.disabled ? "" : ruleTexts.join("\n"));
     const syncMirrors = () => {
+      if (mirrors.size === 0) return;
       const text = mirrorText();
-      const mediaText = fields.media.mediaText;
-      for (const styleEl of mirrors) {
-        try {
-          styleEl.textContent = text;
-          if (mediaText) styleEl.setAttribute("media", mediaText);
-          else styleEl.removeAttribute("media");
-        } catch {}
+      for (const mirror of mirrors.values()) writeMirror(mirror, text, fields.media.mediaText);
+    };
+    const appendToMirrors = (ruleText: string) => {
+      if (fields.disabled) return;
+      let text: string | null = null;
+      for (const mirror of mirrors.values()) {
+        if (appendToMirror(mirror, "\n" + ruleText)) continue;
+        text ??= mirrorText();
+        writeMirror(mirror, text, fields.media.mediaText);
       }
     };
     const rerender = () => {
       for (let idx = 0; idx < rules.length; idx++) {
-        ruleTexts[idx] = rules[idx].cssText;
+        ruleTexts[idx] = ruleTextForMirror(rules[idx], fields.baseUrl);
       }
       ruleTexts.length = rules.length;
       syncMirrors();
@@ -3930,11 +4996,14 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
             "SyntaxError",
           );
         }
-        const rule = constructRule(parsed, this, null, rerender);
+        const rule = constructRule(parsed, ruleOwner(this, null, rerender));
         if (!rule) throw ruleSyntaxError(text);
+        const ruleText = ruleTextForMirror(rule, fields.baseUrl);
+        const isAppend = i === rules.length;
         rules.splice(i, 0, rule);
-        ruleTexts.splice(i, 0, rule.cssText);
-        syncMirrors();
+        ruleTexts.splice(i, 0, ruleText);
+        if (isAppend) appendToMirrors(ruleText);
+        else syncMirrors();
         return i;
       },
       deleteRule: (index) => {
@@ -3949,15 +5018,16 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       replaceSync: (text) => {
         rules.length = 0;
         ruleTexts.length = 0;
+        const owner = ruleOwner(this, null, rerender);
         for (const p of splitStylesheetRules(String(text == null ? "" : text))) {
           const k = classifyRuleKind(p);
           // @import is disallowed in constructed sheets; drop it (and
           // non-rules) during replace instead of throwing mid-way.
           if (k === "import" || !isConstructibleRuleKind(k)) continue;
-          const rule = constructRule(p, this, null, rerender);
+          const rule = constructRule(p, owner);
           if (rule) {
             rules.push(rule);
-            ruleTexts.push(rule.cssText);
+            ruleTexts.push(ruleTextForMirror(rule, fields.baseUrl));
           }
         }
         syncMirrors();
@@ -3971,18 +5041,16 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
         return Promise.resolve(this);
       },
       attachMirror(styleEl) {
-        mirrors.add(styleEl);
+        const id = styleEl._id;
+        const mirror = { element: new WeakRef(styleEl), textId: -1 };
+        mirrors.set(id, mirror);
+        if (mirrorFinalizer) registerFinalizationHeld(mirrorFinalizer, styleEl, { mirrors, id });
         // Push the current rules now so the cascade sees them on the next paint,
         // gated by the sheet's media list.
-        try {
-          styleEl.textContent = mirrorText();
-          const mediaText = fields.media.mediaText;
-          if (mediaText) styleEl.setAttribute("media", mediaText);
-          else styleEl.removeAttribute("media");
-        } catch {}
+        writeMirror(mirror, mirrorText(), fields.media.mediaText);
       },
       detachMirror(styleEl) {
-        mirrors.delete(styleEl);
+        mirrors.delete(styleEl._id);
       },
       disabledChanged: rerender,
     };
@@ -4080,6 +5148,7 @@ const CSSOM_GLOBALS = {
   CSSSupportsRule: CSSSupportsRuleCls,
   CSSContainerRule: CSSContainerRuleCls,
   CSSStyleRule: CSSStyleRuleCls,
+  CSSNestedDeclarations: CSSNestedDeclarationsCls,
   CSSImportRule: CSSImportRuleCls,
   CSSFontFaceRule: CSSFontFaceRuleCls,
   CSSFontPaletteValuesRule: CSSFontPaletteValuesRuleCls,
@@ -4451,175 +5520,147 @@ function parseTokens(serialized: string | null): string[] {
   }
   return out;
 }
-function readTokenList(target: DOMTokenListCls): string[] {
-  return parseTokens(readTokenAttr(tokenListState(target)));
-}
-
-const tokenListHandler: ProxyHandler<DOMTokenListCls> = {
-  get(t, prop, receiver) {
-    if (prop === "length") return readTokenList(t).length;
-    // WebIDL iterable<DOMString>: WPT DOMTokenList-iteration checks that
-    // these are Array.prototype's own functions. finalizeInterface would
-    // wrap them on the prototype, so the proxy serves them.
-    if (prop === "values") return Array.prototype.values;
-    if (prop === "keys") return Array.prototype.keys;
-    if (prop === "entries") return Array.prototype.entries;
-    if (prop === "forEach") return Array.prototype.forEach;
-    if (isIndexKey(prop)) {
-      const index = Number(prop);
-      const tokens = readTokenList(t);
-      return index < tokens.length ? tokens[index] : undefined;
-    }
-    return Reflect.get(t, prop, receiver);
-  },
-  set(t, prop, value) {
-    // Indexed writes are rejected.
-    if (isIndexKey(prop)) return false;
-    return Reflect.set(t, prop, value);
-  },
-  has(t, prop) {
-    if (prop === "length") return true;
-    if (prop === "values" || prop === "keys" || prop === "entries" || prop === "forEach")
-      return true;
-    if (isIndexKey(prop)) return Number(prop) < readTokenList(t).length;
-    return prop in t;
-  },
-  ownKeys(t) {
-    const tokens = readTokenList(t);
-    const keys: (string | symbol)[] = [];
-    for (let i = 0; i < tokens.length; i++) keys.push(String(i));
-    keys.push("length");
-    return keys;
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    if (prop === "length") return hiddenDescriptor(readTokenList(t).length);
-    if (isIndexKey(prop)) {
-      const index = Number(prop);
-      const tokens = readTokenList(t);
-      if (index < tokens.length) return indexDescriptor(tokens[index]);
-    }
-    return Reflect.getOwnPropertyDescriptor(t, prop);
-  },
-};
-
 function makeDOMTokenList(
   el: Element,
   attr: string,
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
+  const handler =
+    attr === "class" && supported === undefined
+      ? new TokenListHandler(el)
+      : new ReflectedTokenListHandler(el, attr, supported);
   const target: DOMTokenListCls = Object.create(DOMTokenListCls.prototype);
-  const proxy = markPageProxy(new Proxy(target, tokenListHandler));
-  // Both are registered: a prototype method runs on the proxy, and the
-  // set trap runs the value setter on the target.
-  const state: TokenListState = { el, attr, supported };
-  tokenListStates.set(target, state);
-  tokenListStates.set(proxy, state);
+  const proxy = markPageProxy(new Proxy(target, handler));
+  tokenListStates.set(proxy, handler);
   return proxy;
 }
 
 // ----- NamedNodeMap -------------------------------------------------------
 // Prototype methods keep own keys limited to indexes and attribute names.
 
-// The map's backing state. list and byName are the owner's attribute
-// snapshot, mutated in place so a held map sees setNamedItem and
-// removeNamedItem. refresh re-syncs them when the document has mutated
-// since the last read, which keeps the map live.
-interface NamedNodeMapState {
-  list: AttrCls[];
-  byName: Record<string, AttrCls>;
-  owner: Element | null;
-  refresh: (() => void) | null;
-}
-const namedNodeMapStates = new WeakMap<object, NamedNodeMapState>();
-
-// Syncs the map and returns its state, or undefined for a map that
-// makeNamedNodeMap didn't create (NamedNodeMap.prototype itself).
-function syncedNamedNodeMap(map: object): NamedNodeMapState | undefined {
-  const state = namedNodeMapStates.get(map);
-  state?.refresh?.();
-  return state;
-}
-
-function ownerOrThrow(map: object, method: string): { state: NamedNodeMapState; owner: Element } {
-  const state = namedNodeMapStates.get(map);
-  if (!state?.owner) {
-    throw new DOMException(
-      method + ": NamedNodeMap is detached from an Element",
-      "InvalidStateError",
-    );
-  }
-  return { state, owner: state.owner };
-}
-
-function forgetAttr(state: NamedNodeMapState, attr: AttrCls): void {
-  const idx = state.list.indexOf(attr);
-  if (idx >= 0) state.list.splice(idx, 1);
-  if (state.byName[attr.name] === attr) delete state.byName[attr.name];
-}
-
-// The supported property names skip names with uppercase letters only
-// for an HTML element in an HTML document.
+// Skip uppercase attribute names only for an HTML element in an HTML document.
 // https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names
-function hidesUppercaseNames(list: AttrCls[]): boolean {
-  const owner = list[0] && list[0]._ownerElement;
-  const ownerNsEntry = owner && elemNs.get(owner._id);
-  const isHtmlElement = !ownerNsEntry || ownerNsEntry.ns === "http://www.w3.org/1999/xhtml";
-  const isHtmlDoc = !owner || elementOwnerIsHtml.get(owner._id) !== false;
+function hidesUppercaseNames(owner: Element): boolean {
+  if (hasParsedHandle(owner)) return false;
+  const ownerNsEntry = elemNs.get(owner._id);
+  const isHtmlElement = !ownerNsEntry || ownerNsEntry.ns === HTML_NS;
+  const isHtmlDoc = elementOwnerIsHtml.get(owner._id) !== false;
   return isHtmlElement && isHtmlDoc;
+}
+
+// HTML elements in HTML documents match attribute names ASCII case-insensitively.
+function attrLookupName(owner: Element, name: string): string {
+  if (owner.namespaceURI !== HTML_NS) return name;
+  return owner.ownerDocument?.contentType === "text/html" ? asciiLowercase(name) : name;
+}
+
+// One small handler per element; attributes are read from the owner without a snapshot.
+class LiveNamedNodeMap implements ProxyHandler<NamedNodeMapCls> {
+  readonly owner: Element;
+  constructor(owner: Element) {
+    this.owner = owner;
+  }
+  get(t: NamedNodeMapCls, prop: string | symbol, receiver: unknown): unknown {
+    if (typeof prop !== "string") return Reflect.get(t, prop, receiver);
+    if (isIndexKey(prop)) return this.owner._attrAt(Number(prop)) ?? undefined;
+    // Prototype members (`item`, `length`, `toString`) win over same-named attributes.
+    if (prop in t) return Reflect.get(t, prop, receiver);
+    return this.owner._attrByName(prop) ?? undefined;
+  }
+  set(): boolean {
+    return false;
+  }
+  has(t: NamedNodeMapCls, prop: string | symbol): boolean {
+    if (typeof prop !== "string") return prop in t;
+    if (isIndexKey(prop)) return Number(prop) < this.owner._attrCount();
+    return prop in t || this.owner._hasExposedAttr(prop);
+  }
+  ownKeys(): Array<string | symbol> {
+    const names = this.owner._attrExposedNames();
+    const keys: Array<string | symbol> = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < names.length; i++) {
+      const idx = String(i);
+      keys.push(idx);
+      seen.add(idx);
+    }
+    const hideUppercase = hidesUppercaseNames(this.owner);
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (hideUppercase && /[A-Z]/.test(k)) continue;
+      keys.push(k);
+    }
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    t: NamedNodeMapCls,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (typeof prop === "string") {
+      if (isIndexKey(prop)) {
+        const attr = this.owner._attrAt(Number(prop));
+        if (attr) return indexDescriptor(attr);
+      }
+      if (!(hidesUppercaseNames(this.owner) && /[A-Z]/.test(prop))) {
+        const attr = this.owner._attrByName(prop);
+        if (attr) return hiddenDescriptor(attr);
+      }
+    }
+    return Reflect.getOwnPropertyDescriptor(t, prop);
+  }
+}
+
+const namedNodeMapStates = new WeakMap<object, LiveNamedNodeMap>();
+
+function namedNodeMapOwner(map: object): Element {
+  const live = namedNodeMapStates.get(map);
+  if (!live) throw new TypeError("Illegal invocation");
+  return live.owner;
 }
 
 // The proxy in makeNamedNodeMap serves the indexed and named reads.
 class NamedNodeMapCls implements Idl.NamedNodeMap {
   readonly [index: number]: AttrCls | null;
   item(index: number) {
-    const list = syncedNamedNodeMap(this)?.list;
-    if (!list) return null;
-    const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return namedNodeMapOwner(this)._attrAt(Number(index) >>> 0);
   }
   getNamedItem(name: string) {
-    const byName = syncedNamedNodeMap(this)?.byName;
-    if (!byName || typeof name !== "string") return null;
-    return byName[name] || null;
+    const owner = namedNodeMapOwner(this);
+    if (typeof name !== "string") return null;
+    return owner._attrByName(attrLookupName(owner, name));
   }
   getNamedItemNS(ns: string | null, localName: string) {
-    const list = syncedNamedNodeMap(this)?.list;
-    if (!list || typeof localName !== "string") return null;
+    const owner = namedNodeMapOwner(this);
+    if (typeof localName !== "string") return null;
     const targetNs = ns === null || ns === undefined || ns === "" ? null : String(ns);
-    for (const a of list) {
-      const aNs = a.namespaceURI || null;
-      if (aNs === targetNs && a.localName === localName) return a;
-    }
-    return null;
+    return owner._attrByNS(targetNs, localName);
   }
-  // The owner element does the work; the snapshot is then patched so a
-  // held map sees the change without a re-read (WPT attributes.html).
   setNamedItem(attr: Idl.Attr) {
-    const { state, owner } = ownerOrThrow(this, "setNamedItem");
+    const owner = namedNodeMapOwner(this);
     // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
-    const localAttr = attr as AttrCls;
-    const previous: AttrCls | null = owner.setAttributeNode(localAttr);
-    if (previous && previous !== localAttr) forgetAttr(state, previous);
-    if (state.list.indexOf(localAttr) === -1) state.list.push(localAttr);
-    state.byName[localAttr.name] = localAttr;
-    return previous || null;
+    return owner.setAttributeNode(attr as AttrCls) || null;
   }
   setNamedItemNS(attr: Idl.Attr) {
-    return this.setNamedItem(attr);
+    const owner = namedNodeMapOwner(this);
+    // SAFETY: page-visible Attr objects are created by this DOM shim as AttrCls.
+    return owner.setAttributeNode(attr as AttrCls) || null;
   }
   removeNamedItem(name: string) {
-    const { state, owner } = ownerOrThrow(this, "removeNamedItem");
-    const attr: AttrCls | null = state.byName[String(name)] || owner.getAttributeNode(String(name));
+    const owner = namedNodeMapOwner(this);
+    const key = attrLookupName(owner, String(name));
+    const attr: AttrCls | null = owner._attrByName(key) || owner.getAttributeNode(key);
     if (!attr) {
       throw new DOMException(`removeNamedItem: no attribute named '${name}'`, "NotFoundError");
     }
     owner.removeAttributeNode(attr);
-    forgetAttr(state, attr);
     return attr;
   }
   removeNamedItemNS(ns: string | null, localName: string) {
-    const { state, owner } = ownerOrThrow(this, "removeNamedItemNS");
-    const attr = this.getNamedItemNS(ns, localName);
+    const owner = namedNodeMapOwner(this);
+    const targetNs = ns === null || ns === undefined || ns === "" ? null : String(ns);
+    const attr = typeof localName === "string" ? owner._attrByNS(targetNs, localName) : null;
     if (!attr) {
       throw new DOMException(
         `removeNamedItemNS: no attribute (${ns}, ${localName})`,
@@ -4627,102 +5668,21 @@ class NamedNodeMapCls implements Idl.NamedNodeMap {
       );
     }
     owner.removeAttributeNode(attr);
-    forgetAttr(state, attr);
     return attr;
   }
   get length() {
-    return syncedNamedNodeMap(this)?.list.length ?? 0;
+    return namedNodeMapOwner(this)._attrCount();
   }
   [Symbol.iterator](): ArrayIterator<AttrCls> {
-    return (syncedNamedNodeMap(this)?.list ?? [])[Symbol.iterator]();
+    return namedNodeMapOwner(this)._attrSnapshot()[Symbol.iterator]();
   }
 }
 
-function makeNamedNodeMap(
-  list: AttrCls[],
-  byName: Record<string, AttrCls>,
-  owner: Element | null = null,
-  refresh: (() => void) | null = null,
-): NamedNodeMapCls {
+function makeNamedNodeMap(owner: Element): NamedNodeMapCls {
+  const live = new LiveNamedNodeMap(owner);
   const target: NamedNodeMapCls = Object.create(NamedNodeMapCls.prototype);
-  // Without an explicit owner, take the first attribute's owner element.
-  if (!owner && list.length > 0 && list[0]._ownerElement) {
-    owner = list[0]._ownerElement;
-  }
-  const state: NamedNodeMapState = { list, byName, owner, refresh };
-  const sync = () => {
-    refresh?.();
-  };
-  const proxy = new Proxy(target, {
-    get(t, prop, receiver) {
-      sync();
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const i = +prop;
-        return i < list.length ? list[i] : undefined;
-      }
-      // An attribute named like a prototype member (`item`, `length`,
-      // `toString`) doesn't shadow it (WPT attributes-namednodemap.html).
-      if (typeof prop === "string" && byName[prop] !== undefined && !(prop in t)) {
-        return byName[prop];
-      }
-      return Reflect.get(t, prop, receiver);
-    },
-    set() {
-      return false;
-    },
-    has(t, prop) {
-      sync();
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        return +prop < list.length;
-      }
-      if (typeof prop === "string" && prop in byName) return true;
-      return prop in t;
-    },
-    ownKeys() {
-      sync();
-      const keys: (string | symbol)[] = [];
-      for (let i = 0; i < list.length; i++) keys.push(String(i));
-      const hideUppercase = hidesUppercaseNames(list);
-      for (const k of Object.keys(byName)) {
-        if (hideUppercase && /[A-Z]/.test(k)) continue;
-        keys.push(k);
-      }
-      return keys;
-    },
-    getOwnPropertyDescriptor(t, prop) {
-      sync();
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const i = +prop;
-        if (i < list.length) {
-          return {
-            value: list[i],
-            writable: false,
-            enumerable: true,
-            configurable: true,
-          };
-        }
-      }
-      // Agree with ownKeys on which names are own.
-      if (
-        typeof prop === "string" &&
-        byName[prop] !== undefined &&
-        !(hidesUppercaseNames(list) && /[A-Z]/.test(prop))
-      ) {
-        return {
-          value: byName[prop],
-          writable: false,
-          enumerable: false,
-          configurable: true,
-        };
-      }
-      return Reflect.getOwnPropertyDescriptor(t, prop);
-    },
-  });
-  markPageProxy(proxy);
-  // Prototype methods run with the proxy as `this`; internal code may
-  // hold the target.
-  namedNodeMapStates.set(target, state);
-  namedNodeMapStates.set(proxy, state);
+  const proxy = markPageProxy(new Proxy(target, live));
+  namedNodeMapStates.set(proxy, live);
   return proxy;
 }
 
@@ -4742,8 +5702,46 @@ function filterByQualifiedName(candidates: Element[], qname: string): Element[] 
   return out;
 }
 
-function scopedQuerySelector(rootId: number, selector: unknown): Element | null {
-  return scopedQueryElements(rootId, selector)[0] ?? null;
+function selectorText(selectorArg: unknown): string {
+  if (typeof selectorArg === "string") return selectorArg;
+  try {
+    return String(selectorArg);
+  } catch {
+    throw new DOMException(
+      "Failed to execute 'querySelectorAll': selector argument is not a valid string",
+      "SyntaxError",
+    );
+  }
+}
+
+function invalidSelectorError(selector: string, err: unknown): DOMException {
+  // The wasm selector parser may throw any value, not just an Error, and the page must see the same
+  // SyntaxError for all of them.
+  const e = err as { message?: unknown } | null | undefined;
+  return new DOMException(
+    "Failed to execute 'querySelectorAll': '" +
+      selector +
+      "' is not a valid selector. " +
+      (e && e.message ? e.message : String(e)),
+    "SyntaxError",
+  );
+}
+
+function scopedQuerySelector(rootId: number, selectorArg: unknown): Element | null {
+  const selector = selectorText(selectorArg);
+  let id: number;
+  try {
+    id =
+      rootId === DOCUMENT_ID
+        ? dom.querySelector(selector)
+        : dom.querySelectorInSubtree(rootId, selector);
+  } catch (err) {
+    throw invalidSelectorError(selector, err);
+  }
+  // A selector with a pseudo-element names no element, but an invalid one must still throw, so
+  // this is checked only after the wasm parser has accepted it.
+  if (id < 0 || selectorHasPseudoElement(selector)) return null;
+  return elementFor(id);
 }
 
 const pseudoElementRegex =
@@ -4771,15 +5769,7 @@ function scopedQueryElements(rootId: number, selectorArg: unknown): Element[] {
     try {
       dom.querySelectorAll(selector);
     } catch (err) {
-      // The wasm selector parser may throw any value, not just an Error.
-      const e = err as { message?: unknown } | null | undefined;
-      throw new DOMException(
-        "Failed to execute 'querySelectorAll': '" +
-          selector +
-          "' is not a valid selector. " +
-          (e && e.message ? e.message : String(e)),
-        "SyntaxError",
-      );
+      throw invalidSelectorError(selector, err);
     }
     return [];
   }
@@ -4790,13 +5780,7 @@ function scopedQueryElements(rootId: number, selectorArg: unknown): Element[] {
         ? dom.querySelectorAll(selector)
         : dom.querySelectorAllInSubtree(rootId, selector);
   } catch (err) {
-    throw new DOMException(
-      "Failed to execute 'querySelectorAll': '" +
-        selector +
-        "' is not a valid selector. " +
-        (err && (err as Error).message ? (err as Error).message : String(err)),
-      "SyntaxError",
-    );
+    throw invalidSelectorError(selector, err);
   }
   const matches: Element[] = [];
   for (let i = 0; i < ids.length; i++) {
@@ -4830,7 +5814,7 @@ function makeStaticNodeListFromArray<T extends NodeBase>(snapshot: T[]): NodeLis
   for (let i = 0; i < n; i++) writable[i] = snapshot[i];
   writable[nodeListLenSym] = n;
   // item() reads the list through this getter, so give the static list one.
-  nodeListGetters.set(writable, () => snapshot);
+  nodeListSources.set(writable, { items: () => snapshot });
   return writable;
 }
 
@@ -4854,11 +5838,13 @@ export {
   CSSRuleInterface,
   CSSStyleSheetCtor,
   CSSContainerRuleCls,
+  CSSNestedDeclarationsCls,
   styleSheetFields,
   CSSOM_GLOBALS,
   NamedNodeMapCls,
   makeNodeList,
   makeHtmlCollection,
+  makeTreeCollection,
   makeChildrenCollection,
   makeDOMTokenList,
   makeNamedNodeMap,

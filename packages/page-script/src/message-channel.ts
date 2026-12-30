@@ -570,6 +570,14 @@ export function installMessageChannel(
       this.port2.__ksTrackPeer(this.port1);
     }
   }
+  Object.defineProperty(KsMessageChannel, "name", {
+    value: "MessageChannel",
+    configurable: true,
+  });
+  Object.defineProperty(KsMessagePort, "name", {
+    value: "MessagePort",
+    configurable: true,
+  });
   ksGlobal.MessageChannel = KsMessageChannel;
   ksGlobal.MessagePort = KsMessagePort;
 }

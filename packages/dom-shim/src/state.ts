@@ -4,12 +4,12 @@
 
 // Holds per-document shim state and forward declarations used to wire module dependencies.
 
-import type { DomHandle as WasmDomHandle } from "../../core/pkg/kitesurf_core";
-import type { RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { DomHandle as WasmDomHandle, KsNodeIdentity } from "../../core/pkg/kitesurf_core";
+import type { DocumentHistory, RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { HistoryHandling } from "@kitesurf/jsrpc-types/page-script";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import type { ShimWindow } from "./window.js";
 import type {
-  AttrCls as Attr,
   DOMTokenListCls,
   DocumentFragmentImpl,
   HtmlCollectionCls,
@@ -27,7 +27,6 @@ import {
   DOCUMENT_FRAGMENT_NODE,
   DOCUMENT_NODE,
   ELEMENT_NODE,
-  MAX_NODE_ANCESTOR_HOPS,
   PROCESSING_INSTRUCTION_NODE,
   TEXT_NODE,
 } from "./constants.js";
@@ -39,7 +38,13 @@ import type {
   NodeBase,
   TextNode,
 } from "./node-base.js";
-import { fragmentIds, hostIdToDoc, nodeOwnerDoc, resetRegistries } from "./registries.js";
+import {
+  fragmentIds,
+  hostIdToDoc,
+  nodeOwnerDoc,
+  resetRegistries,
+  type NodeOwnerDocument,
+} from "./registries.js";
 import type { ShimGlobal } from "./global-scope.js";
 
 type DomHandle = WasmDomHandle;
@@ -55,6 +60,7 @@ export interface RuleStyleDeclarationStore {
   length(): number;
   item(index: number): string;
   setCssText(cssText: string): void;
+  free(): void;
 }
 
 export type DomOperation =
@@ -100,14 +106,48 @@ export interface AuthOffsetMetricsSnapshot {
   height: number;
 }
 
-export interface ListenerEntry {
-  listener: Function | { handleEvent?: unknown };
-  capture: boolean;
-  once: boolean;
-  passive: boolean;
-  internal?: boolean;
-  detachAbort?: () => void;
+export type ListenerCallback = Function | { handleEvent?: unknown };
+
+// Pack listener booleans, removal state, and IDL handler identity into one Smi so single-listener
+// targets stay small and dispatch checks removal in O(1).
+export const LISTENER_CAPTURE = 1;
+export const LISTENER_ONCE = 2;
+export const LISTENER_PASSIVE = 4;
+export const LISTENER_INTERNAL = 8;
+export const LISTENER_REMOVED = 16;
+export const LISTENER_HANDLER = 32;
+
+export class ListenerRecord {
+  type: string;
+  listener: ListenerCallback;
+  flags: number;
+  constructor(type: string, listener: ListenerCallback, flags: number) {
+    this.type = type;
+    this.listener = listener;
+    this.flags = flags;
+  }
 }
+
+export type TargetListenerStore = ListenerRecord | ListenerRecord[] | Map<string, ListenerRecord[]>;
+
+// How the page URL changes. "hash" pushed a session history entry and "hashReplace" replaced the
+// current one; "traverse" moved to another entry and comes with the distance.
+export type UrlChangeKind =
+  | "hash"
+  | "hashReplace"
+  | "navigate"
+  | "pushState"
+  | "replaceState"
+  | "traverse"
+  | "frameStep";
+
+// `history` is the distance of a move, or what a "navigate" does to the current entry when it
+// does not add one. A "frameStep" keeps the URL: it adds a step for a frame, or moves over one.
+export type SetCurrentUrl = (
+  newUrl: string,
+  kind: UrlChangeKind,
+  history?: number | HistoryHandling,
+) => void;
 
 export interface BuildDocumentOpts {
   pageUrl: string;
@@ -118,7 +158,6 @@ export interface BuildDocumentOpts {
   formsAllowed?: boolean;
   /** The document may navigate the top-level frame, because its sandbox allows it. */
   topNavigationAllowed?: boolean;
-  doctypeMarker?: string | null;
   /** The response media type without parameters, or "text/html" when unknown. */
   contentType?: string;
   /** The parser's mode for the source: quirks only without a doctype in HTML. */
@@ -129,17 +168,16 @@ export interface BuildDocumentOpts {
   referrer?: string;
   getCurrentUrl?: () => string;
   getDocumentUrl?: () => string;
-  setCurrentUrl?: (
-    newUrl: string,
-    kind: "hash" | "navigate" | "pushState" | "replaceState" | "historyApi",
-  ) => void;
+  setCurrentUrl?: SetCurrentUrl;
+  history?: DocumentHistory;
+  traverseHistory?: (delta: number) => void; // to an entry of another document
+  navigateFrame?: (frame: object, url: string) => void; // as a history move does
   canonicalizeInlineStyle?: (
     css: string,
   ) => Array<{ name: string; value: string; important?: boolean }>;
   parseTypedStyleValue?: (property: string, cssText: string) => unknown;
   parseTypedNumericValue?: (cssText: string) => unknown;
   parseCounterStyleRule?: (css: string, field: string, value: string) => unknown;
-  serializeInlineStyle?: (css: string) => string;
   getInlinePropertyValue?: (cssText: string, property: string) => string;
   createRuleStyleDeclaration?: (
     context: "style" | "keyframe" | "font-face" | "page",
@@ -148,6 +186,22 @@ export interface BuildDocumentOpts {
   ) => RuleStyleDeclarationStore;
   canonicalizePageSelectors?: (prelude: string) => string | undefined;
   getRectByAuthId?: (id: number) => AuthRectSnapshot | null;
+  getClientRectsByAuthId?: (id: number) => number[] | null;
+  getRangeRects?: (
+    startId: number,
+    startOffset: number,
+    endId: number,
+    endOffset: number,
+  ) => number[] | null;
+  // Reads the page's layout, or gives null while there is none that could be read. The page first
+  // has to register its fonts and to leave print.
+  readGeometry?: <T>(read: (dom: DomHandle) => T) => T | null;
+  // Carets are a node and an offset in its text. A point is in the viewport, and so is `goal`, a
+  // place along the line or NaN.
+  getCaretFromPoint?: (x: number, y: number) => number[] | null;
+  getCaretRect?: (id: number, offset: number) => number[] | null;
+  getCaretLine?: (id: number, offset: number) => number[] | null;
+  getCaretBeside?: (id: number, offset: number, lines: number, goal: number) => number[] | null;
   getScrollInfoByAuthId?: (id: number) => AuthScrollInfoSnapshot | null;
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
@@ -183,20 +237,25 @@ export let dom!: DomHandle;
 export function inScriptlessDocument(node: { _id: number }): boolean {
   const owner = nodeOwnerDoc.get(node);
   if (owner) return Reflect.get(owner, "defaultView") == null;
-  if (hostIdToDoc.size === 0) return false;
+  return hostDocument(node) !== null;
+}
+
+/** The document that a script created around a node, or null for a node of the page. */
+export function hostDocument(node: { _id: number }): NodeOwnerDocument | null {
+  if (hostIdToDoc.size === 0) return null;
   let id = node._id;
-  for (let hops = 0; hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
-    if (hostIdToDoc.has(id)) return true;
+  while (true) {
+    const host = hostIdToDoc.get(id);
+    if (host) return host;
     let parent: number;
     try {
       parent = dom.parentId(id);
     } catch {
-      return false;
+      return null;
     }
-    if (parent < 0 || parent === id) return false;
+    if (parent < 0 || parent === id) return null;
     id = parent;
   }
-  return false;
 }
 export let pageUrl: string = "";
 export let initialCookieString: string = "";
@@ -207,10 +266,15 @@ export let topNavigationAllowed: boolean = true;
 
 export let getCurrentUrl: () => string = () => "";
 export let getDocumentUrl: () => string = () => "";
-export let setCurrentUrl:
-  | ((url: string, kind: "hash" | "navigate" | "pushState" | "replaceState" | "historyApi") => void)
-  | null = null;
+export let setCurrentUrl: SetCurrentUrl | null = null;
 export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = null;
+export let getClientRectsByAuthId: BuildDocumentOpts["getClientRectsByAuthId"];
+export let getRangeRects: BuildDocumentOpts["getRangeRects"];
+export let readGeometry: BuildDocumentOpts["readGeometry"];
+export let getCaretFromPoint: BuildDocumentOpts["getCaretFromPoint"];
+export let getCaretRect: BuildDocumentOpts["getCaretRect"];
+export let getCaretLine: BuildDocumentOpts["getCaretLine"];
+export let getCaretBeside: BuildDocumentOpts["getCaretBeside"];
 export let getScrollInfoByAuthId: ((id: number) => AuthScrollInfoSnapshot | null) | null = null;
 export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot | null) | null =
   null;
@@ -261,7 +325,7 @@ export function setCookieString(s: string): void {
   cookieString = typeof s === "string" ? s : "";
 }
 
-export const listenerRegistry = new Map<string, Map<string, ListenerEntry[]>>();
+export const listenerRegistry = new Map<string, TargetListenerStore>();
 
 export const WINDOW_KEY = "window";
 
@@ -329,10 +393,6 @@ export interface ShadowRootOptions {
 }
 export const shadowRootOptions: Map<number, ShadowRootOptions> = new Map();
 
-// The `is` option a custom element was created with (document.createElement(tag, { is })).
-// attachShadow() reads it to look up a customized built-in's disabledFeatures.
-export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
-
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();
@@ -370,8 +430,9 @@ export function fastpathEvictNode(nodeId: number): void {
   } catch {}
 }
 
-let nodeForFn: ((nodeId: number) => NodeBase | null) | null = null;
-export function setNodeFor(fn: (nodeId: number) => NodeBase | null): void {
+type NodeFor = (nodeId: number, identity?: KsNodeIdentity) => NodeBase | null;
+let nodeForFn: NodeFor | null = null;
+export function setNodeFor(fn: NodeFor): void {
   nodeForFn = fn;
 }
 export function nodeFor(nodeId: number): NodeBase | null {
@@ -455,8 +516,9 @@ interface WrapperByNodeType {
 export function mintedNode<K extends keyof WrapperByNodeType>(
   nodeId: number,
   nodeType: K,
+  identity?: KsNodeIdentity,
 ): WrapperByNodeType[K] {
-  const node = nodeForFn!(nodeId);
+  const node = nodeForFn!(nodeId, identity);
   if (!node || node.nodeType !== nodeType) {
     throw new TypeError(`dom-shim: new node ${nodeId} did not wrap as nodeType ${nodeType}`);
   }
@@ -473,21 +535,31 @@ export function nodePeek(nodeId: number, epoch: number): unknown {
   return nodePeekFn ? nodePeekFn(nodeId, epoch) : null;
 }
 
-export type NodeListSeqKey = "mutationSeq" | "childSeq";
+export type CollectionSeqKind =
+  | "mutation"
+  | "tree"
+  | "class"
+  | "name"
+  | "form"
+  | "select"
+  | "label";
 type MakeNodeList = <T extends NodeBase>(
-  getList: () => T[],
-  seqKey?: NodeListSeqKey,
+  source: number | (() => T[]),
+  owner?: object | null,
+  seqKind?: CollectionSeqKind,
 ) => NodeListCls<T>;
 type MakeHtmlCollection = {
   (
     getList: () => Element[],
     protoCls?: undefined,
     extras?: Record<string | symbol, unknown>,
+    seqKind?: CollectionSeqKind,
   ): HtmlCollectionCls;
   <T extends HtmlCollectionCls>(
     getList: () => Element[],
     protoCls: { prototype: T },
     extras?: Record<string | symbol, unknown>,
+    seqKind?: CollectionSeqKind,
   ): T;
 };
 type AttrConstructor = typeof import("./collections.js").AttrCls;
@@ -498,20 +570,17 @@ type QualifiedNameFilter = typeof import("./collections.js").filterByQualifiedNa
 type StyleSheetStubFactory = typeof import("./collections.js").makeStyleSheetStub;
 let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
-type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
+type MakeChildrenCollection = (parentId: number, owner?: object | null) => HtmlCollectionCls;
 let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
+type MakeTreeCollection = (getList: () => Element[], owner?: object | null) => HtmlCollectionCls;
+let makeTreeCollectionFn: MakeTreeCollection | null = null;
 type MakeDOMTokenList = (
   el: Element,
   attr: string,
   supported?: ReadonlySet<string>,
 ) => DOMTokenListCls;
 let makeDOMTokenListFn: MakeDOMTokenList | null = null;
-type MakeNamedNodeMap = (
-  list: Attr[],
-  byName: Record<string, Attr>,
-  owner?: Element | null,
-  refresh?: (() => void) | null,
-) => NamedNodeMapCls;
+type MakeNamedNodeMap = (owner: Element) => NamedNodeMapCls;
 let makeNamedNodeMapFn: MakeNamedNodeMap | null = null;
 export function setMakeNodeList(fn: MakeNodeList): void {
   makeNodeListFn = fn;
@@ -522,6 +591,9 @@ export function setMakeHtmlCollection(fn: MakeHtmlCollection): void {
 export function setMakeChildrenCollection(fn: MakeChildrenCollection): void {
   makeChildrenCollectionFn = fn;
 }
+export function setMakeTreeCollection(fn: MakeTreeCollection): void {
+  makeTreeCollectionFn = fn;
+}
 export function setMakeDOMTokenList(fn: MakeDOMTokenList): void {
   makeDOMTokenListFn = fn;
 }
@@ -529,31 +601,44 @@ export function setMakeNamedNodeMap(fn: MakeNamedNodeMap): void {
   makeNamedNodeMapFn = fn;
 }
 export function makeNodeList<T extends NodeBase = NodeBase>(
-  getList: () => T[],
-  seqKey?: NodeListSeqKey,
+  source: number | (() => T[]),
+  owner?: object | null,
+  seqKind?: CollectionSeqKind,
 ): NodeListCls<T> {
-  return makeNodeListFn!(getList, seqKey);
+  return makeNodeListFn!(source, owner, seqKind);
 }
 export function makeHtmlCollection(
   getList: () => Element[],
   protoCls?: undefined,
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): HtmlCollectionCls;
 export function makeHtmlCollection<T extends HtmlCollectionCls>(
   getList: () => Element[],
   protoCls: { prototype: T },
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): T;
 export function makeHtmlCollection(
   getList: () => Element[],
   protoCls?: { prototype: HtmlCollectionCls },
   extras?: Record<string | symbol, unknown>,
+  seqKind?: CollectionSeqKind,
 ): HtmlCollectionCls {
-  if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras);
-  return makeHtmlCollectionFn!(getList, protoCls, extras);
+  if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras, seqKind);
+  return makeHtmlCollectionFn!(getList, protoCls, extras, seqKind);
 }
-export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
-  return makeChildrenCollectionFn!(parentId);
+export function makeChildrenCollection(parentId: number, owner?: object | null): HtmlCollectionCls {
+  return makeChildrenCollectionFn!(parentId, owner);
+}
+export function makeTreeCollection(
+  getList: () => Element[],
+  owner?: object | null,
+): HtmlCollectionCls {
+  return makeTreeCollectionFn!(getList, owner);
+}
+export function makeClassCollection(getList: () => Element[]): HtmlCollectionCls {
+  return makeHtmlCollectionFn!(getList, undefined, undefined, "class");
 }
 export function makeDOMTokenList(
   el: Element,
@@ -562,13 +647,8 @@ export function makeDOMTokenList(
 ): DOMTokenListCls {
   return makeDOMTokenListFn!(el, attr, supported);
 }
-export function makeNamedNodeMap(
-  list: Attr[],
-  byName: Record<string, Attr>,
-  owner?: Element | null,
-  refresh?: (() => void) | null,
-): NamedNodeMapCls {
-  return makeNamedNodeMapFn!(list, byName, owner, refresh);
+export function makeNamedNodeMap(owner: Element): NamedNodeMapCls {
+  return makeNamedNodeMapFn!(owner);
 }
 
 function wired<T>(slot: T | null, name: string): T {
@@ -587,6 +667,25 @@ export function runCloneSteps(...args: Parameters<CloneStep>): void {
 }
 export function runCloneStepsDeep(...args: Parameters<CloneStep>): void {
   wired(cloneStepsDeep, "runCloneStepsDeep")(...args);
+}
+type NamedAccess = (node: Element, localName: string) => object;
+let namedAccess: NamedAccess | null = null;
+export function setNamedAccess(access: NamedAccess): void {
+  namedAccess = access;
+}
+// What scripts get for a form of a parsed document: a control's name reads as a member of it, as
+// for a form of the page.
+export function withNamedAccess<T extends object>(form: T): T {
+  const node: object = form;
+  return wired(namedAccess, "withNamedAccess")(node as Element, "form") as T;
+}
+type AdoptionStep = (node: NodeBase) => void;
+let adoptionStep: AdoptionStep | null = null;
+export function setAdoptionStep(step: AdoptionStep): void {
+  adoptionStep = step;
+}
+export function runAdoptionStep(node: NodeBase): void {
+  wired(adoptionStep, "runAdoptionStep")(node);
 }
 
 type ParseFragmentInContext = (
@@ -680,6 +779,13 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getDocumentUrl = o && typeof o.getDocumentUrl === "function" ? o.getDocumentUrl : getCurrentUrl;
   setCurrentUrl = o && typeof o.setCurrentUrl === "function" ? o.setCurrentUrl : null;
   getRectByAuthId = o && typeof o.getRectByAuthId === "function" ? o.getRectByAuthId : null;
+  getClientRectsByAuthId = o?.getClientRectsByAuthId;
+  getRangeRects = o?.getRangeRects;
+  readGeometry = o?.readGeometry;
+  getCaretFromPoint = o?.getCaretFromPoint;
+  getCaretRect = o?.getCaretRect;
+  getCaretLine = o?.getCaretLine;
+  getCaretBeside = o?.getCaretBeside;
   getScrollInfoByAuthId =
     o && typeof o.getScrollInfoByAuthId === "function" ? o.getScrollInfoByAuthId : null;
   getOffsetMetricsByAuthId =

@@ -5,10 +5,10 @@
 // Holds the shared node, form, collection, and mutation registries used by the shim.
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
+import { HTML_NS } from "./constants.js";
 import type { MutationHint } from "./mutations/seq.js";
 import type { MutationObserverImpl } from "./mutations/observer.js";
 import type { NodeBase } from "./node-base.js";
-import type { Element } from "./element/element.js";
 import type {
   AttrCls,
   CSSStyleSheetCtor,
@@ -16,10 +16,11 @@ import type {
   DocumentFragmentImpl,
   HtmlCollectionCls,
   HTMLOptionsCollectionCls,
+  NamedNodeMapCls,
   NodeListCls,
 } from "./collections.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
-import type { ParsedDocument } from "./parser.js";
+import type { ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
 
 export interface InputControlState {
   valueDirty: boolean;
@@ -35,23 +36,46 @@ export const cache = new Map<number, NodeBase>();
 
 export const weakWrappers = new Map<number, WeakRef<NodeBase>>();
 
-export function liveWrapper(nodeId: number): NodeBase | undefined {
-  const strong = cache.get(nodeId);
+// The parser's wrappers of page nodes: adopted ones, and those their members return. nodeFor can
+// replace an adopted one in `cache`, so only this map tells the sweep that a script may hold it.
+export const adoptedWrappers = new Map<number, ParsedElement>();
+
+export const weakAdoptedWrappers = new Map<number, WeakRef<ParsedElement>>();
+
+function heldOrWeak<T extends object>(
+  held: Map<number, T>,
+  weak: Map<number, WeakRef<T>>,
+  nodeId: number,
+): T | undefined {
+  const strong = held.get(nodeId);
   if (strong) return strong;
-  const ref = weakWrappers.get(nodeId);
+  const ref = weak.get(nodeId);
   if (!ref) return undefined;
   const w = ref.deref();
-  if (w === undefined) weakWrappers.delete(nodeId);
+  if (w === undefined) weak.delete(nodeId);
   return w;
 }
 
-export function hasLiveWrapper(nodeId: number): boolean {
-  return liveWrapper(nodeId) !== undefined;
+export function liveWrapper(nodeId: number): NodeBase | undefined {
+  return heldOrWeak(cache, weakWrappers, nodeId);
 }
+
+export function liveAdoptedWrapper(nodeId: number): ParsedElement | undefined {
+  return heldOrWeak(adoptedWrappers, weakAdoptedWrappers, nodeId);
+}
+
+export function hasLiveWrapper(nodeId: number): boolean {
+  return liveWrapper(nodeId) !== undefined || liveAdoptedWrapper(nodeId) !== undefined;
+}
+
+// What other modules keep by the id of a page node. No later node gets the id, so it only matters
+// for a node that lives on elsewhere.
+export const tablesByNodeId: Array<{ delete(id: number): unknown }> = [];
 
 export function forgetNodeIds(ids: Iterable<number>): void {
   for (const id of ids) {
     weakWrappers.delete(id);
+    weakAdoptedWrappers.delete(id);
     formState.delete(id);
     inputState.delete(id);
     optionSelected.delete(id);
@@ -74,13 +98,13 @@ export function forgetNodeIds(ids: Iterable<number>): void {
   }
 }
 
-export const adoptedWrapperIds = new Set<number>();
-
 // Nodes that took a listener for an event a click fires; a superset, since removing one does not
 // update it. `activationListenerNodeIds` re-checks each id against the live listener registry.
 export const activationListenerIds = new Set<number>();
 
-export const linkLoadFired = new Map<number, string>();
+// The URL whose event a link fired, and the load it was for: 0 if it fired before the sheet came.
+// The same URL loads again after the link was disabled, and then the event is due again.
+export const linkLoadFired = new Map<number, { href: string; load: number }>();
 
 export const formState = new Map<number, { value?: string; checked?: boolean }>();
 
@@ -113,33 +137,45 @@ export function visibleInputValue(el: { _id: number; value: string | number }): 
   return String(el.value);
 }
 
-export let selectednessWrites = 0;
+export let selectSeq = 0;
+export function bumpSelectSeq(): void {
+  selectSeq = (selectSeq + 1) | 0;
+}
 export class SelectednessMap<K, V> extends Map<K, V> {
   override set(key: K, value: V): this {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.set(key, value);
   }
   override delete(key: K): boolean {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.delete(key);
   }
   override clear(): void {
-    selectednessWrites++;
+    bumpSelectSeq();
     super.clear();
   }
 }
 export class SelectednessWeakMap<K extends object, V> extends WeakMap<K, V> {
   override set(key: K, value: V): this {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.set(key, value);
   }
   override delete(key: K): boolean {
-    selectednessWrites++;
+    bumpSelectSeq();
     return super.delete(key);
   }
 }
 
-export const optionSelected = new SelectednessMap<number, { selected: boolean; dirty: boolean }>();
+export interface Selectedness {
+  selected: boolean;
+  dirty: boolean;
+}
+export const optionSelected = new SelectednessMap<number, Selectedness>();
+
+// The same for parsed controls. They are their own keys, as a page node can have the id of one, and
+// the state must not keep their document.
+export const parsedInputState = new WeakMap<object, InputControlState>();
+export const parsedOptionSelected = new SelectednessWeakMap<object, Selectedness>();
 
 export const selectionState = new Map<number, { start: number; end: number; direction: string }>();
 
@@ -149,10 +185,39 @@ export const elemNs = new Map<number, { qname: string; ns: string | null; viaNS?
 
 export const xmlOwned = new Set<number>();
 
+// XML fragments go through the HTML parser, and nodes from another document through createElement.
+// Both leave a prefix inside the wasm local name, which hides the local name the page sees.
+let wasmNamesHoldPrefix = false;
+
+export function noteWasmNameHoldsPrefix(): void {
+  wasmNamesHoldPrefix = true;
+}
+
+const PLAIN_TAG_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+// A selector that finds every element the page may know by `name`, and possibly others. The wasm
+// node holds the name as given or in lower case, and `*` covers what a type selector cannot.
+export function tagNameSelector(name: string): string {
+  if (wasmNamesHoldPrefix || !PLAIN_TAG_NAME.test(name)) return "*";
+  const lower = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return lower === name ? name : name + "," + lower;
+}
+
+// The same for a local name, which counts as it is written. No type selector finds an HTML element
+// with an upper case name.
+export function localNameSelector(namespace: string | null, name: string): string {
+  const canBeHtml = namespace === "*" || namespace === HTML_NS;
+  return canBeHtml && /[A-Z]/.test(name) ? "*" : tagNameSelector(name);
+}
+
 export const hostIdToDoc = new Map<number, DetachedDocument>();
 
-// Attrs hold their owner; wrapper keys preserve identity without rooting removed trees.
-export const attrInstances = new WeakMap<Element, Map<string, AttrCls>>();
+// Every document of the page but `document` itself, by its wrapper. The map above finds them by
+// the id of their host.
+export const detachedDocuments = new WeakSet<object>();
+
+// Handed-out Attrs stay with their owner wrapper; weak keys let dropped trees go.
+export const attrInstances = new WeakMap<object, Map<string, AttrCls>>();
 
 export const elementOwnerIsHtml = new Map<number, boolean>();
 
@@ -171,6 +236,21 @@ export const attrNs = new Map<
   >
 >();
 
+// The attribute names the XML writer cannot read from the tree: one line per setAttributeNS
+// attribute with element id, stored name, prefix, local name and namespace, tab-separated.
+export function xmlScriptedNames(): string {
+  let out = "";
+  for (const [elementId, attributes] of attrNs) {
+    for (const [stored, info] of attributes) {
+      if (info.parsed || !info.ns) continue;
+      const fields = [String(elementId), stored, info.prefix ?? "", info.localName, info.ns];
+      if (fields.some((field) => /[\t\n]/.test(field))) continue;
+      out += `${fields.join("\t")}\n`;
+    }
+  }
+  return out;
+}
+
 export const fragmentIds = new Set<number>();
 
 export const templateContentFragment = new Map<number, DocumentFragmentImpl>();
@@ -183,20 +263,32 @@ export const stampedPiIds = new Set<number>();
 
 export const commentData = new Map<number, string>();
 
-export const nodeListCache = new WeakMap<object, NodeListCls<NodeBase>>();
+// Weak refs keep identity while held; page mutations pin a list to its owner.
+export const nodeListCache = new WeakMap<object, WeakRef<NodeListCls<NodeBase>>>();
+export const childrenCache = new WeakMap<object, WeakRef<HtmlCollectionCls>>();
+export const pinnedNodeLists = new WeakMap<object, Set<NodeListCls<NodeBase>>>();
+export const pinnedChildren = new WeakMap<object, HtmlCollectionCls>();
 
-export const childrenCache = new WeakMap<object, HtmlCollectionCls>();
+// An element has one map of its attributes for as long as a script can tell. Pages that compare
+// trees read it from every element once, so the shim does not hold it.
+export const attributesCache = new WeakMap<object, WeakRef<NamedNodeMapCls>>();
 export const optionsCache = new WeakMap<object, HTMLOptionsCollectionCls>();
 
-export const classListCache = new WeakMap<object, DOMTokenListCls>();
+// Weak refs keep identity while held; expandos pin a list via pinnedTokenLists in collections.ts.
+export const classListCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 
-export const relListCache = new WeakMap<object, DOMTokenListCls>();
-export const htmlForCache = new WeakMap<object, DOMTokenListCls>();
-export const sandboxCache = new WeakMap<object, DOMTokenListCls>();
-export const sizesCache = new WeakMap<object, DOMTokenListCls>();
+export const relListCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const htmlForCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const sandboxCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
+export const sizesCache = new WeakMap<object, WeakRef<DOMTokenListCls>>();
 
-// Per-instance getter function for live NodeLists. WeakMap-keyed by the proxy.
-export const nodeListGetters = new WeakMap<object, () => NodeBase[]>();
+// What a NodeList lists now, by the list that the page holds. Reads by index through the list
+// itself would each go through its proxy.
+export interface NodeListSource {
+  items(): NodeBase[];
+  itemAt?(index: number): NodeBase | undefined;
+}
+export const nodeListSources = new WeakMap<object, NodeListSource>();
 
 // A sheet holds its owner, so its cache must not outlive the owner's wrapper.
 export const sheetCache = new WeakMap<object, CSSStyleSheetCtor>();
@@ -276,24 +368,57 @@ export function registerFinalizationHeld(
   if (finalizationRegister) finalizationRegister(registry, target, held);
 }
 
-// A parser wrapper's wasm handle, kept off the page-visible object: page code can
+// A wasm handle and the parser wrappers of its nodes. Only those wrappers and the document's lead
+// here, so it is unreachable, and the handle free to go, once a script holds none of them.
+export interface ParsedSource {
+  readonly handle: DomHandle;
+  readonly wrappers: Map<number, ParsedElement | ParsedFragment>;
+  // The custom elements of the page that scripts moved here. Only they have callbacks, and a
+  // document without one never looks for any.
+  custom?: Set<object>;
+}
+
+// A parser wrapper's source, kept off the page-visible object: page code can
 // read and replace any property it can see.
-const parsedHandles = new WeakMap<object, DomHandle>();
+const parsedSources = new WeakMap<object, ParsedSource>();
+
+export function parsedSource(node: object): ParsedSource | undefined {
+  return weakMapLookup(parsedSources, node);
+}
 
 export function parsedHandle(node: object): DomHandle | undefined {
-  return weakMapLookup(parsedHandles, node);
+  return parsedSource(node)?.handle;
 }
 
 export function hasParsedHandle(node: object): boolean {
   return parsedHandle(node) !== undefined;
 }
 
-export function registerParsedHandle(node: object, handle: DomHandle): void {
-  weakMapStore(parsedHandles, node, handle);
+export function registerParsedSource(node: object, source: ParsedSource): void {
+  weakMapStore(parsedSources, node, source);
 }
 
-export function unregisterParsedHandle(node: object): void {
-  weakMapRemove(parsedHandles, node);
+export function unregisterParsedSource(node: object): void {
+  weakMapRemove(parsedSources, node);
+}
+
+// The classes of parsed elements, by the page interface that each stands for. Their prototypes are
+// not the page's, so `instanceof` finds a parsed element here.
+export const parsedClasses = new Map<object, { readonly prototype: object }>();
+
+// A custom element in a parsed document has the members of its class before those of a parsed
+// element. `members` are the latter, and `page` is the prototype that it had in the page.
+export const customShapes = new WeakMap<
+  object,
+  { readonly page: object; readonly members: object }
+>();
+
+// The id of a node in the page, or -1. A script can move a node into a parsed document while an
+// observer still has it, and the id that it has there is another node's in the page.
+export function pageNodeId(node: unknown): number {
+  if (typeof node !== "object" || node === null || hasParsedHandle(node)) return -1;
+  const id: unknown = Reflect.get(node, "_id");
+  return typeof id === "number" ? id : -1;
 }
 
 export const boundFromGlobal = new WeakMap<object, Function>();
@@ -317,7 +442,8 @@ export function setLocalScroll(x: number, y: number): void {
 export function resetRegistries(): void {
   cache.clear();
   weakWrappers.clear();
-  adoptedWrapperIds.clear();
+  adoptedWrappers.clear();
+  weakAdoptedWrappers.clear();
   formState.clear();
   inputState.clear();
   optionSelected.clear();
@@ -325,6 +451,7 @@ export function resetRegistries(): void {
   customValidity.clear();
   elemNs.clear();
   xmlOwned.clear();
+  wasmNamesHoldPrefix = false;
   hostIdToDoc.clear();
   elementOwnerIsHtml.clear();
   attrNs.clear();
@@ -333,6 +460,7 @@ export function resetRegistries(): void {
   templateOfContent.clear();
   stampedPiIds.clear();
   commentData.clear();
+  linkLoadFired.clear();
   moPendingObservers.clear();
   elementScrollendSeq.clear();
   activationListenerIds.clear();

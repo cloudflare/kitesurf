@@ -7,15 +7,15 @@
 //! decoder share wire constants, with round-trip tests checking their agreement.
 //! KSC0 is co-versioned with its decoder, not a stable public format. Integers are LE.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyrender::{
     AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, MaskMode, NonUniformRoundedRect,
-    NormalizedCoord, Paint, PaintRef, RenderContext,
+    NormalizedCoord, Paint, PaintRef, PaintScene as _, RenderContext,
 };
 use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
-use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef};
+use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef, WeakBlob};
+use rustc_hash::FxHashMap;
 
 const OP_PUSH_LAYER: usize = 0;
 const OP_PUSH_CLIP_LAYER: usize = 1;
@@ -27,12 +27,14 @@ const OP_BOX_SHADOW: usize = 6;
 
 const OP_KIND_COUNT: usize = 7;
 
+/// Largest box-shadow parameter written to KSC0; a CSS length can overflow f32.
+const MAX_SHADOW_PARAM: f64 = 1e5;
 const MAX_RAW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_WEBP_IMAGE_BYTES: usize = 4096;
 
 pub const HEADER_MAGIC: [u8; 4] = *b"KSC0";
 /// Bump on any wire change; the decoder and the CLI's rasterizer manifest require an exact match.
-pub const WIRE_VERSION: u32 = 19;
+pub const WIRE_VERSION: u32 = 20;
 /// u32 fields after magic: version, viewport w/h, scroll x/y, op count (informational, excludes
 /// `Part`, `GlyphText`, and `SceneMeta`), resource offset (0 = none, else ends the op stream),
 /// render-band top y and height.
@@ -66,6 +68,8 @@ pub(crate) const TAG_GLYPH_RUN_COMPACT: u8 = 0x10;
 /// Untracked leading metadata op: `[flags: u32]` summarizing scene composition so replay can
 /// skip the pre-scan pass when no non-SourceOver compositing is present.
 pub(crate) const TAG_SCENE_META: u8 = 0x11;
+/// No payload: the next layer, clip or mask layer clips with the even-odd fill rule.
+pub(crate) const TAG_EVEN_ODD_CLIP: u8 = 0x12;
 pub(crate) const SCENE_FLAG_HAS_NON_SOURCE_OVER: u32 = 1 << 0;
 pub(crate) const SCENE_FLAG_HAS_FILTER: u32 = 1 << 1;
 pub(crate) const SCENE_FLAG_OPAQUE_BG: u32 = 1 << 2;
@@ -77,12 +81,11 @@ pub(crate) const FILTER_COLOR_MATRIX: u8 = 0x01;
 pub(crate) const FILTER_DROP_SHADOW: u8 = 0x02;
 
 // Paint tags: solid is RGBA8, image is a content hash u64, gradient has kind, extend, color
-// space, hue and alpha bytes, geometry, then u16 stops of 21 bytes. Pattern carries a tile rect
-// and an embedded op stream. SAME_AS_PREV reuses the previous paint decoded in this stream.
+// space, hue and alpha bytes, geometry, then u16 stops of 21 bytes. SAME_AS_PREV reuses the
+// previous paint decoded in this stream. Tag 0x03 was PAINT_PATTERN and is now rejected.
 pub(crate) const PAINT_SOLID: u8 = 0x00;
 pub(crate) const PAINT_GRADIENT: u8 = 0x01;
 pub(crate) const PAINT_IMAGE: u8 = 0x02;
-pub(crate) const PAINT_PATTERN: u8 = 0x03;
 pub(crate) const PAINT_SAME_AS_PREV: u8 = 0x04;
 
 pub(crate) const PATH_MOVE: u8 = 0x00;
@@ -112,8 +115,37 @@ const Q3_MAX_ABS: f32 = 4095.875;
 pub const PATH_END_TAG: u8 = PATH_END;
 
 #[inline]
+/// Returns indices of `0..len` ordered by `compare`, sharing the `usize` sort
+/// instantiation instead of monomorphizing one per element type.
+pub(crate) fn sorted_indices(
+    len: usize,
+    compare: &mut dyn FnMut(&usize, &usize) -> core::cmp::Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(compare);
+    order
+}
+
 fn fits_q3(v: f32) -> bool {
-    v.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
+    (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
+}
+
+/// Round half away from zero without the libm roundf call; wasm has floor and copysign.
+#[inline]
+fn round_half_away(v: f32) -> f32 {
+    let abs = v.abs();
+    let whole = abs.floor();
+    let rounded = if abs - whole >= 0.5 {
+        whole + 1.0
+    } else {
+        whole
+    };
+    rounded.copysign(v)
+}
+
+#[inline]
+fn q3_value(v: f32) -> i16 {
+    round_half_away(v * Q3_UNITS_PER_PIXEL) as i16
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,10 +183,10 @@ pub(crate) struct ImageInfo {
 
 #[derive(Clone, Copy, Debug)]
 struct FontMeta {
-    upem: u16,
     stable_hash: u64,
     blob_hash: u64,
     face_index: u32,
+    upem: u16,
 }
 
 // Kinds in the on-demand RBI resource batch, which are distinct from the KSC0 table kinds below.
@@ -190,7 +222,9 @@ const FONT_METRICS_HEADER_BYTES: usize = 8;
 const FONT_CMAP_ENTRY_BYTES: usize = 6;
 const FONT_GLYPH_ADVANCE_BYTES: usize = 2;
 
-pub(crate) const MAX_PATTERN_DEPTH: u8 = 16;
+const INITIAL_BUF_CAPACITY: usize = 8 * 1024;
+const RETAINED_BUF_CAPACITY: usize = 256 * 1024;
+const RETAINED_MAP_CAPACITY: usize = 256;
 
 pub struct RecordingScene {
     buf: Vec<u8>,
@@ -199,14 +233,15 @@ pub struct RecordingScene {
     glyph_run_count: u32,
     glyph_count: u64,
     fonts: Vec<(FontKey, FontMeta)>,
-    images: HashMap<u64, ImageInfo>,
+    images: FxHashMap<u64, ImageInfo>,
     image_rgba_bytes_total: usize,
-    glyph_outlines: HashMap<(u32, u32), Vec<u8>>,
+    glyph_outlines: FxHashMap<(u32, u32), Vec<u8>>,
     glyph_seen: GlyphSeen,
-    font_bytes: HashMap<u64, (Blob<u8>, u32)>,
+    font_bytes: FxHashMap<u64, (Blob<u8>, u32)>,
     font_tables: FontTableCache,
     glyph_scratch: Vec<AnyGlyph>,
     text_scratch: String,
+    kern_scratch: Vec<(u16, i8)>,
     depth: u32,
     max_depth: u32,
     dropped_paths: u32,
@@ -219,13 +254,14 @@ pub struct RecordingScene {
     last_transform: Option<[f32; 6]>,
     last_solid: Option<[u8; 4]>,
     last_paint: Option<(usize, usize)>,
+    /// Where the bytes of the paths are that got a name, and whether their rects were folded.
+    /// Icons repeat a few paths hundreds of times in one scene.
+    paths: FxHashMap<(u64, bool), std::ops::Range<usize>>,
+    next_path: Option<u64>,
     has_filter: bool,
     non_source_over: bool,
     unbalanced: bool,
     opaque_bg_rects: smallvec::SmallVec<[(f64, f64); 4]>,
-    pattern_depth: u8,
-    pattern_scale: (f64, f64),
-    pattern_scratch: Vec<u8>,
     emit_text_runs: bool,
     extract_glyph_outlines: bool,
     emit_parts: bool,
@@ -246,20 +282,21 @@ impl Default for RecordingScene {
 impl RecordingScene {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(64 * 1024),
+            buf: Vec::with_capacity(INITIAL_BUF_CAPACITY),
             op_count: 0,
             op_counts: [0; OP_KIND_COUNT],
             glyph_run_count: 0,
             glyph_count: 0,
             fonts: Vec::new(),
-            images: HashMap::new(),
+            images: FxHashMap::default(),
             image_rgba_bytes_total: 0,
-            glyph_outlines: HashMap::new(),
+            glyph_outlines: FxHashMap::default(),
             glyph_seen: GlyphSeen::default(),
-            font_bytes: HashMap::new(),
+            font_bytes: FxHashMap::default(),
             font_tables: FontTableCache::default(),
             glyph_scratch: Vec::new(),
             text_scratch: String::new(),
+            kern_scratch: Vec::new(),
             depth: 0,
             max_depth: 0,
             dropped_paths: 0,
@@ -272,13 +309,12 @@ impl RecordingScene {
             last_transform: None,
             last_solid: None,
             last_paint: None,
+            paths: FxHashMap::default(),
+            next_path: None,
             has_filter: false,
             non_source_over: false,
             unbalanced: false,
             opaque_bg_rects: smallvec::SmallVec::new(),
-            pattern_depth: 0,
-            pattern_scale: (1.0, 1.0),
-            pattern_scratch: Vec::new(),
             emit_text_runs: true,
             extract_glyph_outlines: true,
             emit_parts: true,
@@ -321,125 +357,170 @@ impl RecordingScene {
         self.render_h = render_h;
     }
 
-    pub fn finish_framed(self) -> Vec<u8> {
-        let has_resources = !self.images.is_empty() || !self.fonts.is_empty();
+    pub fn finish_framed(mut self) -> Vec<u8> {
+        let op_len = self.buf.len();
+        let emit_meta = self.op_count > 0;
+        let meta_len = if emit_meta { 5 } else { 0 };
+        let has_resources = self.has_resources();
+        let resource_offset: u32 = if has_resources {
+            (HEADER_SIZE + meta_len + op_len) as u32
+        } else {
+            0
+        };
+        let resource_bytes = if has_resources {
+            SCENE_RESOURCE_COUNT_BYTES + self.resource_bytes_estimate()
+        } else {
+            0
+        };
+        let prefix = HEADER_SIZE + meta_len;
+        let total = prefix + op_len + resource_bytes;
+        let header = self.header_bytes(resource_offset);
+        let flags = emit_meta.then(|| self.meta_flags());
+        let mut buf = std::mem::take(&mut self.buf);
+        if total > buf.capacity() {
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&header);
+            if let Some(flags) = flags {
+                out.push(TAG_SCENE_META);
+                out.extend_from_slice(&flags.to_le_bytes());
+            }
+            out.extend_from_slice(&buf);
+            if has_resources {
+                write_scene_resources(&mut out, &self.images, &self.fonts);
+            }
+            return out;
+        }
+        buf.resize(prefix + op_len, 0);
+        buf.copy_within(0..op_len, prefix);
+        buf[..HEADER_SIZE].copy_from_slice(&header);
+        if let Some(flags) = flags {
+            buf[HEADER_SIZE] = TAG_SCENE_META;
+            buf[HEADER_SIZE + 1..HEADER_SIZE + 5].copy_from_slice(&flags.to_le_bytes());
+        }
+        if has_resources {
+            write_scene_resources(&mut buf, &self.images, &self.fonts);
+        }
+        buf
+    }
 
-        let mut resource_bytes_estimate = 0usize;
+    fn has_resources(&self) -> bool {
+        !self.images.is_empty() || !self.fonts.is_empty()
+    }
+
+    fn resource_bytes_estimate(&self) -> usize {
+        let mut estimate = 0usize;
         for info in self.images.values() {
             let payload_len = match info.format {
                 0 => info.wire_bytes.data().len(),
-                2 => 8,
+                2 | IMAGE_FORMAT_ENGINE_REF => IMAGE_REF_HINT_BYTES,
                 _ => 0,
             };
-            resource_bytes_estimate += RESOURCE_ENTRY_HEADER_BYTES + payload_len;
+            estimate += RESOURCE_ENTRY_HEADER_BYTES + payload_len;
         }
-        resource_bytes_estimate +=
-            (RESOURCE_ENTRY_HEADER_BYTES + FONT_METADATA_BYTES) * self.fonts.len();
+        estimate += (RESOURCE_ENTRY_HEADER_BYTES + FONT_METADATA_BYTES) * self.fonts.len();
+        estimate
+    }
 
+    fn framed_capacity(&self) -> usize {
+        let meta_len = if self.op_count > 0 { 5 } else { 0 };
+        let resources = if self.has_resources() {
+            SCENE_RESOURCE_COUNT_BYTES + self.resource_bytes_estimate()
+        } else {
+            0
+        };
+        HEADER_SIZE + meta_len + self.buf.len() + resources
+    }
+
+    fn meta_flags(&self) -> u32 {
+        let rw = self.viewport_w as f64;
+        let rh = if self.render_h > 0 {
+            self.render_h as f64
+        } else {
+            self.viewport_h as f64
+        };
+        let opaque_bg = self.viewport_w > 0
+            && self.viewport_h > 0
+            && rh > 0.0
+            && self
+                .opaque_bg_rects
+                .iter()
+                .any(|&(x1, y1)| x1 >= rw && y1 >= rh);
+        let mut flags = 0u32;
+        if self.non_source_over {
+            flags |= SCENE_FLAG_HAS_NON_SOURCE_OVER;
+        }
+        if self.has_filter {
+            flags |= SCENE_FLAG_HAS_FILTER;
+        }
+        if opaque_bg {
+            flags |= SCENE_FLAG_OPAQUE_BG;
+        }
+        if self.unbalanced || self.depth != 0 {
+            flags |= SCENE_FLAG_UNBALANCED;
+        }
+        flags
+    }
+
+    pub(crate) fn write_framed(&self, out: &mut Vec<u8>) {
+        out.reserve(self.framed_capacity());
+        let has_resources = self.has_resources();
         let emit_meta = self.op_count > 0;
         let meta_len = if emit_meta { 5 } else { 0 };
-        let capacity = HEADER_SIZE
-            + meta_len
-            + self.buf.len()
-            + SCENE_RESOURCE_COUNT_BYTES
-            + resource_bytes_estimate;
-        let mut out = Vec::with_capacity(capacity);
-
         let resource_offset: u32 = if has_resources {
             (HEADER_SIZE + meta_len + self.buf.len()) as u32
         } else {
             0
         };
 
-        out.extend_from_slice(&HEADER_MAGIC);
-        out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.viewport_w.to_le_bytes());
-        out.extend_from_slice(&self.viewport_h.to_le_bytes());
-        out.extend_from_slice(&self.scroll_x.to_le_bytes());
-        out.extend_from_slice(&self.scroll_y.to_le_bytes());
-        out.extend_from_slice(&self.op_count.to_le_bytes());
-        out.extend_from_slice(&resource_offset.to_le_bytes());
-        out.extend_from_slice(&self.render_top_y.to_le_bytes());
-        out.extend_from_slice(&self.render_h.to_le_bytes());
-        debug_assert_eq!(out.len(), HEADER_SIZE);
+        let header_start = out.len();
+        self.write_header(out, resource_offset);
+        debug_assert_eq!(out.len(), header_start + HEADER_SIZE);
 
         if emit_meta {
-            let rw = self.viewport_w as f64;
-            let rh = if self.render_h > 0 {
-                self.render_h as f64
-            } else {
-                self.viewport_h as f64
-            };
-            let opaque_bg = self.viewport_w > 0
-                && self.viewport_h > 0
-                && rh > 0.0
-                && self
-                    .opaque_bg_rects
-                    .iter()
-                    .any(|&(x1, y1)| x1 >= rw && y1 >= rh);
-            let mut flags = 0u32;
-            if self.non_source_over {
-                flags |= SCENE_FLAG_HAS_NON_SOURCE_OVER;
-            }
-            if self.has_filter {
-                flags |= SCENE_FLAG_HAS_FILTER;
-            }
-            if opaque_bg {
-                flags |= SCENE_FLAG_OPAQUE_BG;
-            }
-            if self.unbalanced || self.depth != 0 {
-                flags |= SCENE_FLAG_UNBALANCED;
-            }
             out.push(TAG_SCENE_META);
-            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&self.meta_flags().to_le_bytes());
         }
 
         out.extend_from_slice(&self.buf);
 
-        if resource_offset != 0 {
-            let total_count = self.images.len() + self.fonts.len();
-            out.extend_from_slice(&(total_count as u32).to_le_bytes());
-
-            let mut images: Vec<_> = self.images.iter().collect();
-            images.sort_unstable_by_key(|(hash, _)| **hash);
-            for (hash, info) in images {
-                let mut hint = [0u8; IMAGE_REF_HINT_BYTES];
-                let payload: &[u8] = match info.format {
-                    0 => info.wire_bytes.data(),
-                    2 | IMAGE_FORMAT_ENGINE_REF => {
-                        hint[0..4].copy_from_slice(&info.needed_w.to_le_bytes());
-                        hint[4..8].copy_from_slice(&info.needed_h.to_le_bytes());
-                        &hint
-                    }
-                    _ => &[],
-                };
-                write_resource_entry(
-                    &mut out,
-                    *hash,
-                    info.width,
-                    info.height,
-                    RES_KIND_IMAGE,
-                    info.format,
-                    payload,
-                );
-            }
-            for (font_id, (_, meta)) in self.fonts.iter().enumerate() {
-                let mut payload = [0u8; FONT_METADATA_BYTES];
-                payload[0..8].copy_from_slice(&meta.stable_hash.to_le_bytes());
-                payload[8..16].copy_from_slice(&meta.blob_hash.to_le_bytes());
-                payload[16..20].copy_from_slice(&meta.face_index.to_le_bytes());
-                write_resource_entry(
-                    &mut out,
-                    font_id as u64,
-                    0,
-                    meta.upem as u32,
-                    RES_KIND_FONT_METADATA,
-                    0,
-                    &payload,
-                );
-            }
+        if has_resources {
+            write_scene_resources(out, &self.images, &self.fonts);
         }
-        out
+    }
+
+    /// Clear the per-page state so the scene's buffers can be reused for another page.
+    pub(crate) fn reset_page(&mut self) {
+        <Self as anyrender::PaintScene>::reset(self);
+        self.fonts.clear();
+        self.images.clear();
+        self.image_rgba_bytes_total = 0;
+        self.glyph_outlines.clear();
+        self.glyph_seen.fonts.clear();
+        self.font_bytes.clear();
+        self.font_tables.fonts.clear();
+        self.viewport_w = 0;
+        self.viewport_h = 0;
+        self.scroll_x = 0;
+        self.scroll_y = 0;
+        self.render_top_y = 0;
+        self.render_h = 0;
+        self.raw_image_bytes = 0;
+        self.trim_retained_buffers();
+    }
+
+    fn trim_retained_buffers(&mut self) {
+        if self.buf.capacity() > RETAINED_BUF_CAPACITY {
+            self.buf = Vec::with_capacity(INITIAL_BUF_CAPACITY);
+        }
+        if self.paths.capacity() > RETAINED_MAP_CAPACITY {
+            self.paths = FxHashMap::default();
+        }
+        if self.glyph_outlines.capacity() > RETAINED_MAP_CAPACITY {
+            self.glyph_outlines = FxHashMap::default();
+        }
+        if self.images.capacity() > RETAINED_MAP_CAPACITY {
+            self.images = FxHashMap::default();
+        }
     }
 
     pub fn drain_image_needed(&mut self) -> Vec<(u64, u32, u32)> {
@@ -455,7 +536,7 @@ impl RecordingScene {
     }
 
     pub fn drain_rbi_images(&mut self) -> Vec<(u64, ImageInfo)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.images.len());
         for (hash, info) in self.images.iter_mut() {
             let shippable = *hash & ENGINE_KEY_MARKER != 0 || !info.wire_bytes.data().is_empty();
             if info.format != 0 && shippable {
@@ -508,37 +589,24 @@ impl RecordingScene {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn op_stream(&self) -> &[u8] {
         &self.buf
     }
 
-    pub fn op_count(&self) -> u32 {
-        self.op_count
-    }
+    #[cfg(test)]
     pub fn fill_count(&self) -> u32 {
         self.op_counts[OP_FILL]
     }
-    pub fn stroke_count(&self) -> u32 {
-        self.op_counts[OP_STROKE]
-    }
-    pub fn push_layer_count(&self) -> u32 {
-        self.op_counts[OP_PUSH_LAYER]
-    }
-    pub fn push_clip_layer_count(&self) -> u32 {
-        self.op_counts[OP_PUSH_CLIP_LAYER]
-    }
-    pub fn pop_layer_count(&self) -> u32 {
-        self.op_counts[OP_POP_LAYER]
-    }
+    #[cfg(test)]
     pub fn glyph_run_count(&self) -> u32 {
         self.glyph_run_count
     }
+    #[cfg(test)]
     pub fn glyph_count(&self) -> u64 {
         self.glyph_count
     }
-    pub fn font_count(&self) -> usize {
-        self.fonts.len()
-    }
+    #[cfg(test)]
     pub fn image_count(&self) -> usize {
         self.images.len()
     }
@@ -548,29 +616,22 @@ impl RecordingScene {
         use flate2::Compression;
         use std::io::Write;
 
-        let mut gz = GzEncoder::new(
-            Vec::with_capacity(self.buf.len() / 2),
-            Compression::default(),
-        );
-        let _ = gz.write_all(&self.buf);
-        let gzipped = gz.finish().unwrap_or_default();
+        let gzipped_len = {
+            let mut gz = GzEncoder::new(
+                Vec::with_capacity(self.buf.len() / 2),
+                Compression::default(),
+            );
+            let _ = gz.write_all(&self.buf);
+            gz.finish().map_or(0, |bytes| bytes.len())
+        };
 
         let mut framed = Vec::with_capacity(HEADER_SIZE + self.buf.len());
-        framed.extend_from_slice(&HEADER_MAGIC);
-        framed.extend_from_slice(&WIRE_VERSION.to_le_bytes());
-        framed.extend_from_slice(&self.viewport_w.to_le_bytes());
-        framed.extend_from_slice(&self.viewport_h.to_le_bytes());
-        framed.extend_from_slice(&self.scroll_x.to_le_bytes());
-        framed.extend_from_slice(&self.scroll_y.to_le_bytes());
-        framed.extend_from_slice(&self.op_count.to_le_bytes());
-        framed.extend_from_slice(&0u32.to_le_bytes());
-        framed.extend_from_slice(&self.render_top_y.to_le_bytes());
-        framed.extend_from_slice(&self.render_h.to_le_bytes());
+        self.write_header(&mut framed, 0);
         framed.extend_from_slice(&self.buf);
         let mut vis = crate::paint::scene_decode::StatsVisitor::default();
         let _ = crate::paint::scene_decode::decode(&framed, &mut vis);
         let bb = |tag: u8| -> (u64, u64) {
-            let i = (tag as usize) & 0x0f;
+            let i = tag as usize;
             (vis.count_by_tag[i], vis.bytes_by_tag[i])
         };
         let (c_push, b_push) = bb(TAG_PUSH_LAYER);
@@ -623,7 +684,7 @@ impl RecordingScene {
                 "}}"
             ),
             sb = self.buf.len(),
-            gb = gzipped.len(),
+            gb = gzipped_len,
             oc = self.op_count,
             k0 = self.op_counts[OP_PUSH_LAYER],
             k1 = self.op_counts[OP_PUSH_CLIP_LAYER],
@@ -660,6 +721,25 @@ impl RecordingScene {
             c_text = c_text,
             b_text = b_text,
         )
+    }
+
+    fn header_bytes(&self, resource_offset: u32) -> [u8; HEADER_SIZE] {
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..4].copy_from_slice(&HEADER_MAGIC);
+        header[4..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        header[8..12].copy_from_slice(&self.viewport_w.to_le_bytes());
+        header[12..16].copy_from_slice(&self.viewport_h.to_le_bytes());
+        header[16..20].copy_from_slice(&self.scroll_x.to_le_bytes());
+        header[20..24].copy_from_slice(&self.scroll_y.to_le_bytes());
+        header[24..28].copy_from_slice(&self.op_count.to_le_bytes());
+        header[28..32].copy_from_slice(&resource_offset.to_le_bytes());
+        header[32..36].copy_from_slice(&self.render_top_y.to_le_bytes());
+        header[36..40].copy_from_slice(&self.render_h.to_le_bytes());
+        header
+    }
+
+    fn write_header(&self, out: &mut Vec<u8>, resource_offset: u32) {
+        out.extend_from_slice(&self.header_bytes(resource_offset));
     }
 
     #[inline]
@@ -714,19 +794,19 @@ impl RecordingScene {
                 EdgeMode::None => 3,
             }
         };
-        let mut supported = Vec::new();
+        let mut supported_count = 0usize;
         for node in filter.nodes() {
             match &node.effect {
                 FilterEffect::GaussianBlur(_)
                 | FilterEffect::ColorMatrix(_)
-                | FilterEffect::DropShadow(_) => supported.push(&node.effect),
+                | FilterEffect::DropShadow(_) => supported_count += 1,
                 // Do not silently drop primitives from a multi-node filter graph
                 // (e.g. an SVG `<filter>` with feFlood/feOffset/feDisplacementMap)
                 // and run only the remaining subset.
                 _ => return,
             }
         }
-        let Ok(count) = u8::try_from(supported.len()) else {
+        let Ok(count) = u8::try_from(supported_count) else {
             return;
         };
         if count == 0 {
@@ -735,8 +815,8 @@ impl RecordingScene {
         self.has_filter = true;
         self.tag_untracked(tag);
         self.w_u8(count);
-        for effect in supported {
-            match effect {
+        for node in filter.nodes() {
+            match &node.effect {
                 FilterEffect::GaussianBlur(blur) => {
                     self.w_u8(FILTER_GAUSSIAN_BLUR);
                     self.w_f32(blur.std_deviation_x);
@@ -880,7 +960,7 @@ impl RecordingScene {
 
         let baseline_y = glyphs[0].y;
         self.text_scratch.clear();
-        let mut kerns: Vec<(u16, i8)> = Vec::new();
+        self.kern_scratch.clear();
         const KERN_MAX_ABS: f32 = 15.875;
         const KERN_EPSILON: f32 = 0.05;
         for (i, g) in glyphs.iter().enumerate() {
@@ -888,9 +968,9 @@ impl RecordingScene {
                 return false;
             }
             let idx = g.id as usize;
-            let cp = match rev.get(idx).and_then(|c| *c) {
-                Some(cp) => cp,
-                None => return false,
+            let cp = match rev.get(idx).copied() {
+                Some(cp) if cp != NO_REVERSE_CMAP => cp,
+                _ => return false,
             };
             match char::from_u32(cp) {
                 Some(c) if !c.is_control() => self.text_scratch.push(c),
@@ -905,14 +985,14 @@ impl RecordingScene {
                     if delta.abs() > KERN_MAX_ABS {
                         return false;
                     }
-                    let dx_q3 = (delta * Q3_UNITS_PER_PIXEL).round() as i32;
+                    let dx_q3 = round_half_away(delta * Q3_UNITS_PER_PIXEL) as i32;
                     if !(-127..=127).contains(&dx_q3) {
                         return false;
                     }
                     if i > u16::MAX as usize {
                         return false;
                     }
-                    kerns.push((i as u16, dx_q3 as i8));
+                    self.kern_scratch.push((i as u16, dx_q3 as i8));
                 }
             }
         }
@@ -921,8 +1001,8 @@ impl RecordingScene {
             return false;
         }
 
-        let start_x_q3 = (glyphs[0].x * Q3_UNITS_PER_PIXEL).round();
-        let start_y_q3 = (baseline_y * Q3_UNITS_PER_PIXEL).round();
+        let start_x_q3 = round_half_away(glyphs[0].x * Q3_UNITS_PER_PIXEL);
+        let start_y_q3 = round_half_away(baseline_y * Q3_UNITS_PER_PIXEL);
         if !(-32_768.0..=32_767.0).contains(&start_x_q3)
             || !(-32_768.0..=32_767.0).contains(&start_y_q3)
         {
@@ -936,21 +1016,18 @@ impl RecordingScene {
         self.w_f32(font_size);
         let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
         self.w_u16(coord_len);
-        for c in &normalized_coords[..coord_len as usize] {
-            self.w_i16(*c);
-        }
+        self.w_coords(&normalized_coords[..coord_len as usize]);
         self.w_transform(transform);
         self.w_solid_paint(rgba);
         self.buf.extend_from_slice(&start_x_i16.to_le_bytes());
         self.buf.extend_from_slice(&start_y_i16.to_le_bytes());
         self.w_u16(self.text_scratch.len() as u16);
-        let text = std::mem::take(&mut self.text_scratch);
-        self.buf.extend_from_slice(text.as_bytes());
-        self.text_scratch = text;
-        self.w_u16(kerns.len() as u16);
-        for (char_idx, dx) in &kerns {
-            self.w_u16(*char_idx);
-            self.buf.push(*dx as u8);
+        self.buf.extend_from_slice(self.text_scratch.as_bytes());
+        let kern_count = self.kern_scratch.len() as u16;
+        self.buf.extend_from_slice(&kern_count.to_le_bytes());
+        for &(char_idx, dx) in &self.kern_scratch {
+            self.buf.extend_from_slice(&char_idx.to_le_bytes());
+            self.buf.push(dx as u8);
         }
         self.w_u8(u8::from(synthetic_italic));
         true
@@ -959,10 +1036,11 @@ impl RecordingScene {
     fn w_rect_coords(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         if fits_q3(x0) && fits_q3(y0) && fits_q3(x1) && fits_q3(y1) {
             self.w_u8(PATH_PREC_RECT_Q3);
-            self.w_q3(x0);
-            self.w_q3(y0);
-            self.w_q3(x1);
-            self.w_q3(y1);
+            let mut bytes = [0u8; 8];
+            for (slot, value) in bytes.chunks_exact_mut(2).zip([x0, y0, x1, y1]) {
+                slot.copy_from_slice(&q3_value(value).to_le_bytes());
+            }
+            self.buf.extend_from_slice(&bytes);
         } else {
             self.w_u8(PATH_PREC_RECT_F32);
             self.w_f32(x0);
@@ -972,11 +1050,46 @@ impl RecordingScene {
         }
     }
 
+    /// Name the path of the next fill or stroke, whichever of them `is_fill` says. If this is true,
+    /// the scene copies an equal one and never looks at the shape.
+    pub(crate) fn name_next_path(&mut self, name: u64, is_fill: bool) -> bool {
+        self.next_path = Some(name);
+        self.paths.contains_key(&(name, is_fill))
+    }
+
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
     fn w_path(&mut self, shape: &impl Shape, transform: Affine) -> bool {
         self.w_path_opt_rect(shape, false, transform).0
     }
 
     fn w_path_opt_rect(
+        &mut self,
+        shape: &impl Shape,
+        fold_bez_rect: bool,
+        transform: Affine,
+    ) -> (bool, Option<[f32; 4]>) {
+        let Some(name) = self.next_path.take() else {
+            return self.encode_path(shape, fold_bez_rect, transform);
+        };
+        let name = (name, fold_bez_rect);
+        if let Some(known) = self.paths.get(&name) {
+            self.buf.extend_from_within(known.clone());
+            return (true, None);
+        }
+        let start = self.buf.len();
+        let written = self.encode_path(shape, fold_bez_rect, transform);
+        // Whether a path is folded to a rect depends on the transform, and a rect is short.
+        // So only other paths are worth to copy.
+        if written == (true, None) {
+            self.paths.insert(name, start..self.buf.len());
+        }
+        written
+    }
+
+    fn encode_path(
         &mut self,
         shape: &impl Shape,
         fold_bez_rect: bool,
@@ -1053,8 +1166,7 @@ impl RecordingScene {
             }
         }
         if els.is_empty() {
-            self.w_u8(PATH_PREC_Q3);
-            self.w_u8(PATH_END);
+            self.buf.extend_from_slice(&[PATH_PREC_Q3, PATH_END]);
             return (false, None);
         }
         if fold_bez_rect {
@@ -1065,58 +1177,22 @@ impl RecordingScene {
                 return (true, Some([rx0, ry0, rx1, ry1]));
             }
         }
-        if fits_q3(min_x) && fits_q3(max_x) && fits_q3(min_y) && fits_q3(max_y) {
-            self.w_u8(PATH_PREC_Q3);
-            for (tag, c) in &els {
-                self.w_u8(*tag);
-                match *tag {
-                    PATH_MOVE | PATH_LINE => {
-                        self.w_q3(c[0]);
-                        self.w_q3(c[1]);
-                    }
-                    PATH_QUAD => {
-                        self.w_q3(c[0]);
-                        self.w_q3(c[1]);
-                        self.w_q3(c[2]);
-                        self.w_q3(c[3]);
-                    }
-                    PATH_CURVE => {
-                        self.w_q3(c[0]);
-                        self.w_q3(c[1]);
-                        self.w_q3(c[2]);
-                        self.w_q3(c[3]);
-                        self.w_q3(c[4]);
-                        self.w_q3(c[5]);
-                    }
-                    PATH_CLOSE => {}
-                    _ => unreachable!(),
-                }
-            }
-        } else {
-            self.w_u8(PATH_PREC_F32);
-            for (tag, c) in &els {
-                self.w_u8(*tag);
-                match *tag {
-                    PATH_MOVE | PATH_LINE => {
-                        self.w_f32(c[0]);
-                        self.w_f32(c[1]);
-                    }
-                    PATH_QUAD => {
-                        self.w_f32(c[0]);
-                        self.w_f32(c[1]);
-                        self.w_f32(c[2]);
-                        self.w_f32(c[3]);
-                    }
-                    PATH_CURVE => {
-                        self.w_f32(c[0]);
-                        self.w_f32(c[1]);
-                        self.w_f32(c[2]);
-                        self.w_f32(c[3]);
-                        self.w_f32(c[4]);
-                        self.w_f32(c[5]);
-                    }
-                    PATH_CLOSE => {}
-                    _ => unreachable!(),
+        let q3 = fits_q3(min_x) && fits_q3(max_x) && fits_q3(min_y) && fits_q3(max_y);
+        self.w_u8(if q3 { PATH_PREC_Q3 } else { PATH_PREC_F32 });
+        for (tag, c) in &els {
+            self.w_u8(*tag);
+            let count = match *tag {
+                PATH_MOVE | PATH_LINE => 2,
+                PATH_QUAD => 4,
+                PATH_CURVE => 6,
+                PATH_CLOSE => 0,
+                _ => unreachable!(),
+            };
+            for v in &c[..count] {
+                if q3 {
+                    self.w_q3(*v);
+                } else {
+                    self.w_f32(*v);
                 }
             }
         }
@@ -1126,10 +1202,7 @@ impl RecordingScene {
 
     #[inline]
     fn w_q3(&mut self, v: f32) {
-        let q = (v * Q3_UNITS_PER_PIXEL)
-            .round()
-            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        self.buf.extend_from_slice(&q.to_le_bytes());
+        self.buf.extend_from_slice(&q3_value(v).to_le_bytes());
     }
 
     /// Writes `tag` and its payload, collapsing an identical repeat to `PAINT_SAME_AS_PREV`.
@@ -1162,147 +1235,60 @@ impl RecordingScene {
         self.last_paint = None;
     }
 
-    fn w_paint(&mut self, p: &PaintRef<'_>, scale: (f64, f64), pattern_scale: (f64, f64)) {
+    #[inline]
+    fn w_paint(&mut self, p: &PaintRef<'_>, transform: Affine) {
+        if let Paint::Solid(c) = p {
+            self.w_solid_paint(c.to_rgba8());
+            return;
+        }
+        self.w_paint_other(p, transform);
+    }
+
+    #[inline(never)]
+    fn w_paint_other(&mut self, p: &PaintRef<'_>, transform: Affine) {
+        let scale = affine_scale(transform);
         match p {
-            Paint::Solid(c) => self.w_solid_paint(c.to_rgba8()),
             Paint::Gradient(g) => self.w_paint_op(PAINT_GRADIENT, |s| s.w_gradient(g)),
             Paint::Image(img_ref) => {
                 let hash = self.record_image(img_ref, scale);
                 self.w_paint_op(PAINT_IMAGE, |s| s.w_u64(hash));
             }
-            Paint::Pattern(pattern) => {
-                self.w_paint_op(PAINT_PATTERN, |s| s.w_pattern(pattern, pattern_scale))
-            }
             _ => self.w_solid_paint(peniko::Color::TRANSPARENT.to_rgba8()),
         }
     }
 
-    fn w_pattern(&mut self, pattern: &anyrender::Pattern, outer_scale: (f64, f64)) {
-        let tile = pattern.tile();
-        let saved_buf = std::mem::replace(&mut self.buf, std::mem::take(&mut self.pattern_scratch));
-        self.buf.clear();
-        let saved_op_count = self.op_count;
-        let saved_op_counts = self.op_counts;
-        let saved_glyph_run_count = self.glyph_run_count;
-        let saved_glyph_count = self.glyph_count;
-        let saved_dropped_paths = self.dropped_paths;
-        let saved_depth = self.depth;
-        let saved_max_depth = self.max_depth;
-        let saved_last_transform = self.last_transform.take();
-        let saved_last_solid = self.last_solid.take();
-        let saved_last_paint = self.last_paint.take();
-        let saved_has_filter = self.has_filter;
-        let saved_non_source_over = self.non_source_over;
-        let saved_unbalanced = self.unbalanced;
-        let saved_opaque_bg = std::mem::take(&mut self.opaque_bg_rects);
-        let saved_emit_parts = self.emit_parts;
-        let saved_emit_text_runs = self.emit_text_runs;
-        let saved_emit_glyph_text = self.emit_glyph_text;
-        let saved_pending_text = std::mem::take(&mut self.pending_text);
-        let saved_pending_text_ranges = std::mem::take(&mut self.pending_text_ranges);
-
-        self.op_count = 0;
-        self.glyph_run_count = 0;
-        self.glyph_count = 0;
-        self.dropped_paths = 0;
-        self.depth = 0;
-        self.has_filter = false;
-        self.non_source_over = false;
-        self.unbalanced = false;
-        self.emit_parts = false;
-        self.emit_text_runs = false;
-        self.emit_glyph_text = false;
-        self.pattern_depth += 1;
-        let saved_pattern_scale = self.pattern_scale;
-        self.pattern_scale = (
-            saved_pattern_scale.0 * outer_scale.0,
-            saved_pattern_scale.1 * outer_scale.1,
-        );
-
-        pattern.scene().replay(self, Affine::IDENTITY);
-
-        self.pattern_scale = saved_pattern_scale;
-        self.pattern_depth -= 1;
-        let sub_buf = std::mem::replace(&mut self.buf, saved_buf);
-        self.op_count = saved_op_count;
-        self.op_counts = saved_op_counts;
-        self.glyph_run_count = saved_glyph_run_count;
-        self.glyph_count = saved_glyph_count;
-        self.dropped_paths = saved_dropped_paths;
-        self.depth = saved_depth;
-        self.max_depth = saved_max_depth;
-        self.last_transform = saved_last_transform;
-        self.last_solid = saved_last_solid;
-        self.last_paint = saved_last_paint;
-        self.has_filter = saved_has_filter;
-        self.non_source_over = saved_non_source_over;
-        self.unbalanced = saved_unbalanced;
-        self.opaque_bg_rects = saved_opaque_bg;
-        self.emit_parts = saved_emit_parts;
-        self.emit_text_runs = saved_emit_text_runs;
-        self.emit_glyph_text = saved_emit_glyph_text;
-        self.pending_text = saved_pending_text;
-        self.pending_text_ranges = saved_pending_text_ranges;
-
-        self.w_f32(tile.x0 as f32);
-        self.w_f32(tile.y0 as f32);
-        self.w_f32(tile.x1 as f32);
-        self.w_f32(tile.y1 as f32);
-        self.w_u32(sub_buf.len() as u32);
-        self.buf.extend_from_slice(&sub_buf);
-        self.pattern_scratch = sub_buf;
-        self.pattern_scratch.clear();
-    }
-
     fn w_gradient(&mut self, g: &peniko::Gradient) {
         use peniko::GradientKind;
-        let (kind_tag, geom_floats): (u8, [f32; 6]) = match &g.kind {
-            GradientKind::Linear(pos) => (
-                0,
-                [
-                    pos.start.x as f32,
-                    pos.start.y as f32,
-                    pos.end.x as f32,
-                    pos.end.y as f32,
-                    0.0,
-                    0.0,
-                ],
-            ),
-            GradientKind::Radial(pos) => (
-                1,
-                [
-                    pos.start_center.x as f32,
-                    pos.start_center.y as f32,
-                    pos.start_radius,
-                    pos.end_center.x as f32,
-                    pos.end_center.y as f32,
-                    pos.end_radius,
-                ],
-            ),
-            GradientKind::Sweep(pos) => (
-                2,
-                [
-                    pos.center.x as f32,
-                    pos.center.y as f32,
-                    pos.start_angle,
-                    pos.end_angle,
-                    0.0,
-                    0.0,
-                ],
-            ),
-        };
-        let geom_len: usize = match kind_tag {
-            0 => 4,
-            1 => 6,
-            _ => 4,
-        };
-        self.w_u8(kind_tag);
+        self.w_u8(match &g.kind {
+            GradientKind::Linear(_) => 0,
+            GradientKind::Radial(_) => 1,
+            GradientKind::Sweep(_) => 2,
+        });
         self.w_u8(g.extend as u8);
         self.w_u8(g.interpolation_cs as u8);
         self.w_u8(g.hue_direction as u8);
         self.w_u8(g.interpolation_alpha_space as u8);
-        for v in &geom_floats[..geom_len] {
-            self.w_f32(*v);
+        match &g.kind {
+            GradientKind::Linear(pos) => {
+                self.w_f32(pos.start.x as f32);
+                self.w_f32(pos.start.y as f32);
+                self.w_f32(pos.end.x as f32);
+                self.w_f32(pos.end.y as f32);
+            }
+            GradientKind::Radial(pos) => {
+                self.w_f32(pos.start_center.x as f32);
+                self.w_f32(pos.start_center.y as f32);
+                self.w_f32(pos.start_radius);
+                self.w_f32(pos.end_center.x as f32);
+                self.w_f32(pos.end_center.y as f32);
+                self.w_f32(pos.end_radius);
+            }
+            GradientKind::Sweep(pos) => {
+                self.w_f32(pos.center.x as f32);
+                self.w_f32(pos.center.y as f32);
+                self.w_f32(pos.start_angle);
+                self.w_f32(pos.end_angle);
+            }
         }
         let stop_count = u16::try_from(g.stops.0.len()).unwrap_or(u16::MAX);
         self.w_u16(stop_count);
@@ -1321,10 +1307,8 @@ impl RecordingScene {
         if img.width == 0 || img.height == 0 {
             return 0;
         }
-        let needed_w =
-            ((img.width as f64 * scale.0 * self.pattern_scale.0).ceil() as u32).clamp(1, img.width);
-        let needed_h = ((img.height as f64 * scale.1 * self.pattern_scale.1).ceil() as u32)
-            .clamp(1, img.height);
+        let needed_w = ((img.width as f64 * scale.0).ceil() as u32).clamp(1, img.width);
+        let needed_h = ((img.height as f64 * scale.1).ceil() as u32).clamp(1, img.height);
         match img.format {
             ImageFormat::Rgba8 => {}
             _ => return 0,
@@ -1343,9 +1327,9 @@ impl RecordingScene {
             Some(key) => key,
             None => {
                 let content_hash = if encoded_payload {
-                    blob_content_hash(rgba)
+                    blob_content_hash(&img.data)
                 } else {
-                    image_hash_u64(rgba)
+                    image_content_hash(&img.data)
                 };
                 mix64(content_hash ^ ((img.width as u64) << 32), img.height)
             }
@@ -1412,8 +1396,8 @@ impl RecordingScene {
         if let Some(id) = self.fonts.iter().position(|(k, _)| *k == key) {
             return id as u32;
         }
-        let blob_hash = blob_content_hash(font.data.data());
-        let mut coord_bytes = Vec::with_capacity(coords.len() * 2);
+        let blob_hash = blob_content_hash(&font.data);
+        let mut coord_bytes: smallvec::SmallVec<[u8; 32]> = smallvec::SmallVec::new();
         for c in coords {
             coord_bytes.extend_from_slice(&c.to_le_bytes());
         }
@@ -1423,10 +1407,10 @@ impl RecordingScene {
         self.fonts.push((
             key,
             FontMeta {
-                upem,
                 stable_hash,
                 blob_hash,
                 face_index: font.index,
+                upem,
             },
         ));
         self.font_bytes
@@ -1449,21 +1433,315 @@ impl RecordingScene {
         let path_bytes = extract_glyph_outline(font, coords, glyph_id).unwrap_or_default();
         self.glyph_outlines.insert(key, path_bytes);
     }
+
+    fn w_coords(&mut self, coords: &[NormalizedCoord]) {
+        self.buf.reserve(coords.len() * 2);
+        for c in coords {
+            self.buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    fn w_text_ranges(&mut self, ranges: &[(u32, u32)]) {
+        let out = push_chunks::<8>(&mut self.buf, ranges.len());
+        for (dst, &(start, end)) in out.iter_mut().zip(ranges) {
+            let (a, b) = (start.to_le_bytes(), end.to_le_bytes());
+            *dst = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+        }
+    }
+
+    fn w_compact_glyphs<G: GlyphFields>(&mut self, glyphs: &[G]) {
+        let out = push_chunks::<6>(&mut self.buf, glyphs.len());
+        for (dst, g) in out.iter_mut().zip(glyphs) {
+            let (id, x) = ((g.id() as u16).to_le_bytes(), g.x().to_le_bytes());
+            *dst = [id[0], id[1], x[0], x[1], x[2], x[3]];
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn w_full_glyphs<G: GlyphFields>(&mut self, glyphs: &[G]) {
+        let out = push_chunks::<12>(&mut self.buf, glyphs.len());
+        for (dst, g) in out.iter_mut().zip(glyphs) {
+            let (id, x, y) = (
+                g.id().to_le_bytes(),
+                g.x().to_le_bytes(),
+                g.y().to_le_bytes(),
+            );
+            *dst = [
+                id[0], id[1], id[2], id[3], x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3],
+            ];
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_glyph_outlines(
+        &mut self,
+        font: &peniko::FontData,
+        normalized_coords: &[NormalizedCoord],
+        font_id: u32,
+        glyphs: &[AnyGlyph],
+    ) {
+        let stable = self.font_stable_hash(font_id);
+        let mut fresh: Vec<u32> = Vec::new();
+        {
+            let bits = self.glyph_seen.bits_for(stable);
+            for g in glyphs {
+                if !GlyphSeen::is_marked(bits, g.id) {
+                    fresh.push(g.id);
+                }
+            }
+        }
+        #[cfg(test)]
+        trip_test_paint_panic("before_record");
+        for &gid in &fresh {
+            self.record_glyph_outline(font, normalized_coords, font_id, gid);
+        }
+        if !fresh.is_empty() {
+            let bits = self.glyph_seen.bits_for(stable);
+            for gid in fresh {
+                GlyphSeen::mark(bits, gid);
+            }
+        }
+        #[cfg(test)]
+        trip_test_paint_panic("after_mark");
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_emit_glyph_text_run(
+        &mut self,
+        font: &peniko::FontData,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        paint_ref: &PaintRef<'_>,
+        brush_alpha: f32,
+        glyphs: &[AnyGlyph],
+    ) -> bool {
+        let synthetic_italic = glyph_transform.is_some_and(is_pure_skew);
+        if glyph_transform.is_some() && !synthetic_italic {
+            return false;
+        }
+        let Paint::Solid(c) = paint_ref else {
+            return false;
+        };
+        let mut rgba = c.to_rgba8();
+        if brush_alpha != 1.0 {
+            rgba.a = round_half_away(rgba.a as f32 * brush_alpha.clamp(0.0, 1.0)) as u8;
+        }
+        self.try_emit_text_run(
+            font,
+            font_id,
+            font_size,
+            normalized_coords,
+            transform,
+            rgba,
+            glyphs,
+            synthetic_italic,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn w_glyph_brush(&mut self, paint_ref: &PaintRef<'_>, transform: Affine) {
+        self.w_paint(paint_ref, transform);
+    }
+
+    /// Emit the pending text for a run of `glyph_count` glyphs, then clear its ranges.
+    fn emit_pending_glyph_text(&mut self, glyph_count: usize) {
+        let mut ranges = std::mem::take(&mut self.pending_text_ranges);
+        if !ranges.is_empty() && ranges.len() == glyph_count {
+            self.tag_untracked(TAG_GLYPH_TEXT);
+            let text = std::mem::take(&mut self.pending_text);
+            self.w_u32(text.len() as u32);
+            self.buf.extend_from_slice(text.as_bytes());
+            self.pending_text = text;
+            self.w_u32(ranges.len() as u32);
+            self.w_text_ranges(&ranges);
+        }
+        ranges.clear();
+        self.pending_text_ranges = ranges;
+    }
+
+    /// Write one glyph run: header, the brush from `write_paint`, then the glyph payload.
+    fn emit_glyph_run<G: GlyphFields>(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        compact: bool,
+        write_paint: impl FnOnce(&mut Self),
+        glyphs: &[G],
+    ) {
+        self.tag(
+            if compact {
+                TAG_GLYPH_RUN_COMPACT
+            } else {
+                TAG_GLYPH_RUN
+            },
+            OP_GLYPH_RUN,
+        );
+        self.w_u32(font_id);
+        self.w_f32(font_size);
+        let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
+        self.w_u16(coord_len);
+        self.w_coords(&normalized_coords[..coord_len as usize]);
+        self.w_transform(transform);
+        write_paint(self);
+        let n = glyphs.len() as u32;
+        if compact {
+            self.w_f32(glyphs[0].y());
+            self.w_u32(n);
+            self.w_compact_glyphs(glyphs);
+        } else {
+            self.w_u32(n);
+            self.w_full_glyphs(glyphs);
+        }
+        self.glyph_run_count += 1;
+        self.glyph_count += glyphs.len() as u64;
+    }
+
+    /// Record a solid glyph run straight from `PaintGlyph`s in replay mode.
+    pub(crate) fn draw_paint_glyph_run<G: GlyphFields>(
+        &mut self,
+        font: &peniko::FontData,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        color: peniko::Color,
+        glyphs: &[G],
+    ) {
+        if self.emit_text_runs || self.extract_glyph_outlines {
+            self.draw_paint_glyph_run_generic(
+                font,
+                font_size,
+                normalized_coords,
+                transform,
+                color,
+                glyphs,
+            );
+            return;
+        }
+        let font_id = self.record_font(font, normalized_coords);
+        if glyphs.is_empty() {
+            self.pending_text_ranges.clear();
+            return;
+        }
+        self.emit_pending_glyph_text(glyphs.len());
+        let compact = glyphs_compact(glyphs);
+        self.emit_glyph_run(
+            font_id,
+            font_size,
+            normalized_coords,
+            transform,
+            compact,
+            |scene| scene.w_solid_paint(color.to_rgba8()),
+            glyphs,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_paint_glyph_run_generic<G: GlyphFields>(
+        &mut self,
+        font: &peniko::FontData,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        color: peniko::Color,
+        glyphs: &[G],
+    ) {
+        let glyphs = glyphs.iter().map(|g| AnyGlyph {
+            id: g.id(),
+            x: g.x(),
+            y: g.y(),
+        });
+        self.draw_glyphs(
+            font,
+            font_size,
+            anyrender::GlyphPixelSnap::Hinted,
+            normalized_coords,
+            Vec2::ZERO,
+            PenikoFill::NonZero,
+            color,
+            1.0,
+            transform,
+            None,
+            glyphs,
+            AntiAliasing::Enabled,
+        );
+    }
+
+    /// Record a solid axis-aligned fill, the common background and border path, with one write.
+    pub(crate) fn fill_solid_rect(&mut self, transform: Affine, color: Rgba8, rect: kurbo::Rect) {
+        if self.next_path.is_some() {
+            self.fill(
+                PenikoFill::NonZero,
+                transform,
+                Color::from_rgba8(color.r, color.g, color.b, color.a),
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            );
+            return;
+        }
+        let color = if color.a == 255 {
+            color
+        } else {
+            Color::from_rgba8(color.r, color.g, color.b, color.a).to_rgba8()
+        };
+        self.tag(TAG_FILL, OP_FILL);
+        self.w_u8(0);
+        self.w_transform(transform);
+        self.w_brush_transform(None);
+        self.w_solid_paint(color);
+        let coords = [
+            rect.x0 as f32,
+            rect.y0 as f32,
+            rect.x1 as f32,
+            rect.y1 as f32,
+        ];
+        self.w_rect_coords(coords[0], coords[1], coords[2], coords[3]);
+        self.note_opaque_bg(color, coords, transform);
+    }
+
+    /// Record an opaque full-viewport background candidate for the replay pre-scan.
+    fn note_opaque_bg(&mut self, color: Rgba8, coords: [f32; 4], transform: Affine) {
+        if self.depth != 0 || color.a != 255 || transform != Affine::IDENTITY {
+            return;
+        }
+        let [x0, y0, x1, y1] = coords;
+        let (rx0, rx1) = (x0.min(x1) as f64, x0.max(x1) as f64);
+        let (ry0, ry1) = (y0.min(y1) as f64, y0.max(y1) as f64);
+        const EPS: f64 = 1e-3;
+        let on_edge = |v: f64| {
+            let frac = v - v.floor();
+            frac <= EPS || frac >= 1.0 - EPS
+        };
+        if rx0 <= 0.0 && ry0 <= 0.0 && on_edge(rx0) && on_edge(ry0) && on_edge(rx1) && on_edge(ry1)
+        {
+            self.opaque_bg_rects.push((rx1, ry1));
+        }
+    }
 }
 
 struct FontTables {
-    rev: Vec<Option<u32>>,
+    rev: Vec<u32>,
     hmtx: Vec<u16>,
 }
 
 #[derive(Default)]
 pub struct FontTableCache {
-    fonts: HashMap<u64, Option<FontTables>>,
+    fonts: FxHashMap<u64, Option<FontTables>>,
 }
 
 const MAX_CACHED_FONTS: usize = 32;
 
-fn cap_fonts<V>(map: &mut HashMap<u64, V>, key: u64) {
+fn cap_fonts<V>(map: &mut FxHashMap<u64, V>, key: u64) {
     if map.len() >= MAX_CACHED_FONTS && !map.contains_key(&key) {
         map.clear();
     }
@@ -1471,7 +1749,7 @@ fn cap_fonts<V>(map: &mut HashMap<u64, V>, key: u64) {
 
 #[derive(Default)]
 pub struct GlyphSeen {
-    fonts: HashMap<u64, Vec<u64>>,
+    fonts: FxHashMap<u64, Vec<u64>>,
 }
 
 impl GlyphSeen {
@@ -1526,6 +1804,57 @@ pub(crate) fn is_pure_skew(t: Affine) -> bool {
         && c[2].abs() > EPS
 }
 
+/// Reserve room for `count` records of `N` bytes and return them as fixed-size arrays.
+fn push_chunks<const N: usize>(buf: &mut Vec<u8>, count: usize) -> &mut [[u8; N]] {
+    let start = buf.len();
+    buf.resize(start + count * N, 0);
+    buf[start..].as_chunks_mut::<N>().0
+}
+
+/// The position fields of a glyph that a scene glyph run writes.
+pub(crate) trait GlyphFields: Copy {
+    fn id(self) -> u32;
+    fn x(self) -> f32;
+    fn y(self) -> f32;
+}
+
+impl GlyphFields for AnyGlyph {
+    fn id(self) -> u32 {
+        self.id
+    }
+    fn x(self) -> f32 {
+        self.x
+    }
+    fn y(self) -> f32 {
+        self.y
+    }
+}
+
+fn glyphs_compact<G: GlyphFields>(glyphs: &[G]) -> bool {
+    let Some(first) = glyphs.first() else {
+        return true;
+    };
+    let y = first.y().to_bits();
+    glyphs
+        .iter()
+        .all(|g| g.id() <= u16::MAX as u32 && g.y().to_bits() == y)
+}
+
+/// A synthetic oblique run with one baseline keeps the slant local to the run.
+#[cold]
+#[inline(never)]
+fn combined_glyph_transform(transform: Affine, gt: Affine, glyphs: &[AnyGlyph]) -> Affine {
+    let c = gt.as_coeffs();
+    let uniform_y = glyphs
+        .first()
+        .map(|g| g.y)
+        .filter(|y| glyphs.iter().all(|g| (g.y - *y).abs() < 1e-6));
+    match (is_pure_skew(gt), uniform_y) {
+        (true, Some(y)) => transform * Affine::translate((-(c[2] * y as f64), 0.0)) * gt,
+        _ => transform * gt,
+    }
+}
+
 impl RenderContext for RecordingScene {}
 
 fn part_code(p: anyrender::ScenePart) -> u8 {
@@ -1574,8 +1903,14 @@ impl anyrender::PaintScene for RecordingScene {
         if !self.emit_glyph_text {
             return;
         }
-        let lo = glyph_ranges.iter().map(|r| r.start).min().unwrap_or(0);
-        let hi = glyph_ranges.iter().map(|r| r.end).max().unwrap_or(0);
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for range in glyph_ranges {
+            lo = lo.min(range.start);
+            hi = hi.max(range.end);
+        }
+        if lo == usize::MAX {
+            lo = 0;
+        }
         let Some(slice) = text.get(lo..hi) else {
             return;
         };
@@ -1583,6 +1918,7 @@ impl anyrender::PaintScene for RecordingScene {
             return;
         }
         self.pending_text.push_str(slice);
+        self.pending_text_ranges.reserve(glyph_ranges.len());
         self.pending_text_ranges.extend(
             glyph_ranges
                 .iter()
@@ -1602,23 +1938,21 @@ impl anyrender::PaintScene for RecordingScene {
         self.last_transform = None;
         self.last_solid = None;
         self.last_paint = None;
+        self.paths.clear();
+        self.next_path = None;
         self.has_filter = false;
         self.non_source_over = false;
         self.unbalanced = false;
         self.opaque_bg_rects.clear();
-        self.pattern_depth = 0;
-        self.pattern_scale = (1.0, 1.0);
         self.pending_text.clear();
         self.pending_text_ranges.clear();
     }
 
-    // The wire carries no clip fill rule, so clips replay non-zero.
-    // blitz-paint only clips non-zero; an SVG `clip-rule: evenodd`
-    // clip-path (anyrender_svg) loses its rule, as it did before
-    // anyrender 0.14 added the parameter.
+    // TAG_EVEN_ODD_CLIP carries an even-odd clip's fill rule; clips without it replay
+    // non-zero, and rectangles skip it because both rules fill them alike.
     fn push_layer(
         &mut self,
-        _fill: PenikoFill,
+        fill: PenikoFill,
         blend: impl Into<BlendMode>,
         alpha: f32,
         transform: Affine,
@@ -1626,6 +1960,9 @@ impl anyrender::PaintScene for RecordingScene {
         filter: Option<Arc<anyrender::Filter>>,
         backdrop_filter: Option<Arc<anyrender::Filter>>,
     ) {
+        if matches!(fill, PenikoFill::EvenOdd) && clip.as_rect().is_none() {
+            self.tag_untracked(TAG_EVEN_ODD_CLIP);
+        }
         if let Some(ref f) = filter {
             self.w_layer_filter(TAG_LAYER_FILTER, f);
         }
@@ -1651,9 +1988,11 @@ impl anyrender::PaintScene for RecordingScene {
         }
     }
 
-    fn push_clip_layer(&mut self, _fill: PenikoFill, transform: Affine, clip: &impl Shape) {
+    fn push_clip_layer(&mut self, fill: PenikoFill, transform: Affine, clip: &impl Shape) {
         if clip.as_rect().is_some() {
             self.tag_untracked(TAG_RECT_CLIP);
+        } else if matches!(fill, PenikoFill::EvenOdd) {
+            self.tag_untracked(TAG_EVEN_ODD_CLIP);
         }
         self.tag(TAG_PUSH_CLIP_LAYER, OP_PUSH_CLIP_LAYER);
         self.w_transform(transform);
@@ -1669,13 +2008,15 @@ impl anyrender::PaintScene for RecordingScene {
     // Counted with the compositing layers: a mask layer is one in every backend.
     fn push_mask_layer(
         &mut self,
-        _fill: PenikoFill,
+        fill: PenikoFill,
         mode: MaskMode,
         transform: Affine,
         clip: &impl Shape,
     ) {
         if clip.as_rect().is_some() {
             self.tag_untracked(TAG_RECT_CLIP);
+        } else if matches!(fill, PenikoFill::EvenOdd) {
+            self.tag_untracked(TAG_EVEN_ODD_CLIP);
         }
         self.non_source_over = true;
         self.tag(TAG_PUSH_MASK_LAYER, OP_PUSH_LAYER);
@@ -1711,9 +2052,6 @@ impl anyrender::PaintScene for RecordingScene {
         anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
         if !anti_aliasing.is_enabled() {
             self.tag_untracked(TAG_ALIASED);
         }
@@ -1730,24 +2068,15 @@ impl anyrender::PaintScene for RecordingScene {
             kurbo::Join::Round => 1,
             kurbo::Join::Bevel => 2,
         });
-        let dashes: Vec<f32> = style
-            .dash_pattern
-            .iter()
-            .take(255)
-            .map(|d| *d as f32)
-            .collect();
+        let dash_len = style.dash_pattern.len().min(255);
         self.w_f32(style.dash_offset as f32);
-        self.w_u8(dashes.len() as u8);
-        for d in &dashes {
-            self.w_f32(*d);
+        self.w_u8(dash_len as u8);
+        for d in &style.dash_pattern[..dash_len] {
+            self.w_f32(*d as f32);
         }
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        self.w_paint(
-            &paint_ref,
-            affine_scale(transform),
-            affine_scale(transform * brush_transform.unwrap_or(Affine::IDENTITY)),
-        );
+        self.w_paint(&paint_ref, transform);
         if !self.w_path(shape, transform) {
             self.dropped_paths += 1;
         }
@@ -1763,9 +2092,6 @@ impl anyrender::PaintScene for RecordingScene {
         anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
         if !anti_aliasing.is_enabled() {
             self.tag_untracked(TAG_ALIASED);
         }
@@ -1776,33 +2102,13 @@ impl anyrender::PaintScene for RecordingScene {
         });
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        self.w_paint(
-            &paint_ref,
-            affine_scale(transform),
-            affine_scale(transform * brush_transform.unwrap_or(Affine::IDENTITY)),
-        );
+        self.w_paint(&paint_ref, transform);
         let (has_path, maybe_rect) = self.w_path_opt_rect(shape, true, transform);
         if !has_path {
             self.dropped_paths += 1;
         }
-        if self.depth == 0 {
-            if let (Paint::Solid(c), Some([x0, y0, x1, y1])) = (&paint_ref, maybe_rect) {
-                if c.to_rgba8().a == 255 && transform == Affine::IDENTITY {
-                    let (rx0, rx1) = (x0.min(x1) as f64, x0.max(x1) as f64);
-                    let (ry0, ry1) = (y0.min(y1) as f64, y0.max(y1) as f64);
-                    const EPS: f64 = 1e-3;
-                    let on_edge = |v: f64| (v - v.round()).abs() <= EPS;
-                    if rx0 <= 0.0
-                        && ry0 <= 0.0
-                        && on_edge(rx0)
-                        && on_edge(ry0)
-                        && on_edge(rx1)
-                        && on_edge(ry1)
-                    {
-                        self.opaque_bg_rects.push((rx1, ry1));
-                    }
-                }
-            }
+        if let (Paint::Solid(c), Some(coords)) = (&paint_ref, maybe_rect) {
+            self.note_opaque_bg(c.to_rgba8(), coords, transform);
         }
     }
 
@@ -1823,158 +2129,68 @@ impl anyrender::PaintScene for RecordingScene {
         _anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
         let font_id = self.record_font(font, normalized_coords);
         let mut collected = std::mem::take(&mut self.glyph_scratch);
         collected.clear();
+        collected.reserve(glyphs.size_hint().0);
         collected.extend(glyphs);
-        // Text given for this run applies to it alone.
-        let mut text_ranges = std::mem::take(&mut self.pending_text_ranges);
-        let has_text = !text_ranges.is_empty() && text_ranges.len() == collected.len();
         if collected.is_empty() {
             self.glyph_scratch = collected;
-            text_ranges.clear();
-            self.pending_text_ranges = text_ranges;
+            self.pending_text_ranges.clear();
             return;
         }
         if self.extract_glyph_outlines {
-            let stable = self.font_stable_hash(font_id);
-            let mut fresh: Vec<u32> = Vec::new();
-            {
-                let bits = self.glyph_seen.bits_for(stable);
-                for g in &collected {
-                    if !GlyphSeen::is_marked(bits, g.id) {
-                        fresh.push(g.id);
-                    }
-                }
-            }
-            #[cfg(test)]
-            trip_test_paint_panic("before_record");
-            for &gid in &fresh {
-                self.record_glyph_outline(font, normalized_coords, font_id, gid);
-            }
-            if !fresh.is_empty() {
-                let bits = self.glyph_seen.bits_for(stable);
-                for gid in fresh {
-                    GlyphSeen::mark(bits, gid);
-                }
-            }
-            #[cfg(test)]
-            trip_test_paint_panic("after_mark");
+            self.collect_glyph_outlines(font, normalized_coords, font_id, &collected);
         }
 
-        let synthetic_italic = glyph_transform.is_some_and(is_pure_skew);
-        let text_run_emitted =
-            if self.emit_text_runs && (glyph_transform.is_none() || synthetic_italic) {
-                if let Paint::Solid(c) = &paint_ref {
-                    let mut rgba = c.to_rgba8();
-                    rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
-                    self.try_emit_text_run(
-                        font,
-                        font_id,
-                        font_size,
-                        normalized_coords,
-                        transform,
-                        rgba,
-                        &collected,
-                        synthetic_italic,
-                    )
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+        let text_run_emitted = self.emit_text_runs
+            && self.try_emit_glyph_text_run(
+                font,
+                font_id,
+                font_size,
+                normalized_coords,
+                transform,
+                glyph_transform,
+                &paint_ref,
+                brush_alpha,
+                &collected,
+            );
 
         if text_run_emitted {
             self.glyph_run_count += 1;
             self.glyph_count += collected.len() as u64;
             self.glyph_scratch = collected;
+            // Text given for this run applies to it alone.
+            self.pending_text_ranges.clear();
             return;
         }
 
-        if has_text {
-            self.tag_untracked(TAG_GLYPH_TEXT);
-            let text = std::mem::take(&mut self.pending_text);
-            self.w_u32(text.len() as u32);
-            self.buf.extend_from_slice(text.as_bytes());
-            self.pending_text = text;
-            self.w_u32(text_ranges.len() as u32);
-            for &(start, end) in &text_ranges {
-                self.w_u32(start);
-                self.w_u32(end);
-            }
-        }
-        text_ranges.clear();
-        self.pending_text_ranges = text_ranges;
-
-        let first_y_bits = collected[0].y.to_bits();
-        let compact = collected
-            .iter()
-            .all(|g| g.id <= u16::MAX as u32 && g.y.to_bits() == first_y_bits);
-        self.tag(
-            if compact {
-                TAG_GLYPH_RUN_COMPACT
-            } else {
-                TAG_GLYPH_RUN
-            },
-            OP_GLYPH_RUN,
-        );
-        self.w_u32(font_id);
-        self.w_f32(font_size);
-
-        let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
-        self.w_u16(coord_len);
-        for c in &normalized_coords[..coord_len as usize] {
-            self.w_i16(*c);
-        }
-
-        let combined = if let Some(gt) = glyph_transform {
-            let c = gt.as_coeffs();
-            let uniform_y = collected
-                .first()
-                .map(|g| g.y)
-                .filter(|y| collected.iter().all(|g| (g.y - *y).abs() < 1e-6));
-            match (is_pure_skew(gt), uniform_y) {
-                (true, Some(y)) => transform * Affine::translate((-(c[2] * y as f64), 0.0)) * gt,
-                _ => transform * gt,
-            }
-        } else {
-            transform
+        self.emit_pending_glyph_text(collected.len());
+        let compact = glyphs_compact(&collected);
+        let combined = match glyph_transform {
+            Some(gt) => combined_glyph_transform(transform, gt, &collected),
+            None => transform,
         };
-        self.w_transform(combined);
-
-        match &paint_ref {
-            Paint::Solid(c) => {
-                let mut rgba = c.to_rgba8();
-                rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
-                self.w_solid_paint(rgba);
-            }
-            // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
-            // `brush_alpha < 1.0` with a Pattern or Gradient paint.
-            _ => self.w_paint(&paint_ref, affine_scale(transform), affine_scale(transform)),
-        }
-
-        let n = collected.len() as u32;
-        if compact {
-            self.w_f32(collected[0].y);
-            self.w_u32(n);
-            for g in &collected {
-                self.w_u16(g.id as u16);
-                self.w_f32(g.x);
-            }
-        } else {
-            self.w_u32(n);
-            for g in &collected {
-                self.w_u32(g.id);
-                self.w_f32(g.x);
-                self.w_f32(g.y);
-            }
-        }
-        self.glyph_run_count += 1;
-        self.glyph_count += collected.len() as u64;
+        self.emit_glyph_run(
+            font_id,
+            font_size,
+            normalized_coords,
+            combined,
+            compact,
+            |scene| match &paint_ref {
+                Paint::Solid(c) => {
+                    let mut rgba = c.to_rgba8();
+                    if brush_alpha != 1.0 {
+                        rgba.a = round_half_away(rgba.a as f32 * brush_alpha.clamp(0.0, 1.0)) as u8;
+                    }
+                    scene.w_solid_paint(rgba);
+                }
+                // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
+                // `brush_alpha < 1.0` with a non-solid paint.
+                _ => scene.w_glyph_brush(&paint_ref, transform),
+            },
+            &collected,
+        );
         self.glyph_scratch = collected;
     }
 
@@ -1988,6 +2204,17 @@ impl anyrender::PaintScene for RecordingScene {
         color: Color,
         kind: BoxShadowKind,
     ) {
+        // A CSS length can overflow f32; keep the wire finite and bounded.
+        let clamp = |v: f64| {
+            if v.is_finite() {
+                v.clamp(-MAX_SHADOW_PARAM, MAX_SHADOW_PARAM)
+            } else {
+                0.0
+            }
+        };
+        let (offset_x, offset_y) = (clamp(offset.x), clamp(offset.y));
+        let spread = clamp(spread);
+        let std_dev = clamp(std_dev);
         self.tag(TAG_BOX_SHADOW, OP_BOX_SHADOW);
         self.w_transform(transform);
         let r = box_shape.rect;
@@ -2004,8 +2231,8 @@ impl anyrender::PaintScene for RecordingScene {
             self.w_f32(v.x as f32);
             self.w_f32(v.y as f32);
         }
-        self.w_f32(offset.x as f32);
-        self.w_f32(offset.y as f32);
+        self.w_f32(offset_x as f32);
+        self.w_f32(offset_y as f32);
         self.w_f32(spread as f32);
         self.w_f32(std_dev as f32);
         self.w_rgba8(color.to_rgba8());
@@ -2084,6 +2311,54 @@ fn els_as_axis_aligned_rect(els: &[(u8, [f32; 6])]) -> Option<(f32, f32, f32, f3
     Some((min_x, min_y, max_x, max_y))
 }
 
+fn write_scene_resources(
+    out: &mut Vec<u8>,
+    images: &FxHashMap<u64, ImageInfo>,
+    fonts: &[(FontKey, FontMeta)],
+) {
+    let total_count = images.len() + fonts.len();
+    out.extend_from_slice(&(total_count as u32).to_le_bytes());
+    let entries: Vec<_> = images.iter().collect();
+    let order = sorted_indices(entries.len(), &mut |&a, &b| entries[a].0.cmp(entries[b].0));
+    for index in order {
+        let (hash, info) = entries[index];
+        let mut hint = [0u8; IMAGE_REF_HINT_BYTES];
+        let payload: &[u8] = match info.format {
+            0 => info.wire_bytes.data(),
+            2 | IMAGE_FORMAT_ENGINE_REF => {
+                hint[0..4].copy_from_slice(&info.needed_w.to_le_bytes());
+                hint[4..8].copy_from_slice(&info.needed_h.to_le_bytes());
+                &hint
+            }
+            _ => &[],
+        };
+        write_resource_entry(
+            out,
+            *hash,
+            info.width,
+            info.height,
+            RES_KIND_IMAGE,
+            info.format,
+            payload,
+        );
+    }
+    for (font_id, (_, meta)) in fonts.iter().enumerate() {
+        let mut payload = [0u8; FONT_METADATA_BYTES];
+        payload[0..8].copy_from_slice(&meta.stable_hash.to_le_bytes());
+        payload[8..16].copy_from_slice(&meta.blob_hash.to_le_bytes());
+        payload[16..20].copy_from_slice(&meta.face_index.to_le_bytes());
+        write_resource_entry(
+            out,
+            font_id as u64,
+            0,
+            meta.upem as u32,
+            RES_KIND_FONT_METADATA,
+            0,
+            &payload,
+        );
+    }
+}
+
 fn write_resource_entry(
     out: &mut Vec<u8>,
     hash: u64,
@@ -2123,7 +2398,7 @@ pub fn extract_font_metrics(font_bytes: &[u8], font_index: u32) -> Option<Vec<u8
         font_ref.maxp().ok()?.num_glyphs() as u32
     };
 
-    let mut cmap_pairs: Vec<(u32, u16)> = Vec::with_capacity(4096);
+    let mut cmap_pairs: Vec<(u32, u16)> = Vec::with_capacity(512);
     for (codepoint, gid) in charmap.mappings() {
         let gid_u16 = u32::from(gid) as u16;
         if gid_u16 == 0 {
@@ -2131,7 +2406,9 @@ pub fn extract_font_metrics(font_bytes: &[u8], font_index: u32) -> Option<Vec<u8
         }
         cmap_pairs.push((codepoint, gid_u16));
     }
-    cmap_pairs.sort_by_key(|(cp, _)| *cp);
+    let cmap_order = sorted_indices(cmap_pairs.len(), &mut |&a, &b| {
+        cmap_pairs[a].0.cmp(&cmap_pairs[b].0)
+    });
 
     let metrics =
         font_ref.glyph_metrics(skrifa::instance::Size::unscaled(), LocationRef::default());
@@ -2143,7 +2420,8 @@ pub fn extract_font_metrics(font_bytes: &[u8], font_index: u32) -> Option<Vec<u8
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&num_glyphs.to_le_bytes());
     out.extend_from_slice(&cmap_count.to_le_bytes());
-    for (cp, gid) in &cmap_pairs {
+    for index in cmap_order {
+        let (cp, gid) = cmap_pairs[index];
         out.extend_from_slice(&cp.to_le_bytes());
         out.extend_from_slice(&gid.to_le_bytes());
     }
@@ -2155,21 +2433,23 @@ pub fn extract_font_metrics(font_bytes: &[u8], font_index: u32) -> Option<Vec<u8
     Some(out)
 }
 
-pub fn build_reverse_cmap(font_bytes: &[u8], font_index: u32) -> Option<Vec<Option<u32>>> {
+/// Sentinel for a glyph with no reverse cmap entry; valid codepoints stop at 0x10FFFF.
+const NO_REVERSE_CMAP: u32 = u32::MAX;
+
+pub fn build_reverse_cmap(font_bytes: &[u8], font_index: u32) -> Option<Vec<u32>> {
     use skrifa::raw::{FontRef, TableProvider};
     use skrifa::MetadataProvider;
     let font_ref = FontRef::from_index(font_bytes, font_index).ok()?;
     let num_glyphs = font_ref.maxp().ok()?.num_glyphs() as usize;
-    let mut rev: Vec<Option<u32>> = vec![None; num_glyphs];
+    let mut rev: Vec<u32> = vec![NO_REVERSE_CMAP; num_glyphs];
     for (codepoint, gid) in font_ref.charmap().mappings() {
         let idx = u32::from(gid) as usize;
         if idx >= num_glyphs {
             continue;
         }
-        match rev[idx] {
-            None => rev[idx] = Some(codepoint),
-            Some(existing) if codepoint < existing => rev[idx] = Some(codepoint),
-            _ => {}
+        let slot = &mut rev[idx];
+        if *slot == NO_REVERSE_CMAP || codepoint < *slot {
+            *slot = codepoint;
         }
     }
     Some(rev)
@@ -2278,21 +2558,78 @@ fn extract_glyph_outline(
     Some(pen.out)
 }
 
-pub(crate) fn blob_content_hash(blob_bytes: &[u8]) -> u64 {
-    thread_local! {
-        static BLOB_HASH_CACHE: std::cell::RefCell<HashMap<usize, u64>> =
-            std::cell::RefCell::new(HashMap::new());
+const MAX_CACHED_BLOB_HASHES: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BlobHashKind {
+    Fx,
+    Image,
+}
+
+type BlobHashKey = (usize, usize, BlobHashKind);
+type BlobHashCache = FxHashMap<BlobHashKey, (WeakBlob<u8>, u64)>;
+
+thread_local! {
+    static BLOB_HASH_CACHE: std::cell::RefCell<BlobHashCache> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
+fn blob_hash_key(blob: &Blob<u8>, kind: BlobHashKind) -> BlobHashKey {
+    (blob.data().as_ptr() as usize, blob.len(), kind)
+}
+
+fn insert_blob_hash(cache: &mut BlobHashCache, key: BlobHashKey, blob: &Blob<u8>, hash: u64) {
+    if cache.len() >= MAX_CACHED_BLOB_HASHES {
+        cache.retain(|_, (owner, _)| owner.upgrade().is_some());
+        if cache.len() >= MAX_CACHED_BLOB_HASHES {
+            cache.clear();
+        }
     }
-    let ptr = blob_bytes.as_ptr() as usize;
+    cache.insert(key, (blob.downgrade(), hash));
+}
+
+fn cached_blob_hash(
+    blob: &Blob<u8>,
+    kind: BlobHashKind,
+    compute: impl FnOnce(&[u8]) -> u64,
+) -> u64 {
+    let key = blob_hash_key(blob, kind);
     BLOB_HASH_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        if let Some(h) = cache.get(&ptr) {
-            return *h;
+        if let Some((owner, hash)) = cache.get(&key) {
+            if owner.upgrade().is_some() {
+                return *hash;
+            }
         }
-        let h = fx_hash_u64(blob_bytes);
-        cache.insert(ptr, h);
-        h
+        let hash = compute(blob.data());
+        insert_blob_hash(&mut cache, key, blob, hash);
+        hash
     })
+}
+
+/// Remember `hash` for `blob` so the first paint does not hash its bytes again.
+pub(crate) fn remember_blob_hash(blob: &Blob<u8>, hash: u64) {
+    let key = blob_hash_key(blob, BlobHashKind::Fx);
+    BLOB_HASH_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if let Some((owner, _)) = cache.get(&key) {
+            if owner.upgrade().is_some() {
+                return;
+            }
+        }
+        insert_blob_hash(&mut cache, key, blob, hash);
+    });
+}
+
+/// Content hash of `blob`, remembered by address while its data is alive. A freed address can be
+/// reused by other data, so an entry whose blob is gone never counts.
+pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
+    cached_blob_hash(blob, BlobHashKind::Fx, fx_hash_u64)
+}
+
+/// Raw RGBA content hash of `blob`, cached the same way so a repaint does not rehash pixels.
+fn image_content_hash(blob: &Blob<u8>) -> u64 {
+    cached_blob_hash(blob, BlobHashKind::Image, image_hash_u64)
 }
 
 fn mix_coord_hash(blob_h: u64, coord_bytes: &[u8]) -> u64 {
@@ -2326,21 +2663,20 @@ pub(crate) fn font_data_key(blob_hash: u64, face_index: u32) -> u64 {
     mix64(blob_hash, face_index)
 }
 
-pub(crate) fn fx_hash_u64(bytes: &[u8]) -> u64 {
+pub(crate) const fn fx_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let mut h: u64 = SEED;
+    let (words, tail) = bytes.as_chunks::<8>();
     let mut i = 0;
-    while i + 8 <= bytes.len() {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&bytes[i..i + 8]);
-        let w = u64::from_le_bytes(buf);
-        h = h.rotate_left(5) ^ w;
-        h = h.wrapping_mul(K);
-        i += 8;
+    while i < words.len() {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(words[i])).wrapping_mul(K);
+        i += 1;
     }
-    for &b in &bytes[i..] {
-        h = (h ^ b as u64).wrapping_mul(K);
+    let mut i = 0;
+    while i < tail.len() {
+        h = (h ^ tail[i] as u64).wrapping_mul(K);
+        i += 1;
     }
     h ^ (bytes.len() as u64)
 }
@@ -2351,18 +2687,17 @@ pub(crate) fn image_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let step = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
-    let word = |c: &[u8]| u64::from_le_bytes(std::array::from_fn(|i| c[i]));
     let mut lanes = [SEED, SEED ^ 1, SEED ^ 2, SEED ^ 3];
     let (blocks, tail) = bytes.as_chunks::<32>();
     for block in blocks {
         for (lane, w) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
-            *lane = step(*lane, word(w));
+            *lane = step(*lane, u64::from_le_bytes(*w));
         }
     }
     let mut h = lanes[1..].iter().fold(lanes[0], |h, &l| step(h, l));
     let (words, tail) = tail.as_chunks::<8>();
     for w in words {
-        h = step(h, word(w));
+        h = step(h, u64::from_le_bytes(*w));
     }
     for &b in tail {
         h = (h ^ b as u64).wrapping_mul(K);
@@ -2373,84 +2708,85 @@ pub(crate) fn image_hash_u64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyrender::PaintScene as _;
     use kurbo::Rect;
+    use wave_paint::PaintGlyph;
 
     #[test]
-    fn pattern_fills_tile_only_the_visible_area() {
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            PenikoFill::NonZero,
-            Affine::IDENTITY,
-            Color::BLACK,
-            None,
-            &Rect::new(0.0, 0.0, 5.0, 5.0),
-            AntiAliasing::Enabled,
-        );
-        let pattern = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 10.0, 10.0));
-        let fill_tall_box = |scene: &mut RecordingScene| {
-            let tall = Rect::new(0.0, 0.0, 1280.0, 20_000.0);
-            let aa = AntiAliasing::Enabled;
-            scene.fill(
-                PenikoFill::NonZero,
-                Affine::IDENTITY,
-                &pattern,
-                None,
-                &tall,
-                aa,
-            );
-            scene.op_count()
-        };
-        let mut culled = RecordingScene::new();
-        culled.set_viewport(1280, 720, 0, 0);
-        let mut unbounded = RecordingScene::new();
-        // KSC0 v19 encodes Pattern fills directly as a single PAINT_PATTERN op instead of
-        // expanding tiles into thousands of ops, regardless of viewport bounds.
-        let (culled_ops, unbounded_ops) =
-            (fill_tall_box(&mut culled), fill_tall_box(&mut unbounded));
-        assert_eq!(culled_ops, 1);
-        assert_eq!(unbounded_ops, 1);
+    fn glyph_and_range_writers_match_a_per_glyph_writer() {
+        let glyphs: Vec<PaintGlyph> = (0..70u32)
+            .map(|i| PaintGlyph {
+                glyph_id: 65_530 + i,
+                x: i as f32 * 1.25 - 3.5,
+                y: -7.5,
+                source_start: i * 2,
+                source_end: i * 2 + 1,
+            })
+            .collect();
+        let ranges: Vec<(u32, u32)> = (0..70u32).map(|i| (i * 3, i * 3 + 2)).collect();
+        let compact: Vec<u8> = glyphs
+            .iter()
+            .flat_map(|g| {
+                let mut out = (g.glyph_id as u16).to_le_bytes().to_vec();
+                out.extend_from_slice(&g.x.to_le_bytes());
+                out
+            })
+            .collect();
+        let full: Vec<u8> = glyphs
+            .iter()
+            .flat_map(|g| {
+                let mut out = g.glyph_id.to_le_bytes().to_vec();
+                out.extend_from_slice(&g.x.to_le_bytes());
+                out.extend_from_slice(&g.y.to_le_bytes());
+                out
+            })
+            .collect();
+        let text: Vec<u8> = ranges
+            .iter()
+            .flat_map(|&(start, end)| {
+                let mut out = start.to_le_bytes().to_vec();
+                out.extend_from_slice(&end.to_le_bytes());
+                out
+            })
+            .collect();
+        let mut scene = RecordingScene::for_replay();
+        scene.w_compact_glyphs(&glyphs);
+        assert_eq!(scene.buf, compact, "compact glyphs");
+        let mut scene = RecordingScene::for_replay();
+        scene.w_full_glyphs(&glyphs);
+        assert_eq!(scene.buf, full, "full glyphs");
+        let mut scene = RecordingScene::for_replay();
+        scene.w_text_ranges(&ranges);
+        assert_eq!(scene.buf, text, "text ranges");
     }
 
     #[test]
-    fn pattern_outer_scale_reaches_nested_image_decode_hint() {
-        let (w, h) = (4096u32, 8u32);
-        let image = peniko::ImageData {
-            data: Blob::from(vec![0u8; 16]),
-            format: peniko::ImageFormat::Rgba8,
-            alpha_type: peniko::ImageAlphaType::Alpha,
-            width: w,
-            height: h,
+    fn a_named_path_is_copied_as_it_was_written() {
+        let mut path = kurbo::BezPath::new();
+        path.move_to((1.0, 1.0));
+        path.curve_to((9.0, 1.0), (9.0, 9.0), (1.0, 9.0));
+        path.close_path();
+        let square = Rect::new(0.0, 0.0, 9.0, 9.0).to_path(0.1);
+        let empty = kurbo::BezPath::new();
+        let record = |is_named: bool| {
+            let mut scene = RecordingScene::for_replay();
+            let mut copies = 0;
+            for step in 0..4 {
+                let at = Affine::translate((f64::from(step) * 10.0, 0.0));
+                for (name, shape) in [(7, &path), (8, &square)] {
+                    let is_known = is_named && scene.name_next_path(name, true);
+                    copies += u32::from(is_known);
+                    let given = if is_known { &empty } else { shape };
+                    let (rule, aa) = (PenikoFill::NonZero, AntiAliasing::Enabled);
+                    scene.fill(rule, at, Color::BLACK, None, given, aa);
+                    scene.stroke(&Stroke::new(1.0), at, Color::BLACK, None, shape, aa);
+                }
+            }
+            (scene.op_stream().to_vec(), copies)
         };
-        let brush = peniko::ImageBrush::new(image);
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            PenikoFill::NonZero,
-            Affine::scale(0.25),
-            brush.as_ref(),
-            None,
-            &Rect::new(0.0, 0.0, w as f64, h as f64),
-            AntiAliasing::Enabled,
-        );
-        let pattern = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 1024.0, 2.0));
-        let hint = |transform: Affine, brush_transform: Option<Affine>| {
-            let mut rec = RecordingScene::for_replay();
-            rec.set_viewport(64, 64, 0, 0);
-            rec.fill(
-                PenikoFill::NonZero,
-                transform,
-                &pattern,
-                brush_transform,
-                &Rect::new(0.0, 0.0, 64.0, 64.0),
-                AntiAliasing::Enabled,
-            );
-            let hints = rec.drain_image_needed();
-            assert_eq!(hints.len(), 1);
-            (hints[0].1, hints[0].2)
-        };
-        assert_eq!(hint(Affine::IDENTITY, None), (1024, 2));
-        assert_eq!(hint(Affine::scale(2.0), None), (2048, 4));
-        assert_eq!(hint(Affine::IDENTITY, Some(Affine::scale(2.0))), (2048, 4));
+        let (plain, _) = record(false);
+        let (named, copies) = record(true);
+        assert!(plain == named);
+        assert_eq!(copies, 3, "all but the first, and no rect");
     }
 
     #[test]
@@ -2561,5 +2897,122 @@ mod tests {
             !is_pure_skew(Affine::new([1.0, 0.3, 0.2, 1.0, 0.0, 0.0])),
             "a vertical shear is not something a terminal can drop"
         );
+    }
+
+    #[test]
+    fn box_shadow_parameters_are_clamped_and_finite() {
+        use crate::paint::scene_decode::{
+            decode, DecodedBoxShadow, DecodedCap, DecodedFillRule, DecodedJoin, DecodedPaint,
+            DecodedPathEl, DecodedTransform, SceneVisitor,
+        };
+        #[derive(Default)]
+        struct CaptureShadow(Option<DecodedBoxShadow>);
+        impl SceneVisitor for CaptureShadow {
+            fn on_push_layer(
+                &mut self,
+                _: u8,
+                _: u8,
+                _: f32,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {}
+            fn on_pop_layer(&mut self) {}
+            fn on_fill(
+                &mut self,
+                _: DecodedFillRule,
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "Matches the KSC0 Stroke visitor payload."
+            )]
+            fn on_stroke(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: DecodedCap,
+                _: DecodedJoin,
+                _: f32,
+                _: &[f32],
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_glyph_run(
+                &mut self,
+                _: u32,
+                _: f32,
+                _: &[i16],
+                _: DecodedTransform,
+                _: DecodedPaint,
+                _: &[(u32, f32, f32)],
+            ) {
+            }
+            fn on_box_shadow(&mut self, _: DecodedTransform, shadow: &DecodedBoxShadow) {
+                self.0 = Some(*shadow);
+            }
+        }
+        let record = |offset: Vec2, std_dev: f64| {
+            let mut scene = RecordingScene::for_replay();
+            scene.draw_box_shadow(
+                Affine::IDENTITY,
+                &kurbo::RoundedRect::from_rect(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0).into(),
+                offset,
+                0.0,
+                std_dev,
+                Color::from_rgba8(0, 0, 0, 255),
+                BoxShadowKind::Outset,
+            );
+            let framed = scene.finish_framed();
+            let mut vis = CaptureShadow::default();
+            decode(&framed, &mut vis).expect("decode");
+            vis.0.expect("box shadow captured")
+        };
+        let bad = record(Vec2::new(f64::NAN, 1.0), f64::INFINITY);
+        assert_eq!(bad.offset, (0.0, 1.0));
+        assert_eq!(bad.std_dev, 0.0);
+        assert!(bad.offset.0.is_finite() && bad.offset.1.is_finite());
+        assert!(bad.spread.is_finite() && bad.std_dev.is_finite());
+        assert_eq!(record(Vec2::ZERO, 8.0).std_dev, 8.0);
+    }
+
+    #[test]
+    fn a_reused_address_gets_the_hash_of_its_new_content() {
+        let mut reused = 0;
+        for round in 0..200u32 {
+            let first = Blob::from(vec![round as u8; 4096]);
+            let address = first.data().as_ptr();
+            assert_eq!(blob_content_hash(&first), fx_hash_u64(first.data()));
+            drop(first);
+
+            let second = Blob::from(vec![!round as u8; 4096]);
+            reused += u32::from(second.data().as_ptr() == address);
+            assert_eq!(blob_content_hash(&second), fx_hash_u64(second.data()));
+        }
+        assert!(reused > 0, "the allocator never reused an address");
+    }
+
+    #[test]
+    fn a_reused_image_address_gets_its_new_hash() {
+        let mut reused = 0;
+        for round in 0..200u32 {
+            let first = Blob::from(vec![round as u8; 4096]);
+            let address = first.data().as_ptr();
+            assert_eq!(image_content_hash(&first), image_hash_u64(first.data()));
+            drop(first);
+
+            let second = Blob::from(vec![!round as u8; 4096]);
+            reused += u32::from(second.data().as_ptr() == address);
+            assert_eq!(image_content_hash(&second), image_hash_u64(second.data()));
+        }
+        assert!(reused > 0, "the allocator never reused an address");
     }
 }

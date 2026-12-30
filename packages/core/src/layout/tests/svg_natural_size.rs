@@ -4,17 +4,41 @@
 
 #![cfg(test)]
 
-use blitz_dom::util::parse_svg_image;
-
 use crate::layout::geometry::svg_natural_dimensions;
+
+fn declared_length(raw: Option<&str>) -> Option<f32> {
+    let raw = raw?.trim();
+    if raw.ends_with('%') {
+        return None;
+    }
+    let raw = raw.trim_end_matches("px").trim_end_matches("PX").trim();
+    let value: f32 = raw.parse().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+fn viewbox_aspect_ratio(doc: &usvg::roxmltree::Document) -> Option<f32> {
+    let raw = doc.root_element().attribute("viewBox")?;
+    let numbers: Vec<f32> = raw
+        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<f32>().ok())
+        .collect();
+    if numbers.len() != 4 {
+        return None;
+    }
+    let (width, height) = (numbers[2], numbers[3]);
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some(width / height)
+}
 
 fn dims(attrs: &str) -> (u32, u32) {
     let src = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attrs}></svg>"#);
-    let svg = parse_svg_image(src.as_bytes()).expect("parse");
+    let doc = usvg::roxmltree::Document::parse(&src).expect("parse");
+    let root = doc.root_element();
     let (w, h) = svg_natural_dimensions(
-        svg.intrinsic_width(),
-        svg.intrinsic_height(),
-        svg.viewbox_aspect_ratio(),
+        declared_length(root.attribute("width")),
+        declared_length(root.attribute("height")),
+        viewbox_aspect_ratio(&doc),
     );
     (w.round().max(0.0) as u32, h.round().max(0.0) as u32)
 }
@@ -74,11 +98,12 @@ fn degenerate_view_box_is_ignored() {
 #[test]
 fn tolerates_xml_whitespace_around_root_attributes() {
     let src = "<svg xmlns=\"http://www.w3.org/2000/svg\"\n\twidth = '0'\n\theight\t= \"60\"></svg>";
-    let svg = parse_svg_image(src.as_bytes()).expect("parse");
+    let doc = usvg::roxmltree::Document::parse(src).expect("parse");
+    let root = doc.root_element();
     let (w, h) = svg_natural_dimensions(
-        svg.intrinsic_width(),
-        svg.intrinsic_height(),
-        svg.viewbox_aspect_ratio(),
+        declared_length(root.attribute("width")),
+        declared_length(root.attribute("height")),
+        viewbox_aspect_ratio(&doc),
     );
     assert_eq!((w.round() as u32, h.round() as u32), (0, 60));
 }
@@ -87,11 +112,12 @@ fn tolerates_xml_whitespace_around_root_attributes() {
 fn ignores_dimension_words_inside_other_attribute_values() {
     let src = "<svg xmlns=\"http://www.w3.org/2000/svg\" \
 data-note=\" width=999 height=999 \" width='0' height='60'></svg>";
-    let svg = parse_svg_image(src.as_bytes()).expect("parse");
+    let doc = usvg::roxmltree::Document::parse(src).expect("parse");
+    let root = doc.root_element();
     let (w, h) = svg_natural_dimensions(
-        svg.intrinsic_width(),
-        svg.intrinsic_height(),
-        svg.viewbox_aspect_ratio(),
+        declared_length(root.attribute("width")),
+        declared_length(root.attribute("height")),
+        viewbox_aspect_ratio(&doc),
     );
     assert_eq!((w.round() as u32, h.round() as u32), (0, 60));
 }

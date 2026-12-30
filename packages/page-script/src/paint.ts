@@ -170,7 +170,12 @@ export function discoverFontFaces(): void {
 
 /** Resolves initial style and layout (starting font/CSS-image fetches) without changing mode. */
 export function resolveInitialLayout(): void {
-  withGeometryDom((dom) => dom.discoverPendingImages());
+  withGeometryDom((dom) => {
+    dom.discoverPendingImages();
+    // The probe above ran before any box existed, so it missed what this layout generated. Asking
+    // now fetches those faces beside the images instead of after `load`.
+    demandFacesForScriptText(dom);
+  });
 }
 
 /** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
@@ -196,6 +201,28 @@ export function rectWithScrollOffset<R extends { x: number; y: number }>(rect: R
     x: (Number(rect.x) || 0) - state.scrollX,
     y: (Number(rect.y) || 0) - state.scrollY,
   };
+}
+
+export function readGeometry<T>(read: (dom: DomHandle) => T): T | null {
+  const dom = geometryDom();
+  if (!dom) return null;
+  try {
+    return read(dom);
+  } catch {
+    invalidatePaintDom();
+    return null;
+  }
+}
+
+// Rects as flat `x, y, width, height` numbers, moved from document to viewport coordinates. They
+// become doubles first, so that they equal what `rectWithScrollOffset` makes of the same rect.
+export function readViewportRects(
+  read: (dom: DomHandle) => Float32Array | undefined,
+): number[] | null {
+  const rects = readGeometry(read);
+  if (!rects) return null;
+  const scroll = [state.scrollX, state.scrollY, 0, 0];
+  return Array.from(rects, (value, i) => value - scroll[i % scroll.length]);
 }
 
 export function documentScrollSize(): { width: number; height: number } {

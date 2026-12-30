@@ -6,6 +6,15 @@
 
 use crate::DomHandle;
 
+fn resolve(dom: &DomHandle, incremental: bool) {
+    if incremental {
+        dom.resolve_layout();
+    } else {
+        dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+        dom.layout_dirty.set(false);
+    }
+}
+
 const NESTED: &str = r#"<!DOCTYPE html><style>
 .parent { position: relative; }
 .inline-content {
@@ -37,10 +46,9 @@ const REF: &str = r#"<!DOCTYPE html>
 fn green_square(html: &str, selector: &str, inc: bool) -> (f32, f32, f32, f32) {
     let dom = DomHandle::new(html, "https://example.test/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(inc);
     let node = dom.query_selector(selector).unwrap_or(-1);
     assert!(node > 0, "{selector} must exist");
-    dom.resolve_layout();
+    resolve(&dom, inc);
     dom.test_get_inline_aware_rect(node as u32)
 }
 

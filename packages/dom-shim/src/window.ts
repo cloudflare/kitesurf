@@ -29,19 +29,23 @@ import {
   windowObj as stateWindowObj,
   opts,
   pageUrl,
+  readyState,
   cookieString,
   setCookieString,
 } from "./state.js";
 import { boundFromGlobal } from "./registries.js";
-import { getDocId } from "./mutations/attached.js";
+import { getDocId, HAS_NAMES } from "./mutations/attached.js";
 import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   GET_COMPUTED_STYLE_INTERNAL,
+  MAX_HISTORY_STATE_UNITS,
+  MAX_SESSION_HISTORY_ENTRIES,
   MS_PER_SECOND,
   notSupported,
 } from "./constants.js";
 import { ksSpan } from "./otel.js";
+import { decodeHistoryState, encodeHistoryState } from "./util/history-state.js";
 import { cssPropCamelToKebab } from "./util/strings.js";
 import { normalizeScrollArgs } from "./util/scroll-args.js";
 import {
@@ -54,8 +58,16 @@ import {
 } from "./events/dispatch.js";
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
+import type { NodeBase } from "./node-base.js";
 import { getInternalState } from "./internal-state.js";
-import { KsErrorEvent, KsPopStateEvent, postMessageEvent } from "./events/event.js";
+import { ksInternals } from "./internals.js";
+import {
+  KsErrorEvent,
+  KsHashChangeEvent,
+  KsPopStateEvent,
+  postMessageEvent,
+} from "./events/event.js";
+import type { HistoryEntryRecord } from "@kitesurf/jsrpc-types/shared";
 import type * as Idl from "./idl/types.generated.js";
 import type { DocumentImpl } from "./document.js";
 import { sendUpstreamEvent } from "./internal-state.js";
@@ -138,6 +150,7 @@ export function locUrl(): URL | null {
 export function locationMutate(
   component: "hash" | "pathname" | "search" | "href",
   value: string,
+  replace = false,
 ): void {
   if (!setCurrentUrl) return;
   const cur = locUrl();
@@ -149,13 +162,18 @@ export function locationMutate(
     if (component === "href") {
       next = new HistoryURL(value, curText);
       const nextText = historyUrlText(next);
-      const sameDocument = nextText !== curText && nextText.split("#")[0] === curText.split("#")[0];
-      kind = sameDocument ? "hash" : "navigate";
+      const samePage = nextText.split("#")[0] === curText.split("#")[0];
+      // The current URL loads again only when it has no fragment to navigate to.
+      const reloads = nextText === curText && !nextText.includes("#");
+      kind = samePage && !reloads ? "hash" : "navigate";
     } else {
       next = new HistoryURL(curText);
       if (component === "hash") {
         const stripped = value.startsWith("#") ? value.slice(1) : value;
         historyApply(historyHashSetter, next, [stripped]);
+        // Setting the fragment that is already there does not navigate, so `:target` stays even
+        // when pushState brought that fragment.
+        if (historyUrlText(next) === curText) return;
         kind = "hash";
       } else if (component === "pathname") {
         historyApply(historyPathnameSetter, next, [value]);
@@ -170,7 +188,23 @@ export function locationMutate(
   } catch {
     return;
   }
-  setCurrentUrl(historyUrlText(next), kind);
+  const url = historyUrlText(next);
+  // A document that is still loading takes no new entry unless the user acts, so a page that
+  // redirects does not trap the back button. https://html.spec.whatwg.org/#location-object-navigate
+  const redirects = readyState !== "complete" && !getInternalState().dispatchingUserEvent;
+  const replaces = replace || redirects || url === curText;
+  if (kind === "navigate") {
+    if (replaces) setCurrentUrl(url, kind, "replace");
+    else setCurrentUrl(url, kind);
+    return;
+  }
+  ksInternals.enterFragment?.(url, replaces);
+  setCurrentUrl(url, replaces ? "hashReplace" : "hash");
+}
+
+function fragmentOf(url: string): string | null {
+  const hashAt = url.indexOf("#");
+  return hashAt < 0 ? null : url.slice(hashAt + 1);
 }
 
 type LocationSurface = Pick<
@@ -202,24 +236,23 @@ export function __ks_documentImpl_location_set(v: unknown): void {
   location.href = String(v);
 }
 
+function requireUrl(method: "assign" | "replace", present: number): void {
+  if (present > 0) return;
+  throw new TypeError(
+    `Failed to execute '${method}' on 'Location': 1 argument required, but only 0 present.`,
+  );
+}
+
 const locationMethods = {
   assign(url: unknown): void {
     // eslint-disable-next-line prefer-rest-params
-    if (arguments.length < 1) {
-      throw new TypeError(
-        "Failed to execute 'assign' on 'Location': 1 argument required, but only 0 present.",
-      );
-    }
+    requireUrl("assign", arguments.length);
     locationMutate("href", String(url));
   },
   replace(url: unknown): void {
     // eslint-disable-next-line prefer-rest-params
-    if (arguments.length < 1) {
-      throw new TypeError(
-        "Failed to execute 'replace' on 'Location': 1 argument required, but only 0 present.",
-      );
-    }
-    locationMutate("href", String(url));
+    requireUrl("replace", arguments.length);
+    locationMutate("href", String(url), true);
   },
 };
 
@@ -291,11 +324,8 @@ const locationDescriptors: PropertyDescriptorMap = {
   },
   reload: {
     value: () => {
-      try {
-        const cur =
-          opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
-        locationMutate("href", String(cur));
-      } catch {}
+      const cur = locUrl();
+      if (cur && setCurrentUrl) setCurrentUrl(cur.toString(), "navigate", "reload");
     },
     writable: false,
     enumerable: true,
@@ -456,21 +486,61 @@ export function installWindow(document: DocumentImpl): ReturnType<typeof buildWi
 }
 
 function buildWindow(document: DocumentImpl) {
-  type HistoryEntry = {
-    url: string;
+  // `kept` is the state as the engine gave it back, until something reads it: a page can have
+  // many large states and mostly needs the current one.
+  type HistoryEntry = Omit<HistoryEntryRecord, "state" | "continues" | "frames"> & {
     state: unknown;
-    scrollX: number;
-    scrollY: number;
+    kept?: string | null;
+  };
+  // Navigating a frame makes a step of its own, which keeps the page's entry. `frames` has the
+  // document of each frame that was ever navigated; any other frame is still at its first.
+  type HistoryStep = { entry: HistoryEntry; frames: Map<object, string> };
+
+  const given = opts?.history;
+  const historySteps: HistoryStep[] = [];
+  for (const record of given?.entries ?? []) {
+    const { state, continues, frames: _frames, ...rest } = record;
+    const shared = continues ? historySteps.at(-1)?.entry : undefined;
+    const entry = shared ?? { ...rest, state: null, kept: state };
+    historySteps.push({ entry, frames: new Map() });
+    // `given` lives as long as the document, and the states of a tab can be megabytes of text.
+    // `kept` is dropped when the page reads the state, and this would keep it.
+    record.state = null;
+  }
+  if (historySteps.length === 0) {
+    const entry: HistoryEntry = {
+      url: getCurrentUrl() || "",
+      state: null,
+      scrollX: 0,
+      scrollY: 0,
+      scrollRestoration: "auto",
+    };
+    historySteps.push({ entry, frames: new Map() });
+  }
+  let historyIndex = given?.index ?? 0;
+  const currentEntry = (): HistoryEntry => historySteps[historyIndex].entry;
+  // The tab's entries on either side of this document's own. They count in history.length, and
+  // going to one is left to the engine.
+  let entriesBefore = given?.before ?? 0;
+  let entriesAfter = given?.after ?? 0;
+
+  ksInternals.setHistoryLength = (length) => {
+    entriesBefore = Math.min(length - 1, MAX_SESSION_HISTORY_ENTRIES - historySteps.length);
+    entriesAfter = 0;
   };
 
-  const historyStack: HistoryEntry[] = [
-    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0 },
-  ];
-  let historyIndex = 0;
-  // scrollRestoration belongs to the History object, not to an entry, so traversing between
-  // same-document entries must not change it.
-  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
-  let scrollRestoration: "auto" | "manual" = "auto";
+  const stateOf = (entry: HistoryEntry): unknown => {
+    if (entry.kept !== undefined) {
+      entry.state = decodeHistoryState(entry.kept);
+      entry.kept = undefined;
+    }
+    return entry.state;
+  };
+
+  // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeforstorage
+  // The clone also turns an object of the boa realm into one the engine's text form can read.
+  const cloneState = (state: unknown): unknown =>
+    state === null || state === undefined ? null : ksGlobal.structuredClone(state);
 
   const resolveHistoryUrl = (
     rawUrl: string | null | undefined,
@@ -486,7 +556,7 @@ function buildWindow(document: DocumentImpl) {
     // A call with no URL argument copies the current entry, so it never needs to
     // parse the document URL: an empty or invalid one must not throw here.
     if (rawUrl === undefined || rawUrl === null) {
-      return historyStack[historyIndex]?.url ?? (cur ? historyApply(historyHref, cur, []) : "");
+      return currentEntry().url;
     }
     if (!cur) {
       throw new ksGlobal.DOMException(
@@ -521,91 +591,199 @@ function buildWindow(document: DocumentImpl) {
     return targetHref;
   };
 
+  const rememberScroll = (): void => {
+    const entry = currentEntry();
+    entry.scrollX = windowObj.scrollX;
+    entry.scrollY = windowObj.scrollY;
+  };
+
+  const pushStep = (entry: HistoryEntry): HistoryStep => {
+    // A frame that left the page is not kept: an old one would stay in memory for 50 steps.
+    // Going back over its step then changes nothing.
+    const { frames } = historySteps[historyIndex];
+    const present = [...frames].filter(([frame]) => Reflect.get(frame, "isConnected") === true);
+    const step = { entry, frames: new Map(present) };
+    historySteps.length = historyIndex + 1;
+    historySteps.push(step);
+    entriesAfter = 0;
+    if (entriesBefore + historySteps.length > MAX_SESSION_HISTORY_ENTRIES) {
+      if (entriesBefore > 0) entriesBefore--;
+      else historySteps.shift();
+    }
+    historyIndex = historySteps.length - 1;
+    return step;
+  };
+
+  const pushEntry = (url: string, state: unknown): void => {
+    rememberScroll();
+    const { scrollRestoration } = currentEntry();
+    pushStep({ url, state, scrollX: 0, scrollY: 0, scrollRestoration });
+  };
+
+  // Called when the frame's new document has loaded. Steps made before its first navigation learn
+  // here which document it had.
+  ksInternals.enterFrameStep = (frame, from, to) => {
+    for (const { frames } of historySteps) if (!frames.has(frame)) frames.set(frame, from);
+    historySteps[historyIndex].frames.set(frame, from);
+    const { entry, frames } = pushStep(currentEntry());
+    frames.set(frame, to);
+    if (setCurrentUrl) setCurrentUrl(entry.url, "frameStep");
+  };
+
+  // The frames in the document's markup, by which the next document of an entry can tell whose
+  // URL is whose. A frame that a script inserts has no such number.
+  let markupFrames: readonly object[] = [];
+  ksInternals.adoptFrames = (frames) => {
+    markupFrames = frames;
+    given?.entries.forEach((record, step) => {
+      for (const [index, url] of record.frames ?? []) {
+        if (frames[index]) historySteps[step].frames.set(frames[index], url);
+      }
+    });
+  };
+  ksInternals.currentFrames = () => historySteps[historyIndex].frames;
+
+  ksInternals.historyEntries = () => {
+    rememberScroll();
+    const records: HistoryEntryRecord[] = [];
+    let room = MAX_HISTORY_STATE_UNITS;
+    for (let i = historySteps.length - 1; i >= 0; i--) {
+      const { entry, frames } = historySteps[i];
+      const { kept, state: live, ...rest } = entry;
+      const continues = i > 0 && historySteps[i - 1].entry === entry;
+      const text = kept === undefined ? encodeHistoryState(live) : kept;
+      const state = continues ? null : text;
+      room -= state?.length ?? 0;
+      const record: HistoryEntryRecord = { ...rest, state: room < 0 ? null : state };
+      if (continues) record.continues = true;
+      const urls = markupFrames.flatMap((frame, index): Array<[number, string]> => {
+        const url = frames.get(frame);
+        return url === undefined ? [] : [[index, url]];
+      });
+      for (const [, url] of urls) room -= url.length;
+      if (urls.length > 0 && room >= 0) record.frames = urls;
+      records.unshift(record);
+    }
+    return records;
+  };
+
+  const restoreScroll = (entry: HistoryEntry): void => {
+    if (currentEntry() !== entry || entry.scrollRestoration === "manual") return;
+    windowObj.scrollTo(entry.scrollX, entry.scrollY);
+  };
+
+  const queueTask = (task: () => void): void => {
+    try {
+      ksGlobal.setTimeout(task, 0);
+    } catch {
+      task();
+    }
+  };
+
+  const fireAtWindow = (event: KsHashChangeEvent | KsPopStateEvent): void => {
+    try {
+      dispatchTrustedOnKey(WINDOW_KEY, event);
+    } catch {}
+  };
+
+  const queueHashChange = (oldURL: string, newURL: string): void => {
+    if (fragmentOf(oldURL) === fragmentOf(newURL)) return;
+    queueTask(() => fireAtWindow(new KsHashChangeEvent("hashchange", { oldURL, newURL })));
+  };
+
+  // A fragment entry has no state, not even one that replaces an entry which had it.
+  // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-fragid
+  ksInternals.enterFragment = (url, replace) => {
+    const oldURL = getDocumentUrl();
+    if (replace) {
+      const replaced = currentEntry();
+      const { scrollRestoration } = replaced;
+      const entry = { url, state: null, scrollX: 0, scrollY: 0, scrollRestoration };
+      for (const step of historySteps) if (step.entry === replaced) step.entry = entry;
+    } else pushEntry(url, null);
+    queueTask(() => fireAtWindow(new KsPopStateEvent("popstate", { state: null })));
+    queueHashChange(oldURL, url);
+  };
+
+  // Returns what follows the move: popstate, then the scroll position, whose route a listener can
+  // render, then hashchange. https://html.spec.whatwg.org/#restore-persisted-state
+  const moveTo = ({ entry, frames }: HistoryStep, delta: number): (() => void) => {
+    rememberScroll();
+    const left = historySteps[historyIndex];
+    const oldURL = getDocumentUrl();
+    const newURL = entry.url;
+    const samePage = left.entry === entry;
+    historyIndex += delta;
+    if (setCurrentUrl) setCurrentUrl(newURL, samePage ? "frameStep" : "traverse", delta);
+    for (const [frame, url] of frames) {
+      if (left.frames.get(frame) !== url) opts?.navigateFrame?.(frame, url);
+    }
+    return () => {
+      if (samePage) return;
+      fireAtWindow(new KsPopStateEvent("popstate", { state: stateOf(entry) }));
+      restoreScroll(entry);
+      queueHashChange(oldURL, newURL);
+    };
+  };
+
+  const moveBy = (delta: number): void => {
+    const index = historyIndex + delta;
+    const last = historySteps.length - 1;
+    const step = historySteps[index];
+    if (step) moveTo(step, delta)();
+    else if (getInternalState().frameContext) {
+      // What is left past a frame's own entries are steps of the tab. A frame is not told how
+      // many the tab has, so the engine checks the range.
+      opts?.traverseHistory?.(index < 0 ? index : index - last);
+    } else if (index >= -entriesBefore && index <= last + entriesAfter) {
+      opts?.traverseHistory?.(delta);
+    }
+  };
+
+  // The page may have pushed since the engine worked out the distance, so the URL must match. The
+  // listeners get a task of their own: the engine must hear of the move even if they take long.
+  ksInternals.traverseHistory = (delta, url) => {
+    const step = historySteps[historyIndex + delta];
+    if (delta === 0 || step?.entry.url !== url) return false;
+    queueTask(moveTo(step, delta));
+    return true;
+  };
+
   const history = {
     get state() {
-      return historyStack[historyIndex]?.state ?? null;
+      return stateOf(currentEntry());
     },
     get length() {
-      return historyStack.length;
+      return entriesBefore + historySteps.length + entriesAfter;
     },
     get scrollRestoration(): "auto" | "manual" {
-      return scrollRestoration;
+      return currentEntry().scrollRestoration;
     },
     set scrollRestoration(value: unknown) {
       // Enum setter: ignore values outside "auto" | "manual".
       // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
       if (value !== "auto" && value !== "manual") return;
-      scrollRestoration = value;
+      currentEntry().scrollRestoration = value;
     },
     pushState(state: unknown, _title: string, url?: string | null) {
+      const cloned = cloneState(state);
       const target = resolveHistoryUrl(url, "pushState");
-      const current = historyStack[historyIndex];
-      if (current) {
-        current.scrollX = windowObj.scrollX;
-        current.scrollY = windowObj.scrollY;
-      }
-      historyStack.length = historyIndex + 1;
-      historyStack.push({
-        url: target,
-        state: state ?? null,
-        scrollX: 0,
-        scrollY: 0,
-      });
-      historyIndex = historyStack.length - 1;
+      pushEntry(target, cloned);
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
     },
     replaceState(state: unknown, _title: string, url?: string | null) {
+      const cloned = cloneState(state);
       const target = resolveHistoryUrl(url, "replaceState");
-      const current = historyStack[historyIndex];
-      historyStack[historyIndex] = {
-        url: target,
-        state: state ?? null,
-        scrollX: current?.scrollX ?? 0,
-        scrollY: current?.scrollY ?? 0,
-      };
+      Object.assign(currentEntry(), { url: target, state: cloned, kept: undefined });
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
     },
     go(n?: number) {
       const delta = n == null ? 0 : Number(n) | 0;
-      if (delta === 0) return;
-      const target = historyIndex + delta;
-      if (target < 0 || target >= historyStack.length) return;
-      const prevEntry = historyStack[historyIndex];
-      if (prevEntry) {
-        prevEntry.scrollX = windowObj.scrollX;
-        prevEntry.scrollY = windowObj.scrollY;
+      if (delta === 0) {
+        location.reload();
+        return;
       }
-      const prevUrl = prevEntry?.url ?? "";
-      historyIndex = target;
-      const nextEntry = historyStack[historyIndex];
-      const nextUrl = nextEntry?.url ?? "";
-      const sameDoc = prevUrl.split("#")[0] === nextUrl.split("#")[0];
-      if (setCurrentUrl) {
-        setCurrentUrl(nextUrl, sameDoc ? "hash" : "historyApi");
-      }
-      if (nextEntry && scrollRestoration !== "manual") {
-        windowObj.scrollTo(nextEntry.scrollX, nextEntry.scrollY);
-      }
-      const stateForPopstate = nextEntry?.state ?? null;
-      const queuePopstate = (cb: () => void) => {
-        try {
-          ksGlobal.setTimeout(cb, 0);
-        } catch {
-          try {
-            cb();
-          } catch {}
-        }
-      };
-      queuePopstate(() => {
-        try {
-          const ev = new KsPopStateEvent("popstate", {
-            bubbles: false,
-            cancelable: false,
-            state: stateForPopstate,
-          });
-          dispatchTrustedOnKey(WINDOW_KEY, ev);
-        } catch {}
-      });
+      queueTask(() => moveBy(delta));
     },
     back() {
       history.go(-1);
@@ -750,9 +928,8 @@ function buildWindow(document: DocumentImpl) {
       const pseudoNorm = (() => {
         if (pseudoArg == null || pseudoArg === "") return "";
         const p = String(pseudoArg).trim().replace(/^:+/, "").toLowerCase();
-        return ["before", "after", "marker", "selection", "first-letter"].includes(p)
-          ? "::" + p
-          : "";
+        const known = ["before", "after", "marker", "selection", "first-letter", "first-line"];
+        return known.includes(p) ? "::" + p : "";
       })();
       const hasNodeId = nodeId >= 0 && !!getComputedStyleForAuthId;
       let cachedSeq = -1;
@@ -953,6 +1130,60 @@ function buildWindow(document: DocumentImpl) {
       assertWindowReceiver(this);
       return selectionSingleton();
     }, "getSelection"),
+    find(
+      text: string,
+      caseSensitive?: boolean,
+      _backwards?: boolean,
+      _wrap?: boolean,
+      _wholeWord?: boolean,
+      _searchInFrames?: boolean,
+      _showDialog?: boolean,
+    ): boolean {
+      const doc = documentImpl;
+      if (!doc) return false;
+      const root = doc.documentElement;
+      if (!root || typeof text !== "string" || text.length === 0) return false;
+      const needle = caseSensitive ? text : text.toLowerCase();
+      const pending: unknown[] = [root];
+      while (pending.length > 0) {
+        const node = pending.pop();
+        if (!node || typeof node !== "object") continue;
+        const nodeType = Reflect.get(node, "nodeType");
+        if (nodeType === 1) {
+          const name = String(Reflect.get(node, "localName") ?? "").toLowerCase();
+          if (name === "script" || name === "style" || name === "head" || name === "template") {
+            continue;
+          }
+          const children = Reflect.get(node, "childNodes");
+          if (children && typeof children === "object") {
+            const list = Array.from(children as Iterable<unknown>);
+            for (let index = list.length - 1; index >= 0; index--) pending.push(list[index]);
+          }
+          continue;
+        }
+        if (nodeType !== 3) continue;
+        const data = Reflect.get(node, "nodeValue");
+        if (typeof data !== "string") continue;
+        const haystack = caseSensitive ? data : data.toLowerCase();
+        const index = haystack.indexOf(needle);
+        if (index < 0) continue;
+        const range = doc.createRange();
+        range.setStart(node as NodeBase, index);
+        range.setEnd(node as NodeBase, index + text.length);
+        const selection = selectionSingleton();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const parent = Reflect.get(node, "parentElement") ?? Reflect.get(node, "parentNode");
+        if (parent && typeof parent === "object") {
+          const scroll = Reflect.get(parent, "scrollIntoView");
+          if (typeof scroll === "function") {
+            (scroll as (arg?: unknown) => void).call(parent);
+          }
+        }
+        return true;
+      }
+      return false;
+    },
     addEventListener(
       type: string,
       listener: Idl.EventListener | null,
@@ -1433,6 +1664,20 @@ function buildWindow(document: DocumentImpl) {
     return isBlockedHostKey(prop);
   };
   // Preserve target descriptors before global fallback to satisfy Window's Proxy invariants.
+  // Assigning "__proto__" must define a normal member instead of replacing the prototype.
+  const assignMember = (target: object, prop: PropertyKey, value: unknown): void => {
+    if (prop === "__proto__") {
+      Object.defineProperty(target, prop, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      Reflect.set(target, prop, value);
+    }
+  };
+
   const window: WindowObj = new Proxy(windowObj, {
     has(_t, prop) {
       if (isBlockedInternalKey(prop)) return false;
@@ -1545,12 +1790,12 @@ function buildWindow(document: DocumentImpl) {
       // V8 parses a whole script again to give such an error its position.
       if (onWindow) {
         try {
-          Reflect.set(windowObj, prop, value);
+          assignMember(windowObj, prop, value);
         } catch {}
       }
       if (onGlobal || !onWindow) {
         try {
-          Reflect.set(ksGlobal, prop, value);
+          assignMember(ksGlobal, prop, value);
         } catch {}
       }
       return true;
@@ -1577,13 +1822,13 @@ function buildWindow(document: DocumentImpl) {
       if (ok && mirror) {
         try {
           if ("value" in desc) {
-            ksGlobalByKey[prop] = desc.value;
+            assignMember(ksGlobal, prop, desc.value);
           } else {
             Reflect.defineProperty(ksGlobal, prop, {
               get: desc.get ? () => windowObj[prop] : undefined,
               set: desc.set
                 ? (v: unknown) => {
-                    windowObj[prop] = v;
+                    assignMember(windowObj, prop, v);
                   }
                 : undefined,
               enumerable: desc.enumerable ?? false,
@@ -1886,6 +2131,16 @@ function isConnectedNode(nodeId: number): boolean {
   }
 }
 
+// Few of the subtrees that frameworks remove have an id, and a selector query for each of them to
+// find that out costs more than the removal.
+function holdsNames(rootId: number): boolean {
+  try {
+    return (dom.subtreeContent(rootId, false) & HAS_NAMES) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 // Descendant ids only: the selector engine scopes to the root and skips it. Read from wasm so a
 // page-replaced querySelectorAll is never called.
 function subtreeIdNodes(rootId: number): Iterable<number> {
@@ -1950,7 +2205,7 @@ export function installConnectedNamedGlobals(rootId: number): void {
 // root has nothing to forget, so it skips the subtree query.
 export function syncNamedGlobals(rootId: number): void {
   const props = namedProperties;
-  if (props === null) return;
+  if (props === null || !holdsNames(rootId)) return;
   if (isConnectedNode(rootId)) {
     installSubtreeNamedGlobals(rootId);
     return;
@@ -1961,9 +2216,9 @@ export function syncNamedGlobals(rootId: number): void {
 
 // A dropped subtree's nodes are freed by the drop, so its names are read first and forgotten
 // afterwards.
-export function captureNamedGlobals(ids: Iterable<number>): string[] {
+export function captureNamedGlobals(rootId: number, ids: Iterable<number>): string[] {
   const props = namedProperties;
-  if (props === null || props.count === 0) return [];
+  if (props === null || props.count === 0 || !holdsNames(rootId)) return [];
   const names: string[] = [];
   for (const nodeId of ids) {
     const name = idAttributeOf(nodeId);

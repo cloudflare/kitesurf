@@ -173,9 +173,6 @@ const EMPTY_FONT_BYTES = new Uint8Array(0);
 const DEFAULT_PDF_PAPER_WIDTH_CSS_PX = 816;
 const DEFAULT_PDF_PAPER_HEIGHT_CSS_PX = 1056;
 const DEFAULT_PDF_MARGIN_CSS_PX = 0;
-const MAX_PDF_PAGES = 200;
-// Measured maxima: 84,268 B (TC39) and 650,114 B (dense SVG); 32 MiB leaves 51x headroom.
-const MAX_PDF_SCENE_BYTES = 32 * 1024 * 1024;
 const MAX_PDF_STREAM_ERROR_BYTES = 1_024;
 const PDF_PAGE_LENGTH_BYTES = 4;
 
@@ -196,9 +193,6 @@ class PdfSceneReader {
   async readPage(): Promise<PdfPageRead> {
     const length = readUint32LE(await this.take(PDF_PAGE_LENGTH_BYTES));
     if (length === 0) return { kind: "error", message: await this.readErrorMessage() };
-    if (length > MAX_PDF_SCENE_BYTES) {
-      throw new Error(`PDF scene exceeds 32 MiB limit (${length} bytes)`);
-    }
     return { kind: "page", bytes: await this.take(length) };
   }
 
@@ -274,6 +268,7 @@ interface PdfPageSetup {
   marginRight: number;
   marginBottom: number;
   marginLeft: number;
+  laterPages?: number[];
 }
 
 function readPdfPx(value: unknown, fallback: number): number {
@@ -288,6 +283,9 @@ function readPdfSetup(opts: RenderPdfOpts): PdfPageSetup {
     marginRight: readPdfPx(opts.marginRight, DEFAULT_PDF_MARGIN_CSS_PX),
     marginBottom: readPdfPx(opts.marginBottom, DEFAULT_PDF_MARGIN_CSS_PX),
     marginLeft: readPdfPx(opts.marginLeft, DEFAULT_PDF_MARGIN_CSS_PX),
+    ...(Array.isArray(opts.laterPages)
+      ? { laterPages: opts.laterPages.map((value) => readPdfPx(value, 0)) }
+      : {}),
   };
 }
 
@@ -328,7 +326,7 @@ function splitMissing(missing: Uint8Array): {
 
 const RESOURCE_HASH_BYTES = MISSING_RESOURCE_ENTRY_BYTES - MISSING_RESOURCE_KIND_BYTES;
 
-function formatHashes(hashes: Uint8Array): string {
+function hashKeys(hashes: Uint8Array): string[] {
   const view = new DataView(hashes.buffer, hashes.byteOffset, hashes.byteLength);
   const out: string[] = [];
   for (
@@ -338,7 +336,7 @@ function formatHashes(hashes: Uint8Array): string {
   ) {
     out.push(view.getBigUint64(offset, MISSING_RESOURCE_HEADER_LITTLE_ENDIAN).toString());
   }
-  return out.join(",");
+  return out;
 }
 
 function concatMissing(lists: Uint8Array[]): Uint8Array {
@@ -377,16 +375,6 @@ function makePhaseTimer(phases: string[]): Timed {
       phases.push(`${label}=${Date.now() - started}ms`);
     }
   };
-}
-
-function storeFetchedImage(key: string, bytes: Uint8Array | null | undefined): void {
-  if (bytes && bytes.length > 0) {
-    rasterizer.putImageBytes(key, bytes);
-    return;
-  }
-  try {
-    rasterizer.abandonImage(key);
-  } catch {}
 }
 
 async function fetchFontAsset(
@@ -448,9 +436,15 @@ async function resolveResources(
     const missing = missingOf();
     const { imageHashes, fontDataHashes, count } = splitMissing(missing);
     if (count === 0) return null;
+    const images = hashKeys(imageHashes);
     if (round === MAX_RESOURCE_PULL_ROUNDS) {
+      // The engine can be without the bytes of an image for a while. This frame goes without it,
+      // and the next one asks again.
+      const pending = new Set(pendingImageKeys());
+      const onlyWaits = images.every((key) => pending.has(key));
+      if (fontDataHashes.length === 0 && onlyWaits) return null;
       console.warn(
-        `[ks-rvr] unresolvable after ${MAX_RESOURCE_PULL_ROUNDS} rounds: images=[${formatHashes(imageHashes)}] fonts=[${formatHashes(fontDataHashes)}]`,
+        `[ks-rvr] unresolvable after ${MAX_RESOURCE_PULL_ROUNDS} rounds: images=[${images.join(",")}] fonts=[${hashKeys(fontDataHashes).join(",")}]`,
       );
       return {
         error: `unresolvable missing resources after ${MAX_RESOURCE_PULL_ROUNDS} rounds`,
@@ -478,7 +472,10 @@ async function resolveResources(
     }
     rasterizer.putResources(batch);
     if (fetchImage) {
-      const keys = pendingImageKeys();
+      // Images that an earlier frame went without can still be pending.
+      // Those that this one does not show are not worth a fetch.
+      const shown = new Set(images);
+      const keys = pendingImageKeys().filter((key) => shown.has(key));
       const pulls = keys.map((key) =>
         Promise.resolve()
           .then(() => timed(`image(${key})`, fetchImage(key)))
@@ -491,7 +488,9 @@ async function resolveResources(
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i] ?? "";
         const bytes = await pulls[i];
-        storeFetchedImage(key, bytes);
+        // Without bytes the image stays pending, so that a later frame asks again.
+        // Only bytes that do not decode make it broken.
+        if (bytes && bytes.length > 0) rasterizer.putImageBytes(key, bytes);
       }
     }
     const fontPaths = pendingFontAssetPaths();
@@ -650,9 +649,9 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
           ...(typeof opts.sinceSeq === "number" ? { sinceSeq: opts.sinceSeq } : {}),
           ...(opts.clip ? { clip: opts.clip } : {}),
           ...(opts.clip && opts.documentCrop === true ? { documentCrop: true } : {}),
-          ...(baseValid
-            ? { allowPartial: true, allowScrollShift: true, baseSeq: retainedSeq }
-            : {}),
+          // The first scroll after a full frame needs the places of its pinned boxes.
+          ...(partialKey !== "" ? { allowScrollShift: true } : {}),
+          ...(baseValid ? { allowPartial: true, baseSeq: retainedSeq } : {}),
         }),
       );
     } catch (error) {
@@ -847,6 +846,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
         setup.marginRight,
         setup.marginBottom,
         setup.marginLeft,
+        setup.laterPages && Uint32Array.from(setup.laterPages),
       );
 
       const input = new PdfSceneReader(reader);
@@ -916,6 +916,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
           marginRight: setup.marginRight,
           marginBottom: setup.marginBottom,
           marginLeft: setup.marginLeft,
+          ...(setup.laterPages ? { laterPages: setup.laterPages } : {}),
         }),
       );
     } catch (error) {
@@ -927,7 +928,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
 
     const pages = recordReply?.pages;
     const pageCount = recordReply?.pageCount ?? 0;
-    if (!pages || !Number.isSafeInteger(pageCount) || !pageCount || pageCount > MAX_PDF_PAGES) {
+    if (!pages || !Number.isSafeInteger(pageCount) || !pageCount) {
       if (pages) await pages.cancel("invalid PDF page count").catch(() => {});
       return {
         ok: false,

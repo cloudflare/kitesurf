@@ -1,0 +1,318 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Small pages whose sizes and places were read in Chrome.
+
+use crate::geometry::PhysicalRect;
+use crate::LayoutEngine;
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
+use wave_dom::{Document, NodeId};
+use wave_text::TextContext;
+
+struct Page {
+    doc: Document,
+    text: TextContext,
+    engine: LayoutEngine,
+}
+
+impl Page {
+    fn new(css: &str, body: &str) -> Self {
+        let html = format!("<!doctype html><style>body{{margin:0}}{css}</style>{body}");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document(&doc, &mut text);
+        Self { doc, text, engine }
+    }
+
+    fn node(&self, selector: &str) -> NodeId {
+        let found = self.doc.query_selector(self.doc.root(), selector);
+        found.expect("selector").expect("element")
+    }
+
+    fn rect(&self, selector: &str) -> Option<PhysicalRect> {
+        let tree = self.engine.fragments();
+        let id = *tree.fragments_for_node(self.node(selector)).first()?;
+        tree.get(id).map(|fragment| fragment.border_rect)
+    }
+
+    /// The height of an element after one read of it, which lays out the skipped boxes around it.
+    fn read_height(&mut self, selector: &str) -> Option<f32> {
+        let node = self.node(selector);
+        let (doc, text) = (&mut self.doc, &mut self.text);
+        self.engine
+            .ensure_skipped_descendant_laid_out(doc, text, node);
+        self.rect(selector).map(|rect| rect.height)
+    }
+
+    /// Run the incremental layout that the next geometry read runs.
+    fn lay_out_again(&mut self) {
+        let Self { doc, text, engine } = self;
+        let _ = engine.layout_document_incremental(doc, text);
+    }
+
+    /// Replace the content of `selector` after a layout, as a page script does.
+    fn set_content(&mut self, selector: &str, html: &str) {
+        let node = self.node(selector);
+        self.doc.set_inner_html(node, html);
+        self.doc.resolve_styles();
+        self.lay_out_again();
+    }
+}
+
+/// The markup of `depth` nested divs around a leaf, with the outer one named `#outer-{name}`.
+fn nested_divs(name: &str, depth: usize, style: &str, text: &str) -> String {
+    let mut html = format!("<div id='outer-{name}'>");
+    for _ in 1..depth {
+        html.push_str("<div>");
+    }
+    html.push_str(&format!("<div style='{style}'>{text}</div>"));
+    for _ in 0..depth {
+        html.push_str("</div>");
+    }
+    html
+}
+
+const SKIP: &str = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+    position:absolute;top:2000px;width:300px}#leaf{height:70px}";
+
+#[test]
+fn one_read_opens_every_skipped_box_around_an_element() {
+    for depth in [1, 2, 3, 6] {
+        let (open, close) = ("<section>".repeat(depth), "</section>".repeat(depth));
+        let mut page = Page::new(SKIP, &format!("{open}<div id=leaf></div>{close}"));
+        assert_eq!(page.read_height("#leaf"), Some(70.0), "{depth} boxes");
+    }
+}
+
+/// The left edge, width and height of each piece of `.x` in columns of this height.
+fn pieces_in_columns(height: &str, body: &str) -> Vec<(f32, f32, f32)> {
+    let css = format!(
+        "#c{{columns:2;column-gap:0;width:80px;column-fill:auto;height:{height}}}\
+         .tall{{height:3000px;contain:size}}"
+    );
+    let page = Page::new(&css, &format!("<div id=c>{body}</div>"));
+    let rects = page.engine.client_rects(page.node(".x"));
+    rects.iter().map(|r| (r.x, r.width, r.height)).collect()
+}
+
+#[test]
+fn a_column_is_at_least_a_pixel_high() {
+    let pieces = |range: std::ops::Range<u8>| -> Vec<_> {
+        range.map(|at| (f32::from(at) * 40.0, 40.0, 1.0)).collect()
+    };
+    for height in ["0px", "0.001px", "0.5px", "1px"] {
+        let split = pieces_in_columns(height, "<div class=x style='height:6px'></div>");
+        assert_eq!(split, pieces(0..6), "{height}");
+        let after = "<div class=tall></div><div class=x style='height:3px'></div>";
+        assert_eq!(pieces_in_columns(height, after), pieces(1..4), "{height}");
+    }
+    let lower = pieces_in_columns("2px", "<div class=x style='height:6px'></div>");
+    assert_eq!(
+        lower,
+        [(0.0, 40.0, 2.0), (40.0, 40.0, 2.0), (80.0, 40.0, 2.0)]
+    );
+}
+
+#[test]
+fn a_box_scrolls_over_its_columns() {
+    let strip = "<div style='height:400px'></div>";
+    let sideways = "<div style='width:400px'></div>";
+    let edges = "padding:5px 7px 9px 11px";
+    for (style, body, expected) in [
+        ("", strip, (870.0, 50.0)),
+        ("overflow:hidden", strip, (870.0, 50.0)),
+        (&format!("overflow:hidden;{edges}"), strip, (888.0, 64.0)),
+        (edges, strip, (881.0, 64.0)),
+        ("overflow:hidden;direction:rtl", strip, (870.0, 50.0)),
+        (
+            &format!("overflow:hidden;direction:rtl;{edges}"),
+            strip,
+            (888.0, 64.0),
+        ),
+        ("height:auto", strip, (320.0, 400.0)),
+        ("height:auto;max-height:50px", strip, (870.0, 50.0)),
+        (
+            "height:0",
+            "<div style='height:100px'></div>",
+            (10990.0, 1.0),
+        ),
+        ("", "<div style='height:120px'></div>", (320.0, 50.0)),
+        (
+            "",
+            "<div style='height:120px'><div style='width:500px;height:120px'></div></div>",
+            (720.0, 50.0),
+        ),
+        (
+            "",
+            "<div style='height:20px'><div style='height:400px'></div></div>",
+            (870.0, 50.0),
+        ),
+        (
+            "",
+            "<div style='height:90px;contain:size'></div><div style='height:20px'></div>",
+            (320.0, 90.0),
+        ),
+        (
+            "writing-mode:vertical-rl;width:50px;height:320px",
+            sideways,
+            (50.0, 870.0),
+        ),
+        (
+            "writing-mode:vertical-rl;direction:rtl;width:50px;height:320px",
+            sideways,
+            (50.0, 870.0),
+        ),
+        (
+            "writing-mode:vertical-lr;width:50px;height:320px",
+            sideways,
+            (50.0, 870.0),
+        ),
+    ] {
+        let css = "#c{columns:3;column-gap:10px;width:320px;height:50px;column-fill:auto}";
+        let page = Page::new(css, &format!("<div id=c style='{style}'>{body}</div>"));
+        let metrics = page.engine.scroll_metrics(page.node("#c")).expect("box");
+        let size = (metrics.scroll_width, metrics.scroll_height);
+        assert_eq!(size, expected, "{style} {body}");
+    }
+}
+
+#[test]
+fn columns_of_a_far_strip_end() {
+    let body =
+        "<div style='writing-mode:vertical-rl'><div style='margin:1e9px'><b>a</b></div></div>";
+    let page = Page::new("#c{columns:3;height:0}", &format!("<div id=c>{body}</div>"));
+    assert!(page.rect("#c").is_some());
+}
+
+#[test]
+fn a_read_opens_a_skipped_box_from_any_depth() {
+    let read = || {
+        let (open, close) = ("<div>".repeat(505), "</div>".repeat(505));
+        let around = "<div><div><div><div><div><div><div><div>";
+        let body = format!("{around}<section>{open}<div id=leaf></div>{close}</section>");
+        Page::new(SKIP, &body).read_height("#leaf")
+    };
+    // Unoptimized frames are large.
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let height = thread.spawn(read).expect("a thread").join();
+    assert_eq!(height.expect("no panic"), Some(70.0));
+}
+
+#[test]
+fn a_script_builds_deep_content_in_a_skipped_box_for_a_read() {
+    let read = || {
+        let css = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+            position:absolute;left:0;width:300px}";
+        let body = "<section id=a style='top:2000px'></section>\
+            <section id=b style='top:3000px'></section>";
+        let mut page = Page::new(css, body);
+        page.lay_out_again();
+        page.set_content("#a", &nested_divs("a", 520, "height:100px", ""));
+        page.set_content("#b", &nested_divs("b", 400, "height:100px", ""));
+        let (lim, ctl) = (page.read_height("#outer-a"), page.read_height("#outer-b"));
+        (lim, ctl)
+    };
+    // Unoptimized frames are large.
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let heights = thread.spawn(read).expect("a thread").join();
+    assert_eq!(heights.expect("no panic"), (Some(100.0), Some(100.0)));
+}
+
+#[test]
+fn a_script_builds_deep_content_in_a_skipped_box_and_an_edit_keeps_its_height() {
+    let read = || {
+        let css = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+            position:absolute;left:0;width:300px}";
+        let body = "<section id=a style='top:2000px'></section>\
+            <section id=b style='top:3000px'></section>";
+        let mut page = Page::new(css, body);
+        page.lay_out_again();
+        page.set_content("#a", &nested_divs("a", 520, "height:50px", "x"));
+        page.set_content("#b", &nested_divs("b", 400, "height:50px", "x"));
+        let before_lim = page.read_height("#outer-a");
+        let before_ctl = page.read_height("#outer-b");
+        let parents = ["#outer-a", "#outer-b"].map(|selector| {
+            let node = page.node(selector);
+            page.doc
+                .links(node)
+                .and_then(|links| links.parent)
+                .expect("parent")
+        });
+        for parent in parents {
+            let child = page
+                .doc
+                .create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let style = LocalName::from("style");
+            assert!(page
+                .doc
+                .set_attr(child, style, NamespaceId::None, None, "height:30px"));
+            assert!(page.doc.append_child(parent, child));
+        }
+        page.lay_out_again();
+        let after_lim = page.read_height("#outer-a");
+        let after_ctl = page.read_height("#outer-b");
+        ([before_lim, after_lim], [before_ctl, after_ctl])
+    };
+    // Unoptimized frames are large.
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let heights = thread.spawn(read).expect("a thread").join();
+    assert_eq!(
+        heights.expect("no panic"),
+        ([Some(50.0), Some(50.0)], [Some(50.0), Some(50.0)])
+    );
+}
+
+#[test]
+fn an_empty_canvas_has_no_size() {
+    let sizes = [
+        ("width=0 height=0", (0.0, 0.0)),
+        ("width=0", (0.0, 150.0)),
+        ("width=10 height=20", (10.0, 20.0)),
+        ("width=x", (300.0, 150.0)),
+        ("", (300.0, 150.0)),
+    ];
+    for (attrs, size) in sizes {
+        let page = Page::new("", &format!("<canvas {attrs}></canvas>"));
+        let rect = page.rect("canvas").expect("a box");
+        assert_eq!((rect.width, rect.height), size, "{attrs}");
+    }
+}
+
+#[test]
+fn math_functions_raise_a_box_like_the_length_they_give() {
+    let top = |align: &str| {
+        let css = "body{font-size:20px;line-height:20px}span{display:inline-block}";
+        let body = format!(
+            "<div><span id=a>x</span><span id=b style='vertical-align:{align}'>x</span></div>"
+        );
+        let page = Page::new(css, &body);
+        let [a, b] = ["#a", "#b"].map(|id| page.rect(id).expect("a box").y);
+        a - b
+    };
+    assert_eq!(top("2px"), 2.0);
+    assert_eq!(top("max(2px, 1%)"), 2.0);
+    assert_eq!(top("max(2px, 50%)"), 10.0);
+    assert_eq!(top("min(2px, 50%)"), 2.0);
+    assert_eq!(top("clamp(1px, 20%, 9px)"), 4.0);
+}
+
+#[test]
+fn a_first_line_style_applies_to_text_inside_a_span() {
+    let css = "p{margin:0;font-size:20px}p::first-line{color:red}";
+    for body in [
+        "<p id=a><span>x</span></p>",
+        "<p id=a><span>x <b>y</b></span> z <i>w</i></p>",
+        "<div style='float:left'><p id=a><span>x</span></p></div>",
+        "<div style='display:flex'><p id=a><span>x <b>y</b></span></p></div>",
+    ] {
+        let mut page = Page::new(css, body);
+        let height = page.rect("#a").map(|rect| rect.height);
+        assert!(height.is_some_and(|height| height > 10.0), "{body}");
+        let _ = page.engine.layout_document(&page.doc, &mut page.text);
+        assert_eq!(page.rect("#a").map(|rect| rect.height), height, "{body}");
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "wave-text"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+harfrust = "0.16"
+icu_collections = { version = "2.4", features = ["alloc"] }
+icu_locale_core = "2.4"
+icu_properties = "2.4"
+icu_provider = "2.4"
+icu_segmenter = "2.4"
+linebender_resource_handle = "0.1"
+rustc-hash = "2"
+skrifa = { workspace = true }
+smallvec = { workspace = true }
+unicode-bidi = "0.3"
+unicode-segmentation = "1"
+wuff = { workspace = true }
+zerotrie = "0.2"
+zerovec = "0.11"
+
+[lints]
+workspace = true

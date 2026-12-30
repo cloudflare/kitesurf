@@ -4,49 +4,41 @@
 
 //! Tokenizes HTML to collect script, import-map, iframe, and source-font metadata before setup.
 
-use super::source_scan::{DoctypeScanner, SerifScanner, SourceScan, SourceScanState};
+use super::source_scan::{DoctypeScanner, SerifScanner, SourceDoctype, SourceScan, SourceScanState};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
-    BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, TokenizerOpts,
 };
-use serde::Serialize;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
+use wave_dom::parse::{shared_tokenizer, SharedSink, SharedTokenizer, WaveHandle};
 
 mod integration_html;
 use integration_html::IntegrationHtml;
 
-/// Initial byte slice size used to settle XHTML sniffing, BOM stripping, and leading DOCTYPE
-/// before feeding the rest of a chunk through the tokenizer without extra prefix copies.
-const INITIAL_SNIFF_STEP_BYTES: usize = 512;
+/// Initial byte slice size used to settle BOM stripping and leading DOCTYPE before feeding the
+/// rest of a chunk through the tokenizer without extra prefix copies.
+const INITIAL_STEP_BYTES: usize = 512;
 const MAX_UTF8_CONT_BACKUP_BYTES: usize = 3;
 const UTF8_CONT_MASK: u8 = 0xC0;
 const UTF8_CONT_TAG: u8 = 0x80;
 
-/// Serialized scan used when `serde_json` fails, which no `ScanResult` value does.
-const SCAN_JSON_FALLBACK: &str = concat!(
-    "{\"title\":\"\",\"baseHref\":null,\"metaCsp\":[],\"importMaps\":[],\"scripts\":[],",
-    "\"iframes\":[],\"modulePreloads\":[]}"
-);
-
-#[derive(Serialize)]
 pub(crate) struct ScanScript {
     pub src: Option<String>,
     pub kind: &'static str,
     pub defer: bool,
-    #[serde(rename = "async")]
     pub is_async: bool,
     pub body: String,
-    #[serde(rename = "crossOrigin")]
     pub cross_origin: Option<String>,
     pub integrity: Option<String>,
     pub nonce: Option<String>,
-    #[serde(rename = "scriptDomIndex")]
     pub script_dom_index: usize,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanIframe {
     pub src: Option<String>,
     pub srcdoc: Option<String>,
@@ -54,43 +46,197 @@ pub(crate) struct ScanIframe {
     pub name: Option<String>,
     pub id: Option<String>,
     pub loading: Option<String>,
-    #[serde(rename = "docOrderIndex")]
     pub doc_order_index: usize,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanImportMap {
     pub body: String,
-    #[serde(rename = "scriptDomIndex")]
     pub script_dom_index: usize,
-    #[serde(rename = "baseHref")]
     pub base_href: Option<String>,
     pub nonce: Option<String>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanModulePreload {
     pub href: String,
     pub nonce: Option<String>,
     pub integrity: Option<String>,
-    #[serde(rename = "crossOrigin")]
     pub cross_origin: Option<String>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanResult {
     pub title: String,
-    #[serde(rename = "baseHref")]
     pub base_href: Option<String>,
-    #[serde(rename = "metaCsp")]
     pub meta_csp: Vec<String>,
-    #[serde(rename = "importMaps")]
     pub import_maps: Vec<ScanImportMap>,
     pub scripts: Vec<ScanScript>,
     pub iframes: Vec<ScanIframe>,
-    #[serde(rename = "modulePreloads")]
     pub module_preloads: Vec<ScanModulePreload>,
     pub source: SourceScan,
+}
+
+fn write_string(out: &mut String, value: &str) {
+    crate::dom::accessibility::write_string(out, value);
+}
+
+fn write_flag(out: &mut String, value: bool) {
+    out.push_str(if value { "true" } else { "false" });
+}
+
+fn write_index(out: &mut String, value: usize) {
+    let _ = write!(out, "{value}");
+}
+
+fn write_opt_string(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(text) => write_string(out, text),
+        None => out.push_str("null"),
+    }
+}
+
+fn write_items<T>(out: &mut String, items: &[T], write: impl Fn(&mut String, &T)) {
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write(out, item);
+    }
+}
+
+fn write_script(out: &mut String, script: &ScanScript) {
+    out.push_str("{\"src\":");
+    write_opt_string(out, script.src.as_deref());
+    out.push_str(",\"kind\":");
+    write_string(out, script.kind);
+    out.push_str(",\"defer\":");
+    write_flag(out, script.defer);
+    out.push_str(",\"async\":");
+    write_flag(out, script.is_async);
+    out.push_str(",\"body\":");
+    write_string(out, &script.body);
+    out.push_str(",\"crossOrigin\":");
+    write_opt_string(out, script.cross_origin.as_deref());
+    out.push_str(",\"integrity\":");
+    write_opt_string(out, script.integrity.as_deref());
+    out.push_str(",\"nonce\":");
+    write_opt_string(out, script.nonce.as_deref());
+    out.push_str(",\"scriptDomIndex\":");
+    write_index(out, script.script_dom_index);
+    out.push('}');
+}
+
+fn write_iframe(out: &mut String, frame: &ScanIframe) {
+    out.push_str("{\"src\":");
+    write_opt_string(out, frame.src.as_deref());
+    out.push_str(",\"srcdoc\":");
+    write_opt_string(out, frame.srcdoc.as_deref());
+    out.push_str(",\"sandbox\":");
+    write_opt_string(out, frame.sandbox.as_deref());
+    out.push_str(",\"name\":");
+    write_opt_string(out, frame.name.as_deref());
+    out.push_str(",\"id\":");
+    write_opt_string(out, frame.id.as_deref());
+    out.push_str(",\"loading\":");
+    write_opt_string(out, frame.loading.as_deref());
+    out.push_str(",\"docOrderIndex\":");
+    write_index(out, frame.doc_order_index);
+    out.push('}');
+}
+
+fn write_import_map(out: &mut String, map: &ScanImportMap) {
+    out.push_str("{\"body\":");
+    write_string(out, &map.body);
+    out.push_str(",\"scriptDomIndex\":");
+    write_index(out, map.script_dom_index);
+    out.push_str(",\"baseHref\":");
+    write_opt_string(out, map.base_href.as_deref());
+    out.push_str(",\"nonce\":");
+    write_opt_string(out, map.nonce.as_deref());
+    out.push('}');
+}
+
+fn write_module_preload(out: &mut String, preload: &ScanModulePreload) {
+    out.push_str("{\"href\":");
+    write_string(out, &preload.href);
+    out.push_str(",\"nonce\":");
+    write_opt_string(out, preload.nonce.as_deref());
+    out.push_str(",\"integrity\":");
+    write_opt_string(out, preload.integrity.as_deref());
+    out.push_str(",\"crossOrigin\":");
+    write_opt_string(out, preload.cross_origin.as_deref());
+    out.push('}');
+}
+
+fn write_source_scan(out: &mut String, source: &SourceScan) {
+    let fonts = &source.fonts;
+    out.push_str("{\"fonts\":{\"outline\":");
+    write_flag(out, fonts.outline);
+    out.push_str(",\"outlineNonLatin\":");
+    write_flag(out, fonts.outline_non_latin);
+    out.push_str(",\"symbols\":");
+    write_flag(out, fonts.symbols);
+    out.push_str(",\"symbols2\":");
+    write_flag(out, fonts.symbols2);
+    out.push_str(",\"math\":");
+    write_flag(out, fonts.math);
+    out.push_str(",\"emoji\":");
+    write_flag(out, fonts.emoji);
+    out.push_str(",\"cjk\":");
+    write_flag(out, fonts.cjk);
+    out.push_str(",\"cjkRegions\":[");
+    write_items(out, &fonts.cjk_regions, |out, tag| write_string(out, tag));
+    out.push_str("],\"mono\":");
+    write_flag(out, fonts.mono);
+    out.push_str(",\"serif\":");
+    write_flag(out, fonts.serif);
+    out.push_str(",\"scripts\":[");
+    write_items(out, &fonts.scripts, |out, tag| write_string(out, tag));
+    out.push_str("],\"namedRefs\":");
+    write_flag(out, fonts.named_refs);
+    out.push_str("},\"eventHandlerAttributes\":");
+    write_flag(out, source.event_handler_attributes);
+    out.push_str(",\"doctype\":");
+    match &source.doctype {
+        None => out.push_str("null"),
+        Some(doctype) => {
+            out.push_str("{\"markup\":");
+            write_string(out, &doctype.markup);
+            out.push_str(",\"utf8End\":");
+            write_index(out, doctype.utf8_end);
+            out.push_str(",\"name\":");
+            write_string(out, &doctype.name);
+            out.push_str(",\"publicId\":");
+            write_string(out, &doctype.public_id);
+            out.push_str(",\"systemId\":");
+            write_string(out, &doctype.system_id);
+            out.push('}');
+        }
+    }
+    out.push('}');
+}
+
+/// The scan as JSON. Absent optional values are `null`, as the startup probe expects.
+pub(crate) fn write_scan_json(result: &ScanResult) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"title\":");
+    write_string(&mut out, &result.title);
+    out.push_str(",\"baseHref\":");
+    write_opt_string(&mut out, result.base_href.as_deref());
+    out.push_str(",\"metaCsp\":[");
+    write_items(&mut out, &result.meta_csp, |out, value| {
+        write_string(out, value)
+    });
+    out.push_str("],\"importMaps\":[");
+    write_items(&mut out, &result.import_maps, write_import_map);
+    out.push_str("],\"scripts\":[");
+    write_items(&mut out, &result.scripts, write_script);
+    out.push_str("],\"iframes\":[");
+    write_items(&mut out, &result.iframes, write_iframe);
+    out.push_str("],\"modulePreloads\":[");
+    write_items(&mut out, &result.module_preloads, write_module_preload);
+    out.push_str("],\"source\":");
+    write_source_scan(&mut out, &result.source);
+    out.push('}');
+    out
 }
 
 enum Capture {
@@ -203,52 +349,53 @@ fn classify_fast_tag(name: &[u8]) -> FastTag {
 
 /// WHATWG foreign-content HTML breakout start tags (`html5ever` `rules.rs:1638-1642`).
 fn is_foreign_breakout_tag(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"b" | b"big"
-            | b"blockquote"
-            | b"body"
-            | b"br"
-            | b"center"
-            | b"code"
-            | b"dd"
-            | b"div"
-            | b"dl"
-            | b"dt"
-            | b"em"
-            | b"embed"
-            | b"h1"
-            | b"h2"
-            | b"h3"
-            | b"h4"
-            | b"h5"
-            | b"h6"
-            | b"head"
-            | b"hr"
-            | b"i"
-            | b"img"
-            | b"li"
-            | b"listing"
-            | b"menu"
-            | b"meta"
-            | b"nobr"
-            | b"ol"
-            | b"p"
-            | b"pre"
-            | b"ruby"
-            | b"s"
-            | b"small"
-            | b"span"
-            | b"strong"
-            | b"strike"
-            | b"sub"
-            | b"sup"
-            | b"table"
-            | b"tt"
-            | b"u"
-            | b"ul"
-            | b"var"
-    )
+    const BREAKOUT: &[&[u8]] = &[
+        b"b",
+        b"big",
+        b"blockquote",
+        b"body",
+        b"br",
+        b"center",
+        b"code",
+        b"dd",
+        b"div",
+        b"dl",
+        b"dt",
+        b"em",
+        b"embed",
+        b"h1",
+        b"h2",
+        b"h3",
+        b"h4",
+        b"h5",
+        b"h6",
+        b"head",
+        b"hr",
+        b"i",
+        b"img",
+        b"li",
+        b"listing",
+        b"menu",
+        b"meta",
+        b"nobr",
+        b"ol",
+        b"p",
+        b"pre",
+        b"ruby",
+        b"s",
+        b"small",
+        b"span",
+        b"strike",
+        b"strong",
+        b"sub",
+        b"sup",
+        b"table",
+        b"tt",
+        b"u",
+        b"ul",
+        b"var",
+    ];
+    BREAKOUT.binary_search(&name).is_ok()
 }
 
 fn is_foreign_breakout_start(tag: &Tag) -> bool {
@@ -327,12 +474,6 @@ impl ForeignScope {
         )
     }
 
-    /// Whether a start tag with this scope needs an SVG (rather than MathML) parent.
-    #[inline]
-    fn svg_parent(self) -> bool {
-        self.is_svg_content()
-    }
-
     #[inline]
     fn tag_name(self) -> &'static [u8] {
         match self {
@@ -355,7 +496,7 @@ impl ForeignScope {
 }
 
 /// Inline tag name for anonymous foreign elements, spilling to the heap past 16 bytes.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ForeignTagName {
     Inline { bytes: [u8; 16], len: u8 },
     Heap(Box<[u8]>),
@@ -388,6 +529,40 @@ impl ForeignTagName {
             Self::Inline { bytes, len } => &bytes[..*len as usize],
             Self::Heap(bytes) => bytes,
         }
+    }
+}
+
+/// Per-name counts of anonymous foreign elements in the current integration segment. A page picks
+/// the names, so a lookup must not search them all, nor hash them to values that can collide.
+#[derive(Default)]
+struct OtherCounts(BTreeMap<ForeignTagName, u32>);
+
+impl OtherCounts {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn increment(&mut self, name: &ForeignTagName) {
+        if let Some(count) = self.0.get_mut(name) {
+            *count += 1;
+        } else {
+            self.0.insert(name.clone(), 1);
+        }
+    }
+
+    fn decrement(&mut self, name: &ForeignTagName) {
+        let mut empty = false;
+        if let Some(count) = self.0.get_mut(name) {
+            *count -= 1;
+            empty = *count == 0;
+        }
+        if empty {
+            self.0.remove(name);
+        }
+    }
+
+    fn contains(&self, name: &ForeignTagName) -> bool {
+        self.0.contains_key(name)
     }
 }
 
@@ -452,8 +627,8 @@ struct ScanState {
     segment_counts: [u32; FOREIGN_SCOPE_COUNT],
     saved_segment_counts: Vec<[u32; FOREIGN_SCOPE_COUNT]>,
     /// Per-name counts for anonymous foreign elements in the same trailing segment.
-    other_counts: std::collections::HashMap<ForeignTagName, u32>,
-    saved_other_counts: Vec<std::collections::HashMap<ForeignTagName, u32>>,
+    other_counts: OtherCounts,
+    saved_other_counts: Vec<OtherCounts>,
     in_html_title: bool,
     script_counter: usize,
     is_xhtml: bool,
@@ -521,29 +696,6 @@ impl ScanState {
         }
         top.foreign_templates -= 1;
         true
-    }
-
-    #[inline]
-    fn on_simple_start_tag(&mut self, name: &[u8], self_closing: bool, xml_closed: bool) {
-        match name {
-            b"canvas" => self.source.on_full_outline(),
-            b"ul" | b"ol" | b"li" => self.source.on_list_marker(),
-            b"code" | b"samp" | b"pre" | b"kbd" | b"tt" | b"listing" => self.source.mono = true,
-            b"svg" => {
-                if !self_closing {
-                    self.push_foreign_scope(ForeignScope::Svg);
-                }
-            }
-            b"math" => {
-                if !self_closing {
-                    self.push_foreign_scope(ForeignScope::Math);
-                }
-            }
-            b"template" if !xml_closed => {
-                self.open_html_template();
-            }
-            _ => {}
-        }
     }
 
     #[inline(always)]
@@ -631,7 +783,7 @@ impl ScanState {
                 .push(std::mem::take(&mut self.other_counts));
         }
         if let Some(name) = &other_name {
-            *self.other_counts.entry(name.clone()).or_insert(0) += 1;
+            self.other_counts.increment(name);
         } else {
             self.segment_counts[scope as usize] += 1;
         }
@@ -656,16 +808,7 @@ impl ScanState {
             .as_ref()
             .is_none_or(|html_open| html_open.is_empty()));
         if let Some(name) = &frame.other_name {
-            let remove = match self.other_counts.get_mut(name) {
-                Some(count) => {
-                    *count -= 1;
-                    *count == 0
-                }
-                None => false,
-            };
-            if remove {
-                self.other_counts.remove(name);
-            }
+            self.other_counts.decrement(name);
         } else {
             self.segment_counts[frame.scope as usize] -= 1;
         }
@@ -723,7 +866,7 @@ impl ScanState {
             return false;
         }
         let key = ForeignTagName::new(name);
-        self.other_counts.get(&key).is_some_and(|&count| count > 0)
+        self.other_counts.contains(&key)
     }
 
     fn close_foreign_tag(&mut self, name: &[u8]) {
@@ -787,7 +930,11 @@ impl ScanState {
                 scope,
                 ForeignScope::MathMglyph | ForeignScope::MathMalignmark
             );
-            let parent_ok = if scope.svg_parent() { in_svg } else { in_math };
+            let parent_ok = if scope.is_svg_content() {
+                in_svg
+            } else {
+                in_math
+            };
             if nests && parent_ok && !tag.self_closing {
                 self.push_foreign_scope(scope);
             }
@@ -849,11 +996,7 @@ impl ScanState {
             return;
         }
 
-        if name == b"p" && !self.is_xhtml && self.in_foreign_content() {
-            self.exit_foreign_content();
-            return;
-        }
-        if name == b"br" && !self.is_xhtml && self.in_foreign_content() {
+        if matches!(name, b"p" | b"br") && !self.is_xhtml && self.in_foreign_content() {
             self.exit_foreign_content();
             return;
         }
@@ -923,17 +1066,13 @@ impl ScanState {
         if raw_type != "module" && attrs.nomodule {
             return;
         }
-        let src = attrs.src.as_deref().unwrap_or("");
-        let body = if src.is_empty() { body } else { String::new() };
-        if src.is_empty() && body.trim().is_empty() {
+        let src = attrs.src.filter(|src| !src.is_empty());
+        let body = if src.is_some() { String::new() } else { body };
+        if src.is_none() && body.trim().is_empty() {
             return;
         }
         self.scripts.push(ScanScript {
-            src: if src.is_empty() {
-                None
-            } else {
-                Some(src.to_string())
-            },
+            src,
             kind: if raw_type == "module" {
                 "module"
             } else {
@@ -1028,8 +1167,16 @@ struct ScanSink {
     text_slow: Cell<bool>,
 }
 
+fn raw_result(disabled: bool, kind: RawKind) -> TokenSinkResult<WaveHandle> {
+    if disabled {
+        TokenSinkResult::Continue
+    } else {
+        TokenSinkResult::RawData(kind)
+    }
+}
+
 impl TokenSink for ScanSink {
-    type Handle = ();
+    type Handle = WaveHandle;
 
     // The scan ignores token line numbers, so the tokenizer skips newline tracking.
     const TRACK_LINES: bool = false;
@@ -1070,7 +1217,7 @@ impl TokenSink for ScanSink {
         &self,
         name_bytes: &[u8],
         tag_has_upper: bool,
-        buf: &[u8],
+        buf: &str,
         attr_spans: &[(u32, u32, u32, u32, bool, bool)],
         all_vals_ascii: bool,
         self_closing: bool,
@@ -1078,6 +1225,8 @@ impl TokenSink for ScanSink {
         if tag_has_upper {
             return false;
         }
+        let buf = buf.as_bytes();
+
         let mut s = self.state.borrow_mut();
         if s.capture.is_some() {
             return false;
@@ -1086,28 +1235,18 @@ impl TokenSink for ScanSink {
             if !s.in_foreign_content() {
                 return false;
             }
-            if matches!(
-                name_bytes,
-                b"svg"
-                    | b"math"
-                    | b"foreignobject"
-                    | b"desc"
-                    | b"title"
-                    | b"mi"
-                    | b"mo"
-                    | b"mn"
-                    | b"ms"
-                    | b"mtext"
-                    | b"mglyph"
-                    | b"malignmark"
-                    | b"annotation-xml"
-                    | b"style"
-                    | b"script"
-                    | b"text"
-                    | b"canvas"
-                    | b"iframe"
-                    | b"template"
-            ) || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
+            if foreign_scope_of(name_bytes).is_some()
+                || matches!(
+                    name_bytes,
+                    b"annotation-xml"
+                        | b"style"
+                        | b"script"
+                        | b"text"
+                        | b"canvas"
+                        | b"iframe"
+                        | b"template"
+                )
+                || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
             {
                 return false;
             }
@@ -1164,7 +1303,7 @@ impl TokenSink for ScanSink {
         true
     }
 
-    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<WaveHandle> {
         let s = &mut *self.state.borrow_mut();
 
         if let Token::TagToken(tag) = &token {
@@ -1292,11 +1431,7 @@ impl TokenSink for ScanSink {
                     "script" => {
                         s.start_script(tag, false);
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if xml_closed || s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::ScriptData)
-                        }
+                        raw_result(xml_closed || s.is_xhtml, RawKind::ScriptData)
                     }
                     "title" => {
                         if xml_closed {
@@ -1310,11 +1445,7 @@ impl TokenSink for ScanSink {
                             s.in_html_title = true;
                         }
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rcdata)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rcdata)
                     }
                     "style" => {
                         if xml_closed {
@@ -1322,33 +1453,18 @@ impl TokenSink for ScanSink {
                         }
                         s.in_style = true;
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rawtext)
                     }
                     "textarea" if !xml_closed => {
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rcdata)
-                        }
+                        s.source.mono = true;
+                        raw_result(s.is_xhtml, RawKind::Rcdata)
                     }
                     "xmp" => {
                         s.source.mono = true;
-                        if xml_closed || s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(xml_closed || s.is_xhtml, RawKind::Rawtext)
                     }
                     "noembed" | "noframes" | "noscript" if !xml_closed => {
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rawtext)
                     }
                     "plaintext" => {
                         s.source.mono = true;
@@ -1374,15 +1490,12 @@ impl TokenSink for ScanSink {
                                 doc_order_index: idx,
                             });
                         }
-                        if xml_closed || s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(xml_closed || s.is_xhtml, RawKind::Rawtext)
                     }
                     "template" | "svg" | "math" | "canvas" | "ul" | "ol" | "li" | "code"
                     | "samp" | "pre" | "kbd" | "tt" | "listing" => {
-                        s.on_simple_start_tag(name.as_bytes(), tag.self_closing, xml_closed);
+                        let fast = classify_fast_tag(name.as_bytes());
+                        s.apply_simple_start_tag(fast, tag.self_closing, xml_closed);
                         TokenSinkResult::Continue
                     }
                     "base" if s.base_href.is_none() && s.template_depth() == 0 => {
@@ -1425,8 +1538,8 @@ fn str_chunks(mut text: &str, chunk_bytes: usize) -> impl Iterator<Item = &str> 
 }
 
 #[cfg(test)]
-pub(crate) fn scan_document_in_chunks(html: &str, chunk_bytes: usize) -> ScanResult {
-    let mut scanner = DocScanner::new();
+pub(crate) fn scan_document_in_chunks(html: &str, chunk_bytes: usize, xml: bool) -> ScanResult {
+    let mut scanner = DocScanner::new(xml);
     for chunk in str_chunks(html, chunk_bytes) {
         scanner.push_str(chunk);
     }
@@ -1437,13 +1550,9 @@ pub(crate) fn scan_document_in_chunks(html: &str, chunk_bytes: usize) -> ScanRes
 /// never shrinks, and a whole copy kept the page's size in the engine for the session.
 #[wasm_bindgen]
 pub struct DocScanner {
-    tokenizer: Tokenizer<ScanSink>,
+    tokenizer: SharedTokenizer,
+    sink: Rc<ScanSink>,
     input: BufferQueue,
-    /// The page's start, held until it settles whether the page is XHTML, which decides how
-    /// its tokens are read. `None` once the tokenizer has started.
-    pending: Option<String>,
-    /// Pending length at which the sniff runs next; doubling keeps a long prolog linear.
-    next_sniff: usize,
     /// Whether the document's own leading U+FEFF is still to be dropped.
     strip_bom: bool,
     doctype: DoctypeScanner,
@@ -1453,27 +1562,23 @@ pub struct DocScanner {
 // wasm-bindgen requires this marker for exported receivers. A panic leaves the tokenizer
 // half-updated, but `scanDocument` frees a scanner whose push threw and never reads it again.
 impl std::panic::RefUnwindSafe for DocScanner {}
-
-impl Default for DocScanner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl std::panic::UnwindSafe for DocScanner {}
 
 #[wasm_bindgen]
 impl DocScanner {
     #[wasm_bindgen(constructor)]
-    pub fn new() -> DocScanner {
+    pub fn new(xml: bool) -> DocScanner {
         let opts = TokenizerOpts {
             exact_errors: false,
             discard_bom: false,
             ..Default::default()
         };
+        let sink = Rc::new(ScanSink::default());
+        sink.state.borrow_mut().is_xhtml = xml;
         DocScanner {
-            tokenizer: Tokenizer::new(ScanSink::default(), opts),
+            tokenizer: shared_tokenizer(SharedSink::external(sink.clone()), opts),
+            sink,
             input: BufferQueue::default(),
-            pending: Some(String::new()),
-            next_sniff: 0,
             strip_bom: true,
             doctype: DoctypeScanner::default(),
             serif: SerifScanner::default(),
@@ -1482,12 +1587,12 @@ impl DocScanner {
 
     /// Adds the next part of the page as UTF-8. A part must not split a character.
     pub fn push(&mut self, chunk: &[u8]) {
-        // Settle XHTML sniffing, BOM stripping, and leading DOCTYPE on a small prefix first so a
-        // large initial chunk avoids full-buffer `pending` copying.
+        // Settle BOM stripping and the leading DOCTYPE on a small prefix first so a large
+        // initial chunk avoids extra prefix copies.
         let mut offset = 0;
-        let mut step = INITIAL_SNIFF_STEP_BYTES;
+        let mut step = INITIAL_STEP_BYTES;
         while offset < chunk.len() {
-            if self.pending.is_none() && self.doctype.is_done() && !self.strip_bom {
+            if self.doctype.is_done() && !self.strip_bom {
                 let rest = &chunk[offset..];
                 self.serif.push(rest);
                 let text = crate::simd_from_utf8_lossy(rest);
@@ -1521,8 +1626,7 @@ impl DocScanner {
 
     /// The scan of everything pushed, as JSON.
     pub fn finish(self) -> String {
-        serde_json::to_string(&self.finish_scan())
-            .unwrap_or_else(|_| SCAN_JSON_FALLBACK.to_string())
+        write_scan_json(&self.finish_scan())
     }
 
     /// The scan of everything pushed: JSON with inline script bodies blanked, plus those bodies
@@ -1541,6 +1645,25 @@ impl DocScanner {
         out.set(1, js_bodies.into());
         out
     }
+}
+
+#[inline(never)]
+fn end_tokenizer(tokenizer: &SharedTokenizer) {
+    tokenizer.end();
+}
+
+#[inline(never)]
+fn finish_doctype(doctype: DoctypeScanner) -> Option<SourceDoctype> {
+    doctype.finish()
+}
+
+#[inline(never)]
+fn finish_source(
+    source: SourceScanState,
+    serif: bool,
+    doctype: Option<SourceDoctype>,
+) -> SourceScan {
+    source.finish(serif, doctype)
 }
 
 impl DocScanner {
@@ -1563,37 +1686,27 @@ impl DocScanner {
         } else {
             chunk
         };
-        let Some(pending) = &mut self.pending else {
-            self.feed_str(chunk);
-            return;
-        };
-        pending.push_str(chunk);
-        if pending.len() < self.next_sniff {
-            return;
-        }
-        match blitz_html::is_xhtml_document_prefix(pending) {
-            Some(is_xhtml) => self.start(is_xhtml),
-            None => self.next_sniff = pending.len() * 2,
-        }
-    }
-
-    fn start(&mut self, is_xhtml: bool) {
-        let pending = self.pending.take().unwrap_or_default();
-        self.tokenizer.sink.state.borrow_mut().is_xhtml = is_xhtml;
-        self.feed_str(&pending);
+        self.feed_str(chunk);
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn finish_scan(mut self) -> ScanResult {
-        if let Some(pending) = &self.pending {
-            let is_xhtml = blitz_html::is_xhtml_document(pending);
-            self.start(is_xhtml);
-        }
-        self.tokenizer.end();
-        let serif = self.serif.finish();
-        let doctype = self.doctype.finish();
-        let s = self.tokenizer.sink.state.into_inner();
-        let source = s.source.finish(serif, doctype);
+    fn finish_scan(self) -> ScanResult {
+        let DocScanner {
+            tokenizer,
+            sink,
+            mut serif,
+            doctype,
+            ..
+        } = self;
+        end_tokenizer(&tokenizer);
+        let serif = serif.finish();
+        let doctype = finish_doctype(doctype);
+        drop(tokenizer);
+        let Ok(sink) = Rc::try_unwrap(sink) else {
+            unreachable!("tokenizer still holds the scan sink");
+        };
+        let s = sink.state.into_inner();
+        let source = finish_source(s.source, serif, doctype);
         ScanResult {
             title: s.title.unwrap_or_default(),
             base_href: s.base_href,
@@ -1613,8 +1726,6 @@ impl DocScanner {
         for script in &mut result.scripts {
             bodies.push(std::mem::take(&mut script.body));
         }
-        let meta_json =
-            serde_json::to_string(&result).unwrap_or_else(|_| SCAN_JSON_FALLBACK.to_string());
-        (meta_json, bodies)
+        (write_scan_json(&result), bodies)
     }
 }

@@ -19,7 +19,7 @@ import { parseByType } from "../../input-types.js";
 import { KsEvent } from "../../events/event.js";
 import { inputTypeOf, inputStateOf } from "./input-state.js";
 import type { HTMLInputElement } from "./input.js";
-import { resolveFormOwner } from "./listed.js";
+import { isDisabledInFormContext, isFormAssociated, resolveFormOwner } from "./listed.js";
 import { isHtmlTag } from "../html-tag.js";
 import { HTMLDataListElement } from "../html-classes.js";
 import type { Element } from "../element.js";
@@ -28,20 +28,43 @@ import { defineAttribute } from "../reflect.js";
 const EMAIL_RE =
   /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 
-type ValidityFlags = Record<
-  | "valueMissing"
-  | "typeMismatch"
-  | "patternMismatch"
-  | "tooLong"
-  | "tooShort"
-  | "rangeUnderflow"
-  | "rangeOverflow"
-  | "stepMismatch"
-  | "badInput"
-  | "customError"
-  | "valid",
-  boolean
->;
+const FLAG_NAMES = [
+  "valueMissing",
+  "typeMismatch",
+  "patternMismatch",
+  "tooLong",
+  "tooShort",
+  "rangeUnderflow",
+  "rangeOverflow",
+  "stepMismatch",
+  "badInput",
+  "customError",
+] as const;
+type ValidityFlag = (typeof FLAG_NAMES)[number];
+type ValidityFlags = Record<ValidityFlag | "valid", boolean>;
+
+// The validity a form-associated custom element gives itself through its ElementInternals.
+// Nothing else about such an element is checked.
+const internalsValidity = new WeakMap<
+  object,
+  { readonly flags: readonly ValidityFlag[]; readonly message: string }
+>();
+
+function setInternalsValidity(
+  control: Element,
+  given: Idl.ValidityStateFlags,
+  message: string,
+): void {
+  const flags = FLAG_NAMES.filter((name) => given[name]);
+  if (flags.length > 0 && message === "") {
+    throw new TypeError("ElementInternals.setValidity: a flag needs a message");
+  }
+  internalsValidity.set(control, { flags, message: flags.length > 0 ? message : "" });
+}
+
+function internalsValidationMessage(control: Element): string {
+  return internalsValidity.get(control)?.message ?? "";
+}
 
 function isValidEmail(s: string): boolean {
   if (!s) return false;
@@ -272,6 +295,7 @@ function computeValidity(control: Element): ValidityFlags {
   };
   const custom = customValidity.get(control._id);
   if (custom) flags.customError = true;
+  for (const name of internalsValidity.get(control)?.flags ?? []) flags[name] = true;
 
   if (isHtmlTag(control, "input")) {
     const type = inputTypeOf(control);
@@ -361,6 +385,8 @@ function willValidate(control: Element): boolean {
     return false;
   } else if (isHtmlTag(control, "output")) {
     return false;
+  } else if (isFormAssociated(control)) {
+    if (isDisabledInFormContext(control) || control.hasAttribute("readonly")) return false;
   } else {
     return false;
   }
@@ -371,6 +397,13 @@ function willValidate(control: Element): boolean {
     p = p.parentNode;
   }
   return true;
+}
+
+function checkControlValidity(control: Element): boolean {
+  if (!willValidate(control)) return true;
+  const { valid } = computeValidity(control);
+  if (!valid) control.dispatchEvent(new KsEvent("invalid", { bubbles: false, cancelable: true }));
+  return valid;
 }
 
 const ValidityStateToken = Symbol("kitesurfValidityState");
@@ -470,13 +503,7 @@ function installValidityMixin(Cls: { prototype: ValidityHost }): void {
     customValidity.set(this._id, s);
   };
   Cls.prototype.checkValidity = function () {
-    if (!willValidate(this)) return true;
-    const valid = computeValidity(this).valid;
-    if (!valid) {
-      const ev = new KsEvent("invalid", { bubbles: false, cancelable: true });
-      this.dispatchEvent(ev);
-    }
-    return valid;
+    return checkControlValidity(this);
   };
   Cls.prototype.reportValidity = function () {
     return this.checkValidity();
@@ -486,10 +513,13 @@ function installValidityMixin(Cls: { prototype: ValidityHost }): void {
 export {
   type ValidityMember,
   ValidityStateImpl,
+  checkControlValidity,
   computeValidity,
   installValidityMixin,
+  internalsValidationMessage,
   isValidEmail,
   isValidUrl,
   makeValidityState,
+  setInternalsValidity,
   willValidate,
 };

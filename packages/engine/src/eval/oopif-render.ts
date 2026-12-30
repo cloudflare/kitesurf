@@ -5,6 +5,7 @@
 // Handles child-frame document loads and rasterization in separate PageScript isolates.
 
 import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
+import type { DocumentHistory } from "@kitesurf/jsrpc-types/shared";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type { PageRendererManager } from "./page-renderer.ts";
@@ -41,9 +42,9 @@ import { DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH } from "../cdp/viewport
 import { MAX_DOCUMENT_BYTES, readCappedBytes, readCappedText } from "../read-capped.ts";
 import { localTraceParentProps } from "../tracing-local.ts";
 import { schemefulSite } from "../public-suffix.ts";
-import { scanDocument } from "../wasm.ts";
+import { scanDocument, type DocScan } from "../wasm.ts";
 import { documentBaseUrl } from "./script-gate.ts";
-import { committedOriginOfUrl, embeddingPolicyVerdict } from "@kitesurf/script-gate";
+import { committedOriginOfUrl, embeddingPolicyVerdict, isXhtmlType } from "@kitesurf/script-gate";
 import { modulePreloadSeeds } from "./walk-module-graph.ts";
 
 const OOPIF_DOC_WALK_BUDGET_MS = 15_000;
@@ -63,6 +64,12 @@ export interface RenderFrameArgs {
   ancestorOrigins: CommittedOrigin[];
   viewport?: { width: number; height: number };
   parentOrigin?: string;
+  // The origin of the frame's own script when that started the navigation, "null" for an opaque
+  // one. Absent when the embedder did.
+  startedBy?: string | undefined;
+  // How many entries the tab has around its current one. The frame's history.length counts them,
+  // and it gets nothing else about them.
+  tabHistory?: { before: number; after: number };
   cookieSiteOrigin?: string;
   onUpstreamEvent?: UpstreamEventHandler;
   makeUpstreamHandler?: (isolate: { stub: PageScriptStub; url: string }) => UpstreamEventHandler;
@@ -97,11 +104,22 @@ export interface PrespawnedFrame {
   finalUrl: string;
   // The terminal document's MIME type when parsed as HTML/XHTML, empty for viewer wrappers.
   contentType: string;
+  defaultStyle?: string;
   // The terminal document's policy; the frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   source?: NavigateSourceScan | undefined;
+  docScan?: DocScan | undefined;
+  referrerPolicy?: string | null | undefined;
   warmup: Promise<void>;
+}
+
+export interface NavigatedFrame {
+  ok: true;
+  stub: PageScriptStub;
+  finalUrl: string;
+  docScan?: DocScan | undefined;
+  referrerPolicy?: string | null | undefined;
 }
 
 const OOPIF_LOAD_TIMEOUT_MS = 8_000;
@@ -123,6 +141,17 @@ export function frameDocumentCookieSite(
   if (!requestSite) return requestSite;
   const top = schemefulSite(requestSite);
   return top !== null && top === schemefulSite(documentUrl) ? requestSite : "";
+}
+
+// A frame that navigates itself started the request, so SameSite cookies need its site to match
+// too: a frame of another site cannot make the embedder's site act for the user.
+export function frameRequestCookieSite(
+  ancestorSite: string | undefined,
+  startedBy: string | undefined,
+): string | undefined {
+  if (startedBy === undefined || !ancestorSite) return ancestorSite;
+  const site = schemefulSite(startedBy);
+  return site !== null && site === schemefulSite(ancestorSite) ? ancestorSite : "";
 }
 
 function prepareFrameIsolate(stub: PageScriptStub, args: RenderFrameArgs): Promise<void> {
@@ -189,7 +218,7 @@ export async function spawnAndNavigateFrame(
   env: FrameSpawnEnv,
   ctx: SessionContext,
   args: RenderFrameArgs,
-): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
+): Promise<NavigatedFrame | RenderFrameError> {
   const pre = await prespawnFrameIsolate(env, ctx, args);
   if (!pre.ok) return pre;
   return navigatePrespawnedFrame(pre, args);
@@ -209,11 +238,12 @@ export async function prespawnFrameIsolate(
   }
   // The embedder's document request keeps its URL origin; only the child isolate's identity is
   // opaque when allow-same-origin is missing (spawnFramePageScript seals it).
+  const initiator = args.startedBy ?? args.parentOrigin;
   const docOutbound = args.sandboxOutbound.parent({
     ...localTraceParentProps(),
     pageOrigin,
-    privateNetworkInitiator: args.parentOrigin,
-    cookieSiteOrigin: args.cookieSiteOrigin,
+    privateNetworkInitiator: initiator,
+    cookieSiteOrigin: frameRequestCookieSite(args.cookieSiteOrigin, args.startedBy),
     mainFrameId: args.frameId,
     mainLoaderId: args.frameLoaderId,
     connectionId: args.connectionId,
@@ -254,8 +284,7 @@ export async function prespawnFrameIsolate(
     OOPIF_DOC_WALK_BUDGET_MS,
   );
   try {
-    const secFetchSite =
-      args.parentOrigin && args.parentOrigin === pageOrigin ? "same-origin" : "cross-site";
+    const secFetchSite = initiator && initiator === pageOrigin ? "same-origin" : "cross-site";
     const walk = await walkRedirects({
       url: args.frameUrl,
       signal: walkAbort.signal,
@@ -271,7 +300,7 @@ export async function prespawnFrameIsolate(
         "sec-fetch-dest": "iframe",
         "sec-fetch-mode": "navigate",
         "sec-fetch-site": secFetchSite,
-        ...(args.parentOrigin ? { referer: args.parentOrigin + "/" } : {}),
+        ...(initiator && initiator !== "null" ? { referer: initiator + "/" } : {}),
       },
     });
     if (!walk.ok) {
@@ -326,6 +355,8 @@ export async function prespawnFrameIsolate(
   // Only the terminal response's headers apply; a redirect hop's policy is not this document's.
   const csp = resp.headers.get("content-security-policy");
   const cspReportOnly = resp.headers.get("content-security-policy-report-only");
+  const defaultStyle = resp.headers.get("default-style");
+  const referrerPolicy = resp.headers.get("referrer-policy");
   let html: string;
   try {
     if (docKind === "html") {
@@ -339,16 +370,6 @@ export async function prespawnFrameIsolate(
         return { ok: false, error: `frame body ${body.failure}` };
       }
       html = body.text;
-      if (contentType.toLowerCase().includes("application/xhtml")) {
-        const sniffHead = html.slice(0, 512).trimStart();
-        if (
-          sniffHead.length > 0 &&
-          !/^<\?xml(?:\s|\?>)/.test(sniffHead) &&
-          !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead)
-        ) {
-          html = `<?xml version="1.0" encoding="UTF-8"?>\n${html}`;
-        }
-      }
     } else {
       const body = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, args.connectionId);
       if (!body.ok) {
@@ -381,13 +402,14 @@ export async function prespawnFrameIsolate(
   let metaCsp: string[];
   let modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   let source: NavigateSourceScan | undefined;
+  let docScan: DocScan;
   try {
-    const scan = scanDocument(html);
-    metaCsp = scan.metaCsp;
-    source = scan.source;
+    docScan = scanDocument(html, isXhtmlType(contentType));
+    metaCsp = docScan.metaCsp;
+    source = docScan.source;
     modulePreloadPins = modulePreloadSeeds(
-      scan.modulePreloads,
-      documentBaseUrl(finalUrl, scan.baseHref),
+      docScan.modulePreloads,
+      documentBaseUrl(finalUrl, docScan.baseHref),
     ).map(({ url, integrity }) => ({ url, integrity }));
   } catch (e) {
     await discardFrameIsolate(stub, warmup, "oopif doc scan failed");
@@ -434,17 +456,25 @@ export async function prespawnFrameIsolate(
     html,
     finalUrl,
     contentType: docKind === "html" ? contentType : "",
+    ...(docKind === "html" && defaultStyle ? { defaultStyle } : {}),
     scriptPolicy,
     modulePreloadPins,
     source,
+    docScan,
+    referrerPolicy,
     warmup,
   };
+}
+
+function frameHistory(url: string, around: { before: number; after: number }): DocumentHistory {
+  const own = { url, state: null, scrollX: 0, scrollY: 0, scrollRestoration: "auto" } as const;
+  return { entries: [own], index: 0, ...around };
 }
 
 export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
-): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
+): Promise<NavigatedFrame | RenderFrameError> {
   const { stub, html, finalUrl, contentType, scriptPolicy } = pre;
   try {
     await pre.warmup;
@@ -457,7 +487,9 @@ export async function navigatePrespawnedFrame(
       sandbox: args.sandbox,
       ...(args.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
       ancestorOrigins: args.ancestorOrigins,
+      ...(args.tabHistory ? { history: frameHistory(finalUrl, args.tabHistory) } : {}),
       ...(contentType ? { contentType } : {}),
+      ...(pre.defaultStyle ? { defaultStyle: pre.defaultStyle } : {}),
       scriptPolicy,
       modulePreloadPins: pre.modulePreloadPins,
       ...(viewport
@@ -495,7 +527,13 @@ export async function navigatePrespawnedFrame(
       error: `child navigate/awaitLoad threw: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
-  return { ok: true, stub, finalUrl };
+  return {
+    ok: true,
+    stub,
+    finalUrl,
+    docScan: pre.docScan,
+    referrerPolicy: pre.referrerPolicy,
+  };
 }
 
 // `final` means nothing reads the frame again, so it is killed without the awaited unload first;

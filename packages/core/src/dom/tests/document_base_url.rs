@@ -2,25 +2,37 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use blitz_dom::{BaseDocument, DocumentConfig};
-use blitz_html::{HtmlDocument, HtmlProvider};
-use std::sync::Arc;
-
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 
 const PAGE_URL: &str = "https://doc.example/a/page.html";
 
+fn offline_document(html: &str, base_url: &str) -> WaveDoc {
+    crate::style::cssom::init_style_prefs();
+    let base = url::Url::parse(base_url).expect("base url parses");
+    let dom = wave_dom::Document::parse_html_parts_deferred(
+        &[html],
+        base,
+        wave_dom::Viewport {
+            width: 1280.0,
+            height: 720.0,
+            hidpi_scale: 1.0,
+        },
+        true,
+    );
+    let fonts = wave_text::fonts::FontRegistry::new();
+    let mut doc = WaveDoc::from_document(dom, fonts);
+    doc.scan_initial_resources();
+    doc.handle_messages();
+    doc
+}
+
 #[test]
 fn image_fetches_resolve_against_the_base_href() {
-    let document = HtmlDocument::from_html(
+    let doc = offline_document(
         r#"<!DOCTYPE html><head><base href="/b/"></head><body><img src="p.png">"#,
-        DocumentConfig {
-            base_url: Some(PAGE_URL.to_string()),
-            html_parser_provider: Some(Arc::new(HtmlProvider)),
-            ..Default::default()
-        },
+        PAGE_URL,
     );
-    let doc: &BaseDocument = document.as_ref();
     assert_eq!(
         doc.pending_image_nodes("https://doc.example/b/p.png").len(),
         1
@@ -29,7 +41,7 @@ fn image_fetches_resolve_against_the_base_href() {
         .pending_image_nodes("https://doc.example/a/p.png")
         .is_empty());
     assert_eq!(
-        doc.url().as_str(),
+        doc.document_url().as_str(),
         PAGE_URL,
         "the document URL does not move"
     );

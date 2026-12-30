@@ -24,6 +24,7 @@ export type RetireIntent =
 export interface UnloadHarvest {
   console: ConsoleEntry[];
   cookieWrites: string[];
+  history?: unknown; // UnloadReply's, unchecked: session-history.ts reads it as page data
 }
 
 export interface GenerationDeps {
@@ -93,6 +94,7 @@ export async function disposeStub(
     harvest = {
       console: Array.isArray(result?.console) ? result.console : [],
       cookieWrites: Array.isArray(result?.cookieWrites) ? result.cookieWrites : [],
+      history: result?.history,
     };
   } catch (err) {
     console.warn(

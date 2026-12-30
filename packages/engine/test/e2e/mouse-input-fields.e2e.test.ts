@@ -5,6 +5,29 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
+test("button labels size the control while text values scroll inside it", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><input type="button"><input type="button" value="BUTTON">
+    <input type="text" style="width:80px">`,
+  );
+  expect(
+    await page.evaluate(() => {
+      const inputs = document.querySelectorAll("input");
+      const field = inputs[2]!;
+      const before = field.offsetWidth;
+      field.value = "0123456789".repeat(100);
+      field.scrollLeft = 33;
+      field.select();
+      return [
+        inputs[0]!.offsetWidth < inputs[1]!.offsetWidth,
+        field.offsetWidth === before,
+        field.scrollLeft,
+      ];
+    }),
+  ).toEqual([true, true, 33]);
+});
+
 declare global {
   interface Window {
     events: Array<{

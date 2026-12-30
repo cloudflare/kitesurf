@@ -130,7 +130,7 @@ export function validateAndExtract(
   if (colonIdx >= 0) {
     prefix = qualifiedName.substring(0, colonIdx);
     localName = qualifiedName.substring(colonIdx + 1);
-    if (prefix.length === 0 || localName.length === 0) {
+    if (prefix.length === 0 || localName.length === 0 || localName.includes(":")) {
       throw new DOMException(
         "Invalid qualified name '" + qualifiedName + "'",
         "InvalidCharacterError",

@@ -82,8 +82,11 @@ test("script-inserted Hangul loads the Hangul face", async ({ page, cdpSession }
 
   // A screenshot drains in-flight faces first, like any single-shot render.
   await page.screenshot();
-  // Eight syllables plus a space at 16px; tofu would be 0.6em each.
-  expect(await textWidth(page, "ko")).toBeGreaterThanOrEqual(8 * 16 * 0.8);
+  // Nine syllables of 0.92em plus a space at 16px. Without a face each syllable takes a
+  // full 1em, so the upper bound is what shows that the face measured them.
+  const width = await textWidth(page, "ko");
+  expect(width).toBeGreaterThanOrEqual(9 * 16 * 0.8);
+  expect(width).toBeLessThan(9 * 16);
   expect(await families(cdpSession)).toContain("Noto Sans KR");
 });
 

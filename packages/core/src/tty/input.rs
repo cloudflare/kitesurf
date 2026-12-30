@@ -3,8 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Parses terminal keyboard, mouse, and wheel input into page-facing events.
-
-use wasm_bindgen::prelude::*;
+#![cfg(any(test, feature = "native-host"))]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
@@ -852,90 +851,4 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(as_key(&e[0]).0, "F3");
     }
-}
-
-#[wasm_bindgen(js_name = "decodeTermInput")]
-pub fn decode_term_input_json(buf: &[u8]) -> String {
-    let (events, consumed) = decode(buf);
-    let mut out = String::with_capacity(64 + events.len() * 96);
-    out.push_str(&format!("{{\"consumed\":{consumed},\"events\":["));
-    for (i, e) in events.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match e {
-            Event::Key {
-                key,
-                code,
-                key_code,
-                text,
-                mods,
-                phase,
-                ctrl_char,
-            } => {
-                out.push_str(&format!(
-                    "{{\"t\":\"key\",\"key\":{},\"code\":{},\"keyCode\":{},\"text\":{},\
-                     \"mods\":{{\"shift\":{},\"alt\":{},\"ctrl\":{},\"meta\":{}}},\
-                     \"phase\":\"{}\",\"ctrlChar\":{}}}",
-                    json_str(key),
-                    json_str(code),
-                    key_code,
-                    json_str(text),
-                    mods.shift,
-                    mods.alt,
-                    mods.ctrl,
-                    mods.meta,
-                    match phase {
-                        KeyPhase::Press => "press",
-                        KeyPhase::Release => "release",
-                    },
-                    match ctrl_char {
-                        Some(c) => json_str(&c.to_string()),
-                        None => "null".to_string(),
-                    },
-                ));
-            }
-            Event::Mouse { x, y, phase } => {
-                out.push_str(&format!(
-                    "{{\"t\":\"mouse\",\"x\":{x},\"y\":{y},\"phase\":\"{}\"}}",
-                    match phase {
-                        MousePhase::Down => "down",
-                        MousePhase::Up => "up",
-                        MousePhase::Move => "move",
-                    },
-                ));
-            }
-            Event::Wheel { x, y, dir } => {
-                out.push_str(&format!(
-                    "{{\"t\":\"wheel\",\"x\":{x},\"y\":{y},\"dir\":\"{}\"}}",
-                    match dir {
-                        WheelDir::Up => "up",
-                        WheelDir::Down => "down",
-                        WheelDir::Left => "left",
-                        WheelDir::Right => "right",
-                    },
-                ));
-            }
-        }
-    }
-    out.push_str("]}");
-    out
-}
-
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
 }

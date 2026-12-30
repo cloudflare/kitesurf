@@ -20,7 +20,6 @@ const PAGE: &str = r#"<!DOCTYPE html>
 fn setup() -> DomHandle {
     let dom = DomHandle::new(PAGE, "https://test.example/");
     dom.set_viewport(800, 600);
-    dom.doc.borrow_mut().as_mut().set_incremental_layout(true);
     dom.resolve_layout();
     dom
 }

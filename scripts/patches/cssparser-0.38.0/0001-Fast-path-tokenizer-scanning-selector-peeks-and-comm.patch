@@ -1,21 +1,21 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 50374ddbd8315f112365a7593a2ae759913f8dbe Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
-Date: Thu, 10 Dec 2026 17:00:10 +0000
-Subject: [PATCH] Fast-path tokenizer scanning, selector peeks, and common
+Date: Thu, 24 Dec 2026 07:26:09 +0000
+Subject: [PATCH 1/2] Fast-path tokenizer scanning, selector peeks, and common
  parser expects
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
- src/parser.rs                 | 88 +++++++++++++++++++++++++++----
- src/rules_and_declarations.rs | 34 ++++++------
- src/tokenizer.rs              | 97 +++++++++++++++++++++++++++++++----
- 3 files changed, 181 insertions(+), 38 deletions(-)
+ src/parser.rs                 | 127 ++++++++++++++++++--
+ src/rules_and_declarations.rs |  34 +++---
+ src/tokenizer.rs              | 214 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 337 insertions(+), 38 deletions(-)
 
 diff --git a/src/parser.rs b/src/parser.rs
-index 1ee1781..9fe2599 100644
+index 1ee1781..ce45379 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
-@@ -404,19 +404,50 @@ impl<'i> Parser<'i> {
+@@ -404,19 +404,89 @@ impl<'i> Parser<'i> {
      /// This ignores whitespace and comments.
      #[inline]
      pub fn expect_exhausted(&mut self) -> Result<(), BasicParseError> {
@@ -52,7 +52,7 @@ index 1ee1781..9fe2599 100644
          self.reset(&start);
          result
      }
-
+ 
 +
 +    /// Returns the next byte before any `stop_before` delimiter if no block skip is pending.
 +    #[inline]
@@ -70,10 +70,49 @@ index 1ee1781..9fe2599 100644
 +        self.at_start_of.is_none() && self.next_byte().is_none()
 +    }
 +
++    /// Parses `.name` or `#name` for a plain ASCII name and returns the name. Returns
++    /// `None` without moving when the input needs full tokenization.
++    #[inline]
++    pub fn try_parse_ascii_name(&mut self, delim: u8) -> Option<&'i str> {
++        if self.at_start_of.is_some() {
++            return None;
++        }
++        self.tokenizer.take_plain_ascii_ident(Some(delim))
++    }
++
++    /// Parses a plain ASCII identifier at the current position and returns it. Returns
++    /// `None` without moving when the input needs full tokenization.
++    #[inline]
++    pub fn try_parse_ascii_ident(&mut self) -> Option<&'i str> {
++        if self.at_start_of.is_some() {
++            return None;
++        }
++        self.tokenizer.take_plain_ascii_ident(None)
++    }
++
++    /// Byte at `offset` from the current position, or `None` past the end of the input.
++    #[inline]
++    pub fn peek_byte_at(&self, offset: usize) -> Option<u8> {
++        self.tokenizer.byte_at_or_none(offset)
++    }
++
++    /// Advances past one ASCII byte at the current position.
++    #[inline]
++    pub fn advance_one(&mut self) {
++        self.tokenizer.advance(1);
++    }
++
++    /// Skips spaces and tabs before a compound selector and returns `true` when it moved.
++    /// Returns `false` without moving when the tokenizer must decide.
++    #[inline]
++    pub fn skip_spaces_before_compound(&mut self) -> bool {
++        self.at_start_of.is_none() && self.tokenizer.skip_spaces_before_compound()
++    }
++
      /// Return the current position within the input.
      ///
      /// This can be used with the `Parser::slice` and `slice_from` methods.
-@@ -576,7 +607,10 @@ impl<'i> Parser<'i> {
+@@ -576,7 +646,10 @@ impl<'i> Parser<'i> {
      /// This only returns a closing token when it is unmatched (and therefore an error).
      #[allow(clippy::should_implement_trait)]
      pub fn next(&mut self) -> Result<&Token<'i>, BasicParseError> {
@@ -84,17 +123,17 @@ index 1ee1781..9fe2599 100644
 +        self.tokenizer.skip_whitespace();
          self.next_including_whitespace_and_comments()
      }
-
-@@ -598,7 +632,7 @@ impl<'i> Parser<'i> {
+ 
+@@ -598,7 +671,7 @@ impl<'i> Parser<'i> {
          &mut self,
      ) -> Result<&Token<'i>, BasicParseError> {
          if let Some(block_type) = self.at_start_of.take() {
 -            consume_until_end_of_block(block_type, &mut self.tokenizer);
 +            consume_end_of_block(block_type, &mut self.tokenizer);
          }
-
+ 
          let Some(byte) = self.tokenizer.next_byte() else {
-@@ -895,6 +929,13 @@ impl<'i> Parser<'i> {
+@@ -895,6 +968,13 @@ impl<'i> Parser<'i> {
      /// Parse a `,` <comma-token>.
      #[inline]
      pub fn expect_comma(&mut self) -> Result<(), BasicParseError> {
@@ -108,7 +147,7 @@ index 1ee1781..9fe2599 100644
          expect! {self,
              Token::Comma => Ok(()),
          }
-@@ -913,6 +954,14 @@ impl<'i> Parser<'i> {
+@@ -913,6 +993,14 @@ impl<'i> Parser<'i> {
      /// If the result is `Ok`, you can then call the `Parser::parse_nested_block` method.
      #[inline]
      pub fn expect_curly_bracket_block(&mut self) -> Result<(), BasicParseError> {
@@ -123,7 +162,7 @@ index 1ee1781..9fe2599 100644
          expect! {self,
              Token::CurlyBracketBlock => Ok(()),
          }
-@@ -1074,14 +1123,31 @@ where
+@@ -1074,14 +1162,31 @@ where
      };
      let result = parser.parse_entirely(parse);
      if let Some(nested_block_type) = parser.at_start_of.take() {
@@ -136,7 +175,7 @@ index 1ee1781..9fe2599 100644
      parser.current_block_depth = parser.current_block_depth.wrapping_sub(1);
      result
  }
-
+ 
 +#[inline]
 +fn consume_end_of_block(block_type: BlockType, tokenizer: &mut Tokenizer) {
 +    let expected = match block_type {
@@ -206,15 +245,111 @@ index f33eadb..070f71f 100644
 +        }
          input.parse_until_before(delimiters, |input| parser.parse_prelude(input))
      };
-
+ 
 diff --git a/src/tokenizer.rs b/src/tokenizer.rs
-index a1bca2d..981a5ad 100644
+index a1bca2d..1bcf034 100644
 --- a/src/tokenizer.rs
 +++ b/src/tokenizer.rs
-@@ -500,7 +500,23 @@ impl<'a> Tokenizer<'a> {
+@@ -352,6 +352,95 @@ impl<'a> Tokenizer<'a> {
+         }
+     }
+ 
++    /// Byte at `offset` from the current position, or `None` past the end of the input.
++    #[inline]
++    pub(crate) fn byte_at_or_none(&self, offset: usize) -> Option<u8> {
++        self.input.as_bytes().get(self.position + offset).copied()
++    }
++
++    /// Consumes a plain ASCII identifier (letters, digits, `_`, `-`) after an optional
++    /// `.name` / `#name` delimiter and returns its slice. Returns `None` without moving
++    /// when the tokenizer must read the token (escapes, non-ASCII, `(`, or a `-` start
++    /// that is not an identifier start).
++    #[inline]
++    pub(crate) fn take_plain_ascii_ident(&mut self, delim: Option<u8>) -> Option<&'a str> {
++        let input = self.input;
++        let bytes = input.as_bytes();
++        let len = bytes.len();
++        let start = match delim {
++            Some(d) if bytes.get(self.position) == Some(&d) => self.position + 1,
++            Some(_) => return None,
++            None => self.position,
++        };
++        let first = *bytes.get(start)?;
++        let starts = first.is_ascii_alphabetic()
++            || first == b'_'
++            || (first == b'-'
++                && matches!(bytes.get(start + 1), Some(&b)
++                    if b.is_ascii_alphabetic() || b == b'_' || b == b'-'));
++        if !starts {
++            return None;
++        }
++        let mut end = start + 1;
++        // Short scalar prefix avoids SIMD setup for names like `a`, `div`, `btn`.
++        let prefix_end = (end + 4).min(len);
++        while end < prefix_end && IS_ASCII_IDENT_BYTE[bytes[end] as usize] {
++            end += 1;
++        }
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        if end == prefix_end {
++            while len - end >= 16 {
++                let non_ok = (!simple_name_mask(bytes, end)) & 0xFFFF;
++                if non_ok != 0 {
++                    end += non_ok.trailing_zeros() as usize;
++                    break;
++                }
++                end += 16;
++            }
++        }
++        while end < len && IS_ASCII_IDENT_BYTE[bytes[end] as usize] {
++            end += 1;
++        }
++        // An escape, non-ASCII byte, NUL or `(` would change the token (longer name,
++        // Hash, or Function), so leave those to the tokenizer.
++        if let Some(&b) = bytes.get(end) {
++            if b == b'\\' || b == b'(' || b == b'\0' || b >= 0x80 {
++                return None;
++            }
++        }
++        self.position = end;
++        Some(&input[start..end])
++    }
++
++    /// Advances past spaces and tabs when a compound selector can follow, returning
++    /// `true` after moving. Returns `false` without moving when the tokenizer must decide
++    /// (a combinator, a comment, more whitespace, or the end of the selector).
++    #[inline]
++    pub(crate) fn skip_spaces_before_compound(&mut self) -> bool {
++        let bytes = self.input.as_bytes();
++        let start = self.position;
++        let mut pos = start;
++        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
++            pos += 1;
++        }
++        if pos == start {
++            return false;
++        }
++        let Some(&next) = bytes.get(pos) else {
++            return false;
++        };
++        let compound = matches!(next, b'.' | b'#' | b':' | b'[' | b'&' | b'*' | b'\\')
++            || next.is_ascii_alphabetic()
++            || next == b'_'
++            || next == b'-'
++            || next >= 0x80;
++        if !compound {
++            return false;
++        }
++        self.position = pos;
++        true
++    }
++
+     // If false, `tokenizer.next_char()` will not panic.
+     #[inline]
+     fn is_eof(&self) -> bool {
+@@ -500,7 +589,23 @@ impl<'a> Tokenizer<'a> {
          self.input.as_bytes()[self.position..].starts_with(needle)
      }
-
+ 
 +    #[inline]
      pub fn skip_whitespace(&mut self) {
 +        let bytes = self.input.as_bytes();
@@ -235,18 +370,41 @@ index a1bca2d..981a5ad 100644
          while !self.is_eof() {
              match_byte! { self.next_byte_unchecked(),
                  b' ' | b'\t' => {
-@@ -557,6 +573,7 @@ impl<'a> Tokenizer<'a> {
+@@ -511,7 +616,7 @@ impl<'a> Tokenizer<'a> {
+                 },
+                 b'/' => {
+                     if self.starts_with(b"/*") {
+-                        consume_comment(self);
++                        self.skip_comment();
+                     } else {
+                         return
+                     }
+@@ -521,6 +626,13 @@ impl<'a> Tokenizer<'a> {
+         }
+     }
+ 
++    /// Consumes a `/* ... */` comment whose token the whitespace skipper discards.
++    #[cold]
++    #[inline(never)]
++    fn skip_comment(&mut self) {
++        consume_comment(self);
++    }
++
+     pub fn skip_cdc_and_cdo(&mut self) {
+         while !self.is_eof() {
+             match_byte! { self.next_byte_unchecked(),
+@@ -557,6 +669,7 @@ impl<'a> Tokenizer<'a> {
              }
          }
      }
 +
  }
-
+ 
  /// A position from the start of the input, counted in UTF-8 bytes.
-@@ -952,22 +969,80 @@ fn consume_ident_like<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+@@ -952,22 +1065,101 @@ fn consume_ident_like<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
      }
  }
-
+ 
 -fn consume_name<'a>(tokenizer: &mut Tokenizer<'a>) -> CowRcStr<'a> {
 -    // These are the overwhelmingly common bytes, that we can just skip over in a tight loop.
 -    static IS_SIMPLE_NAME_BYTE: [bool; 256] = {
@@ -257,7 +415,6 @@ index a1bca2d..981a5ad 100644
 -            i += 1;
 -        }
 -        table
--    };
 +// Overwhelmingly common identifier bytes that can be skipped over in a tight loop.
 +#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +#[inline(always)]
@@ -284,7 +441,48 @@ index a1bca2d..981a5ad 100644
 +    }
 +    table
 +};
-
++
++// Plain ASCII identifier bytes: `a-z A-Z 0-9 _ -`.
++static IS_ASCII_IDENT_BYTE: [bool; 256] = {
++    let mut table = [false; 256];
++    let mut i = 0;
++    while i < 256 {
++        table[i] = matches!(i as u8, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-');
++        i += 1;
++    }
++    table
++};
++
++// Mask of the 16 bytes at `pos` that are ASCII identifier bytes: `a-z A-Z 0-9 _ -`.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn simple_name_mask(bytes: &[u8], pos: usize) -> u32 {
++    use core::arch::wasm32::{i8x16_add, i8x16_bitmask, i8x16_eq, i8x16_gt, i8x16_splat, v128_or};
++    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++        return 0;
+     };
++    let v = load_v128(arr);
++    // Signed-bias range check: `v in [lo, hi]` iff `i8(v + (-128 - lo)) < (-128 + hi - lo + 1)`,
++    // lowering to `vpaddb + vpcmpgtb` on x86-64 instead of 5-op unsigned `i8x16.lt_u`.
++    let is_alpha = i8x16_gt(
++        i8x16_splat(-128i8 + 26),
++        i8x16_add(
++            v128_or(v, i8x16_splat(0x20)),
++            i8x16_splat((-128i8).wrapping_sub(b'a' as i8)),
++        ),
++    );
++    let is_digit = i8x16_gt(
++        i8x16_splat(-128i8 + 10),
++        i8x16_add(v, i8x16_splat((-128i8).wrapping_sub(b'0' as i8))),
++    );
++    let is_sym = v128_or(
++        i8x16_eq(v, i8x16_splat(b'-' as i8)),
++        i8x16_eq(v, i8x16_splat(b'_' as i8)),
++    );
++    let ok = v128_or(v128_or(is_alpha, is_digit), is_sym);
++    (i8x16_bitmask(ok) & 0xFFFF) as u32
++}
+ 
 +fn consume_name<'a>(tokenizer: &mut Tokenizer<'a>) -> CowRcStr<'a> {
      // start_pos is the end of the previous token, therefore at a code point boundary
      let start_pos = tokenizer.position();
@@ -300,29 +498,9 @@ index a1bca2d..981a5ad 100644
 +            while pos < prefix_end && IS_SIMPLE_NAME_BYTE[bytes[pos] as usize] {
 +                pos += 1;
 +            }
-+            if pos == prefix_end && len - pos >= 16 {
-+                use core::arch::wasm32::{
-+                    i8x16_add, i8x16_bitmask, i8x16_eq, i8x16_gt, i8x16_splat, v128_or,
-+                };
-+                // Signed-bias range check: `v in [lo, hi]` iff `i8(v + (-128 - lo)) < (-128 + hi - lo + 1)`,
-+                // lowering to `vpaddb + vpcmpgtb` on x86-64 instead of 5-op unsigned `i8x16.lt_u`.
-+                let bias_a = i8x16_splat((-128i8).wrapping_sub(b'a' as i8));
-+                let bias_0 = i8x16_splat((-128i8).wrapping_sub(b'0' as i8));
-+                let case_bit = i8x16_splat(0x20);
-+                let lim_az = i8x16_splat(-128i8 + 26);
-+                let lim_09 = i8x16_splat(-128i8 + 10);
-+                let dash = i8x16_splat(b'-' as i8);
-+                let under = i8x16_splat(b'_' as i8);
-+                while pos + 16 <= len {
-+                    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
-+                        break;
-+                    };
-+                    let v = load_v128(arr);
-+                    let is_alpha = i8x16_gt(lim_az, i8x16_add(v128_or(v, case_bit), bias_a));
-+                    let is_digit = i8x16_gt(lim_09, i8x16_add(v, bias_0));
-+                    let is_sym = v128_or(i8x16_eq(v, dash), i8x16_eq(v, under));
-+                    let ok = v128_or(v128_or(is_alpha, is_digit), is_sym);
-+                    let non_ok = !i8x16_bitmask(ok);
++            if pos == prefix_end {
++                while len - pos >= 16 {
++                    let non_ok = (!simple_name_mask(bytes, pos)) & 0xFFFF;
 +                    if non_ok != 0 {
 +                        pos += non_ok.trailing_zeros() as usize;
 +                        break;
@@ -335,3 +513,6 @@ index a1bca2d..981a5ad 100644
          tokenizer.advance_while(|b| IS_SIMPLE_NAME_BYTE[b as usize]);
          if tokenizer.is_eof() {
              return tokenizer.slice_from(start_pos).into();
+-- 
+2.54.0 (Apple Git-157)
+

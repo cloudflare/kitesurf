@@ -7,10 +7,11 @@ use crate::dom::xml_document::{
     ENTITY_DEPTH_LIMIT, MAX_NESTING,
 };
 use crate::DomHandle;
-use blitz_dom::NodeData;
+
+const XHTML: &str = "http://www.w3.org/1999/xhtml";
 
 fn well_formed(text: &str) -> bool {
-    parse_tree(text, leading_doctype(text).as_ref()).is_some()
+    parse_tree(text, leading_doctype(text).as_ref()).is_ok()
 }
 
 fn parse(text: &str) -> DomHandle {
@@ -23,18 +24,17 @@ fn parse(text: &str) -> DomHandle {
 fn element_names(dom: &DomHandle) -> Vec<String> {
     let doc = dom.doc.borrow();
     let mut names = Vec::new();
-    let mut pending = vec![doc.root_node().id()];
+    let mut pending = vec![doc.root()];
     while let Some(id) = pending.pop() {
-        let node = doc.get_node(id).expect("node");
-        if let NodeData::Element(data) = &node.data {
+        if let Some(data) = doc.element(id) {
             let prefix = data.prefix().map_or(String::new(), |p| format!("{p}:"));
-            names.push(format!(
-                "{prefix}{{{}}}{}",
-                data.namespace(),
-                data.name.local
-            ));
+            let namespace = doc
+                .element_namespace(id)
+                .map(|ns| ns.to_string())
+                .unwrap_or_default();
+            names.push(format!("{prefix}{{{namespace}}}{}", doc.tag_name(data)));
         }
-        pending.extend(node.children().iter().rev());
+        pending.extend(doc.children(id).into_iter().rev());
     }
     drop(doc);
     names
@@ -111,10 +111,14 @@ fn undeclared_entities_pass_only_with_an_external_subset_and_no_standalone() {
     );
     assert!(matches!(
         parse_tree(xhtml, leading_doctype(xhtml).as_ref()),
-        Some(Parsed::Unchecked)
+        Ok(Parsed::Unchecked)
     ));
     let parsed = XmlDocument::parse(xhtml.as_bytes(), None, "https://example.test/").expect("doc");
-    assert!(!parsed.exact_names());
+    assert_eq!(parsed.error(), None);
+    assert_eq!(
+        element_names(&parsed.into_handle()),
+        [format!("{{{XHTML}}}html")]
+    );
     assert!(well_formed("<!DOCTYPE r SYSTEM ''><r>&x;</r>"));
     assert!(!well_formed("<!DOCTYPE r [<!ENTITY y 'y'>]><r>&x;</r>"));
     assert!(!well_formed(
@@ -191,13 +195,84 @@ fn parse_builds_the_document_and_reports_its_encoding_and_doctype() {
         b"<?xml version='1.0' encoding='windows-1252'?><!DOCTYPE r SYSTEM 's'><r id='a'>\xe9</r>";
     let parsed = XmlDocument::parse(bytes, None, "https://example.test/doc.xml").expect("document");
     assert_eq!(parsed.encoding(), "windows-1252");
-    assert!(parsed.exact_names());
     assert_eq!(parsed.doctype_name().as_deref(), Some("r"));
     assert_eq!(parsed.doctype_system_id(), "s");
     let dom = parsed.into_handle();
     let element = u32::try_from(dom.get_element_by_id("a")).expect("element");
     assert_eq!(dom.text_content(element), "\u{e9}");
     assert!(XmlDocument::parse(b"<r>", None, "https://example.test/").is_none());
+}
+
+#[test]
+fn a_string_is_parsed_whatever_encoding_it_declares() {
+    let text = "\u{feff}<?xml version='1.0' encoding='windows-1252'?><!DOCTYPE r><r>\u{e9}</r>";
+    let parsed = DomHandle::parse_xml(text, "https://example.test/");
+    assert_eq!(parsed.encoding(), "UTF-8");
+    assert_eq!(parsed.error(), None);
+    assert_eq!(parsed.doctype_name().as_deref(), Some("r"));
+    assert_eq!(serialized(&parsed.into_handle()), ["<r>\u{e9}</r>"]);
+}
+
+/// The names in the document of a string that is not well-formed, without the XHTML namespace.
+/// The error's text is in none of them.
+fn names_with_error(text: &str) -> String {
+    let parsed = DomHandle::parse_xml(text, "https://example.test/");
+    let message = parsed.error().expect("error");
+    let dom = parsed.into_handle();
+    let error = dom.query_selector("parsererror").expect("selector");
+    let error = u32::try_from(error).expect("element");
+    assert!(dom.text_content(error).contains(&message), "{text:?}");
+    element_names(&dom)
+        .join(" ")
+        .replace(&format!("{{{XHTML}}}"), "")
+        .replace("parsererror h3 div h3", "ERROR")
+}
+
+#[test]
+fn a_string_that_is_not_well_formed_keeps_what_was_read_and_reports_the_error() {
+    let svg = "{http://www.w3.org/2000/svg}";
+    let in_page = |rest: &str| {
+        let names = rest.split(' ').map(|name| format!(" {svg}{name}"));
+        format!("html head style body ERROR{}", names.collect::<String>())
+    };
+    for (text, names) in [
+        ("<svg><broken", "{}svg ERROR {}broken".to_string()),
+        ("<r><a>t</b><c/></r>", "{}r ERROR {}a".to_string()),
+        ("<r>\n<a/>\u{e9}&nbsp;<c/></r>", "{}r ERROR {}a".to_string()),
+        ("<r><a/><b x=1/></r>", "{}r ERROR {}a".to_string()),
+        ("<r><a/>", "{}r ERROR {}a".to_string()),
+        ("<r><a/><p:b/><c/></r>", "{}r ERROR {}a".to_string()),
+        ("<a><b/><c x:y='1'/></a>", "{}a ERROR {}b".to_string()),
+        ("<a/><b/>", "{}a ERROR".to_string()),
+        ("", "html body ERROR".to_string()),
+        ("junk<r/>", "html body ERROR".to_string()),
+        (
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>a & b</p></body></html>",
+            "html ERROR body p".to_string(),
+        ),
+        (
+            "<svg xmlns='http://www.w3.org/2000/svg'><g/><broken",
+            in_page("svg g broken"),
+        ),
+        (
+            "<svg xmlns='http://www.w3.org/2000/svg'><g/><use xlink:href='#a'/><g/></svg>",
+            in_page("svg g"),
+        ),
+        (
+            "<svg xmlns='http://www.w3.org/2000/svg'><text>a&nbsp;b</text></svg>",
+            in_page("svg text"),
+        ),
+    ] {
+        assert_eq!(names_with_error(text), names, "{text:?}");
+    }
+}
+
+#[test]
+fn a_string_nested_too_deep_to_check_is_no_error() {
+    let deep = "<a>".repeat(MAX_NESTING + 1) + &"</a>".repeat(MAX_NESTING + 1);
+    let parsed = DomHandle::parse_xml(&deep, "https://example.test/");
+    assert_eq!(parsed.error(), None);
+    assert_eq!(element_names(&parsed.into_handle()).len(), MAX_NESTING + 1);
 }
 
 #[test]
@@ -278,6 +353,30 @@ fn the_nesting_bound_counts_the_deepest_literal_once_per_expansion() {
 }
 
 #[test]
+fn entities_that_expand_without_a_limit_are_rejected() {
+    let nested = "[<!ENTITY a 'xx'><!ENTITY b '&a;&a;'>]><r>&b;</r>";
+    let huge = format!(
+        "[<!ENTITY a '{}'>]><r>{}</r>",
+        "x".repeat(64 * 1024),
+        "&a;".repeat(1024)
+    );
+    for subset in [nested, huge.as_str()] {
+        for before in ["", "\u{feff}", "<!-- <!DOCTYPE r> -->"] {
+            assert!(!well_formed(&format!("{before}<!DOCTYPE r {subset}")));
+        }
+    }
+    assert!(!well_formed(
+        "<!DOCTYPE r [<!--> \" --><!ENTITY a \"xx\"><!ENTITY b \"&a;\">]><r>&b;</r>"
+    ));
+    assert!(!well_formed(
+        "<!DOCTYPE r [<!ENTITY a '&#38;b;'>]><r>&a;</r>"
+    ));
+    assert!(well_formed(
+        "<!DOCTYPE r [<!ENTITY nbsp '&#160;'><!ENTITY ns 'http://www.w3.org/2000/svg'>]><r x='&ns;'>&nbsp;</r>"
+    ));
+}
+
+#[test]
 fn an_xml_prefix_declaration_keeps_its_namespace() {
     let dom = parse("<r xmlns:xml='http://www.w3.org/XML/1998/namespace'/>");
     assert_eq!(
@@ -307,4 +406,37 @@ fn import_subtree_keeps_names_and_lists_the_copied_elements() {
         r#"<p:x xmlns:p="urn:p" xml:id="a">t<y/></p:x>"#
     );
     assert!(dest.import_subtree(&dest, copied[0]).is_empty());
+}
+
+#[test]
+fn import_subtree_translates_attribute_names_between_documents() {
+    // The two documents learn attribute names in a different order, so a copied key is wrong.
+    let source = DomHandle::new(
+        "<!doctype html><div id='s' data-x='one'></div>",
+        "https://example.test/",
+    );
+    let dest = DomHandle::new(
+        "<!doctype html><p title='t' class='c'></p>",
+        "https://example.test/",
+    );
+    let src = u32::try_from(source.query_selector("#s").expect("source div")).expect("id");
+    let copied = dest.import_subtree(&source, src);
+    assert_eq!(copied.len(), 1);
+    let body = u32::try_from(dest.query_selector("body").expect("body")).expect("body id");
+    assert!(dest.append_child_node(body, copied[0]));
+    assert_eq!(
+        dest.outer_html(copied[0]),
+        "<div id=\"s\" data-x=\"one\"></div>"
+    );
+    assert_eq!(
+        dest.query_selector("[data-x]").expect("query"),
+        copied[0] as i32
+    );
+    let node = dest.resolve_node_id(copied[0]).expect("copied node");
+    let doc = dest.doc_for_test().borrow();
+    assert_eq!(
+        doc.attr(node, &html5ever::LocalName::from("data-x")),
+        Some("one")
+    );
+    assert_eq!(doc.attr(node, &html5ever::local_name!("class")), None);
 }

@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 13:48:05 +0000
+Subject: [PATCH] Keep font sizes and viewport lengths unrounded
+
+Font sizes were rounded to 1/60 px and viewport lengths cut to it, so 18.72px
+became 18.7167px and every em length and unitless line height lost a part of
+it. Browsers keep the size as it is, up to 10000px.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ values/specified/font.rs   | 35 ++++-------------------------------
+ values/specified/length.rs |  5 ++---
+ 2 files changed, 6 insertions(+), 34 deletions(-)
+
+diff --git a/values/specified/font.rs b/values/specified/font.rs
+index 91498d9..e583369 100644
+--- a/values/specified/font.rs
++++ b/values/specified/font.rs
+@@ -1077,39 +1077,12 @@ impl FontSize {
+         }
+     }
+
+-    /// Quantize a value intended for use as a font size, to avoid creating a near-infinity
+-    /// of different styles and font instances when "random" floating-point sizes are used.
++    /// The font size to use for `size`: kept as it is up to a limit, as browsers do, because every
++    /// `em` length and unitless line height multiplies what rounding would lose here.
+     #[inline]
+     pub fn quantize_font_size(size: CSSPixelLength) -> CSSPixelLength {
+-        // If the size is < 1024px and >= 0.1px, just snap to an integer number of appUnits.
+-        if size.px() < 1024.0 && size.px() >= 0.1 {
+-            return CSSPixelLength::from(app_units::Au::from_f32_px(size.px()));
+-        }
+-
+-        // Based on the Veltkamp-Dekker float-splitting algorithm, see e.g.
+-        // https://indico.cern.ch/event/313684/contributions/1687773/attachments/600513/826490/FPArith-Part2.pdf
+-        // A 32-bit float has 24 bits of precision (23 stored, plus an implicit 1 bit
+-        // at the start of the mantissa).
+-        // (Compare also QuantizeFontSize in dom/canvas/CanvasRenderingContext2D.cpp.)
+-        // If we ever change the representation of CSSPixelLength (e.g. to f64 or some fixed-point type)
+-        // this will need to be revised.
+-        size_of_test!(CSSPixelLength, std::mem::size_of::<f32>());
+-        const BITS_TO_DROP: u32 = 14; // leaving 10 bits of precision
+-        const SCALE_PLUS_ONE: f32 = ((1 << BITS_TO_DROP) + 1) as f32;
+-        const LIMIT: f32 = f32::MAX / SCALE_PLUS_ONE;
+-        if size.px() >= LIMIT {
+-            return CSSPixelLength::new(LIMIT);
+-        }
+-        let d = size.px() * SCALE_PLUS_ONE;
+-        let t = d - size.px();
+-        let quantized = d - t;
+-        if quantized < 0.1 {
+-            // Don't snap tiny values.
+-            CSSPixelLength::new(quantized)
+-        } else {
+-            // Snap the quantized result to integer appUnits.
+-            CSSPixelLength::from(app_units::Au::from_f32_px(quantized))
+-        }
++        const LIMIT: f32 = 10000.0;
++        CSSPixelLength::new(size.px().min(LIMIT))
+     }
+ }
+
+diff --git a/values/specified/length.rs b/values/specified/length.rs
+index f16312f..3272276 100644
+--- a/values/specified/length.rs
++++ b/values/specified/length.rs
+@@ -949,9 +949,8 @@ impl NoCalcLength {
+         };
+         let length = context.builder.effective_zoom.zoom(length.0 as f32);
+
+-        let trunc_scaled =
+-            ((length as f64 * factor as f64 / 100.).trunc() / AU_PER_PX as f64) as f32;
+-        CSSPixelLength::new(crate::values::normalize(trunc_scaled))
++        let scaled = (length as f64 * factor as f64 / 100. / AU_PER_PX as f64) as f32;
++        CSSPixelLength::new(crate::values::normalize(scaled))
+     }
+
+     /// Compute the container-relative length. Must only be called on a

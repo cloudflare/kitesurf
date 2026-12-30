@@ -27,6 +27,8 @@ vi.mock("../src/state.js", async (importOriginal) => {
         isInclusiveAncestor: (ancestor: number, nodeId: number) =>
           ancestor === DOC_ID && (nodeId === DOC_ID || state.connected.has(nodeId)),
         idAttribute: (nodeId: number) => state.ids.get(nodeId) ?? null,
+        subtreeContent: (rootId: number) =>
+          state.ids.has(rootId) || state.subtrees.has(rootId) ? 1 : 0,
         getElementById: (name: string) => {
           for (const [nodeId, id] of state.ids) {
             if (id === name && state.connected.has(nodeId)) return nodeId;

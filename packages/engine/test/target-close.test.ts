@@ -31,6 +31,7 @@ function makeCtx(budget: DynamicWorkerBudget, background: Promise<unknown>[]) {
       networkEvents: {
         deleteTargetAttribution: vi.fn(),
         forgetSession: vi.fn(),
+        dropFrameBodies: vi.fn(),
       },
       layoutMode: "full",
     },

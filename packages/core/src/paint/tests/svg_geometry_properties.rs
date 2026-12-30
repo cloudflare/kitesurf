@@ -4,8 +4,7 @@
 
 #![cfg(test)]
 
-use blitz_dom::util::parse_svg_image;
-use usvg::{Node, Tree};
+use usvg::{Node, Options, Resolvers, Tree};
 
 fn paints(inner: &str) -> bool {
     let src = format!(
@@ -13,7 +12,7 @@ fn paints(inner: &str) -> bool {
              <g stroke="red" stroke-width="100">{inner}</g>
            </svg>"#
     );
-    let tree = parse_svg_image(src.as_bytes()).expect("parse").tree;
+    let tree = tree_of(&src);
     path_count(&tree) > 0
 }
 
@@ -46,8 +45,8 @@ fn first_path_bbox(tree: &Tree) -> Option<(i32, i32, i32, i32)> {
     })
 }
 
-fn tree_of(src: &str) -> std::sync::Arc<Tree> {
-    parse_svg_image(src.as_bytes()).expect("parse").tree
+fn tree_of(src: &str) -> Tree {
+    usvg::Tree::from_str(src, &Options::default(), &Resolvers::default()).expect("parse")
 }
 
 #[test]

@@ -233,20 +233,18 @@ async function loadSource(url: string, creatorOrigin: string | null): Promise<Lo
 }
 
 // Bounds what one worker imports, counted over every nesting level: scripts that loaded, fetch
-// attempts, and source size (the inserted-script caps, which keep the workerCreate event under
-// the JSRPC argument limit).
+// attempts, and source size. The engine buffers every worker's sources, so the workerCreate
+// event stays under the JSRPC argument limit.
 const MAX_WORKER_IMPORTS = 64;
 const MAX_WORKER_IMPORT_ATTEMPTS = 256;
 const MAX_WORKER_IMPORT_BYTES = 8 * 1024 * 1024;
 const MAX_WORKER_IMPORT_TOTAL_BYTES = 32 * 1024 * 1024;
-// Boa's parse of a 1 MB script takes about 100 ms and grows wasm memory by about 20 MB for good.
-const MAX_IMPORT_SCAN_CHARS = 1024 * 1024;
 
 // The literal importScripts URLs of a script, found with Boa's parser; V8 still runs the script.
-// A script without the name has none, and one over the cap is not parsed, so its imports throw
-// NetworkError. A trap ends the page through the wasm glue; a panic leaves the module usable.
+// A script without the name has none. A trap ends the page through the wasm glue; a panic leaves
+// the module usable.
 function importScriptsLiterals(source: string): string[] {
-  if (source.length > MAX_IMPORT_SCAN_CHARS || !source.includes("importScripts")) return [];
+  if (!source.includes("importScripts")) return [];
   try {
     return ks_import_scripts_literals(source);
   } catch {

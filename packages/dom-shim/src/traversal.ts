@@ -391,8 +391,12 @@ function nextNodeAfterDescendants(node: Idl.Node): Idl.Node | null {
   }
   return null;
 }
+function hasNodeIterators(): boolean {
+  return nodeIterators.length > 0;
+}
+
 function runIteratorPreRemove(removedNode: Idl.Node | null): void {
-  if (!removedNode) return;
+  if (!removedNode || !hasNodeIterators()) return;
   // Sweep + filter the registry, dropping dead WeakRefs as we go.
   const live: WeakRef<NodeIterator>[] = [];
   for (const ref of nodeIterators) {
@@ -410,6 +414,7 @@ export {
   TreeWalker,
   NodeIterator,
   traversalFilterThrow,
+  hasNodeIterators,
   runIteratorPreRemove,
   nextInSubtree,
   prevInSubtree,

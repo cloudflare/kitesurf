@@ -9,9 +9,8 @@
 
 #![cfg(test)]
 
-use blitz_dom::node::{ImageData, SpecialElementData};
-
 use crate::test_support::query_selector_id;
+use crate::wave_doc::CoreImageData;
 use crate::DomHandle;
 
 /// Used size of `#item`: a 350x250 grid area holding one `<img>` whose source
@@ -39,21 +38,15 @@ fn item_size(svg_root: &str, alignment: &str) -> (f32, f32) {
     dom.resolve_layout();
 
     let id = query_selector_id(&dom, "#item");
-    let doc = dom.doc_for_test().borrow();
-    let node = doc
-        .as_ref()
-        .get_node(crate::blitz_node_id(id))
-        .expect("the img has a node");
-    let loaded = node.element_data().is_some_and(|element| {
-        matches!(
-            element.special_data(),
-            SpecialElementData::Image(image) if matches!(&**image, ImageData::Svg(_))
-        )
-    });
-    assert!(loaded, "the data: SVG source never loaded for {svg_root:?}");
+    let node = dom.resolve_node_id(id).expect("the img has a node");
+    {
+        let doc = dom.doc_for_test().borrow();
+        let loaded = matches!(doc.images.get(&node), Some(CoreImageData::Svg { .. }));
+        assert!(loaded, "the data: SVG source never loaded for {svg_root:?}");
+    }
 
-    let layout = node.final_layout();
-    (layout.size.width, layout.size.height)
+    let (_, _, width, height) = dom.test_get_inline_aware_rect(id);
+    (width, height)
 }
 
 #[track_caller]

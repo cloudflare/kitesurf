@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Text in a vertical writing mode is shaped horizontally by Parley and rotated
+// Text in a vertical writing mode is shaped horizontally and rotated
 // into the physical block axis at paint time. These tests pin the glyph box:
 // a run that occupies a tall narrow box must paint tall and narrow, and the
 // first line must sit on the writing mode's block-start edge.
@@ -216,4 +216,57 @@ fn anonymous_block_inherits_the_vertical_writing_mode() {
         x0 >= 20 && x1 < 60 && y1 < 200,
         "anonymous block text must land in its vertical box; glyph box was ({x0},{y0})-({x1},{y1})"
     );
+}
+
+#[test]
+fn rotated_letters_share_the_baseline_of_their_line() {
+    let page = |line_height: u32| {
+        format!(
+            "<!DOCTYPE html><body style='margin:0'><div style='writing-mode:vertical-lr;\
+             margin:40px;color:rgb(255,0,0);font:16px/{line_height}px serif'>FAIL</div>"
+        )
+    };
+    let (pixels, row) = render_rgba(&page(22), 200, 200);
+    let (x0, _, x1, _) = red_bounds(&pixels, row);
+    assert_eq!((x0, x1), (45, 56));
+    let (pixels, row) = render_rgba(&page(40), 200, 200);
+    let (x0, _, x1, _) = red_bounds(&pixels, row);
+    assert_eq!((x0, x1), (54, 65));
+}
+
+#[test]
+fn a_decoration_reaches_text_in_in_flow_flex_and_grid_items() {
+    let is_underlined = |inner: &str| {
+        let page = format!(
+            "<!DOCTYPE html><body style='margin:0;font:40px/60px monospace;color:transparent'>\
+             <div style='text-decoration:underline rgb(0,0,255)'>{inner}</div>"
+        );
+        let (pixels, _) = render_rgba(&page, 200, 100);
+        pixels
+            .chunks_exact(4)
+            .any(|pixel| pixel[2] > 200 && pixel[0] < 80)
+    };
+    assert!(is_underlined("<div style='display:grid'>x</div>"));
+    assert!(is_underlined(
+        "<div style='display:flex'><div>x</div></div>"
+    ));
+    assert!(is_underlined("<div style='display:flow-root'>x</div>"));
+    assert!(!is_underlined("<div style='display:inline-grid'>x</div>"));
+    assert!(!is_underlined("<div style='float:left'>x</div>"));
+}
+
+#[test]
+fn the_opacity_of_an_item_container_applies_once() {
+    let page = |display: &str| {
+        format!(
+            "<!DOCTYPE html><body style='margin:0;font:80px/90px monospace'>\
+             <div style='display:{display};opacity:.5'>M</div>"
+        )
+    };
+    let darkest = |display: &str| {
+        let (pixels, _) = render_rgba(&page(display), 100, 100);
+        pixels.chunks_exact(4).map(|pixel| pixel[0]).min()
+    };
+    assert_eq!(darkest("grid"), darkest("block"));
+    assert_eq!(darkest("flex"), darkest("block"));
 }

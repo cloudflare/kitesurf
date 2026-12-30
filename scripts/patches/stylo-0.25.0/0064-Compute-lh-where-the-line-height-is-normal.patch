@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 01:37:50 +0000
+Subject: [PATCH] Compute lh where the line height is normal
+
+---
+ device/mod.rs   | 26 ++++++++++++++++++++++----
+ device/servo.rs |  8 ++++++--
+ font_metrics.rs |  3 +++
+ matching.rs     | 26 ++------------------------
+ 4 files changed, 33 insertions(+), 30 deletions(-)
+
+diff --git a/device/mod.rs b/device/mod.rs
+index 7c841f2..503b526 100644
+--- a/device/mod.rs
++++ b/device/mod.rs
+@@ -9,7 +9,7 @@ use crate::color::AbsoluteColor;
+ use crate::derives::*;
+ use crate::properties::ComputedValues;
+ use crate::substitution::env::CssEnvironment;
+-use crate::values::computed::Length;
++use crate::values::computed::{Length, LineHeight};
+ use crate::values::computed::font::QueryFontMetricsFlags;
+ use parking_lot::RwLock;
+ use servo_arc::Arc;
+@@ -129,9 +129,27 @@ impl Device {
+     /// Get the line height of the root element (for rlh)
+     pub fn root_line_height(&self) -> Length {
+         self.used_root_line_height.store(true, Ordering::Relaxed);
+-        Length::new(f32::from_bits(
+-            self.root_line_height.load(Ordering::Relaxed),
+-        ))
++        let height = f32::from_bits(self.root_line_height.load(Ordering::Relaxed));
++        if height.is_nan() {
++            return self.line_height_in_pixels(&self.root_style.read());
++        }
++        Length::new(height)
++    }
++
++    /// Take the line height of the root element over from its style. One that is `normal` needs
++    /// the font, so it is looked up only where a page uses it.
++    pub fn update_root_line_height(&self, style: &ComputedValues) {
++        let is_normal = matches!(style.get_font().line_height, LineHeight::Normal);
++        self.set_root_line_height(if is_normal {
++            f32::NAN
++        } else {
++            self.line_height_in_pixels(style).px()
++        });
++    }
++
++    fn line_height_in_pixels(&self, style: &ComputedValues) -> Length {
++        let height = self.calc_line_height(style.get_font(), style.writing_mode, None);
++        Length::new(style.effective_zoom.unzoom(height.0.px()))
+     }
+
+     /// Set the line height of the root element (for rlh), in zoom-independent CSS pixels.
+diff --git a/device/servo.rs b/device/servo.rs
+index 3574ae3..0dc9814 100644
+--- a/device/servo.rs
++++ b/device/servo.rs
+@@ -148,8 +148,12 @@ impl Device {
+         _element: Option<()>,
+     ) -> NonNegativeLength {
+         (match font.line_height {
+-            // TODO: compute `normal` from the font metrics
+-            LineHeight::Normal => CSSPixelLength::new(0.),
++            LineHeight::Normal => {
++                let size = font.font_size.used_size();
++                self.query_font_metrics(false, font, size, QueryFontMetricsFlags::empty(), false)
++                    .line_height
++                    .unwrap_or(CSSPixelLength::new(0.))
++            },
+             LineHeight::Number(number) => font.font_size.used_size() * number.0,
+             LineHeight::Length(length) => length.0,
+         })
+diff --git a/font_metrics.rs b/font_metrics.rs
+index 75018c5..e450ff0 100644
+--- a/font_metrics.rs
++++ b/font_metrics.rs
+@@ -22,6 +22,8 @@ pub struct FontMetrics {
+     pub ic_width: Option<Length>,
+     /// The ascent of the font (a value is always available for this).
+     pub ascent: Length,
++    /// The height of a line whose `line-height` is `normal`.
++    pub line_height: Option<Length>,
+     /// Script scale down factor for math-depth 1.
+     /// https://w3c.github.io/mathml-core/#dfn-scriptpercentscaledown
+     pub script_percent_scale_down: Option<f32>,
+@@ -38,6 +40,7 @@ impl Default for FontMetrics {
+             cap_height: None,
+             ic_width: None,
+             ascent: Length::new(0.0),
++            line_height: None,
+             script_percent_scale_down: None,
+             script_script_percent_scale_down: None,
+         }
+diff --git a/matching.rs b/matching.rs
+index 7f9461e..f9870c3 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -1103,18 +1103,7 @@ pub trait MatchMethods: TElement {
+         device.set_root_style(new_primary_style);
+         let size = new_primary_style.get_font().font_size.computed_size();
+         device.set_root_font_size(new_primary_style.effective_zoom.unzoom(size.px()));
+-        let new_line_height = device
+-            .calc_line_height(
+-                new_primary_style.get_font(),
+-                new_primary_style.writing_mode,
+-                None,
+-            )
+-            .0;
+-        device.set_root_line_height(
+-            new_primary_style
+-                .effective_zoom
+-                .unzoom(new_line_height.px()),
+-        );
++        device.update_root_line_height(new_primary_style);
+         if device.used_root_font_metrics() {
+             device.update_root_font_metrics();
+         }
+@@ -1156,18 +1145,7 @@ pub trait MatchMethods: TElement {
+
+             // Update root line height for rlh units
+             if line_height_likely_changed {
+-                let new_line_height = device
+-                    .calc_line_height(
+-                        new_primary_style.get_font(),
+-                        new_primary_style.writing_mode,
+-                        None,
+-                    )
+-                    .0;
+-                device.set_root_line_height(
+-                    new_primary_style
+-                        .effective_zoom
+-                        .unzoom(new_line_height.px()),
+-                );
++                device.update_root_line_height(new_primary_style);
+             }
+
+             // Update root font metrics for rcap, rch, rex, ric units. Since querying

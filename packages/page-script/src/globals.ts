@@ -4,22 +4,28 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { captureWindowGlobalBaseline, isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import {
+  captureWindowGlobalBaseline,
+  decodeHtmlBytes,
+  isDomNode,
+  pageNodeId,
+  wrapXmlDocument,
+  xmlDocumentFromHandle,
+} from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
+import { createCustomElementRegistry, type ElementNames } from "./custom-elements.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
 import * as wasmGlue from "./wasm-glue.js";
 import {
   __ks_bridge_record_language_original,
   ks_bridge_buffer_bytes,
-  ks_bridge_enter_reaction,
   ks_bridge_ever_minted,
-  ks_bridge_exit_reaction,
+  ks_encoding_name,
   ks_eval_page,
   ks_import,
   ks_is_bridged,
   ks_parse_inline_style,
-  ks_set_boa_strict,
   ks_snapshot_v8_intrinsics,
   XmlDocument,
 } from "./wasm-glue.js";
@@ -51,6 +57,10 @@ import { trustedFetch } from "./trusted-fetch.ts";
 import { blobArrayBuffer, blobType, decodeBytes } from "./native-http.ts";
 import { responseFollowedUrl, responseHeaders, responseOk, responseStatus } from "./native-http.ts";
 import { hdrEntries, hdrGet, newHeaders, responseArrayBuffer } from "./native-http.ts";
+import {
+  isForbiddenRequestHeader,
+  isForbiddenResponseHeader,
+} from "@kitesurf/script-gate/forbidden-headers";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
 import { storageBuckets } from "./storage-buckets.ts";
 import { StorageInterface } from "./web-storage.ts";
@@ -58,11 +68,12 @@ import { getInternalState, sealInternalHooks } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
-import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
+import { mediaTypeEssence, mimeCharset, normalizeBlobType } from "@kitesurf/script-gate/mime";
+import { getBlobMimeType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals, nativeDateNow } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
-const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+const MAX_IMAGE_DATA_PIXELS = 16384 * 16384;
 
 // BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
 // ever-new names would grow the registry forever; past this many buckets the constructor
@@ -225,6 +236,8 @@ const SVGAnimatedString = class SVGAnimatedString {
   }
 };
 
+pinName(SVGAnimatedString, "SVGAnimatedString");
+
 type KeyUsageInput = Iterable<string> | ArrayLike<string>;
 
 // workerd requires keyUsages to be a real Array; pages pass Sets and array-likes.
@@ -273,9 +286,6 @@ const nativeEventTargetRemove = nativeEventTargetPrototype?.removeEventListener;
 const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const NativeTextDecoder = ksGlobal.TextDecoder;
 
-const charsetOf = (mime: string | null | undefined): string | null =>
-  /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(mime || "")?.[1] ?? null;
-
 function xhrTextResponse(
   buf: ArrayBuffer,
   responseType: string,
@@ -288,7 +298,7 @@ function xhrTextResponse(
   } else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = "utf-8";
   else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
   else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
-  else label = charsetOf(overrideMime) ?? charsetOf(responseMime) ?? "utf-8";
+  else label = mimeCharset(overrideMime) ?? mimeCharset(responseMime) ?? "utf-8";
   try {
     return decodeBytes(bytes, label);
   } catch {
@@ -396,6 +406,18 @@ function defineOrAssignFallback(
       (target as Record<PropertyKey, unknown>)[property] = descriptor.value;
     } catch {}
   }
+}
+
+// Pinned names survive minification: esbuild renames class and function bindings.
+function pinName<F>(value: F, name: string): F {
+  if (typeof value === "function") {
+    if (Object.getOwnPropertyDescriptor(value, "name")?.value !== name) {
+      try {
+        Object.defineProperty(value, "name", { value: name, configurable: true });
+      } catch {}
+    }
+  }
+  return value;
 }
 
 function stampFunction<F extends Function>(functionValue: F, name: string, length: number): F {
@@ -555,10 +577,9 @@ function installWebAssemblyShim(): void {
 let functionPatched = false;
 let evalPatched = false;
 let hostHooksSealed = false;
-// Reverse registry (ctor to defined tag), filled by customElements.define() and read by the
-// HTMLElement constructor. Module-level: only the first installGlobals defines customElements,
-// but every call re-wraps HTMLElement, so both must see the same map.
-const ctorTagNames = new WeakMap<object, string>();
+// What each defined class constructs, filled by customElements.define() and read by HTMLElement's
+// constructor. Every installGlobals wraps HTMLElement again, but only the first makes a registry.
+const definedNames = new WeakMap<object, ElementNames>();
 
 // Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
 // WPT runner serves every test from http://web-platform.test:8000, including its .https.any
@@ -590,6 +611,7 @@ export interface InstallGlobalsOptions {
   resourceTimings?: readonly ResourceTimingSeed[];
   /** Whether this navigation's COOP/COEP headers made the document cross-origin isolated. */
   crossOriginIsolated?: boolean;
+  navigationType?: "reload" | "back_forward"; // absent for any other navigation
 }
 
 export function installGlobals(
@@ -1044,8 +1066,6 @@ export function installGlobals(
     globalThis.window = win;
     globalThis.location = win.location;
     ksGlobal.navigator = win.navigator;
-    // Host exception strictness is fixed on; untrusted page URL params cannot weaken it.
-    ks_set_boa_strict(true);
     globalThis.history = win.history;
     ksGlobal.self = win;
     try {
@@ -1266,6 +1286,12 @@ export function installGlobals(
           }
           return undefined;
         };
+        // The wrapper of a date has no internal slot to tell it by, only the methods.
+        const isBridgedDate = (value: object): value is { getTime(): unknown } => {
+          if (typeof Reflect.get(value, "getTime") !== "function") return false;
+          const constructor: unknown = Reflect.get(value, "constructor");
+          return typeof constructor === "function" && constructor.name === "Date";
+        };
         const materialize = (value: unknown, seen: WeakMap<object, unknown>): unknown => {
           if (value === null || typeof value !== "object") return value;
           const objectValue = value as Record<string, unknown>;
@@ -1283,6 +1309,11 @@ export function installGlobals(
             : undefined;
           if (builtin !== undefined) return builtin;
           const proto: object | null = Object.getPrototypeOf(objectValue);
+          if (isBridged(objectValue) && isBridgedDate(objectValue)) {
+            const copy = new Date(Number(objectValue.getTime()));
+            seen.set(objectValue, copy);
+            return copy;
+          }
           if (
             proto === Object.prototype ||
             proto === null ||
@@ -1668,7 +1699,7 @@ export function installGlobals(
           }
         }
         try {
-          ksGlobal.AbortController = LazyAbortController;
+          ksGlobal.AbortController = pinName(LazyAbortController, "AbortController");
         } catch {}
       }
 
@@ -1922,7 +1953,7 @@ export function installGlobals(
         }
         makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
         try {
-          ksGlobal.BroadcastChannel = BroadcastChannel;
+          ksGlobal.BroadcastChannel = pinName(BroadcastChannel, "BroadcastChannel");
         } catch {}
       }
     }
@@ -1996,6 +2027,7 @@ export function installGlobals(
         brand.set(self, { message: String(message), name: String(name) });
         return self;
       };
+      pinName(DOMException, "DOMException");
       Object.setPrototypeOf(DOMException.prototype, Error.prototype);
       Object.defineProperty(DOMException, "prototype", { writable: false });
       const defineGetter = (
@@ -2116,62 +2148,12 @@ export function installGlobals(
       Reflect.set(globalThis, name, cls);
     }
     try {
-      const builtSvg: unknown = built ? Reflect.get(built, "SVGElement") : undefined;
-      const builtElement: unknown = built ? Reflect.get(built, "Element") : undefined;
-      const __svgBase =
-        typeof builtSvg === "function"
-          ? builtSvg
-          : class SVGElement extends ((typeof builtElement === "function"
-              ? builtElement
-              : Object) as any) {};
-      copyHandlerAccessors(__svgBase.prototype, handlerNames("all"));
-      Reflect.set(globalThis, "SVGElement", __svgBase);
+      for (const [name, svgInterface] of Object.entries(built.svgInterfaces ?? {})) {
+        Reflect.set(globalThis, name, svgInterface);
+      }
+      copyHandlerAccessors(built.svgInterfaces?.SVGElement.prototype, handlerNames("all"));
       if (typeof Reflect.get(globalThis, "SVGAnimatedString") !== "function") {
         Reflect.set(globalThis, "SVGAnimatedString", SVGAnimatedString);
-      }
-      for (const constructorName of [
-        "SVGAElement",
-        "SVGSVGElement",
-        "SVGGElement",
-        "SVGPathElement",
-        "SVGUseElement",
-        "SVGRectElement",
-        "SVGCircleElement",
-        "SVGEllipseElement",
-        "SVGLineElement",
-        "SVGPolygonElement",
-        "SVGPolylineElement",
-        "SVGTextElement",
-        "SVGTSpanElement",
-        "SVGImageElement",
-        "SVGDefsElement",
-        "SVGSymbolElement",
-        "SVGMarkerElement",
-        "SVGClipPathElement",
-        "SVGMaskElement",
-        "SVGPatternElement",
-        "SVGLinearGradientElement",
-        "SVGRadialGradientElement",
-        "SVGStopElement",
-        "SVGForeignObjectElement",
-        "SVGTitleElement",
-        "SVGDescElement",
-        "SVGStyleElement",
-        "SVGScriptElement",
-        "SVGGraphicsElement",
-        "SVGGeometryElement",
-      ]) {
-        let svgInterface = Reflect.get(globalThis, constructorName);
-        if (typeof svgInterface !== "function") {
-          svgInterface = class extends (__svgBase as any) {};
-          Reflect.set(globalThis, constructorName, svgInterface);
-        }
-        // Every SVG element interface inherits from SVGElement, which inherits
-        // the Element members (style, SVG timing) that pages rely on.
-        // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
-        if (Object.getPrototypeOf(svgInterface.prototype) !== (__svgBase as any).prototype) {
-          Reflect.setPrototypeOf(svgInterface.prototype, (__svgBase as any).prototype);
-        }
       }
       const svgRoot = Reflect.get(globalThis, "SVGSVGElement");
       copyHandlerAccessors(
@@ -2256,7 +2238,9 @@ export function installGlobals(
       "CSSConditionRule",
       "CSSMediaRule",
       "CSSSupportsRule",
+      "CSSContainerRule",
       "CSSStyleRule",
+      "CSSNestedDeclarations",
       "CSSImportRule",
       "CSSFontFaceRule",
       "CSSFontPaletteValuesRule",
@@ -2315,10 +2299,16 @@ export function installGlobals(
       "CSSMatrixComponent",
       "DOMMatrixReadOnly",
       "DOMMatrix",
+      "DOMPointReadOnly",
+      "DOMPoint",
+      "SVGMatrix",
+      "SVGPoint",
+      "SVGRect",
       "Path2D",
       "DOMRectReadOnly",
       "DOMRect",
       "DOMRectList",
+      "CaretPosition",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -2354,6 +2344,7 @@ export function installGlobals(
     if (built.StaticRange) globalThis.StaticRange = built.StaticRange;
     if (built.Selection) globalThis.Selection = built.Selection;
     if (built.ValidityState) ksGlobal.ValidityState = built.ValidityState;
+    if (built.ElementInternals) ksGlobalByKey.ElementInternals = built.ElementInternals;
     if (built.CanvasRenderingContext2D)
       ksGlobal.CanvasRenderingContext2D = built.CanvasRenderingContext2D;
     if (built.CanvasGradient) ksGlobal.CanvasGradient = built.CanvasGradient;
@@ -2393,6 +2384,7 @@ export function installGlobals(
           domException: ksGlobal.DOMException ?? TypeError,
           navigationUrl:
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
+          navigationType: options.navigationType,
           EventTarget: ksGlobal.EventTarget,
         },
         options.resourceTimings ?? [],
@@ -2408,7 +2400,7 @@ export function installGlobals(
           return [];
         },
       });
-      globalThis.MutationObserver = MutationObserverStub;
+      globalThis.MutationObserver = pinName(MutationObserverStub, "MutationObserver");
     }
     if (typeof globalThis.ResizeObserver !== "function") {
       const RESIZE_OBSERVER_POLL_INTERVAL_MS = 250;
@@ -2531,9 +2523,8 @@ export function installGlobals(
         target: unknown,
         forceResolve: boolean,
       ): ResizeObserverSizes => {
-        const nodeId: unknown =
-          typeof target === "object" && target !== null ? Reflect.get(target, "_id") : undefined;
-        if (typeof nodeId === "number") {
+        const nodeId = pageNodeId(target);
+        if (nodeId >= 0) {
           const resolve = forceResolve || !resizeObserverLayoutCommitted();
           try {
             const dom = resolve ? ensurePaintDom() : state.dom;
@@ -2656,7 +2647,7 @@ export function installGlobals(
           activeResizeObservers.delete(this);
         },
       });
-      globalThis.ResizeObserver = ResizeObserverStub;
+      globalThis.ResizeObserver = pinName(ResizeObserverStub, "ResizeObserver");
     }
     if (typeof globalThis.Image !== "function") {
       const Image = function Image(width, height) {
@@ -2685,7 +2676,7 @@ export function installGlobals(
           configurable: false,
         });
       }
-      globalThis.Image = Image;
+      globalThis.Image = pinName(Image, "Image");
     }
     if (typeof globalThis.Audio !== "function") {
       const Audio = function Audio(src) {
@@ -2712,7 +2703,7 @@ export function installGlobals(
           configurable: false,
         });
       }
-      globalThis.Audio = Audio;
+      globalThis.Audio = pinName(Audio, "Audio");
     }
     if (typeof globalThis.Option !== "function") {
       const Option = function Option(text, value, defaultSelected, selected) {
@@ -2737,7 +2728,7 @@ export function installGlobals(
         } catch {}
         return option;
       };
-      globalThis.Option = Option;
+      globalThis.Option = pinName(Option, "Option");
     }
     if (
       typeof ksGlobal.OffscreenCanvas !== "function" ||
@@ -2792,7 +2783,7 @@ export function installGlobals(
         value: "OffscreenCanvas",
         configurable: true,
       });
-      ksGlobal.OffscreenCanvas = OffscreenCanvas;
+      ksGlobal.OffscreenCanvas = pinName(OffscreenCanvas, "OffscreenCanvas");
     }
     const ksCanonicalize = (css: string) => {
       try {
@@ -3023,8 +3014,8 @@ export function installGlobals(
         return "HighlightRegistry";
       }
     }
-    ksGlobal.Highlight = Highlight;
-    ksGlobal.HighlightRegistry = HighlightRegistry;
+    ksGlobal.Highlight = pinName(Highlight, "Highlight");
+    ksGlobal.HighlightRegistry = pinName(HighlightRegistry, "HighlightRegistry");
     ksGlobal.CSS.highlights = new HighlightRegistry();
     // WebIDL §3.7.3: namespace objects expose a non-writable, configurable @@toStringTag.
     // https://webidl.spec.whatwg.org/#es-namespaces
@@ -3245,7 +3236,7 @@ export function installGlobals(
           return "MediaQueryList";
         }
       }
-      ksGlobal.MediaQueryList = MediaQueryList;
+      ksGlobal.MediaQueryList = pinName(MediaQueryList, "MediaQueryList");
       globalThis.matchMedia = (query: any) => {
         return new MediaQueryList(String(query || ""));
       };
@@ -3261,7 +3252,7 @@ export function installGlobals(
           this.matches = Boolean(init.matches);
         }
       }
-      ksGlobal.MediaQueryListEvent = MediaQueryListEvent;
+      ksGlobal.MediaQueryListEvent = pinName(MediaQueryListEvent, "MediaQueryListEvent");
     }
     if (typeof globalThis.HTMLElement === "function") {
       const Base = globalThis.HTMLElement;
@@ -3276,21 +3267,23 @@ export function installGlobals(
             super(...args);
             return;
           }
+          const names = definedNames.get(new.target);
+          // A class can extend only the interface of the built-in element it was defined for.
+          // The element still has that interface's prototype here.
+          const become = (element: object) => {
+            const { prototype } = new.target;
+            if (names?.is && !Object.getPrototypeOf(element).isPrototypeOf(prototype)) {
+              throw new TypeError("Illegal constructor");
+            }
+            return Object.setPrototypeOf(element, prototype);
+          };
           const frame = upgradeTargets[upgradeTargets.length - 1];
           if (frame && !frame.consumed) {
             frame.consumed = true;
-            Object.setPrototypeOf(frame.target, new.target.prototype);
-            return frame.target;
+            return become(frame.target);
           }
-          const tag = ctorTagNames.get(new.target);
-          const mint = ksInternals.createElementNoUpgrade;
-          if (tag && typeof mint === "function") {
-            const element = mint(tag);
-            if (element) {
-              Object.setPrototypeOf(element, new.target.prototype);
-              return element;
-            }
-          }
+          const element = names && ksInternals.createElementNoUpgrade?.(names.localName, names.is);
+          if (element) return become(element);
           super(-1, { nodeType: 1, nodeName: "DIV", localName: "div" });
         }
       };
@@ -3313,10 +3306,9 @@ export function installGlobals(
       Object.defineProperty(Patched, Symbol.hasInstance, {
         value: function (this: unknown, v: unknown) {
           if (v == null) return false;
-          if (this !== Patched) {
-            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
-          }
-          return Base.prototype.isPrototypeOf(v);
+          // The shim's own test also knows the elements of parsed documents.
+          // Their prototypes are not among the page's.
+          return Reflect.apply(Base[Symbol.hasInstance], this === Patched ? Base : this, [v]);
         },
         configurable: true,
       });
@@ -3328,264 +3320,20 @@ export function installGlobals(
           Object.setPrototypeOf(cls.prototype, Patched.prototype);
         }
       }
-      globalThis.HTMLElement = Patched;
+      globalThis.HTMLElement = pinName(Patched, "HTMLElement");
     }
     if (typeof globalThis.customElements !== "object") {
-      const registry = new Map();
-      const observedAttributes = new WeakMap<object, Set<string>>();
-      const attributeChangedCallbacks = new WeakMap<object, Function>();
-      const upgradingElements = new WeakSet<object>();
-      const failedElements = new WeakSet<object>();
-      const queuedAttributeChanges = new WeakMap<object, any[][]>();
-      const whenDefinedResolvers = new Map();
-      const isStackOverflow = (error: unknown): boolean => {
-        if (typeof error !== "object" || error === null) return false;
-        if (!("name" in error) || !("message" in error)) return false;
-        return error.name === "RangeError" && error.message === "Maximum call stack size exceeded";
-      };
-      const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
-        if (isStackOverflow(error)) return;
-        ksInternals.reportException?.(error);
-        console.error("[kitesurf] " + callback + " for " + tagName + " threw:", error);
-      };
-      const invokeCallback = (tagName: string, name: string, run: () => void): void => {
-        ks_bridge_enter_reaction();
-        try {
-          run();
-        } catch (error) {
-          reportCallbackError(name, tagName, error);
-        } finally {
-          ks_bridge_exit_reaction();
-        }
-      };
-      const upgradeCustomElement = (
-        element: any,
-        customElementConstructor: any,
-        options: { tagName?: string; fireConnectedCallback?: boolean } = {},
-      ): void => {
-        const tagName = options.tagName ?? "?";
-        try {
-          if (customElementConstructor.prototype.isPrototypeOf(element)) return;
-          if (failedElements.has(element) || upgradingElements.has(element)) return;
-          const initialAttributes = (Array.from(element.attributes || []) as any[]).map((attr) => ({
-            name: String(attr.localName || attr.name || ""),
-            value: String(attr.value),
-            namespace: attr.namespaceURI ?? null,
-          }));
-          const htmlElementConstructor = globalThis.HTMLElement;
-          let constructed = true;
-          upgradingElements.add(element);
-          if (htmlElementConstructor && "_upgradeTarget" in htmlElementConstructor) {
-            (htmlElementConstructor as any)._upgradeTarget = element;
-            try {
-              new customElementConstructor();
-            } catch (error) {
-              constructed = false;
-              reportCallbackError("custom-element constructor", tagName, error);
-            } finally {
-              (htmlElementConstructor as any)._upgradeTarget = null;
-            }
-          } else {
-            Object.setPrototypeOf(element, customElementConstructor.prototype);
-            try {
-              customElementConstructor.call(element);
-            } catch {
-              try {
-                customElementConstructor.prototype.constructor.call(element);
-              } catch {
-                constructed = false;
-              }
-            }
-          }
-          upgradingElements.delete(element);
-          if (!constructed) {
-            failedElements.add(element);
-            queuedAttributeChanges.delete(element);
-            return;
-          }
-          const observed = observedAttributes.get(customElementConstructor);
-          const attributeChanged = attributeChangedCallbacks.get(customElementConstructor);
-          if (observed && attributeChanged) {
-            for (const attr of initialAttributes) {
-              if (!observed.has(attr.name)) continue;
-              invokeCallback(tagName, "attributeChangedCallback", () =>
-                attributeChanged.call(element, attr.name, null, attr.value, attr.namespace),
-              );
-            }
-            for (const args of queuedAttributeChanges.get(element) || []) {
-              invokeCallback(tagName, "attributeChangedCallback", () =>
-                attributeChanged.call(element, ...args),
-              );
-            }
-          }
-          queuedAttributeChanges.delete(element);
-          if (options.fireConnectedCallback && typeof element.connectedCallback === "function") {
-            invokeCallback(tagName, "connectedCallback", () => element.connectedCallback());
-          }
-        } catch (error) {
-          console.warn("[kitesurf] custom element upgrade failed for " + tagName, error);
-        }
-      };
-      ksInternals.upgradeCustomElement = (element: any, tagName: string): void => {
-        const customElementConstructor = registry.get(tagName);
-        if (typeof customElementConstructor !== "function") return;
-        upgradeCustomElement(element, customElementConstructor, {
-          tagName,
-          fireConnectedCallback: false,
-        });
-      };
-      ksInternals.notifyCustomElementAttributeChanged = (
-        element: any,
-        name: string,
-        oldValue: string | null,
-        newValue: string | null,
-        namespace: string | null,
-      ): void => {
-        const tagName = String(element?.localName || "");
-        const customElementConstructor = registry.get(tagName);
-        const observed =
-          customElementConstructor && observedAttributes.get(customElementConstructor);
-        const attributeChanged =
-          customElementConstructor && attributeChangedCallbacks.get(customElementConstructor);
-        if (
-          !observed?.has(name) ||
-          !customElementConstructor?.prototype.isPrototypeOf(element) ||
-          !attributeChanged ||
-          failedElements.has(element)
-        ) {
-          return;
-        }
-        if (upgradingElements.has(element)) {
-          const queued = queuedAttributeChanges.get(element) || [];
-          queued.push([name, oldValue, newValue, namespace]);
-          queuedAttributeChanges.set(element, queued);
-          return;
-        }
-        invokeCallback(tagName, "attributeChangedCallback", () =>
-          attributeChanged.call(element, name, oldValue, newValue, namespace),
-        );
-      };
-      ksInternals.customElementObservesAttribute = (element: any, name: string): boolean => {
-        const customElementConstructor = registry.get(String(element?.localName || ""));
-        return !!(
-          customElementConstructor &&
-          observedAttributes.get(customElementConstructor)?.has(name) &&
-          customElementConstructor.prototype.isPrototypeOf(element) &&
-          !failedElements.has(element)
-        );
-      };
-      // Other documents have no registry and a DOMParser one's ids are its handle's. Markup parsed
-      // into a created document reads this ownerDocument, so the scriptless check walks ancestors.
-      const inPageTree = (node: any): boolean =>
-        node === document ||
-        (node?.ownerDocument === document && !ksInternals.inScriptlessDocument?.(node));
-      const customElementCandidates = (root: any, includeRoot: boolean, tagName: string) => {
-        const rootId = root?._id;
-        if (typeof rootId !== "number" || rootId < 0 || !inPageTree(root)) return [];
-        return candidatesUnder(rootId, includeRoot, tagName);
-      };
-      const candidatesUnder = (rootId: number, includeRoot: boolean, tagName: string) => {
-        const elements: any[] = [];
-        for (const id of state.dom?.customElementCandidates(rootId, includeRoot, tagName) ?? []) {
-          const element = state.resolveNodeId(id);
-          if (element) elements.push(element);
-        }
-        return elements;
-      };
-      const upgradeIfDefined = (element: any): void => {
-        const tagName = String(element.localName || "");
-        const customElementConstructor = registry.get(tagName);
-        if (typeof customElementConstructor !== "function") return;
-        upgradeCustomElement(element, customElementConstructor, {
-          tagName,
-          fireConnectedCallback: element.isConnected === true,
-        });
-      };
-      const upgradeParsed = (nodeIds: readonly number[]): void => {
-        for (const id of nodeIds) {
-          for (const element of candidatesUnder(id, true, "")) upgradeIfDefined(element);
-        }
-      };
-      ksInternals.notifyConnected = (rootElement: any) => {
-        try {
-          if (registry.size === 0) return;
-          if (!rootElement || rootElement.nodeType !== 1 || !rootElement.isConnected) return;
-          const upgradable = inPageTree(rootElement);
-          for (const element of candidatesUnder(rootElement._id, true, "")) {
-            const tagName = String(element.localName || "");
-            const customElementConstructor = registry.get(tagName);
-            if (typeof customElementConstructor !== "function") continue;
-            if (!customElementConstructor.prototype.isPrototypeOf(element)) {
-              if (upgradable) upgradeIfDefined(element);
-              continue;
-            }
-            const custom = !failedElements.has(element) && !upgradingElements.has(element);
-            if (custom && typeof element.connectedCallback === "function") {
-              invokeCallback(tagName, "connectedCallback", () => element.connectedCallback());
-            }
-          }
-        } catch (error) {
-          if (isStackOverflow(error)) throw error;
-        }
-      };
-      globalThis.customElements = {
-        define(tagName, customElementConstructor) {
-          if (registry.has(tagName)) return;
-          const observedAttributeNames = new Set<string>();
-          if (typeof customElementConstructor?.prototype?.attributeChangedCallback === "function") {
-            for (const attribute of Array.from(customElementConstructor.observedAttributes || [])) {
-              observedAttributeNames.add(String(attribute));
-            }
-            attributeChangedCallbacks.set(
-              customElementConstructor,
-              customElementConstructor.prototype.attributeChangedCallback,
-            );
-          }
-          registry.set(tagName, customElementConstructor);
-          ksInternals.upgradeParsedCustomElements = upgradeParsed;
-          observedAttributes.set(customElementConstructor, observedAttributeNames);
-          try {
-            ctorTagNames.set(customElementConstructor, String(tagName));
-          } catch {}
-          for (const element of customElementCandidates(document, false, String(tagName))) {
-            upgradeCustomElement(element, customElementConstructor, {
-              tagName,
-              fireConnectedCallback: element.isConnected === true,
-            });
-          }
-          const resolvers = whenDefinedResolvers.get(tagName);
-          if (resolvers) {
-            resolvers.forEach((resolve) => resolve(customElementConstructor));
-            whenDefinedResolvers.delete(tagName);
-          }
-        },
-        get(tagName) {
-          return registry.get(tagName);
-        },
-        whenDefined(tagName) {
-          if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
-          return new Promise((resolve) => {
-            const resolvers = whenDefinedResolvers.get(tagName) || [];
-            resolvers.push(resolve);
-            whenDefinedResolvers.set(tagName, resolvers);
-          });
-        },
-        upgrade(root) {
-          if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
-            throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
-          }
-          for (const element of customElementCandidates(root, true, "")) {
-            upgradeIfDefined(element);
-          }
-        },
-        polyfillWrapFlushCallback() {},
-      };
+      globalThis.customElements = createCustomElementRegistry({
+        names: definedNames,
+        candidates: (...args) => state.dom?.customElementCandidates(...args) ?? [],
+        elementFor: (id) => state.resolveNodeId(id),
+      });
     }
     installIdleCallbackGlobals();
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {
       try {
         Object.defineProperty(globalThis, "Storage", {
-          value: StorageInterface,
+          value: pinName(StorageInterface, "Storage"),
           writable: true,
           configurable: true,
           enumerable: false,
@@ -3943,13 +3691,16 @@ export function installGlobals(
         }
       }
 
-      globalThis.RTCPeerConnection = RTCPeerConnectionStub;
+      globalThis.RTCPeerConnection = pinName(RTCPeerConnectionStub, "RTCPeerConnection");
       globalThis.webkitRTCPeerConnection = RTCPeerConnectionStub;
       globalThis.mozRTCPeerConnection = RTCPeerConnectionStub;
-      globalThis.RTCDataChannel = RTCDataChannelStub;
-      globalThis.RTCSessionDescription = RTCSessionDescriptionStub;
-      globalThis.RTCIceCandidate = RTCIceCandidateStub;
-      globalThis.RTCError = RTCErrorStub;
+      globalThis.RTCDataChannel = pinName(RTCDataChannelStub, "RTCDataChannel");
+      globalThis.RTCSessionDescription = pinName(
+        RTCSessionDescriptionStub,
+        "RTCSessionDescription",
+      );
+      globalThis.RTCIceCandidate = pinName(RTCIceCandidateStub, "RTCIceCandidate");
+      globalThis.RTCError = pinName(RTCErrorStub, "RTCError");
       if (typeof globalThis.RTCErrorEvent !== "function") {
         globalThis.RTCErrorEvent = class extends Event {
           declare error: any;
@@ -4097,8 +3848,8 @@ export function installGlobals(
           return false;
         }
       }
-      globalThis.MediaStream = MediaStreamStub;
-      globalThis.MediaStreamTrack = MediaStreamTrackStub;
+      globalThis.MediaStream = pinName(MediaStreamStub, "MediaStream");
+      globalThis.MediaStreamTrack = pinName(MediaStreamTrackStub, "MediaStreamTrack");
       globalThis.webkitMediaStream = MediaStreamStub;
     }
 
@@ -4307,10 +4058,10 @@ export function installGlobals(
         }
       }
       if (typeof globalThis.SVGElement !== "function") {
-        globalThis.SVGElement = class SVGElement {};
+        globalThis.SVGElement = pinName(class SVGElement {}, "SVGElement");
       }
       if (typeof globalThis.SVGSVGElement !== "function") {
-        globalThis.SVGSVGElement = class SVGSVGElement {};
+        globalThis.SVGSVGElement = pinName(class SVGSVGElement {}, "SVGSVGElement");
       }
     }
     if (built && typeof built.ShadowRoot === "function") {
@@ -4424,38 +4175,6 @@ export function installGlobals(
             return true;
           }
         };
-      const isForbiddenResponseHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        return normalizedName === "set-cookie" || normalizedName === "set-cookie2";
-      };
-      const FORBIDDEN_REQ_HEADERS = new Set([
-        "accept-charset",
-        "accept-encoding",
-        "access-control-request-headers",
-        "access-control-request-method",
-        "connection",
-        "content-length",
-        "cookie",
-        "cookie2",
-        "date",
-        "dnt",
-        "expect",
-        "host",
-        "keep-alive",
-        "origin",
-        "referer",
-        "set-cookie",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "via",
-      ]);
-      const isForbiddenRequestHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        if (FORBIDDEN_REQ_HEADERS.has(normalizedName)) return true;
-        return normalizedName.startsWith("proxy-") || normalizedName.startsWith("sec-");
-      };
       class XMLHttpRequestCls extends EventTargetConstructor {
         declare readyState: number;
         declare status: number;
@@ -4590,27 +4309,20 @@ export function installGlobals(
           if (kind === "xml") {
             // Core decodes the bytes and returns nothing for a body that is not well-formed.
             const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
-            if (!parsed) return null;
-            const name = parsed.doctypeName;
-            const doctype =
-              name === undefined
-                ? null
-                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
-            const { encoding, exactNames } = parsed;
-            const handle = parsed.intoHandle();
-            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
+            return parsed ? wrapXmlDocument(parsed, url, essence) : null;
           }
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;
-          const text = xhrTextResponse(
-            bytes,
-            this._responseType,
-            this._overrideMimeType,
-            this._headerMime(),
-          );
+          const contentType = charset ? `text/html;charset=${charset}` : "";
+          const decoded = decodeHtmlBytes(new Uint8Array(bytes), contentType);
           try {
-            const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
+            const doc: unknown = new DOMParserCtor().parseFromString(decoded.html, "text/html");
             if (typeof doc !== "object" || doc === null) return null;
+            Object.defineProperty(doc, "_characterSet", {
+              value: ks_encoding_name(decoded.charset) ?? "UTF-8",
+              configurable: true,
+              writable: true,
+            });
             // The document's URL is the response's, not the page's.
             Object.defineProperty(doc, "_baseUrl", {
               value: url,
@@ -4638,8 +4350,8 @@ export function installGlobals(
         _finalMime() {
           const override = this._overrideMimeType;
           const raw = override !== undefined ? override : (this._headerMime() ?? "");
-          const essence = raw.split(";")[0].trim().toLowerCase();
-          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
+          const essence = mediaTypeEssence(raw) ?? "";
+          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: mimeCharset(raw) };
           const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
           return { essence: fallback, charset: null };
         }
@@ -4713,7 +4425,7 @@ export function installGlobals(
             );
           }
           // SAFETY: SandboxOutbound also blocks forged UA-owned request headers.
-          if (this._reqHeaders && !isForbiddenRequestHeader(String(name))) {
+          if (this._reqHeaders && !isForbiddenRequestHeader(String(name), String(value))) {
             this._reqHeaders.push([String(name), String(value)]);
           }
         }
@@ -5091,7 +4803,7 @@ export function installGlobals(
         "error",
         "loadend",
       ]);
-      globalThis.FileReader = FileReaderStub as any;
+      globalThis.FileReader = pinName(FileReaderStub, "FileReader") as any;
     }
     try {
       const URLConstructor: any = ksGlobal.URL;
@@ -5417,43 +5129,11 @@ export function installGlobals(
         }
       }
       Object.defineProperty(globalThis, "ImageData", {
-        value: ImageData,
+        value: pinName(ImageData, "ImageData"),
         writable: true,
         configurable: true,
         enumerable: false,
       });
-    }
-    if (typeof ksGlobal.DOMPoint === "undefined") {
-      class DOMPointReadOnly {
-        x: number;
-        y: number;
-        z: number;
-        w: number;
-        constructor(x?: any, y?: any, z?: any, w?: any) {
-          this.x = Number(x ?? 0);
-          this.y = Number(y ?? 0);
-          this.z = Number(z ?? 0);
-          this.w = w === undefined ? 1 : Number(w);
-        }
-        static fromPoint(p: any) {
-          return new (this as any)(p?.x, p?.y, p?.z, p?.w);
-        }
-        toJSON() {
-          return { x: this.x, y: this.y, z: this.z, w: this.w };
-        }
-      }
-      class DOMPoint extends DOMPointReadOnly {}
-      for (const [n, v] of [
-        ["DOMPointReadOnly", DOMPointReadOnly],
-        ["DOMPoint", DOMPoint],
-      ] as const) {
-        Object.defineProperty(globalThis, n, {
-          value: v,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      }
     }
     if (typeof ksGlobal.FontFace === "undefined") {
       // Split a `@font-face` `src` list on top-level commas and extract candidate `url(...)`
@@ -5601,9 +5281,10 @@ export function installGlobals(
         async #runLoad(): Promise<FontFace> {
           this.status = "loading";
           try {
+            const source = this.#source;
+            this.#source = null;
             const bytes =
-              fontFaceBytes(this.#source) ??
-              (await this.#fetchBytes(fontFaceSourceUrls(this.#source)));
+              fontFaceBytes(source) ?? (await this.#fetchBytes(fontFaceSourceUrls(source)));
             const numericWeight = Number.parseInt(this.weight, 10);
             const registered = (
               state.dom as {
@@ -5672,7 +5353,7 @@ export function installGlobals(
         }
       }
       Object.defineProperty(globalThis, "FontFace", {
-        value: FontFace,
+        value: pinName(FontFace, "FontFace"),
         writable: true,
         configurable: true,
         enumerable: false,
@@ -5990,6 +5671,7 @@ export function installGlobals(
       "DOMRect",
       "DOMRectReadOnly",
       "DOMRectList",
+      "CaretPosition",
       "DOMPoint",
       "DOMPointReadOnly",
       "DOMQuad",

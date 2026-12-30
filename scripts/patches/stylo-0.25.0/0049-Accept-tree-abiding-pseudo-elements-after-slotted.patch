@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Mon, 21 Dec 2026 22:30:00 +0000
+Subject: [PATCH] Accept tree-abiding pseudo-elements after ::slotted()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+css-scoping lets ::slotted() be followed by the tree-abiding pseudo-elements.
+Only the Gecko build said so. The servo build kept the default, which rejects
+all of them, so a rule for ::slotted(x)::before was dropped as invalid.
+
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ servo/selector_parser.rs | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
+index c2c6cf7..cf46523 100644
+--- a/servo/selector_parser.rs
++++ b/servo/selector_parser.rs
+@@ -113,6 +113,20 @@ impl ToCss for PseudoElement {
+ }
+
+ impl ::selectors::parser::PseudoElement for PseudoElement {
++    // ::slotted() takes every tree-abiding pseudo-element, as in Gecko. Without this the whole
++    // rule is a parse error, so `::slotted(x)::before` never generated a box.
++    fn valid_after_slotted(&self) -> bool {
++        matches!(
++            self,
++            Self::Before
++                | Self::After
++                | Self::Marker
++                | Self::Placeholder
++                | Self::FileSelectorButton
++                | Self::DetailsContent
++        )
++    }
++
+     fn parses_as_element_backed(&self) -> bool {
+         matches!(self, Self::DetailsContent)
+     }

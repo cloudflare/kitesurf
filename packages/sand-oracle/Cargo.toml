@@ -1,0 +1,23 @@
+[package]
+name = "sand-oracle"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Differential correctness oracle comparing Sand against Stylo and Wave."
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rustc-hash = "2"
+sand = { path = "../sand" }
+serde_json = "1"
+stylo = { version = "0.25", default-features = false, features = ["servo"] }
+stylo_dom = "0.25"
+wave-dom = { path = "../wave-dom" }
+wave-layout = { path = "../wave-layout" }
+wave-paint = { path = "../wave-paint" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+mod_module_files = "warn"

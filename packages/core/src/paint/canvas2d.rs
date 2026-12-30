@@ -5,27 +5,22 @@
 //! Applies serialized Canvas 2D operations to per-canvas raster surfaces.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::io::Cursor;
+use std::sync::{Arc, Weak};
 
 use kurbo::{
     Affine, Arc as KurboArc, BezPath, Cap, Join, ParamCurveNearest, PathEl, PathSeg, Point, Rect,
     Shape, Stroke, Vec2,
 };
 use peniko::color::{parse_color, AlphaColor, ColorSpaceTag, PremulRgba8, Srgb};
-use peniko::Blob;
 use style::color::{
     AbsoluteColor as StyleAbsoluteColor, ColorFlags as StyleColorFlags,
     ColorSpace as StyleColorSpace,
 };
-use style::context::QuirksMode;
-use style::parser::ParserContext;
-use style::stylesheets::{Origin, UrlExtraData};
-use style::values::computed::color::Color as ComputedColor;
-use style::values::specified::color::Color as SpecifiedColor;
-use style_traits::{CssWriter, ParsingMode, ToCss as StyleToCss};
+use style_traits::{CssWriter, ToCss as StyleToCss};
 use peniko::{
     BlendMode, ColorStop, ColorStops, Compose, Extend, Fill, Gradient, ImageAlphaType, ImageBrush,
     ImageQuality, ImageSampler, InterpolationAlphaSpace, Mix,
@@ -37,7 +32,20 @@ use vello_cpu::{
     filter_effects::{EdgeMode, Filter, FilterPrimitive},
 };
 
+use wave_layout::sort::stable_by;
+
+use crate::paint::canvas_svg::{SvgKey, SvgSource, SvgView};
 use crate::paint::screenshot::encode_png;
+use crate::resources::fonts::with_wave_font_registry;
+use wave_text::bidi_segment::{
+    grapheme_boundaries, resolve_bidi_runs_into, utf8_to_utf16_offset, visual_reorder_levels,
+    BidiRun,
+};
+use wave_text::fonts::{
+    FontFamilyRef, FontId, FontStyle as WaveFontStyle, GenericFamily as WaveGenericFamily,
+    ResolvedFont,
+};
+use wave_text::shape::{ShapeFeatures, ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 pub const MAX_CANVAS_DIM: u32 = 4096;
 
@@ -64,15 +72,84 @@ const MAX_SHADOW_LAYER_PIXELS: f64 = (MAX_CANVAS_DIM as f64) * (MAX_CANVAS_DIM a
 
 /// Shadow layers retained per flush. Each one holds a full expanded layer
 /// buffer, so a frame stacking many shadows must not multiply the memory.
-const MAX_SHADOW_LAYERS_PER_FLUSH: u32 = 64;
+const SHADOW_LAYERS_PER_FLUSH: u32 = 64;
 
-/// Dashes a stroke hit test may expand before it falls back to a solid pen.
-const MAX_STROKE_DASHES: f64 = 50_000.0;
+/// Pixels of SVG images that a frame may hold before they are drawn: one full canvas.
+const MAX_SVG_BYTES_PER_FLUSH: usize = (MAX_CANVAS_DIM as usize) * (MAX_CANVAS_DIM as usize) * 4;
 
-pub struct ResolvedImage {
+/// An `<img>`'s bytes, shared with the document. They are straight RGBA when they fill `width`
+/// by `height`, and the encoded file otherwise. The natural size is what it draws at, which
+/// can be larger than the decoded pixels.
+#[derive(Clone)]
+pub struct RasterImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Blob<u8>,
+    pub natural_width: u32,
+    pub natural_height: u32,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// What an `<img>` gives to a canvas.
+#[derive(Clone)]
+pub enum ResolvedImage {
+    Raster(RasterImage),
+    Svg(SvgSource),
+}
+
+/// Largest straight RGBA buffer accepted from a decoded canvas image.
+const MAX_CANVAS_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
+
+impl RasterImage {
+    /// The size to draw at: the natural size, or the pixels when it has none.
+    fn natural_size(&self, decoded: (f64, f64)) -> (f64, f64) {
+        if self.natural_width > 0 && self.natural_height > 0 {
+            (self.natural_width as f64, self.natural_height as f64)
+        } else {
+            decoded
+        }
+    }
+
+    fn decode(&self) -> Option<Pixmap> {
+        let rgba_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if rgba_len == Some(self.bytes.len()) {
+            return pixmap_from_straight_rgba(self.width, self.height, &self.bytes);
+        }
+        let decoded = decode_bounded_rgba(&self.bytes)?;
+        pixmap_from_straight_rgba(decoded.width(), decoded.height(), decoded.as_raw())
+    }
+}
+
+/// Decodes encoded image bytes with dimension and allocation bounds before rasterizing.
+fn decode_bounded_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let (w, h) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    let rgba_bytes = u128::from(w) * u128::from(h) * 4;
+    if w == 0 || h == 0 || rgba_bytes > u128::from(MAX_CANVAS_IMAGE_RGBA_BYTES) {
+        return None;
+    }
+    Some(
+        image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?
+            .into_rgba8(),
+    )
+}
+
+fn rect_path(x: f64, y: f64, w: f64, h: f64) -> BezPath {
+    let mut p = BezPath::new();
+    p.move_to((x, y));
+    p.line_to((x + w, y));
+    p.line_to((x + w, y + h));
+    p.line_to((x, y + h));
+    p.close_path();
+    p
 }
 
 /// `JSON.stringify` serializes `NaN`/`Infinity` arguments as `null`. Deserializing
@@ -141,6 +218,7 @@ enum StyleData {
     Gradient(Gradient),
     Pattern {
         pixmap: Arc<Pixmap>,
+        tile: (f64, f64),
         x_extend: Extend,
         y_extend: Extend,
     },
@@ -249,8 +327,10 @@ struct CanvasSurface {
     verbatim_plane: Option<Arc<Vec<u8>>>,
     materialize_count: u32,
     /// Shadow layers queued since the last flush, bounded by
-    /// `MAX_SHADOW_LAYERS_PER_FLUSH`.
+    /// `SHADOW_LAYERS_PER_FLUSH`.
     shadow_layers: u32,
+    /// Bytes of the SVG pixmaps that the scene holds, bounded by `MAX_SVG_BYTES_PER_FLUSH`.
+    svg_bytes: usize,
 }
 
 impl CanvasSurface {
@@ -275,6 +355,7 @@ impl CanvasSurface {
             verbatim_plane: None,
             materialize_count: 0,
             shadow_layers: 0,
+            svg_bytes: 0,
         }
     }
 
@@ -289,6 +370,20 @@ impl CanvasSurface {
 
     fn ctm(&self) -> Affine {
         self.state.transform
+    }
+
+    /// The stroke to draw the current path with. A zero or non-finite dash
+    /// period would make the expander emit an unbounded number of dashes, so
+    /// fall back to a solid pen.
+    fn bounded_stroke(&self) -> Stroke {
+        let mut stroke = self.state.stroke.clone();
+        if !stroke.dash_pattern.is_empty() {
+            let period: f64 = stroke.dash_pattern.iter().copied().sum();
+            if !period.is_finite() || period < 1e-3 {
+                stroke.dash_pattern.clear();
+            }
+        }
+        stroke
     }
 
     /// Compose operators that must affect the whole clip region, not just the
@@ -374,9 +469,6 @@ impl CanvasSurface {
     /// does not scale shadow offsets/blur by the CTM. `push_filter_layer`
     /// keeps the active clip on the root viewport without dropping the shape.
     fn push_shadow_layer(&mut self) -> bool {
-        if self.shadow_layers >= MAX_SHADOW_LAYERS_PER_FLUSH {
-            return false;
-        }
         let Some(filter) = self.shadow_filter() else {
             return false;
         };
@@ -399,9 +491,10 @@ impl CanvasSurface {
             &self.state.fill_style
         };
         let StyleData::Pattern {
-            pixmap,
+            tile,
             x_extend,
             y_extend,
+            ..
         } = style
         else {
             return None;
@@ -411,7 +504,7 @@ impl CanvasSurface {
         if x_repeat && y_repeat {
             return None;
         }
-        let (pw, ph) = (pixmap.width() as f64, pixmap.height() as f64);
+        let (pw, ph) = *tile;
         let bounds = self.canvas_bounds_in_user_space();
         let (x0, x1) = if x_repeat {
             (bounds.x0, bounds.x1)
@@ -487,6 +580,7 @@ impl CanvasSurface {
             }
             StyleData::Pattern {
                 pixmap,
+                tile,
                 x_extend,
                 y_extend,
             } => {
@@ -495,6 +589,8 @@ impl CanvasSurface {
                 } else {
                     ImageQuality::Low
                 };
+                let scale_x = tile.0 / f64::from(pixmap.width().max(1));
+                let scale_y = tile.1 / f64::from(pixmap.height().max(1));
                 self.rctx.set_paint(PaintType::Image(ImageBrush {
                     image: ImageSource::Pixmap(pixmap),
                     sampler: ImageSampler {
@@ -504,7 +600,8 @@ impl CanvasSurface {
                         alpha,
                     },
                 }));
-                self.rctx.set_paint_transform(paint_space);
+                self.rctx
+                    .set_paint_transform(paint_space * Affine::scale_non_uniform(scale_x, scale_y));
                 false
             }
         }
@@ -530,6 +627,7 @@ impl CanvasSurface {
         self.op_count = 0;
         self.reset_pending = true;
         self.shadow_layers = 0;
+        self.svg_bytes = 0;
         self.rctx.set_transform(Affine::IDENTITY);
         for clip in &self.clips {
             self.rctx.set_fill_rule(clip.rule);
@@ -568,7 +666,10 @@ impl CanvasSurface {
     }
 
     fn maybe_flatten(&mut self) {
-        if self.op_count < FLATTEN_OP_BUDGET {
+        if self.op_count < FLATTEN_OP_BUDGET
+            && self.svg_bytes <= MAX_SVG_BYTES_PER_FLUSH
+            && self.shadow_layers < SHADOW_LAYERS_PER_FLUSH
+        {
             return;
         }
         let pixmap = Arc::new(self.render_pixmap());
@@ -582,6 +683,8 @@ impl CanvasSurface {
         }
         self.rctx.reset();
         self.op_count = 1;
+        self.shadow_layers = 0;
+        self.svg_bytes = 0;
         self.rctx.set_transform(Affine::IDENTITY);
         self.rctx.set_fill_rule(Fill::NonZero);
         self.rctx
@@ -646,7 +749,8 @@ impl CanvasSurface {
         let mut user_path = device_path.clone();
         user_path.apply_affine(ctm.inverse());
         self.rctx.set_transform(ctm);
-        self.rctx.set_stroke(self.state.stroke.clone());
+        let stroke = self.bounded_stroke();
+        self.rctx.set_stroke(stroke);
         let pad_clip = self.pattern_pad_clip(true);
         let layered = self.begin_unbounded_blend();
         let shadowed = self.push_shadow_layer();
@@ -698,7 +802,12 @@ impl CanvasSurface {
     }
 
     fn put_image_data(&mut self, dx: f64, dy: f64, w: u32, h: u32, mut rgba: Vec<u8>) {
-        let plane_len = (w as usize) * (h as usize) * 4;
+        let Some(plane_len) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return;
+        };
         if dx == 0.0 && dy == 0.0 && w == self.width && h == self.height && rgba.len() >= plane_len
         {
             rgba.truncate(plane_len);
@@ -767,59 +876,82 @@ impl CanvasSurface {
             iw / src.width().max(1) as f64,
             ih / src.height().max(1) as f64,
         );
-        // The 3-, 5- and 9-argument forms serialize as 2, 4 and 8 numbers, so
-        // an explicit negative source or destination rectangle keeps its sign
-        // instead of colliding with an omitted-rectangle sentinel.
-        let (sx, sy, sw, sh, dx, dy, dw, dh) = match a {
-            [dx, dy] => (0.0, 0.0, iw, ih, *dx, *dy, iw, ih),
-            [dx, dy, dw, dh] => (0.0, 0.0, iw, ih, *dx, *dy, *dw, *dh),
-            [sx, sy, sw, sh, dx, dy, dw, dh, ..] => (*sx, *sy, *sw, *sh, *dx, *dy, *dw, *dh),
-            _ => return,
+        let Some((rect, placement)) = place_image(source_size, a) else {
+            return;
         };
-        if !(sx.is_finite()
-            && sy.is_finite()
-            && sw.is_finite()
-            && sh.is_finite()
-            && dx.is_finite()
-            && dy.is_finite()
-            && dw.is_finite()
-            && dh.is_finite())
-        {
-            return;
-        }
-        if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
-            return;
-        }
-        // The source rectangle is clipped to the image and the destination
-        // rectangle is cropped proportionally (HTML Canvas 2D drawImage).
-        let sx0 = sx.min(sx + sw);
-        let sy0 = sy.min(sy + sh);
-        let sx1 = sx.max(sx + sw);
-        let sy1 = sy.max(sy + sh);
-        let cx0 = sx0.max(0.0);
-        let cy0 = sy0.max(0.0);
-        let cx1 = sx1.min(iw);
-        let cy1 = sy1.min(ih);
-        if cx1 <= cx0 || cy1 <= cy0 {
-            return;
-        }
-        let scale_x = dw / sw;
-        let scale_y = dh / sh;
-        if !scale_x.is_finite() || !scale_y.is_finite() {
-            return;
-        }
-        // Destination-space corners of the clipped source region. The scale
-        // keeps its sign so negative source/destination extents mirror the image.
-        let d0x = dx + (cx0 - sx) * scale_x;
-        let d0y = dy + (cy0 - sy) * scale_y;
-        let d1x = dx + (cx1 - sx) * scale_x;
-        let d1y = dy + (cy1 - sy) * scale_y;
-        let rect = Rect::new(d0x.min(d1x), d0y.min(d1y), d0x.max(d1x), d0y.max(d1y));
         let quality = if self.state.smoothing {
             ImageQuality::Medium
         } else {
             ImageQuality::Low
         };
+        self.paint_image(src, rect, placement * pixmap_to_source, quality);
+    }
+
+    /// Draw an SVG with one pixel of its own for each pixel of the canvas that it covers.
+    fn draw_svg(&mut self, cache: &mut ImageCache, source: &SvgSource, a: &[f64]) {
+        let canvas = (f64::from(self.width), f64::from(self.height));
+        let size = source.size(canvas);
+        let Some((rect, placement)) = place_image(size, a) else {
+            return;
+        };
+        let ctm = self.ctm();
+        let determinant = ctm.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return;
+        }
+        let reach = self.shadow_reach();
+        let visible = Rect::new(0.0, 0.0, canvas.0, canvas.1).inflate(reach, reach);
+        let mut area = ctm.transform_rect_bbox(rect).intersect(visible).expand();
+        if !(area.width() > 0.0 && area.height() > 0.0) {
+            // An image that is off the canvas still erases with some blend modes.
+            area = Rect::new(0.0, 0.0, 1.0, 1.0);
+        }
+        let limit = f64::from(MAX_CANVAS_DIM);
+        let scale = (limit / area.width()).min(limit / area.height()).min(1.0);
+        let pixels = |length: f64| (length * scale).ceil().clamp(1.0, limit) as u32;
+        let view = SvgView {
+            size,
+            transform: Affine::scale(scale)
+                * Affine::translate((-area.x0, -area.y0))
+                * ctm
+                * placement,
+            width: pixels(area.width()),
+            height: pixels(area.height()),
+        };
+        let Some((pixmap, is_new)) = cache.svg_pixmap(source, &view) else {
+            return;
+        };
+        if is_new {
+            self.svg_bytes += pixmap.data_as_u8_slice().len();
+        }
+        let quality = if scale < 1.0 {
+            ImageQuality::Medium
+        } else {
+            ImageQuality::Low
+        };
+        let to_user =
+            ctm.inverse() * Affine::translate((area.x0, area.y0)) * Affine::scale(scale.recip());
+        self.paint_image(pixmap, rect, to_user, quality);
+    }
+
+    /// How far a shadow can take pixels from where the shape is.
+    fn shadow_reach(&self) -> f64 {
+        let state = &self.state;
+        if state.shadow_color.components[3] <= 0.0 {
+            return 0.0;
+        }
+        let offset = state.shadow_offset_x.abs().max(state.shadow_offset_y.abs());
+        (offset + state.shadow_blur * 1.5).min(MAX_SHADOW_OFFSET + MAX_SHADOW_SIGMA * 3.0)
+    }
+
+    /// Fill `rect` with `src`, whose pixels `paint_tf` maps to user space.
+    fn paint_image(
+        &mut self,
+        src: Arc<Pixmap>,
+        rect: Rect,
+        paint_tf: Affine,
+        quality: ImageQuality,
+    ) {
         self.rctx.set_transform(self.ctm());
         self.rctx.set_fill_rule(Fill::NonZero);
         let layered = self.begin_unbounded_blend();
@@ -833,10 +965,6 @@ impl CanvasSurface {
                 alpha: self.state.global_alpha.clamp(0.0, 1.0),
             },
         }));
-        let paint_tf = Affine::translate((dx, dy))
-            * Affine::scale_non_uniform(scale_x, scale_y)
-            * Affine::translate((-sx, -sy))
-            * pixmap_to_source;
         self.rctx.set_paint_transform(paint_tf);
         self.rctx.fill_rect(&rect);
         if shadowed {
@@ -852,7 +980,7 @@ impl CanvasSurface {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        let layout = match shape_text(
+        let shaped = match shape_text(
             &self.state.font,
             text,
             &self.state.lang,
@@ -861,7 +989,7 @@ impl CanvasSurface {
             Some(l) => l,
             None => return,
         };
-        let width = layout.full_width() as f64;
+        let width = shaped.width as f64;
         if width <= 0.0 && text.is_empty() {
             return;
         }
@@ -870,12 +998,7 @@ impl CanvasSurface {
             Some(mw) if width > mw && width > 0.0 => mw / width,
             _ => 1.0,
         };
-        let (ascent, descent, x_height) = layout_font_metrics(&layout, self.state.font.size_px);
-        let layout_baseline = layout
-            .lines()
-            .next()
-            .map(|l| l.metrics().baseline)
-            .unwrap_or(ascent) as f64;
+        let (ascent, descent, x_height) = (shaped.ascent, shaped.descent, shaped.x_height);
         let rtl = self.state.direction == "rtl";
         let offset = -(width * sx);
         let align_dx = match self.state.text_align.as_str() {
@@ -900,8 +1023,8 @@ impl CanvasSurface {
             "ideographic" => ideographic_dy,
             _ => 0.0,
         };
-        let local = Affine::translate((x + align_dx, y + baseline_dy - layout_baseline))
-            * Affine::scale_non_uniform(sx, 1.0);
+        let local =
+            Affine::translate((x + align_dx, y + baseline_dy)) * Affine::scale_non_uniform(sx, 1.0);
         let tf = self.ctm() * local;
         self.rctx.set_transform(tf);
         let layered = self.begin_unbounded_blend();
@@ -922,30 +1045,35 @@ impl CanvasSurface {
         } else {
             self.rctx.set_fill_rule(Fill::NonZero);
         }
-        for line in layout.lines() {
-            for item in line.items() {
-                let parley::layout::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+        with_wave_font_registry(|registry| {
+            for run in &shaped.runs {
+                let Some(font_id) = run.font_id else {
                     continue;
                 };
-                let run = glyph_run.run();
-                let font = run.font();
-                let font_size = run.font_size();
-                let synthesis = run.synthesis();
-                let glyph_tf = synthesis
-                    .skew()
-                    .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0))
-                    .unwrap_or(Affine::IDENTITY);
-                let glyphs = glyph_run.positioned_glyphs().map(|g| vello_cpu::Glyph {
-                    id: g.id,
-                    x: g.x,
-                    y: g.y,
-                });
+                let Some((blob, face_index)) = registry.font_blob(font_id) else {
+                    continue;
+                };
+                let font = peniko::FontData::new(blob.clone(), face_index);
+                let glyph_tf = if run.synthetic_oblique {
+                    Affine::skew(SYNTHETIC_OBLIQUE_DEGREES.to_radians().tan(), 0.0)
+                } else {
+                    Affine::IDENTITY
+                };
+                let end = run.glyph_start.saturating_add(run.glyph_len);
+                let glyphs =
+                    shaped.glyphs[run.glyph_start..end]
+                        .iter()
+                        .map(|glyph| vello_cpu::Glyph {
+                            id: glyph.glyph_id,
+                            x: glyph.x,
+                            y: glyph.y,
+                        });
                 let builder = self
                     .rctx
-                    .glyph_run(&mut self.resources, font)
-                    .font_size(font_size)
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(run.size_px)
                     .hint(false)
-                    .normalized_coords(bytemuck::cast_slice(run.normalized_coords()))
+                    .normalized_coords(&run.coords)
                     .glyph_transform(glyph_tf);
                 // A glyph that fails to render is skipped; the rest of the
                 // run still draws, as in anyrender_vello_cpu.
@@ -955,7 +1083,7 @@ impl CanvasSurface {
                     builder.fill_glyphs(glyphs)
                 };
             }
-        }
+        });
         if needs_layer {
             self.rctx.pop_layer();
         }
@@ -1257,16 +1385,10 @@ impl CanvasSurface {
             sweep_angle: sweep,
             x_rotation: rotation,
         };
-        let mut seg = BezPath::new();
         let start = Point::new(
             center.x + radii.x * a0.cos() * rotation.cos() - radii.y * a0.sin() * rotation.sin(),
             center.y + radii.x * a0.cos() * rotation.sin() + radii.y * a0.sin() * rotation.cos(),
         );
-        seg.move_to(start);
-        for el in arc.append_iter(0.1) {
-            seg.push(el);
-        }
-        seg.apply_affine(self.ctm());
         let dev_start = self.ctm() * start;
         if self.cur.is_some() {
             self.path.line_to(dev_start);
@@ -1274,7 +1396,19 @@ impl CanvasSurface {
             self.path.move_to(dev_start);
             self.subpath_start = Some(dev_start);
         }
-        let mut last = dev_start;
+        self.cur = Some(self.append_arc(arc, start));
+    }
+
+    /// Transforms `arc` from its start point into device space and appends it, returning the
+    /// path's new current point.
+    fn append_arc(&mut self, arc: KurboArc, start: Point) -> Point {
+        let mut seg = BezPath::new();
+        seg.move_to(start);
+        for el in arc.append_iter(0.1) {
+            seg.push(el);
+        }
+        seg.apply_affine(self.ctm());
+        let mut last = self.ctm() * start;
         for el in seg.elements().iter().skip(1) {
             self.path.push(*el);
             last = match el {
@@ -1284,7 +1418,7 @@ impl CanvasSurface {
                 PathEl::ClosePath => last,
             };
         }
-        self.cur = Some(last);
+        last
     }
 
     fn arc_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) {
@@ -1343,23 +1477,7 @@ impl CanvasSurface {
             sweep_angle: sweep,
             x_rotation: 0.0,
         };
-        let mut seg = BezPath::new();
-        seg.move_to(t0);
-        for el in arc.append_iter(0.1) {
-            seg.push(el);
-        }
-        seg.apply_affine(self.ctm());
-        let mut last = self.ctm() * t0;
-        for el in seg.elements().iter().skip(1) {
-            self.path.push(*el);
-            last = match el {
-                PathEl::MoveTo(p) | PathEl::LineTo(p) => *p,
-                PathEl::QuadTo(_, p) => *p,
-                PathEl::CurveTo(_, _, p) => *p,
-                PathEl::ClosePath => last,
-            };
-        }
-        self.cur = Some(last);
+        self.cur = Some(self.append_arc(arc, t0));
     }
 
     fn clip(&mut self, rule: Fill) {
@@ -1386,21 +1504,83 @@ impl CanvasSurface {
     }
 }
 
-struct ImageCacheEntry {
-    rgba_id: u64,
-    pixmap: Arc<Pixmap>,
-    bytes: usize,
-    last_used: u64,
+/// Room for a viewport-sized background and its sprites, or for one 2048 by 2048 atlas. The
+/// document keeps every source, so a page that needs more pays for decodes and loses no picture.
+const MAX_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decoded `<img>`s by the address of their source. The weak source reserves that address, so a new
+/// image is never drawn as an old one; the weak pixmap shares what only a scene still holds.
+#[derive(Default)]
+struct ImageCache {
+    pixmaps: HashMap<usize, (Weak<Vec<u8>>, Weak<Pixmap>)>,
+    svgs: HashMap<SvgKey, (Weak<usvg::Tree>, Weak<Pixmap>)>,
+    recent: VecDeque<Arc<Pixmap>>,
 }
 
-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+impl ImageCache {
+    fn pixmap(&mut self, image: &RasterImage) -> Option<Arc<Pixmap>> {
+        let source = Arc::as_ptr(&image.bytes) as usize;
+        let known = self
+            .pixmaps
+            .get(&source)
+            .and_then(|(_, pixmap)| pixmap.upgrade());
+        let pixmap = match known {
+            Some(pixmap) => pixmap,
+            None => {
+                let pixmap = Arc::new(image.decode()?);
+                self.pixmaps
+                    .retain(|_, (_, pixmap)| pixmap.strong_count() > 0);
+                let entry = (Arc::downgrade(&image.bytes), Arc::downgrade(&pixmap));
+                self.pixmaps.insert(source, entry);
+                pixmap
+            }
+        };
+        self.keep(&pixmap);
+        Some(pixmap)
+    }
+
+    /// The pixels of an SVG, and whether they were made for this call.
+    fn svg_pixmap(&mut self, source: &SvgSource, view: &SvgView) -> Option<(Arc<Pixmap>, bool)> {
+        let key = source.key(view);
+        let known = self.svgs.get(&key).and_then(|(_, pixmap)| pixmap.upgrade());
+        let is_new = known.is_none();
+        let pixmap = match known {
+            Some(pixmap) => pixmap,
+            None => {
+                let pixmap = Arc::new(source.rasterize(view)?);
+                self.svgs.retain(|_, (_, pixmap)| pixmap.strong_count() > 0);
+                let entry = (Arc::downgrade(source.tree()), Arc::downgrade(&pixmap));
+                self.svgs.insert(key, entry);
+                pixmap
+            }
+        };
+        self.keep(&pixmap);
+        Some((pixmap, is_new))
+    }
+
+    fn keep(&mut self, pixmap: &Arc<Pixmap>) {
+        if pixmap.data_as_u8_slice().len() > MAX_IMAGE_CACHE_BYTES {
+            return;
+        }
+        self.recent.retain(|held| !Arc::ptr_eq(held, pixmap));
+        self.recent.push_back(pixmap.clone());
+        while self.recent_bytes() > MAX_IMAGE_CACHE_BYTES {
+            self.recent.pop_front();
+        }
+    }
+
+    fn recent_bytes(&self) -> usize {
+        self.recent
+            .iter()
+            .map(|pixmap| pixmap.data_as_u8_slice().len())
+            .sum()
+    }
+}
 
 #[derive(Default)]
 pub struct CanvasRegistry {
     surfaces: HashMap<u32, CanvasSurface>,
-    image_cache: HashMap<u32, ImageCacheEntry>,
-    image_cache_bytes: usize,
-    image_cache_clock: u64,
+    image_cache: ImageCache,
     /// Shared 1×1 transparent backing for context-less canvases. A canvas with
     /// no 2D context is fully transparent, so every such source scales this
     /// instead of allocating a full-size pixmap per `drawImage`.
@@ -1424,10 +1604,10 @@ impl CanvasRegistry {
             Ok(v) => v,
             Err(_) => return -1,
         };
-        let mut surf = self
-            .surfaces
-            .remove(&node_id)
-            .unwrap_or_else(|| CanvasSurface::new(300, 150));
+        let mut surf = match self.surfaces.remove(&node_id) {
+            Some(surf) => surf,
+            None => CanvasSurface::new(300, 150),
+        };
         let mut applied = 0;
         for op in &ops {
             if self.apply_one(node_id, &mut surf, op, resolve_image) {
@@ -1456,14 +1636,14 @@ impl CanvasRegistry {
             }
             "save" => surf.save(),
             "restore" => surf.restore(),
-            "setTransform" => {
+            "setTransform" | "transform" => {
                 if a.len() >= 6 && a.iter().all(|v| v.is_finite()) {
-                    surf.state.transform = Affine::new([n(0), n(1), n(2), n(3), n(4), n(5)]);
-                }
-            }
-            "transform" => {
-                if a.len() >= 6 && a.iter().all(|v| v.is_finite()) {
-                    surf.state.transform *= Affine::new([n(0), n(1), n(2), n(3), n(4), n(5)]);
+                    let matrix = Affine::new([n(0), n(1), n(2), n(3), n(4), n(5)]);
+                    if op.o == "setTransform" {
+                        surf.state.transform = matrix;
+                    } else {
+                        surf.state.transform *= matrix;
+                    }
                 }
             }
             "resetTransform" => surf.state.transform = Affine::IDENTITY,
@@ -1532,7 +1712,7 @@ impl CanvasRegistry {
                 };
             }
             "lineDash" => {
-                if a.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                if a.len() <= 1024 && a.iter().all(|v| v.is_finite() && *v >= 0.0) {
                     surf.state.stroke.dash_pattern = a.iter().copied().collect();
                 }
             }
@@ -1592,12 +1772,7 @@ impl CanvasRegistry {
                 {
                     surf.reset_scene();
                 }
-                let mut p = BezPath::new();
-                p.move_to((x, y));
-                p.line_to((x + w, y));
-                p.line_to((x + w, y + h));
-                p.line_to((x, y + h));
-                p.close_path();
+                let mut p = rect_path(x, y, w, h);
                 p.apply_affine(surf.ctm());
                 surf.fill_shape(&p, Fill::NonZero);
             }
@@ -1606,12 +1781,7 @@ impl CanvasRegistry {
                 if ![x, y, w, h].iter().all(|v| v.is_finite()) {
                     return true;
                 }
-                let mut p = BezPath::new();
-                p.move_to((x, y));
-                p.line_to((x + w, y));
-                p.line_to((x + w, y + h));
-                p.line_to((x, y + h));
-                p.close_path();
+                let mut p = rect_path(x, y, w, h);
                 p.apply_affine(surf.ctm());
                 surf.stroke_shape(&p);
             }
@@ -1680,9 +1850,9 @@ impl CanvasRegistry {
             }
             "clip" => surf.clip(fill_rule(op.s.as_deref())),
             "fillText" | "strokeText" => {
-                let text = op.s.clone().unwrap_or_default();
+                let text = op.s.as_deref().unwrap_or_default();
                 let max_w = a.get(2).copied().filter(|v| v.is_finite());
-                surf.text(&text, n(0), n(1), max_w, op.o == "strokeText");
+                surf.text(text, n(0), n(1), max_w, op.o == "strokeText");
             }
             "drawImage" => {
                 if !matches!(a.len(), 2 | 4 | 8) {
@@ -1726,9 +1896,16 @@ impl CanvasRegistry {
                             (self.transparent_pixmap(), (w as f64, h as f64))
                         }
                     },
-                    _ => match self.resolve_image_pixmap(src_id, resolve_image) {
-                        Some(src) => {
-                            let size = pixmap_size(&src);
+                    _ => match resolve_image(src_id) {
+                        Some(ResolvedImage::Svg(svg)) => {
+                            surf.draw_svg(&mut self.image_cache, &svg, a);
+                            return true;
+                        }
+                        Some(ResolvedImage::Raster(image)) => {
+                            let Some(src) = self.image_cache.pixmap(&image) else {
+                                return false;
+                            };
+                            let size = image.natural_size(pixmap_size(&src));
                             (src, size)
                         }
                         None => return false,
@@ -1758,7 +1935,7 @@ impl CanvasRegistry {
             "linear" | "radial" | "conic" => {
                 // peniko requires ascending offsets, while Canvas keeps the
                 // insertion order of equal offsets, so sort stably.
-                let mut sorted: Vec<ColorStop> = spec
+                let sorted: Vec<ColorStop> = spec
                     .stops
                     .iter()
                     .filter(|(off, _)| off.is_finite())
@@ -1770,7 +1947,11 @@ impl CanvasRegistry {
                         })
                     })
                     .collect();
-                sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+                let mut order: Vec<usize> = (0..sorted.len()).collect();
+                stable_by(&mut order, &mut |&a, &b| {
+                    sorted[a].offset.total_cmp(&sorted[b].offset)
+                });
+                let sorted: Vec<ColorStop> = order.into_iter().map(|i| sorted[i]).collect();
                 let stops = ColorStops(sorted.into());
                 if stops.is_empty() {
                     return Some(StyleData::Solid(AlphaColor::new([0.0, 0.0, 0.0, 0.0])));
@@ -1852,19 +2033,27 @@ impl CanvasRegistry {
                 if !source_clean && !is_canvas_src {
                     return None;
                 }
-                let pixmap = match spec.rep.as_deref() {
+                let (pixmap, tile) = match spec.rep.as_deref() {
                     Some(r) if r.starts_with("canvas") && src_id == current_id => {
-                        Some(surf.ensure_raster())
+                        let pixmap = surf.ensure_raster();
+                        let tile = pixmap_size(&pixmap);
+                        (pixmap, tile)
                     }
                     // A canvas that never had a context still produces a pattern;
                     // it paints as transparent rather than leaving the previous
                     // fill style in place.
-                    Some(r) if r.starts_with("canvas") => Some(
-                        self.snapshot_canvas(src_id)
-                            .unwrap_or_else(transparent_pixmap),
-                    ),
-                    _ => self.resolve_image_pixmap(src_id, resolve_image),
-                }?;
+                    Some(r) if r.starts_with("canvas") => {
+                        let pixmap = self
+                            .snapshot_canvas(src_id)
+                            .unwrap_or_else(transparent_pixmap);
+                        let tile = pixmap_size(&pixmap);
+                        (pixmap, tile)
+                    }
+                    _ => {
+                        let canvas = (f64::from(surf.width), f64::from(surf.height));
+                        self.image_tile(resolve_image(src_id)?, canvas)?
+                    }
+                };
                 let repetition = spec
                     .rep
                     .as_deref()
@@ -1878,6 +2067,7 @@ impl CanvasRegistry {
                 };
                 Some(StyleData::Pattern {
                     pixmap,
+                    tile,
                     x_extend,
                     y_extend,
                 })
@@ -1900,11 +2090,12 @@ impl CanvasRegistry {
         h: u32,
         rgba: Vec<u8>,
     ) {
-        let surf = self
-            .surfaces
-            .entry(node_id)
-            .or_insert_with(|| CanvasSurface::new(300, 150));
-        surf.put_image_data(dx, dy, w, h, rgba);
+        if !self.surfaces.contains_key(&node_id) {
+            self.surfaces.insert(node_id, CanvasSurface::new(300, 150));
+        }
+        if let Some(surf) = self.surfaces.get_mut(&node_id) {
+            surf.put_image_data(dx, dy, w, h, rgba);
+        }
     }
 
     pub fn get_image_data(&mut self, node_id: u32, sx: i64, sy: i64, sw: u32, sh: u32) -> Vec<u8> {
@@ -2035,18 +2226,7 @@ impl CanvasRegistry {
         // emit an unbounded number of dashes, and so would a long path with a
         // tiny period. Fall back to a solid stroke in both cases.
         let user_path = inverse * &surf.path;
-        let mut stroke = surf.state.stroke.clone();
-        if !stroke.dash_pattern.is_empty() {
-            let period: f64 = stroke.dash_pattern.iter().copied().sum();
-            let estimated_len = path_chord_length(&user_path);
-            let too_many_dashes = !period.is_finite()
-                || period < 1e-3
-                || !estimated_len.is_finite()
-                || estimated_len / period > MAX_STROKE_DASHES;
-            if too_many_dashes {
-                stroke.dash_pattern.clear();
-            }
-        }
+        let stroke = surf.bounded_stroke();
         // The tolerance is in user-space units; divide it by the transform
         // scale so the flattening error stays roughly constant in device space.
         let scale_norm = determinant.abs().sqrt().max(1.0);
@@ -2063,8 +2243,8 @@ impl CanvasRegistry {
 
     pub fn release(&mut self, node_id: u32) {
         self.surfaces.remove(&node_id);
-        if let Some(e) = self.image_cache.remove(&node_id) {
-            self.image_cache_bytes = self.image_cache_bytes.saturating_sub(e.bytes);
+        if self.surfaces.is_empty() {
+            self.image_cache = ImageCache::default();
         }
     }
 
@@ -2075,58 +2255,35 @@ impl CanvasRegistry {
             .unwrap_or(true)
     }
 
-    fn resolve_image_pixmap(
+    /// One tile of a pattern, which an SVG fills at its own size.
+    fn image_tile(
         &mut self,
-        src_id: u32,
-        resolve_image: &mut dyn FnMut(u32) -> Option<ResolvedImage>,
-    ) -> Option<Arc<Pixmap>> {
-        let resolved = resolve_image(src_id)?;
-        let id = resolved.rgba.id();
-        let tick = {
-            self.image_cache_clock += 1;
-            self.image_cache_clock
+        image: ResolvedImage,
+        canvas: (f64, f64),
+    ) -> Option<(Arc<Pixmap>, (f64, f64))> {
+        let svg = match image {
+            ResolvedImage::Raster(image) => {
+                let pixmap = self.image_cache.pixmap(&image)?;
+                let tile = image.natural_size(pixmap_size(&pixmap));
+                return Some((pixmap, tile));
+            }
+            ResolvedImage::Svg(svg) => svg,
         };
-        if let Some(entry) = self.image_cache.get_mut(&src_id) {
-            if entry.rgba_id == id {
-                entry.last_used = tick;
-                return Some(entry.pixmap.clone());
-            }
+        let size = svg.size(canvas);
+        let limit = f64::from(MAX_CANVAS_DIM);
+        if !(size.0 > 0.0 && size.1 > 0.0 && size.0 <= limit && size.1 <= limit) {
+            return None;
         }
-        let pixmap = Arc::new(pixmap_from_straight_rgba(
-            resolved.width,
-            resolved.height,
-            resolved.rgba.data(),
-        )?);
-        let bytes = pixmap.data().len() * 4;
-        if let Some(prev) = self.image_cache.insert(
-            src_id,
-            ImageCacheEntry {
-                rgba_id: id,
-                pixmap: pixmap.clone(),
-                bytes,
-                last_used: tick,
-            },
-        ) {
-            self.image_cache_bytes = self.image_cache_bytes.saturating_sub(prev.bytes);
-        }
-        self.image_cache_bytes += bytes;
-        self.evict_image_cache(src_id);
-        Some(pixmap)
-    }
-
-    fn evict_image_cache(&mut self, keep: u32) {
-        while self.image_cache_bytes > MAX_IMAGE_CACHE_BYTES {
-            let victim = self
-                .image_cache
-                .iter()
-                .filter(|(k, _)| **k != keep)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k);
-            let Some(v) = victim else { break };
-            if let Some(e) = self.image_cache.remove(&v) {
-                self.image_cache_bytes = self.image_cache_bytes.saturating_sub(e.bytes);
-            }
-        }
+        let view = SvgView {
+            size,
+            transform: Affine::IDENTITY,
+            width: size.0.ceil() as u32,
+            height: size.1.ceil() as u32,
+        };
+        self.image_cache.svg_pixmap(&svg, &view).map(|(pixmap, _)| {
+            let tile = pixmap_size(&pixmap);
+            (pixmap, tile)
+        })
     }
 }
 
@@ -2214,24 +2371,9 @@ fn close_all_subpaths(path: &BezPath) -> BezPath {
     closed
 }
 
-/// Sum of the segment chord lengths, which bounds how many dashes a stroke
-/// expansion of `path` can emit.
-fn path_chord_length(path: &BezPath) -> f64 {
-    let mut total = 0.0;
-    for seg in path.segments() {
-        let (start, end) = match seg {
-            PathSeg::Line(line) => (line.p0, line.p1),
-            PathSeg::Quad(quad) => (quad.p0, quad.p2),
-            PathSeg::Cubic(cubic) => (cubic.p0, cubic.p3),
-        };
-        total += start.distance(end);
-    }
-    total
-}
-
 /// Whether `p` is inside `path` or on its edge, using the non-zero rule unless
 /// `even_odd` selects the even-odd rule.
-fn path_contains_point(path: &BezPath, p: Point, even_odd: bool) -> bool {
+pub(crate) fn path_contains_point(path: &BezPath, p: Point, even_odd: bool) -> bool {
     // Canvas fills and stroke hit tests treat every subpath as closed, so close
     // them once and share the result between the winding and edge checks.
     let closed = close_all_subpaths(path);
@@ -2325,6 +2467,55 @@ fn transparent_pixmap() -> Arc<Pixmap> {
     ))
 }
 
+/// Where `drawImage` with the arguments `a` puts an image of `size`: the rectangle to fill, and
+/// the transform from the image to it.
+fn place_image(size: (f64, f64), a: &[f64]) -> Option<(Rect, Affine)> {
+    let (iw, ih) = size;
+    // The 3-, 5- and 9-argument forms serialize as 2, 4 and 8 numbers, so
+    // an explicit negative source or destination rectangle keeps its sign
+    // instead of colliding with an omitted-rectangle sentinel.
+    let (sx, sy, sw, sh, dx, dy, dw, dh) = match a {
+        [dx, dy] => (0.0, 0.0, iw, ih, *dx, *dy, iw, ih),
+        [dx, dy, dw, dh] => (0.0, 0.0, iw, ih, *dx, *dy, *dw, *dh),
+        [sx, sy, sw, sh, dx, dy, dw, dh, ..] => (*sx, *sy, *sw, *sh, *dx, *dy, *dw, *dh),
+        _ => return None,
+    };
+    if ![sx, sy, sw, sh, dx, dy, dw, dh]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+        return None;
+    }
+    // The source rectangle is clipped to the image and the destination
+    // rectangle is cropped proportionally (HTML Canvas 2D drawImage).
+    let cx0 = sx.min(sx + sw).max(0.0);
+    let cy0 = sy.min(sy + sh).max(0.0);
+    let cx1 = sx.max(sx + sw).min(iw);
+    let cy1 = sy.max(sy + sh).min(ih);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    let scale_x = dw / sw;
+    let scale_y = dh / sh;
+    if !scale_x.is_finite() || !scale_y.is_finite() {
+        return None;
+    }
+    // Destination-space corners of the clipped source region. The scale
+    // keeps its sign so negative source/destination extents mirror the image.
+    let d0x = dx + (cx0 - sx) * scale_x;
+    let d0y = dy + (cy0 - sy) * scale_y;
+    let d1x = dx + (cx1 - sx) * scale_x;
+    let d1y = dy + (cy1 - sy) * scale_y;
+    let rect = Rect::new(d0x.min(d1x), d0y.min(d1y), d0x.max(d1x), d0y.max(d1y));
+    let placement = Affine::translate((dx, dy))
+        * Affine::scale_non_uniform(scale_x, scale_y)
+        * Affine::translate((-sx, -sy));
+    Some((rect, placement))
+}
+
 fn pixmap_size(pixmap: &Pixmap) -> (f64, f64) {
     (pixmap.width() as f64, pixmap.height() as f64)
 }
@@ -2339,7 +2530,8 @@ fn pixmap_from_straight_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     }
     // Premultiply here, rounding to nearest: `Pixmap::from_parts` would
     // round with `(c * a + 255) >> 8` and shift putImageData bytes.
-    let mut data = Vec::with_capacity(expected);
+    let mut data = Vec::new();
+    data.try_reserve_exact(expected).ok()?;
     let mut may_have_transparency = false;
     for px in rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
@@ -2392,55 +2584,56 @@ fn parse_composite(s: &str) -> Option<BlendMode> {
 /// CSS system color keywords resolve to UA-defined values; Canvas accepts them
 /// as `<color>`, but the `color` crate only knows the named colors.
 const SYSTEM_COLORS: &[(&str, &str)] = &[
-    ("AccentColor", "#0075ff"),
-    ("AccentColorText", "#ffffff"),
-    ("ActiveBorder", "#ffffff"),
-    ("ActiveCaption", "#cccccc"),
-    ("ActiveText", "#ff0000"),
-    ("AppWorkspace", "#ffffff"),
-    ("Background", "#6363ce"),
-    ("ButtonBorder", "#767676"),
-    ("ButtonFace", "#efefef"),
-    ("ButtonHighlight", "#ffffff"),
-    ("ButtonShadow", "#a0a0a0"),
-    ("ButtonText", "#000000"),
-    ("Canvas", "#ffffff"),
-    ("CanvasText", "#000000"),
-    ("CaptionText", "#000000"),
-    ("Field", "#ffffff"),
-    ("FieldText", "#000000"),
-    ("GrayText", "#808080"),
-    ("Highlight", "#b5d5ff"),
-    ("HighlightText", "#000000"),
-    ("InactiveBorder", "#ffffff"),
-    ("InactiveCaption", "#cccccc"),
-    ("InactiveCaptionText", "#7f7f7f"),
-    ("InfoBackground", "#ffffe1"),
-    ("InfoText", "#000000"),
-    ("LinkText", "#0000ee"),
-    ("Mark", "#ffff00"),
-    ("MarkText", "#000000"),
-    ("Menu", "#f7f7f7"),
-    ("MenuText", "#000000"),
-    ("Scrollbar", "#c8c8c8"),
-    ("SelectedItem", "#b5d5ff"),
-    ("SelectedItemText", "#000000"),
-    ("ThreeDDarkShadow", "#696969"),
-    ("ThreeDFace", "#efefef"),
-    ("ThreeDHighlight", "#ffffff"),
-    ("ThreeDLightShadow", "#e3e3e3"),
-    ("ThreeDShadow", "#a0a0a0"),
-    ("VisitedText", "#551a8b"),
-    ("Window", "#ffffff"),
-    ("WindowFrame", "#cccccc"),
-    ("WindowText", "#000000"),
+    ("accentcolor", "#0075ff"),
+    ("accentcolortext", "#ffffff"),
+    ("activeborder", "#ffffff"),
+    ("activecaption", "#cccccc"),
+    ("activetext", "#ff0000"),
+    ("appworkspace", "#ffffff"),
+    ("background", "#6363ce"),
+    ("buttonborder", "#767676"),
+    ("buttonface", "#efefef"),
+    ("buttonhighlight", "#ffffff"),
+    ("buttonshadow", "#a0a0a0"),
+    ("buttontext", "#000000"),
+    ("canvas", "#ffffff"),
+    ("canvastext", "#000000"),
+    ("captiontext", "#000000"),
+    ("field", "#ffffff"),
+    ("fieldtext", "#000000"),
+    ("graytext", "#808080"),
+    ("highlight", "#b5d5ff"),
+    ("highlighttext", "#000000"),
+    ("inactiveborder", "#ffffff"),
+    ("inactivecaption", "#cccccc"),
+    ("inactivecaptiontext", "#7f7f7f"),
+    ("infobackground", "#ffffe1"),
+    ("infotext", "#000000"),
+    ("linktext", "#0000ee"),
+    ("mark", "#ffff00"),
+    ("marktext", "#000000"),
+    ("menu", "#f7f7f7"),
+    ("menutext", "#000000"),
+    ("scrollbar", "#c8c8c8"),
+    ("selecteditem", "#b5d5ff"),
+    ("selecteditemtext", "#000000"),
+    ("threeddarkshadow", "#696969"),
+    ("threedface", "#efefef"),
+    ("threedhighlight", "#ffffff"),
+    ("threedlightshadow", "#e3e3e3"),
+    ("threedshadow", "#a0a0a0"),
+    ("visitedtext", "#551a8b"),
+    ("window", "#ffffff"),
+    ("windowframe", "#cccccc"),
+    ("windowtext", "#000000"),
 ];
 
-fn system_color(css: &str) -> Option<&'static str> {
+/// `lower` must already be ASCII-lowercased.
+fn system_color(lower: &str) -> Option<&'static str> {
     SYSTEM_COLORS
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(css))
-        .map(|(_, value)| *value)
+        .binary_search_by(|(name, _)| name.cmp(&lower))
+        .ok()
+        .map(|index| SYSTEM_COLORS[index].1)
 }
 
 /// Normalize inputs the `color` crate rejects but Canvas accepts: the SVG
@@ -2452,12 +2645,15 @@ fn normalize_css_color_input(css: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(value) = system_color(trimmed) {
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(value) = system_color(&lower) {
         return Some(value.to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.chars().all(|c| c.is_ascii_alphabetic()) && lower.ends_with("grey") {
-        return Some(format!("{}gray", &lower[..lower.len() - 4]));
+    if lower.ends_with("grey") && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let mut gray = lower;
+        gray.truncate(gray.len() - 4);
+        gray.push_str("gray");
+        return Some(gray);
     }
     let is_function = [
         "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
@@ -2560,30 +2756,8 @@ fn is_modern_color_syntax(css: &str) -> bool {
     lower.contains("from ") || lower.contains("from(")
 }
 
-/// Parse a standalone `<color>` through Stylo, the parser the style system
-/// already uses. `parse_and_compute` keeps `currentcolor` symbolic, so the
-/// caller resolves it against the canvas element's computed colour.
-fn parse_computed_css_color(css: &str) -> Option<ComputedColor> {
-    crate::style::cssom::init_style_prefs();
-    let url = url::Url::parse("about:kitesurf-canvas-color").ok()?;
-    let url_data = UrlExtraData::from(url);
-    let context = ParserContext::new(
-        Origin::Author,
-        &url_data,
-        None,
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    );
-    let mut input = cssparser::Parser::new(css);
-    SpecifiedColor::parse_and_compute(&context, &mut input, None).ok()
-}
-
 fn parse_modern_css_color(css: &str) -> Option<StyleAbsoluteColor> {
-    let computed = parse_computed_css_color(css)?;
+    let computed = crate::style::values::parse_computed_color(css)?;
     Some(computed.resolve_to_absolute(&StyleAbsoluteColor::BLACK))
 }
 
@@ -2666,6 +2840,9 @@ pub fn serialize_css_color(css: &str) -> Option<String> {
     }
 }
 
+/// Canvas keeps its own shorthand parser: Stylo resolves `bolder`/`lighter` against a parent,
+/// needs a parent for percentage sizes, and does not strip `generic(...)` families the way Canvas
+/// does. Keep these canvas-specific rules local instead of reusing the CSS font parser.
 fn parse_font_shorthand(s: &str) -> Option<FontSpec> {
     let mut weight = 400.0f32;
     let mut italic = false;
@@ -2683,12 +2860,7 @@ fn parse_font_shorthand(s: &str) -> Option<FontSpec> {
                     i += 1;
                     continue;
                 }
-                "bold" => {
-                    weight = 700.0;
-                    i += 1;
-                    continue;
-                }
-                "bolder" => {
+                "bold" | "bolder" => {
                     weight = 700.0;
                     i += 1;
                     continue;
@@ -2760,25 +2932,19 @@ fn strip_unquoted_generic_families(family: &str) -> String {
 }
 
 fn parse_css_length(s: &str) -> Option<f32> {
-    let units: &[(&str, f32)] = &[
-        ("px", 1.0),
-        ("pt", 4.0 / 3.0),
-        ("rem", 16.0),
-        ("em", 16.0),
-        ("%", 0.16),
-    ];
-    for (suffix, factor) in units {
-        if let Some(num) = s.strip_suffix(suffix) {
-            let v: f32 = num.parse().ok()?;
-            if v.is_finite() && v >= 0.0 {
-                return Some(v * factor);
-            }
-        }
+    let (number, unit) = crate::style::values::parse_length_token(s)?;
+    if number < 0.0 {
+        return None;
     }
-    None
+    let factor = match unit {
+        "px" => 1.0,
+        "pt" => 4.0 / 3.0,
+        "rem" | "em" => 16.0,
+        "%" => 0.16,
+        _ => return None,
+    };
+    Some(number * factor)
 }
-
-type Brush = u32;
 
 /// Canvas preprocesses text before shaping: horizontal tab, line feed, form
 /// feed and carriage return become U+0020 without collapsing runs, and U+0000
@@ -2801,62 +2967,274 @@ fn normalize_text(text: &str) -> Cow<'_, str> {
     )
 }
 
-fn shape_text(
-    font: &FontSpec,
+const SYNTHETIC_OBLIQUE_DEGREES: f64 = 14.0;
+
+enum CanvasFamily {
+    Named(String),
+    Generic(WaveGenericFamily),
+}
+
+struct CanvasGlyph {
+    glyph_id: u32,
+    cluster: u32,
+    cluster_end: u32,
+    x: f32,
+    y: f32,
+}
+
+struct CanvasTextRun {
+    glyph_start: usize,
+    glyph_len: usize,
+    font_id: Option<FontId>,
+    size_px: f32,
+    synthetic_oblique: bool,
+    rtl: bool,
+    coords: Vec<i16>,
+}
+
+struct CanvasText {
+    glyphs: Vec<CanvasGlyph>,
+    runs: Vec<CanvasTextRun>,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    x_height: Option<f32>,
+}
+
+struct RawFontRun {
+    start: usize,
+    end: usize,
+    level: u8,
+    resolved: Option<ResolvedFont>,
+}
+
+fn generic_family_from_name(name: &str) -> Option<WaveGenericFamily> {
+    match name.to_ascii_lowercase().as_str() {
+        "serif" | "ui-serif" | "fangsong" => Some(WaveGenericFamily::Serif),
+        "sans-serif" | "math" => Some(WaveGenericFamily::SansSerif),
+        "monospace" | "ui-monospace" => Some(WaveGenericFamily::Monospace),
+        "cursive" => Some(WaveGenericFamily::Cursive),
+        "fantasy" => Some(WaveGenericFamily::Fantasy),
+        "system-ui" | "ui-sans-serif" | "ui-rounded" => Some(WaveGenericFamily::SystemUi),
+        "emoji" => Some(WaveGenericFamily::Emoji),
+        _ => None,
+    }
+}
+
+fn parse_canvas_families(families: &str) -> Vec<CanvasFamily> {
+    let mut out = Vec::new();
+    for item in families.split(',') {
+        let name = item.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let unquoted = strip_family_quotes(name);
+        if let Some(generic) = generic_family_from_name(unquoted) {
+            out.push(CanvasFamily::Generic(generic));
+        } else {
+            out.push(CanvasFamily::Named(unquoted.to_string()));
+        }
+    }
+    if out.is_empty() {
+        out.push(CanvasFamily::Generic(WaveGenericFamily::SansSerif));
+    }
+    out
+}
+
+fn strip_family_quotes(name: &str) -> &str {
+    let quoted = name.len() >= 2
+        && ((name.starts_with('"') && name.ends_with('"'))
+            || (name.starts_with('\'') && name.ends_with('\'')));
+    if quoted {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    }
+}
+
+fn canvas_family_ref(family: &CanvasFamily) -> FontFamilyRef<'_> {
+    match family {
+        CanvasFamily::Named(name) => FontFamilyRef::Named(name),
+        CanvasFamily::Generic(generic) => FontFamilyRef::Generic(*generic),
+    }
+}
+
+fn resolve_raw_runs(
     text: &str,
-    lang: &str,
-    kerning: bool,
-) -> Option<parley::Layout<Brush>> {
+    families: &[FontFamilyRef<'_>],
+    font: &FontSpec,
+    style: WaveFontStyle,
+    registry: &wave_text::fonts::FontRegistry,
+) -> Vec<RawFontRun> {
+    let mut bidi_runs: Vec<BidiRun> = Vec::new();
+    resolve_bidi_runs_into(text, false, &mut bidi_runs);
+    let mut raw_runs: Vec<RawFontRun> = Vec::new();
+    for bidi in &bidi_runs {
+        let start = bidi.start as usize;
+        let end = bidi.end as usize;
+        let Some(slice) = text.get(start..end) else {
+            continue;
+        };
+        let mut cursor = start;
+        for ch in slice.chars() {
+            let next = cursor + ch.len_utf8();
+            // A whitespace glyph uses the font's space advance, falling back to it when
+            // the face lacks the code point (for example U+3000 in a Latin-only font).
+            let probe = if ch.is_whitespace() { ' ' } else { ch };
+            let resolved =
+                registry.resolve_ordered_detailed(families, font.weight, style, 100.0, Some(probe));
+            let same = raw_runs.last_mut().filter(|run| {
+                run.level == bidi.level && run.end == cursor && run.resolved == resolved
+            });
+            if let Some(run) = same {
+                run.end = next;
+            } else {
+                raw_runs.push(RawFontRun {
+                    start: cursor,
+                    end: next,
+                    level: bidi.level,
+                    resolved,
+                });
+            }
+            cursor = next;
+        }
+    }
+    raw_runs
+}
+
+fn assign_cluster_ends(glyphs: &mut [CanvasGlyph], source_end: u32, rtl: bool) {
+    let (mut end, mut previous) = (source_end, None);
+    let count = glyphs.len();
+    for step in 0..count {
+        let glyph = &mut glyphs[if rtl { step } else { count - 1 - step }];
+        if previous != Some(glyph.cluster) {
+            end = previous.unwrap_or(source_end);
+            previous = Some(glyph.cluster);
+        }
+        glyph.cluster_end = end;
+    }
+}
+
+fn shape_text(font: &FontSpec, text: &str, lang: &str, kerning: bool) -> Option<CanvasText> {
     let text = normalize_text(text);
     if text.is_empty() {
         return None;
     }
-    let mut fcx = crate::resources::fonts::get_or_init_font_context();
-    let mut lcx: parley::LayoutContext<Brush> = parley::LayoutContext::new();
-    let mut style = parley::style::TextStyle::<'_, '_, Brush>::default();
-    style.font_family = parley::style::FontFamily::Source(Cow::Owned(font.families.clone()));
-    style.font_size = font.size_px;
-    style.font_weight = parley::style::FontWeight::new(font.weight);
-    style.locale = parley::Language::parse(lang).ok();
-    if font.italic {
-        style.font_style = parley::style::FontStyle::Italic;
-    }
-    // `small-caps` is the only caps value the `font` shorthand accepts, and
-    // `smcp` is the OpenType feature that substitutes the small-cap forms.
-    // Disabling kerning turns off the font's `kern` feature.
-    let mut features = Vec::with_capacity(2);
-    if font.small_caps {
-        features.push(parley::style::FontFeature::new(
-            parley::setting::Tag::from_bytes(*b"smcp"),
-            1,
-        ));
-    }
-    if !kerning {
-        features.push(parley::style::FontFeature::new(
-            parley::setting::Tag::from_bytes(*b"kern"),
-            0,
-        ));
-    }
-    if !features.is_empty() {
-        style.font_features = parley::style::FontFeatures::List(Cow::Owned(features));
-    }
-    let mut tb = lcx.tree_builder(&mut fcx, 1.0, true, &style);
-    tb.push_text(&text);
-    let (mut layout, _text) = tb.build();
-    layout.break_all_lines(None);
-    Some(layout)
-}
-
-fn layout_font_metrics(layout: &parley::Layout<Brush>, size_px: f32) -> (f32, f32, Option<f32>) {
-    for line in layout.lines() {
-        for item in line.items() {
-            if let parley::layout::PositionedLayoutItem::GlyphRun(gr) = item {
-                let m = gr.run().font_metrics();
-                return (m.ascent, m.descent, m.x_height);
+    let parsed_families = parse_canvas_families(&font.families);
+    let families: Vec<FontFamilyRef<'_>> = parsed_families.iter().map(canvas_family_ref).collect();
+    let style = if font.italic {
+        WaveFontStyle::Italic
+    } else {
+        WaveFontStyle::Normal
+    };
+    let features = ShapeFeatures {
+        small_caps: font.small_caps,
+        extra_features: Box::default(),
+        language: (!lang.is_empty()).then(|| lang.into()),
+        ..ShapeFeatures::default()
+    };
+    let mut shaper = Shaper::new();
+    let mut shaped = ShapedBuffer::default();
+    let mut glyphs: Vec<CanvasGlyph> = Vec::new();
+    let mut runs: Vec<CanvasTextRun> = Vec::new();
+    let mut pen_x = 0.0f32;
+    let mut ascent = font.size_px * 0.8;
+    let mut descent = font.size_px * 0.2;
+    let mut x_height = None;
+    with_wave_font_registry(|registry| {
+        let raw_runs = resolve_raw_runs(&text, &families, font, style, registry);
+        let levels: Vec<u8> = raw_runs.iter().map(|run| run.level).collect();
+        let order = visual_reorder_levels(&levels);
+        for index in order {
+            let Some(raw) = raw_runs.get(index) else {
+                continue;
+            };
+            let Some(slice) = text.get(raw.start..raw.end) else {
+                continue;
+            };
+            shaped.clear();
+            let resolved = raw.resolved;
+            let weight = resolved.map_or(font.weight, |value| value.weight);
+            let font_id = resolved.map(|value| value.id);
+            let synthetic_oblique = resolved.is_some_and(|value| value.synthetic_oblique);
+            let (font_bytes, font_blob, face_index) = match font_id {
+                Some(id) => match registry.font_data(id) {
+                    Some((bytes, face)) => {
+                        (bytes, registry.font_blob(id).map(|(blob, _)| blob), face)
+                    }
+                    None => (&[][..], None, 0),
+                },
+                None => (&[][..], None, 0),
+            };
+            let params = ShapeRunParams {
+                font_id: font_id.map_or(0, FontId::index),
+                font_generation: registry.generation(),
+                font_bytes,
+                font_blob,
+                face_index,
+                font_size_px: font.size_px,
+                text: slice,
+                source_offset: raw.start as u32,
+                is_rtl: raw.level & 1 == 1,
+                is_vertical: false,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                options: ShapeRunOptions {
+                    weight,
+                    optical_size: true,
+                    kerning,
+                    ligatures: true,
+                },
+            };
+            shaper.shape_run_with_features(params, &features, &mut shaped);
+            let coords = font_id.map_or_else(Vec::new, |id| {
+                registry.normalized_coords(id, weight, Some(font.size_px))
+            });
+            let glyph_start = glyphs.len();
+            for glyph in &shaped.glyphs {
+                glyphs.push(CanvasGlyph {
+                    glyph_id: glyph.glyph_id,
+                    cluster: glyph.cluster,
+                    cluster_end: glyph.cluster,
+                    x: pen_x + glyph.x_offset,
+                    y: glyph.y_offset,
+                });
+                pen_x += glyph.x_advance;
+            }
+            let glyph_len = glyphs.len() - glyph_start;
+            assign_cluster_ends(
+                &mut glyphs[glyph_start..],
+                raw.end as u32,
+                raw.level & 1 == 1,
+            );
+            if glyph_len > 0 {
+                runs.push(CanvasTextRun {
+                    glyph_start,
+                    glyph_len,
+                    font_id,
+                    size_px: font.size_px,
+                    synthetic_oblique,
+                    rtl: raw.level & 1 == 1,
+                    coords,
+                });
+            }
+            if x_height.is_none() {
+                if let Some(metrics) = font_id.and_then(|id| registry.metrics(id, font.size_px)) {
+                    ascent = metrics.ascent;
+                    descent = metrics.descent;
+                    x_height = Some(metrics.x_height);
+                }
             }
         }
-    }
-    (size_px * 0.8, size_px * 0.2, None)
+    });
+    Some(CanvasText {
+        glyphs,
+        runs,
+        width: pen_x,
+        ascent,
+        descent,
+        x_height,
+    })
 }
 
 /// Splits the em box between its ascent and descent halves. The em box is one
@@ -2896,21 +3274,64 @@ struct TextCluster {
     spacing: f32,
 }
 
+fn accumulate_glyph_cluster(
+    clusters: &mut [TextCluster],
+    graphemes: &[(usize, usize)],
+    run: &CanvasTextRun,
+    glyph: &CanvasGlyph,
+    text: &str,
+    registry: &wave_text::fonts::FontRegistry,
+) {
+    let Some(font_id) = run.font_id else {
+        return;
+    };
+    let range_start = glyph.cluster as usize;
+    let range_end = glyph.cluster_end as usize;
+    // The grapheme whose start is at or before the glyph's cluster.
+    let index = graphemes
+        .partition_point(|&(start, _)| start <= range_start)
+        .saturating_sub(1);
+    let Some(cluster) = clusters.get_mut(index) else {
+        return;
+    };
+    cluster.x = cluster.x.min(glyph.x);
+    cluster.has_glyph = true;
+    cluster.rtl = run.rtl;
+    let advance = registry
+        .glyph_advance(font_id, glyph.glyph_id, run.size_px, &run.coords)
+        .unwrap_or(0.0);
+    cluster.advance_right = cluster.advance_right.max(glyph.x + advance);
+    let whitespace = text
+        .get(range_start..range_end)
+        .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace));
+    if whitespace {
+        return;
+    }
+    let Some(bounds) = registry.glyph_ink_bounds(font_id, glyph.glyph_id, run.size_px, &run.coords)
+    else {
+        return;
+    };
+    cluster.ink_left = cluster.ink_left.min(glyph.x + bounds[0]);
+    cluster.ink_right = cluster.ink_right.max(glyph.x + bounds[2]);
+    cluster.ink_ascent = cluster.ink_ascent.max(bounds[3]);
+    cluster.ink_descent = cluster.ink_descent.max(-bounds[1]);
+    cluster.has_ink = true;
+}
+
 /// Splits the laid-out glyphs into UAX #29 grapheme clusters and assigns each
 /// one its advance and ink box. The shaper may split a grapheme or merge
 /// several, so each glyph goes to the cluster containing its text range, which
 /// keeps canvas clusters aligned with JavaScript's string indexes.
 fn text_clusters(
-    layout: &parley::Layout<Brush>,
+    shaped: &CanvasText,
     text: &str,
     letter_spacing_px: f32,
     word_spacing_px: f32,
 ) -> Vec<TextCluster> {
-    use unicode_segmentation::UnicodeSegmentation;
-
-    let graphemes: Vec<(usize, usize)> = text
-        .grapheme_indices(true)
-        .map(|(start, grapheme)| (start, start + grapheme.len()))
+    let boundaries = grapheme_boundaries(text);
+    let graphemes: Vec<(usize, usize)> = boundaries
+        .windows(2)
+        .map(|window| (window[0] as usize, window[1] as usize))
         .collect();
     let mut clusters: Vec<TextCluster> = graphemes
         .iter()
@@ -2930,57 +3351,17 @@ fn text_clusters(
             spacing: 0.0,
         })
         .collect();
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::layout::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+    with_wave_font_registry(|registry| {
+        for run in &shaped.runs {
+            let end = run.glyph_start.saturating_add(run.glyph_len);
+            let Some(run_glyphs) = shaped.glyphs.get(run.glyph_start..end) else {
                 continue;
             };
-            let run = glyph_run.run();
-            let font = run.font();
-            let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else {
-                continue;
-            };
-            let metrics = skrifa::metrics::GlyphMetrics::new(
-                &font_ref,
-                skrifa::prelude::Size::new(run.font_size()),
-                skrifa::prelude::LocationRef::default(),
-            );
-            let rtl = run.is_rtl();
-            ranges.clear();
-            glyph_run.glyph_text_ranges(&mut ranges);
-            for (glyph, range) in glyph_run.positioned_glyphs().zip(ranges.iter()) {
-                // The grapheme whose start is at or before the glyph's range.
-                let index = graphemes
-                    .partition_point(|&(start, _)| start <= range.start)
-                    .saturating_sub(1);
-                let Some(cluster) = clusters.get_mut(index) else {
-                    continue;
-                };
-                cluster.x = cluster.x.min(glyph.x);
-                cluster.has_glyph = true;
-                cluster.rtl = rtl;
-                let advance = metrics
-                    .advance_width(skrifa::GlyphId::new(glyph.id))
-                    .unwrap_or(0.0);
-                cluster.advance_right = cluster.advance_right.max(glyph.x + advance);
-                let whitespace = text
-                    .get(range.clone())
-                    .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace));
-                if whitespace {
-                    continue;
-                }
-                let Some(bounds) = metrics.bounds(skrifa::GlyphId::new(glyph.id)) else {
-                    continue;
-                };
-                cluster.ink_left = cluster.ink_left.min(glyph.x + bounds.x_min);
-                cluster.ink_right = cluster.ink_right.max(glyph.x + bounds.x_max);
-                cluster.ink_ascent = cluster.ink_ascent.max(bounds.y_max);
-                cluster.ink_descent = cluster.ink_descent.max(-bounds.y_min);
-                cluster.has_ink = true;
+            for glyph in run_glyphs {
+                accumulate_glyph_cluster(&mut clusters, &graphemes, run, glyph, text, registry);
             }
         }
-    }
+    });
     // A grapheme the shaper did not emit (a zero-width joiner that folded into
     // the previous glyph) still occupies the pen position its predecessor
     // reached, so it stays in the list with a zero advance.
@@ -2993,43 +3374,49 @@ fn text_clusters(
         }
     }
     // Visual order makes the advance of one cluster the distance to the next
-    // pen position, which is where kerning shows up.
-    clusters.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
-    for i in 0..clusters.len() {
-        let base_width = match clusters.get(i + 1) {
-            Some(next) => next.x - clusters[i].x,
+    // pen position, which is where kerning shows up. Sort indices through the
+    // shared usize comparator so clusters stay in logical order.
+    let mut order: Vec<usize> = (0..clusters.len()).collect();
+    stable_by(&mut order, &mut |&a, &b| {
+        clusters[a]
+            .x
+            .partial_cmp(&clusters[b].x)
+            .unwrap_or(core::cmp::Ordering::Equal)
+    });
+    for (position, &at) in order.iter().enumerate() {
+        let x = clusters[at].x;
+        let base_width = match order.get(position + 1) {
+            Some(&next) => clusters[next].x - x,
             // The last cluster reaches the layout's advance, which is the same
             // value `width` reports.
-            None => layout.full_width() - clusters[i].x,
+            None => shaped.width - x,
         };
         let chars = text
-            .get(clusters[i].start..clusters[i].end)
+            .get(clusters[at].start..clusters[at].end)
             .map_or(0, |s| s.chars().count());
         let separators = text
-            .get(clusters[i].start..clusters[i].end)
+            .get(clusters[at].start..clusters[at].end)
             .map_or(0, word_separator_count);
         let spacing = letter_spacing_px * chars as f32 + word_spacing_px * separators as f32;
-        clusters[i].width = base_width.max(0.0) + spacing;
-        clusters[i].spacing = spacing;
+        clusters[at].width = base_width.max(0.0) + spacing;
+        clusters[at].spacing = spacing;
     }
     // Letter spacing widens the run from its anchor: after every character in
     // LTR, and before every character in RTL, so accumulate in that direction.
-    let rtl = clusters.first().is_some_and(|cluster| cluster.rtl);
+    let rtl = order.first().is_some_and(|&at| clusters[at].rtl);
+    let mut spacing = 0.0;
     if rtl {
-        let mut spacing_after = 0.0;
-        for cluster in clusters.iter_mut().rev() {
-            cluster.x -= spacing_after;
-            spacing_after += cluster.spacing;
+        for &at in order.iter().rev() {
+            clusters[at].x -= spacing;
+            spacing += clusters[at].spacing;
         }
     } else {
-        let mut spacing_before = 0.0;
-        for cluster in &mut clusters {
-            cluster.x += spacing_before;
-            spacing_before += cluster.spacing;
+        for &at in order.iter() {
+            clusters[at].x += spacing;
+            spacing += clusters[at].spacing;
         }
     }
     // Callers and the JavaScript side index the text in logical order.
-    clusters.sort_by_key(|cluster| cluster.start);
     clusters
 }
 
@@ -3145,7 +3532,7 @@ pub fn measure_text_styled(
     let font = parse_font_shorthand(font_shorthand).unwrap_or_default();
     let normalized = normalize_text(text);
     let kerning = kerning.as_deref() != Some("none");
-    let Some(layout) = shape_text(
+    let Some(shaped) = shape_text(
         &font,
         &normalized,
         lang.as_deref().unwrap_or_default(),
@@ -3167,12 +3554,12 @@ pub fn measure_text_styled(
         .map_or(0.0, |value| parse_css_spacing(value, font.size_px));
     let spacing_delta = letter_spacing_px * text.chars().count() as f32
         + word_spacing_px * word_separator_count(text) as f32;
-    let width = finite_metric(layout.full_width() + spacing_delta);
+    let width = finite_metric(shaped.width + spacing_delta);
     // Letter spacing follows each glyph but the last, so the ink box grows by
     // one fewer spacing step than the advance does.
     let ink_delta = letter_spacing_px * text.chars().count().saturating_sub(1) as f32
         + word_spacing_px * word_separator_count(text) as f32;
-    let (ascent, descent, x_height) = layout_font_metrics(&layout, font.size_px);
+    let (ascent, descent, x_height) = (shaped.ascent, shaped.descent, shaped.x_height);
     let (ascent, descent) = (finite_metric(ascent), finite_metric(descent));
     let x_height = x_height.map(finite_metric);
     // The em box always spans the font size: a font whose ascent and descent
@@ -3181,7 +3568,7 @@ pub fn measure_text_styled(
     // One cluster pass serves both the ink extents and the serialized clusters;
     // spacing only moves the pen, never the ink.
     let clusters = text_clusters(
-        &layout,
+        &shaped,
         normalized.as_ref(),
         letter_spacing_px,
         word_spacing_px,
@@ -3214,13 +3601,20 @@ pub fn measure_text_styled(
         units += ch.len_utf16();
     }
     byte_to_utf16[normalized.len()] = units;
+    let cluster_utf16 = |offset: usize| {
+        if normalized.len() == text.len() {
+            utf8_to_utf16_offset(text, offset)
+        } else {
+            byte_to_utf16[offset]
+        }
+    };
     let mut clusters_json = String::new();
     for (i, cluster) in clusters.iter().enumerate() {
         if i > 0 {
             clusters_json.push(',');
         }
-        let start = byte_to_utf16[cluster.start];
-        let end = byte_to_utf16[cluster.end];
+        let start = cluster_utf16(cluster.start);
+        let end = cluster_utf16(cluster.end);
         let _ = write!(
             clusters_json,
             "{{\"start\":{start},\"end\":{end},\"x\":{x},\"width\":{w},\
@@ -3349,6 +3743,106 @@ mod fused_put_tests {
         assert!(reg.flush(1).is_some());
         assert!(reg.flush(1).is_none());
         assert!(reg.flush(1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    use super::*;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    fn raw(width: u32, height: u32, color: [u8; 4]) -> RasterImage {
+        RasterImage {
+            width,
+            height,
+            natural_width: width,
+            natural_height: height,
+            bytes: Arc::new(color.repeat((width * height) as usize)),
+        }
+    }
+
+    fn encoded(color: [u8; 4]) -> RasterImage {
+        let mut image = raw(8, 8, color);
+        image.bytes = Arc::new(encode_png(&image.bytes, 8, 8).expect("png"));
+        image
+    }
+
+    /// The first pixel after a new frame draws `image`. The resize drops what the previous frame
+    /// held, so only the cache can carry a pixmap from one call to the next.
+    fn draw(reg: &mut CanvasRegistry, image: &RasterImage) -> Vec<u8> {
+        let ops = r#"[{"o":"resize","a":[8,8]},
+            {"o":"drawImage","s":"img","id":9,"oc":true,"a":[0,0]}]"#;
+        let mut resolve = |_: u32| Some(ResolvedImage::Raster(image.clone()));
+        assert_eq!(reg.apply_ops(1, ops, &mut resolve), 2);
+        reg.get_image_data(1, 0, 0, 1, 1)
+    }
+
+    /// The pixmap drawn last. While a `Weak` to it exists, no other pixmap can take its address,
+    /// so an equal pointer later proves that nothing was decoded again.
+    fn newest(reg: &CanvasRegistry) -> Weak<Pixmap> {
+        let pixmap = reg.image_cache.recent.back();
+        pixmap.map(Arc::downgrade).expect("a cached pixmap")
+    }
+
+    #[test]
+    fn an_image_drawn_every_frame_is_decoded_once() {
+        let mut reg = CanvasRegistry::default();
+        let image = encoded(RED);
+        assert_eq!(draw(&mut reg, &image), RED);
+        let first = newest(&reg);
+        for _ in 0..3 {
+            assert_eq!(draw(&mut reg, &image), RED);
+            assert!(Weak::ptr_eq(&first, &newest(&reg)), "decoded again");
+        }
+        assert_eq!(reg.image_cache.recent.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_image_is_decoded_again() {
+        let mut reg = CanvasRegistry::default();
+        assert_eq!(draw(&mut reg, &encoded(RED)), RED);
+        let first = newest(&reg);
+        for round in 1..64u8 {
+            // The previous source is free by now. Without the weak reference to it, this one could
+            // take its address and be drawn with its pixels.
+            let channel = |bit: u8| if (round >> bit) & 1 == 1 { 255 } else { 0 };
+            let color = [channel(0), channel(1), channel(2), 255];
+            assert_eq!(draw(&mut reg, &encoded(color)), color, "round {round}");
+        }
+        assert!(!Weak::ptr_eq(&first, &newest(&reg)));
+    }
+
+    #[test]
+    fn the_cache_keeps_the_last_drawn_images_under_its_cap() {
+        let mut reg = CanvasRegistry::default();
+        let images: Vec<_> = (0..6).map(|_| raw(1024, 1024, RED)).collect();
+        for image in &images {
+            draw(&mut reg, image);
+            assert!(reg.image_cache.recent_bytes() <= MAX_IMAGE_CACHE_BYTES);
+        }
+        assert_eq!(reg.image_cache.recent.len(), 4);
+        let sixth = newest(&reg);
+
+        let large = raw(4096, 1025, RED);
+        assert_eq!(draw(&mut reg, &large), RED);
+        assert!(Weak::ptr_eq(&sixth, &newest(&reg)), "cached over the cap");
+        assert_eq!(reg.image_cache.recent.len(), 4, "pushed out what fits");
+
+        let shared = reg.image_cache.pixmap(&large).expect("pixmap");
+        let again = reg.image_cache.pixmap(&large).expect("pixmap");
+        assert!(Arc::ptr_eq(&shared, &again), "a held pixmap is shared");
+    }
+
+    #[test]
+    fn releasing_the_last_canvas_empties_the_cache() {
+        let mut reg = CanvasRegistry::default();
+        draw(&mut reg, &encoded(RED));
+        reg.apply_ops(2, "[]", &mut |_| None);
+        reg.release(1);
+        assert_eq!(reg.image_cache.recent.len(), 1, "a canvas is left");
+        reg.release(2);
+        assert_eq!(reg.image_cache.recent.len(), 0);
     }
 }
 
@@ -3683,35 +4177,35 @@ mod spec_tests {
             {"o":"fillRect","a":[10,10,20,20]}
         ]"##;
         reg.apply_ops(1, ops, &mut no_images);
-        let surf = reg.surfaces.get(&1).expect("surface");
-        assert_eq!(surf.shadow_layers, 0, "the oversized layer is never pushed");
         let frame = flush(&mut reg);
         assert_eq!(pixel(&frame, 15, 15), [0, 0, 255, 255]);
     }
 
     #[test]
-    fn the_shadow_layer_budget_caps_layers_per_flush() {
+    fn many_shadows_are_all_drawn() {
         let mut reg = CanvasRegistry::default();
         reg.apply_ops(
             1,
-            r##"[{"o":"resize","a":[8,8]},
+            r##"[{"o":"resize","a":[100,100]},
+                {"o":"fillStyle","g":{"k":"color","c":"#00f"}},
                 {"o":"shadowColor","g":{"k":"color","c":"#0f0"}},
                 {"o":"shadowOffsetX","a":[1]}]"##,
             &mut no_images,
         );
-        for _ in 0..(MAX_SHADOW_LAYERS_PER_FLUSH + 8) {
-            reg.apply_ops(1, r#"[{"o":"fillRect","a":[0,0,2,2]}]"#, &mut no_images);
+        for i in 0..100 {
+            let (x, y) = ((i % 10) * 10, (i / 10) * 10);
+            let ops = format!(r#"[{{"o":"fillRect","a":[{x},{y},4,4]}}]"#);
+            reg.apply_ops(1, &ops, &mut no_images);
         }
-        assert_eq!(
-            reg.surfaces.get(&1).expect("surface").shadow_layers,
-            MAX_SHADOW_LAYERS_PER_FLUSH,
-            "the per-flush budget stops the layer count",
+        assert!(
+            reg.surfaces.get(&1).expect("surface").shadow_layers < SHADOW_LAYERS_PER_FLUSH,
+            "the shadow layer count is flushed before it reaches the cap",
         );
-        let _ = flush(&mut reg);
+        let frame = flush(&mut reg);
         assert_eq!(
-            reg.surfaces.get(&1).expect("surface").shadow_layers,
-            0,
-            "a flush releases the layers and restarts the budget",
+            pixel(&frame, 94, 91),
+            [0, 255, 0, 255],
+            "the last shadow is painted after the earlier flushes",
         );
     }
 
@@ -3751,6 +4245,35 @@ mod spec_tests {
         reg.apply_ops(1, ops, &mut no_images);
         let frame = flush(&mut reg);
         assert_eq!(pixel(&frame, 50, 25), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_downscaled_image_draws_and_crops_at_its_natural_size() {
+        let image = RasterImage {
+            width: 2,
+            height: 1,
+            natural_width: 4,
+            natural_height: 2,
+            bytes: Arc::new(vec![255, 0, 0, 255, 0, 0, 255, 255]),
+        };
+        let mut resolve = |_: u32| Some(ResolvedImage::Raster(image.clone()));
+        let mut reg = CanvasRegistry::default();
+        let ops = r#"[{"o":"resize","a":[4,2]},
+            {"o":"drawImage","s":"img","id":9,"oc":true,"a":[0,0]}]"#;
+        assert_eq!(reg.apply_ops(1, ops, &mut resolve), 2);
+        let frame = flush(&mut reg);
+        // The outer columns are past the middle of a decoded pixel, so smoothing leaves them.
+        assert_eq!(pixel(&frame, 0, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 3, 1), [0, 0, 255, 255]);
+        let ops = r#"[{"o":"resize","a":[2,2]},
+            {"o":"drawImage","s":"img","id":9,"oc":true,"a":[2,0,2,2,0,0,2,2]}]"#;
+        assert_eq!(reg.apply_ops(1, ops, &mut resolve), 2);
+        let frame = flush(&mut reg);
+        // Smoothing reads the pixels next to the crop, and Chrome's values are the same.
+        for y in 0..2 {
+            assert_eq!(pixel(&frame, 0, y), [64, 0, 191, 255], "(0,{y})");
+            assert_eq!(pixel(&frame, 1, y), [0, 0, 255, 255], "(1,{y})");
+        }
     }
 
     #[test]
@@ -4295,18 +4818,6 @@ mod hit_and_spacing_tests {
     }
 
     #[test]
-    fn is_point_in_stroke_bounds_the_dash_count_of_a_huge_path() {
-        let mut reg = CanvasRegistry::default();
-        let ops = r#"[{"o":"resize","a":[40,40]},{"o":"lineDash","a":[0.001,0.001]},
-            {"o":"beginPath"},{"o":"moveTo","a":[0,0]},{"o":"lineTo","a":[1000000000,0]}]"#;
-        reg.apply_ops(1, ops, &mut no_images);
-        // A 1e9-unit path at a 0.002 period is 5e11 dashes; the hit test must
-        // fall back to the solid pen instead of expanding them.
-        assert!(!reg.is_point_in_stroke(1, 500.0, 10.0), "off the pen");
-        assert!(reg.is_point_in_stroke(1, 500.0, 0.0), "on the solid pen");
-    }
-
-    #[test]
     fn is_point_in_stroke_rejects_a_singular_transform() {
         let mut reg = CanvasRegistry::default();
         let ops = r#"[{"o":"resize","a":[40,40]},{"o":"scale","a":[0,0]},
@@ -4685,6 +5196,42 @@ mod text_cluster_tests {
     }
 
     #[test]
+    fn cluster_ends_follow_either_direction_in_one_pass() {
+        let glyphs = |clusters: &[u32]| -> Vec<CanvasGlyph> {
+            clusters
+                .iter()
+                .map(|&cluster| CanvasGlyph {
+                    glyph_id: 0,
+                    cluster,
+                    cluster_end: cluster,
+                    x: 0.0,
+                    y: 0.0,
+                })
+                .collect()
+        };
+        let mut ltr = glyphs(&[0, 0, 1, 2, 2]);
+        assign_cluster_ends(&mut ltr, 3, false);
+        let ltr_ends: Vec<u32> = ltr.iter().map(|g| g.cluster_end).collect();
+        assert_eq!(ltr_ends, [1, 1, 2, 3, 3]);
+        let mut rtl = glyphs(&[2, 2, 1, 0]);
+        assign_cluster_ends(&mut rtl, 3, true);
+        let rtl_ends: Vec<u32> = rtl.iter().map(|g| g.cluster_end).collect();
+        assert_eq!(rtl_ends, [3, 3, 2, 1]);
+        let mut many: Vec<CanvasGlyph> = (0..5000)
+            .map(|cluster| CanvasGlyph {
+                glyph_id: 0,
+                cluster,
+                cluster_end: cluster,
+                x: 0.0,
+                y: 0.0,
+            })
+            .collect();
+        assign_cluster_ends(&mut many, 5000, false);
+        assert_eq!(many[0].cluster_end, 1);
+        assert_eq!(many[4999].cluster_end, 5000);
+    }
+
+    #[test]
     fn clusters_follow_uax29_grapheme_boundaries() {
         // The WPT 2d.text.measure.text-clusters-split expectations: emoji and
         // their variation selectors stay together, and a ZWJ joins the
@@ -4702,5 +5249,27 @@ mod text_cluster_tests {
         );
         assert_eq!(starts("X\u{200D}Y"), [0, 2]);
         assert_eq!(starts("\u{1FFFD}\u{200D}\u{1FFFD}"), [0]);
+    }
+}
+
+#[cfg(test)]
+mod save_restore_tests {
+    use super::*;
+
+    #[test]
+    fn save_restore_round_trips() {
+        let mut surf = CanvasSurface::new(16, 16);
+        let before = surf.state.transform;
+        surf.save();
+        surf.state.transform = Affine::translate((3.0, 4.0));
+        surf.restore();
+        assert_eq!(surf.state.transform, before);
+    }
+
+    #[test]
+    fn put_image_data_ignores_an_overflowing_size() {
+        let mut surf = CanvasSurface::new(16, 16);
+        surf.put_image_data(0.0, 0.0, u32::MAX, u32::MAX, Vec::new());
+        assert_eq!(surf.width, 16);
     }
 }

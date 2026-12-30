@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 20:52:07 +0000
+Subject: [PATCH] Allocate parsed declarations on first access
+
+Most rules never match. Keep only the lazy source range and a OnceLock in the locked block so the rule tree always sees the same address.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/declaration_block.rs | 190 +++++++++++---------------------
+ shared_lock.rs                  |   8 +-
+ 2 files changed, 63 insertions(+), 135 deletions(-)
+
+diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
+index 814e753..c90a620 100644
+--- a/properties/declaration_block.rs
++++ b/properties/declaration_block.rs
+@@ -47,7 +47,7 @@ use std::fmt::{self, Write};
+ use std::iter::Zip;
+ use std::slice::Iter;
+ use std::sync::OnceLock;
+-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use style_traits::{
+     CssString, CssStringWriter, CssWriter, ParseError, ParsingMode, StyleParseErrorKind, ToCss,
+ };
+@@ -223,10 +223,6 @@ impl<'a> Iterator for PropertyDeclarationIdSetIterator<'a> {
+     }
+ }
+
+-const LAZY_READY: u8 = 0;
+-const LAZY_UNPARSED: u8 = 1;
+-const LAZY_PARSING: u8 = 2;
+-
+ struct LazyCssBuffer {
+     css: Box<str>,
+     namespaces: Namespaces,
+@@ -326,9 +322,9 @@ impl LazyParseState {
+     }
+ }
+
+-/// Overridden declarations are skipped.
+-#[derive(Default, MallocSizeOf)]
+-pub struct PropertyDeclarationBlock {
++/// The parsed contents of a declaration block.
++#[derive(Default, MallocSizeOf, ToShmem)]
++pub struct ParsedDeclarations {
+     /// The group of declarations, along with their importance.
+     ///
+     /// Only deduplicated declarations appear here.
+@@ -344,150 +340,87 @@ pub struct PropertyDeclarationBlock {
+     /// Set when a declaration is shared across elements and needs to be copied, even when not in
+     /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
+     pub immutable: AtomicBool,
++}
+
+-    /// Deferred parsing state (`LAZY_READY`, `LAZY_UNPARSED`, or `LAZY_PARSING`).
+-    #[ignore_malloc_size_of = "atomic state flag"]
+-    lazy_state: AtomicU8,
+-
+-    /// Deferred declaration block payload; cleared once materialized.
++/// Keep the rule tree's block address stable while deferring the property set allocation.
++#[derive(Default, MallocSizeOf)]
++pub struct PropertyDeclarationBlock {
++    parsed: OnceLock<Box<ParsedDeclarations>>,
+     #[ignore_malloc_size_of = "Arc"]
+     lazy: Option<LazyDeclarationBlock>,
+ }
+
+-impl Lockable for PropertyDeclarationBlock {
+-    #[inline(always)]
+-    #[allow(unsafe_code)]
+-    unsafe fn ensure_initialized(ptr: *mut Self) {
+-        // SAFETY: `ptr` is live and protected by its `SharedRwLock` guard. Only `lazy_state` is
+-        // accessed here before forming `&Self` / `&mut Self`.
+-        let state = unsafe { (*std::ptr::addr_of!((*ptr).lazy_state)).load(Ordering::Acquire) };
+-        if state != LAZY_READY {
+-            unsafe { Self::materialize_slow(ptr) };
+-        }
+-    }
+-}
++#[cfg(target_arch = "wasm32")]
++const _: () = assert!(std::mem::size_of::<Locked<PropertyDeclarationBlock>>() <= 28);
++
++impl Lockable for PropertyDeclarationBlock {}
+
+ impl PropertyDeclarationBlock {
+-    #[cold]
+-    #[inline(never)]
+-    #[allow(unsafe_code)]
+-    unsafe fn materialize_slow(ptr: *mut Self) {
+-        struct ResetOnPanic<'a>(&'a AtomicU8);
+-        impl Drop for ResetOnPanic<'_> {
+-            fn drop(&mut self) {
+-                self.0.store(LAZY_UNPARSED, Ordering::Release);
+-            }
++    pub(crate) fn new_lazy(lazy: LazyDeclarationBlock) -> Self {
++        Self {
++            parsed: OnceLock::new(),
++            lazy: Some(lazy),
+         }
++    }
+
+-        let state_atomic = unsafe { &*std::ptr::addr_of!((*ptr).lazy_state) };
+-        loop {
+-            match state_atomic.compare_exchange(
+-                LAZY_UNPARSED,
+-                LAZY_PARSING,
+-                Ordering::Acquire,
+-                Ordering::Acquire,
+-            ) {
+-                Ok(_) => {
+-                    let reset_guard = ResetOnPanic(state_atomic);
+-                    let parsed = {
+-                        let lazy_ref = unsafe { &*std::ptr::addr_of!((*ptr).lazy) };
+-                        lazy_ref
+-                            .as_ref()
+-                            .expect("LAZY_UNPARSED block must hold lazy payload")
+-                            .parse()
+-                    };
+-                    let old_decls = unsafe {
+-                        std::ptr::replace(
+-                            std::ptr::addr_of_mut!((*ptr).declarations),
+-                            parsed.declarations,
+-                        )
+-                    };
+-                    let old_imp = unsafe {
+-                        std::ptr::replace(
+-                            std::ptr::addr_of_mut!((*ptr).declarations_importance),
+-                            parsed.declarations_importance,
+-                        )
+-                    };
+-                    let old_ids = unsafe {
+-                        std::ptr::replace(
+-                            std::ptr::addr_of_mut!((*ptr).property_ids),
+-                            parsed.property_ids,
+-                        )
+-                    };
+-                    let old_lazy = unsafe {
+-                        std::ptr::replace(std::ptr::addr_of_mut!((*ptr).lazy), None)
+-                    };
+-                    state_atomic.store(LAZY_READY, Ordering::Release);
+-                    std::mem::forget(reset_guard);
+-                    drop((old_decls, old_imp, old_ids, old_lazy));
+-                    return;
+-                },
+-                Err(LAZY_READY) => return,
+-                Err(LAZY_PARSING) => std::hint::spin_loop(),
+-                Err(_) => unreachable!("invalid PropertyDeclarationBlock lazy_state"),
+-            }
++    fn from_parsed(parsed: ParsedDeclarations) -> Self {
++        Self {
++            parsed: OnceLock::from(Box::new(parsed)),
++            lazy: None,
+         }
+     }
+
+-    #[inline]
+-    #[allow(unsafe_code)]
+-    pub(crate) unsafe fn len_if_parsed_raw(ptr: *const Self) -> usize {
+-        let state = unsafe { (*std::ptr::addr_of!((*ptr).lazy_state)).load(Ordering::Acquire) };
+-        if state != LAZY_READY {
+-            return 0;
+-        }
+-        unsafe { (*std::ptr::addr_of!((*ptr).declarations)).len() }
++    pub(crate) fn len_if_parsed(&self) -> usize {
++        self.parsed.get().map_or(0, |data| data.declarations.len())
+     }
+
++    fn data(&self) -> &Box<ParsedDeclarations> {
++        self.parsed.get_or_init(|| match &self.lazy {
++            Some(lazy) => lazy.parse().parsed.into_inner().unwrap_or_default(),
++            None => Box::default(),
++        })
++    }
++}
++
++impl std::ops::Deref for PropertyDeclarationBlock {
++    type Target = ParsedDeclarations;
++
+     #[inline]
+-    pub(crate) fn new_lazy(lazy: LazyDeclarationBlock) -> Self {
+-        Self {
+-            declarations: ThinVec::new(),
+-            declarations_importance: SmallBitVec::new(),
+-            property_ids: PropertyDeclarationIdSet::default(),
+-            immutable: AtomicBool::new(false),
+-            lazy_state: AtomicU8::new(LAZY_UNPARSED),
+-            lazy: Some(lazy),
+-        }
++    fn deref(&self) -> &Self::Target {
++        self.data()
++    }
++}
++
++impl std::ops::DerefMut for PropertyDeclarationBlock {
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        self.data();
++        let Some(data) = self.parsed.get_mut() else {
++            unreachable!("data initialized the declaration block")
++        };
++        data
+     }
+ }
+
+ impl to_shmem::ToShmem for PropertyDeclarationBlock {
+     fn to_shmem(&self, builder: &mut to_shmem::SharedMemoryBuilder) -> to_shmem::Result<Self> {
+-        debug_assert_eq!(
+-            self.lazy_state.load(Ordering::Relaxed),
+-            LAZY_READY,
+-            "ToShmem of an unmaterialized PropertyDeclarationBlock"
+-        );
+         use std::mem::ManuallyDrop;
+-        let declarations = self.declarations.to_shmem(builder)?;
+-        let declarations_importance = self.declarations_importance.to_shmem(builder)?;
+-        let property_ids = self.property_ids.to_shmem(builder)?;
+-        let immutable = AtomicBool::new(true);
+-
++        let data = self.data().to_shmem(builder)?;
++        data.immutable.store(true, Ordering::Relaxed);
+         Ok(ManuallyDrop::new(Self {
+-            declarations: ManuallyDrop::into_inner(declarations),
+-            declarations_importance: ManuallyDrop::into_inner(declarations_importance),
+-            property_ids: ManuallyDrop::into_inner(property_ids),
+-            immutable,
+-            ..Self::default()
++            parsed: OnceLock::from(ManuallyDrop::into_inner(data)),
++            lazy: None,
+         }))
+     }
+ }
+
+ impl Clone for PropertyDeclarationBlock {
+     fn clone(&self) -> Self {
+-        debug_assert_eq!(
+-            self.lazy_state.load(Ordering::Relaxed),
+-            LAZY_READY,
+-            "Clone of an unmaterialized PropertyDeclarationBlock"
+-        );
+-        Self {
++        Self::from_parsed(ParsedDeclarations {
+             declarations: self.declarations.clone(),
+             declarations_importance: self.declarations_importance.clone(),
+             property_ids: self.property_ids.clone(),
+-            ..Self::default()
+-        }
++            immutable: AtomicBool::new(false),
++        })
+     }
+ }
+
+@@ -644,12 +577,12 @@ impl PropertyDeclarationBlock {
+         property_ids.insert(declaration.id());
+         let mut declarations = ThinVec::with_capacity(1);
+         declarations.push(declaration);
+-        PropertyDeclarationBlock {
++        Self::from_parsed(ParsedDeclarations {
+             declarations,
+             declarations_importance: SmallBitVec::from_elem(1, importance.important()),
+             property_ids,
+-            ..Self::default()
+-        }
++            immutable: AtomicBool::new(false),
++        })
+     }
+
+     /// The declarations in this block
+@@ -1148,7 +1081,8 @@ impl PropertyDeclarationBlock {
+     /// Removes a given declaration at a given index.
+     #[inline]
+     fn remove_declaration_at(&mut self, i: usize) {
+-        self.property_ids.remove(self.declarations[i].id());
++        let data = &mut **self;
++        data.property_ids.remove(data.declarations[i].id());
+         self.declarations_importance.remove(i);
+         self.declarations.remove(i);
+     }
+@@ -1274,12 +1208,12 @@ impl PropertyDeclarationBlock {
+             declarations.push(animation_value.uncompute());
+         }
+
+-        PropertyDeclarationBlock {
++        Self::from_parsed(ParsedDeclarations {
+             declarations,
+             property_ids,
+             declarations_importance: SmallBitVec::from_elem(len, false),
+-            ..Self::default()
+-        }
++            immutable: AtomicBool::new(false),
++        })
+     }
+
+     fn has_declaration_matching(
+diff --git a/shared_lock.rs b/shared_lock.rs
+index a440e08..be0b5ce 100644
+--- a/shared_lock.rs
++++ b/shared_lock.rs
+@@ -244,12 +244,6 @@ impl Locked<crate::properties::PropertyDeclarationBlock> {
+     /// Returns the declaration count if already parsed, or `0` without forcing lazy parsing.
+     #[inline]
+     pub fn len_if_parsed(&self, guard: &SharedRwLockReadGuard) -> usize {
+-        assert!(
+-            self.is_read_only_lock() || self.same_lock_as(guard.ptr()),
+-            "Locked::len_if_parsed called with a guard from an unrelated SharedRwLock: {:?} vs. {:?}",
+-            self.shared_lock.ptr(),
+-            guard.ptr(),
+-        );
+-        unsafe { crate::properties::PropertyDeclarationBlock::len_if_parsed_raw(self.data.get()) }
++        self.read_with(guard).len_if_parsed()
+     }
+ }

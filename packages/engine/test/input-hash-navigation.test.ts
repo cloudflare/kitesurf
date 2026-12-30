@@ -32,6 +32,11 @@ function setup(url: string, hashNavigateTo: string, pageScriptUrl: string | unde
     navigateGeneration: 1,
     wheelTeardownDepth: 0,
     defaultContextId: 1,
+    title: "",
+    navigationHistory: [{ id: 1, url, userTypedURL: url, title: "", transitionType: "typed" }],
+    navigationHistoryIndex: 0,
+    navigationHistoryScroll: new Map(),
+    nextNavigationHistoryId: 2,
     pageScript: {
       dispatchKeyEvent: async () => reply,
       dispatchMouseEvent: async () => ({ ...reply, navigateTo: null, navigatePost: null }),
@@ -75,6 +80,7 @@ async function follow(
     frameUrl: h.main.url,
     origin: h.main.securityOrigin,
     navigated: h.emitted.filter((e) => e.method === "Page.frameNavigated").length,
+    history: h.target.navigationHistory.map((entry) => entry.url),
   };
 }
 
@@ -94,8 +100,14 @@ describe("hashNavigateTo in an input reply", () => {
         frameUrl: to,
         origin,
         navigated: 1,
+        history: [from, to],
       });
     }
+  });
+
+  it("adds no history entry for the fragment the page is at", async () => {
+    const url = "https://a.test/x#f";
+    expect(await follow(click, url, url)).toMatchObject({ url, history: [url] });
   });
 
   it.each([
@@ -115,6 +127,7 @@ describe("hashNavigateTo in an input reply", () => {
         frameUrl: from,
         origin: new URL(from).origin,
         navigated: 0,
+        history: [from],
       });
     }
   });

@@ -3,33 +3,15 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Defines terminal display modes, image handling, and the mode picker.
+#![cfg(any(test, feature = "native-host"))]
 
-use wasm_bindgen::prelude::*;
-
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Widget},
-};
-
-use crate::tty::ansi::row_to_ansi;
+use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ImageMode {
     #[default]
     Halfblocks,
     Kitty,
-}
-
-impl ImageMode {
-    pub fn from_slug(s: &str) -> Option<ImageMode> {
-        match s {
-            "halfblocks" => Some(ImageMode::Halfblocks),
-            "kitty" => Some(ImageMode::Kitty),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,10 +116,6 @@ impl ModePicker {
         self.sel = Self::index_of(self.current);
     }
 
-    pub fn close(&mut self) {
-        self.open = false;
-    }
-
     fn commit_mode(&mut self, index: usize) -> PickOutcome {
         let mode = TermMode::ALL[index];
         self.open = false;
@@ -236,10 +214,21 @@ impl ModePicker {
             return String::new();
         }
         let mut buf = Buffer::empty(a);
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" render mode ")
-            .render(a, &mut buf);
+        for x in a.left()..a.right() {
+            buf[(x, a.top())].set_symbol("─");
+            buf[(x, a.bottom() - 1)].set_symbol("─");
+        }
+        for y in a.top()..a.bottom() {
+            buf[(a.left(), y)].set_symbol("│");
+            buf[(a.right() - 1, y)].set_symbol("│");
+        }
+        buf[(a.left(), a.top())].set_symbol("┌");
+        buf[(a.right() - 1, a.top())].set_symbol("┐");
+        buf[(a.left(), a.bottom() - 1)].set_symbol("└");
+        buf[(a.right() - 1, a.bottom() - 1)].set_symbol("┘");
+        let max_title = a.width.saturating_sub(2) as usize;
+        let title: String = " render mode ".chars().take(max_title).collect();
+        buf.set_string(a.left() + 1, a.top(), &title, Style::default());
 
         let inner_w = a.width.saturating_sub(2) as usize;
         for (i, m) in TermMode::ALL.iter().enumerate() {
@@ -281,95 +270,6 @@ impl ModePicker {
             out.push_str(&row_to_ansi(&buf, y));
         }
         out
-    }
-}
-
-fn parse_or_default(slug: &str) -> TermMode {
-    TermMode::from_slug(slug).unwrap_or(TermMode::Ansi)
-}
-
-#[wasm_bindgen]
-pub struct PickResult {
-    handled: bool,
-    redraw: bool,
-    chosen: String,
-}
-
-#[wasm_bindgen]
-impl PickResult {
-    #[wasm_bindgen(getter)]
-    pub fn handled(&self) -> bool {
-        self.handled
-    }
-    #[wasm_bindgen(getter)]
-    pub fn redraw(&self) -> bool {
-        self.redraw
-    }
-    #[wasm_bindgen(getter)]
-    pub fn chosen(&self) -> &str {
-        &self.chosen
-    }
-}
-
-impl From<PickOutcome> for PickResult {
-    fn from(o: PickOutcome) -> Self {
-        PickResult {
-            handled: o.handled,
-            redraw: o.redraw,
-            chosen: o.chosen.map(|m| m.slug().to_string()).unwrap_or_default(),
-        }
-    }
-}
-
-#[wasm_bindgen(js_name = "ModePicker")]
-pub struct JsModePicker {
-    inner: ModePicker,
-}
-
-#[wasm_bindgen(js_class = "ModePicker")]
-impl JsModePicker {
-    #[wasm_bindgen(constructor)]
-    pub fn new(current: &str) -> JsModePicker {
-        JsModePicker {
-            inner: ModePicker::new(parse_or_default(current)),
-        }
-    }
-
-    #[wasm_bindgen(js_name = "isOpen")]
-    pub fn is_open(&self) -> bool {
-        self.inner.is_open()
-    }
-
-    pub fn open(&mut self) {
-        self.inner.open();
-    }
-
-    pub fn close(&mut self) {
-        self.inner.close();
-    }
-
-    #[wasm_bindgen(js_name = "currentSlug")]
-    pub fn current_slug(&self) -> &str {
-        self.inner.current().slug()
-    }
-
-    #[wasm_bindgen(js_name = "setCurrent")]
-    pub fn set_current(&mut self, slug: &str) {
-        self.inner.set_current(parse_or_default(slug));
-    }
-
-    #[wasm_bindgen(js_name = "handleKey")]
-    pub fn handle_key(&mut self, key: &str) -> PickResult {
-        self.inner.handle_key(key).into()
-    }
-
-    #[wasm_bindgen(js_name = "pressAt")]
-    pub fn press_at(&mut self, col: usize, row: usize, cols: usize, rows: usize) -> PickResult {
-        self.inner.press_at(col, row, cols, rows).into()
-    }
-
-    pub fn render(&self, cols: usize, rows: usize) -> String {
-        self.inner.render(cols, rows)
     }
 }
 

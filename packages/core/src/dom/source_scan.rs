@@ -5,43 +5,34 @@
 //! Pre-navigation source scans folded into [`super::scan::DocScanner`]: font requirements,
 //! leading doctype byte offset, and inline `on*=` event-handler attribute detection.
 
-use serde::Serialize;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SourceFontScan {
     pub outline: bool,
-    #[serde(rename = "outlineNonLatin")]
     pub outline_non_latin: bool,
     pub symbols: bool,
     pub symbols2: bool,
     pub math: bool,
     pub emoji: bool,
     pub cjk: bool,
-    #[serde(rename = "cjkRegions")]
     pub cjk_regions: Vec<&'static str>,
     pub mono: bool,
     pub serif: bool,
     pub scripts: Vec<&'static str>,
-    #[serde(rename = "namedRefs")]
     pub named_refs: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceDoctype {
     pub markup: String,
-    #[serde(rename = "utf8End")]
     pub utf8_end: usize,
     pub name: String,
-    #[serde(rename = "publicId")]
     pub public_id: String,
-    #[serde(rename = "systemId")]
     pub system_id: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SourceScan {
     pub fonts: SourceFontScan,
-    #[serde(rename = "eventHandlerAttributes")]
     pub event_handler_attributes: bool,
     pub doctype: Option<SourceDoctype>,
 }
@@ -322,6 +313,16 @@ fn classify_codepoint(cp: u32, flags: &mut u32, in_svg: bool, svg_non_latin: &mu
         *flags |= FLAG_CJK_JP;
     }
     *flags |= script_bits(cp);
+}
+
+/// The kinds of lazy face `chars` want, one bit each. Private-use characters want none, so a
+/// page that draws its icons from its own web font never looks like it lacks a face.
+pub(crate) fn lazy_face_flags(chars: impl Iterator<Item = char>) -> u32 {
+    let mut flags = 0;
+    for ch in chars {
+        classify_codepoint(ch as u32, &mut flags, false, &mut false);
+    }
+    flags
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1370,6 +1371,24 @@ pub(crate) struct DoctypeScanner {
     raw_overflow: bool,
     body: DoctypeBodyParser,
     doctype_end: Option<usize>,
+    subset_depth: usize,
+    subset_started: bool,
+    quote: Option<char>,
+    lex: DoctypeLex,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DoctypeLex {
+    #[default]
+    Normal,
+    Lt,
+    Pi,
+    PiQuestion,
+    Bang,
+    BangDash,
+    Comment,
+    CommentDash,
+    CommentDashDash,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1537,7 +1556,7 @@ impl DoctypeBodyParser {
                     name: self.name,
                     public_id: String::new(),
                     system_id: String::new(),
-                    markup: format!("<!DOCTYPE {name_lower}>"),
+                    markup: doctype_markup(&name_lower, None, &[]),
                 })
             }
             DoctypeBodyStage::AfterFirstId => {
@@ -1548,13 +1567,13 @@ impl DoctypeBodyParser {
                         name: self.name,
                         public_id: self.first_id,
                         system_id: String::new(),
-                        markup: format!("<!DOCTYPE {name_lower} PUBLIC {first}>"),
+                        markup: doctype_markup(&name_lower, Some("PUBLIC"), &[first.as_str()]),
                     }),
                     DoctypeKeyword::System => Some(ParsedDoctype {
                         name: self.name,
                         public_id: String::new(),
                         system_id: self.first_id,
-                        markup: format!("<!DOCTYPE {name_lower} SYSTEM {first}>"),
+                        markup: doctype_markup(&name_lower, Some("SYSTEM"), &[first.as_str()]),
                     }),
                 }
             }
@@ -1567,13 +1586,17 @@ impl DoctypeBodyParser {
                         name: self.name,
                         public_id: self.first_id,
                         system_id: self.second_id,
-                        markup: format!("<!DOCTYPE {name_lower} PUBLIC {first} {second}>"),
+                        markup: doctype_markup(
+                            &name_lower,
+                            Some("PUBLIC"),
+                            &[first.as_str(), second.as_str()],
+                        ),
                     }),
                     DoctypeKeyword::System => Some(ParsedDoctype {
                         name: self.name,
                         public_id: String::new(),
                         system_id: self.first_id,
-                        markup: format!("<!DOCTYPE {name_lower} SYSTEM {first}>"),
+                        markup: doctype_markup(&name_lower, Some("SYSTEM"), &[first.as_str()]),
                     }),
                 }
             }
@@ -1729,15 +1752,7 @@ impl DoctypeScanner {
                 };
             }
             DoctypeState::DoctypeKeyword(idx) => self.step_keyword(idx, ch),
-            DoctypeState::DoctypeBody => {
-                self.push_raw(ch);
-                if ch == '>' {
-                    self.doctype_end = Some(self.utf8_offset);
-                    self.state = DoctypeState::Done;
-                    return;
-                }
-                self.body.push(ch);
-            }
+            DoctypeState::DoctypeBody => self.step_doctype_body(ch),
             DoctypeState::Done => {}
         }
     }
@@ -1759,14 +1774,102 @@ impl DoctypeScanner {
             self.state = DoctypeState::Done;
             return;
         }
+        self.state = DoctypeState::DoctypeBody;
+        self.step_doctype_body(ch);
+    }
+
+    fn step_doctype_body(&mut self, ch: char) {
         self.push_raw(ch);
-        if ch == '>' {
+        let normal = self.quote.is_none() && self.lex == DoctypeLex::Normal;
+        if normal && ch == '>' && self.subset_depth == 0 {
             self.doctype_end = Some(self.utf8_offset);
             self.state = DoctypeState::Done;
-        } else {
-            self.body.push(ch);
-            self.state = DoctypeState::DoctypeBody;
+            return;
         }
+        if normal && ch == '[' {
+            if self.subset_depth == 0 {
+                self.subset_started = true;
+            }
+            self.subset_depth += 1;
+            return;
+        }
+        if !self.subset_started {
+            self.body.push(ch);
+        }
+        self.step_doctype_lex(ch);
+    }
+
+    fn step_doctype_lex(&mut self, ch: char) {
+        if let Some(quote) = self.quote {
+            if ch == quote {
+                self.quote = None;
+            }
+            return;
+        }
+        self.lex = match self.lex {
+            DoctypeLex::Normal => match ch {
+                '"' | '\'' => {
+                    self.quote = Some(ch);
+                    DoctypeLex::Normal
+                }
+                ']' => {
+                    self.subset_depth = self.subset_depth.saturating_sub(1);
+                    DoctypeLex::Normal
+                }
+                '<' => DoctypeLex::Lt,
+                _ => DoctypeLex::Normal,
+            },
+            DoctypeLex::Lt => match ch {
+                '?' => DoctypeLex::Pi,
+                '!' => DoctypeLex::Bang,
+                _ => DoctypeLex::Normal,
+            },
+            DoctypeLex::Pi => {
+                if ch == '?' {
+                    DoctypeLex::PiQuestion
+                } else {
+                    DoctypeLex::Pi
+                }
+            }
+            DoctypeLex::PiQuestion => match ch {
+                '>' => DoctypeLex::Normal,
+                '?' => DoctypeLex::PiQuestion,
+                _ => DoctypeLex::Pi,
+            },
+            DoctypeLex::Bang => {
+                if ch == '-' {
+                    DoctypeLex::BangDash
+                } else {
+                    DoctypeLex::Normal
+                }
+            }
+            DoctypeLex::BangDash => {
+                if ch == '-' {
+                    DoctypeLex::Comment
+                } else {
+                    DoctypeLex::Normal
+                }
+            }
+            DoctypeLex::Comment => {
+                if ch == '-' {
+                    DoctypeLex::CommentDash
+                } else {
+                    DoctypeLex::Comment
+                }
+            }
+            DoctypeLex::CommentDash => {
+                if ch == '-' {
+                    DoctypeLex::CommentDashDash
+                } else {
+                    DoctypeLex::Comment
+                }
+            }
+            DoctypeLex::CommentDashDash => match ch {
+                '>' => DoctypeLex::Normal,
+                '-' => DoctypeLex::CommentDashDash,
+                _ => DoctypeLex::Comment,
+            },
+        };
     }
 
     pub(crate) fn finish(self) -> Option<SourceDoctype> {
@@ -1810,7 +1913,7 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
             name: name_owned,
             public_id: String::new(),
             system_id: String::new(),
-            markup: format!("<!DOCTYPE {name_lower}>"),
+            markup: doctype_markup(&name_lower, None, &[]),
         };
     }
     let (kw_upper, after_kw) = match keyword_prefix(rest) {
@@ -1843,21 +1946,24 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
     };
     let after_first = trim_start_js_whitespace(after_first);
     if after_first.is_empty() {
+        let quoted = quote_id(first_id);
         return ParsedDoctype {
             name: name_owned,
             public_id,
             system_id,
-            markup: format!("<!DOCTYPE {name_lower} {kw_upper} {}>", quote_id(first_id)),
+            markup: doctype_markup(&name_lower, Some(kw_upper), &[quoted.as_str()]),
         };
     }
     if let Some((second_id, tail)) = take_quoted(after_first) {
         let tail_empty = trim_js_whitespace(tail).is_empty();
         let (public_id, system_id, markup) = if kw_upper == "PUBLIC" {
             let markup = if tail_empty {
-                format!(
-                    "<!DOCTYPE {name_lower} PUBLIC {} {}>",
-                    quote_id(first_id),
-                    quote_id(second_id)
+                let first = quote_id(first_id);
+                let second = quote_id(second_id);
+                doctype_markup(
+                    &name_lower,
+                    Some("PUBLIC"),
+                    &[first.as_str(), second.as_str()],
                 )
             } else {
                 raw.to_string()
@@ -1865,7 +1971,8 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
             (first_id.to_string(), second_id.to_string(), markup)
         } else {
             let markup = if tail_empty {
-                format!("<!DOCTYPE {name_lower} SYSTEM {}>", quote_id(first_id))
+                let first = quote_id(first_id);
+                doctype_markup(&name_lower, Some("SYSTEM"), &[first.as_str()])
             } else {
                 raw.to_string()
             };
@@ -1921,11 +2028,32 @@ fn take_quoted(s: &str) -> Option<(&str, &str)> {
 }
 
 fn quote_id(value: &str) -> String {
-    if value.contains('"') {
-        format!("'{value}'")
-    } else {
-        format!("\"{value}\"")
+    let quote = if value.contains('"') { '\'' } else { '"' };
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push(quote);
+    quoted.push_str(value);
+    quoted.push(quote);
+    quoted
+}
+
+/// `<!DOCTYPE name>` with an optional keyword and its quoted ids, built without the format
+/// machinery so the cold doctype path carries no format strings.
+fn doctype_markup(name: &str, keyword: Option<&str>, ids: &[&str]) -> String {
+    let extra = keyword.map_or(0, |keyword| 1 + keyword.len());
+    let ids_len: usize = ids.iter().map(|id| 1 + id.len()).sum();
+    let mut markup = String::with_capacity(12 + name.len() + extra + ids_len);
+    markup.push_str("<!DOCTYPE ");
+    markup.push_str(name);
+    if let Some(keyword) = keyword {
+        markup.push(' ');
+        markup.push_str(keyword);
+        for id in ids {
+            markup.push(' ');
+            markup.push_str(id);
+        }
     }
+    markup.push('>');
+    markup
 }
 
 const PLAIN_NAMED_REFS: &[&[u8]] = &[
@@ -2111,7 +2239,7 @@ impl SourceScanState {
         let maybe_match = match b0 {
             b'o' => !self.event_handler_attributes,
             b'l' | b'x' => (self.flags & FLAG_CJK_JP) == 0 || !self.cjk_tc,
-            b'c' | b's' => !self.mono,
+            b'c' | b's' | b'f' => !self.mono,
             _ => false,
         };
         if maybe_match {
@@ -2136,6 +2264,9 @@ impl SourceScanState {
                 self.mono = true;
             }
             b's' if name.eq_ignore_ascii_case(b"style") && has_mono_face(val) => {
+                self.mono = true;
+            }
+            b'f' if name.eq_ignore_ascii_case(b"font-family") && has_mono_face(val) => {
                 self.mono = true;
             }
             _ => {}
@@ -2210,7 +2341,7 @@ mod tests {
     use serde_json::Value;
 
     fn scan_source(html: &str) -> Value {
-        let mut scanner = crate::dom::scan::DocScanner::new();
+        let mut scanner = crate::dom::scan::DocScanner::new(false);
         scanner.push(html.as_bytes());
         let scan: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
         scan["source"].clone()
@@ -2335,5 +2466,18 @@ mod tests {
 
         let unterminated = scan_source(r#"<?xml version="1.0"<!DOCTYPE html>"#);
         assert!(unterminated["doctype"].is_null(), "{unterminated}");
+    }
+
+    #[test]
+    fn doctype_internal_subset_ignores_processing_instruction_end() {
+        let doctype_markup = "<!DOCTYPE html [<?x y?>]>";
+        let html = format!("{doctype_markup}<html></html>");
+        let source = scan_source(&html);
+        let doctype = &source["doctype"];
+        assert_eq!(doctype["markup"], "<!DOCTYPE html>");
+        assert_eq!(doctype["name"], "html");
+        assert_eq!(doctype["publicId"], "");
+        assert_eq!(doctype["systemId"], "");
+        assert_eq!(doctype["utf8End"], doctype_markup.len());
     }
 }

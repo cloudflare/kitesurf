@@ -6,6 +6,15 @@
 
 use crate::DomHandle;
 
+fn resolve(dom: &DomHandle, incremental: bool) {
+    if incremental {
+        dom.resolve_layout();
+    } else {
+        dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+        dom.layout_dirty.set(false);
+    }
+}
+
 const FULL_PAGE: &str = include_str!("../../../tests_data/radar-page.html");
 
 fn height(dom: &DomHandle, sel: &str) -> f32 {
@@ -24,10 +33,9 @@ fn repeated_resolves_are_geometrically_stable_under_incremental_layout() {
     let measure = |inc: bool| {
         let dom = DomHandle::new(FULL_PAGE, "https://radar.cloudflare.com/");
         dom.set_viewport(1436, 900);
-        dom.doc.borrow_mut().as_mut().set_incremental_layout(inc);
         (1..=3)
             .map(|_| {
-                dom.resolve_layout();
+                resolve(&dom, inc);
                 (
                     height(&dom, "main.radar-page"),
                     height(&dom, "article:has(.radar-xychart-svg)"),
@@ -52,10 +60,9 @@ fn hoisted_fixed_boxes_survive_resolves_that_skip_their_parent() {
     let measure = |inc: bool| {
         let dom = DomHandle::new(FULL_PAGE, "https://radar.cloudflare.com/");
         dom.set_viewport(1436, 900);
-        dom.doc.borrow_mut().as_mut().set_incremental_layout(inc);
         (1..=4)
             .map(|_| {
-                dom.resolve_layout();
+                resolve(&dom, inc);
                 height(&dom, "header.radar-header")
             })
             .collect::<Vec<_>>()

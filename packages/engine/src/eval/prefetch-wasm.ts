@@ -261,9 +261,7 @@ export async function bakeInlineWasm(literals: string[], bake: WasmBake): Promis
   for (const lit of literals) {
     const label = "inline-wasm@" + lit.slice(0, MAX_INLINE_WASM_LABEL_PREFIX_CHARS) + "…";
     try {
-      const bin = atob(lit);
-      const u8 = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const u8 = Uint8Array.fromBase64(lit);
       const skipped = await bakeLiteralModule(u8, bake, budget);
       if (skipped) bake.errors[label] = skipped;
     } catch (err) {
@@ -301,9 +299,7 @@ export async function bakeWasmStringLiterals(
 }
 
 function b64(bytes: Uint8Array): string {
-  let s = "";
-  for (const byte of bytes) s += String.fromCharCode(byte);
-  return btoa(s);
+  return bytes.toBase64();
 }
 
 function sha256Hex(buf: ArrayBuffer): Promise<string> {

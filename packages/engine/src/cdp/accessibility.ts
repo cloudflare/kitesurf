@@ -7,7 +7,6 @@
 import type { Protocol } from "devtools-protocol";
 
 import { RawJsonResult, type CdpRequest, type TargetState } from "./types.ts";
-import type { DispatchCtx } from "./dispatch.ts";
 import { defineDomain, stub } from "./domain.ts";
 import {
   accessibilityTreeResponse,
@@ -23,6 +22,7 @@ import type {
   QueryDomArgs,
   ReadStamp,
 } from "@kitesurf/jsrpc-types/query-dom";
+import { pickTarget } from "./target.ts";
 import { ensureTargetDom, releasedFallbackError } from "./dom-release.ts";
 import { subtreeBudgetError } from "./dom-frontend.ts";
 import { assertDomReplyGraph } from "./dom.ts";
@@ -287,18 +287,6 @@ function emptyRoot(): AxRootResult {
   };
 }
 
-function pickTarget(ctx: DispatchCtx, sessionId: string | undefined): TargetState | undefined {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
-}
-
 function pickBackendId(params: unknown): number | null {
   const p = (params ?? {}) as {
     nodeId?: number;
@@ -523,10 +511,23 @@ function fullTreeFromResult(result: RawJsonResult): Pick<BuiltTree, "nodes" | "b
     throw new Error("buildTree: Rust accessibility tree returned an invalid JSON object");
   }
   const nodes: unknown = Reflect.get(parsed, "nodes");
-  if (!Array.isArray(nodes) || !nodes.every(isAxNode)) {
+  const byId = new Map<string, AxNode>();
+  const index = (node: unknown): node is AxNode => {
+    if (!isAxNode(node)) {
+      if (!node || typeof node !== "object" || "backendDOMNodeId" in node) return false;
+      const parentId = Reflect.get(node, "parentId");
+      const owner = typeof parentId === "string" ? byId.get(parentId) : undefined;
+      if (!owner || Reflect.get(node, "nodeId") !== `input-label-${owner.nodeId}`) return false;
+      // Embedded readers look up a DOM element for every AX node. Only this internal
+      // view associates generated text with its control; the CDP reply stays untouched.
+      Reflect.set(node, "backendDOMNodeId", owner.backendDOMNodeId);
+      if (!isAxNode(node)) return false;
+    }
+    byId.set(node.nodeId, node);
+    return true;
+  };
+  if (!Array.isArray(nodes) || !nodes.every(index)) {
     throw new Error("buildTree: Rust accessibility tree returned invalid nodes");
   }
-  const byId = new Map<string, AxNode>();
-  for (const node of nodes) byId.set(node.nodeId, node);
   return { nodes, byId };
 }

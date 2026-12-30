@@ -2,20 +2,23 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Routes Blitz resource requests through PageScript's fetch bridge and settles pending handlers.
+//! Routes resource requests through PageScript's fetch bridge and queues deliveries.
 
+use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use blitz_dom::net::kitesurf_set_pending_image;
-use blitz_traits::net::{http, Bytes, NetHandler, NetProvider, Request};
-
+use url::Url;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+use wave_text::fonts::FontFaceDescriptors;
 
 use crate::resources::fonts::strip_fetched_font_for_session;
 
 const MAX_RESOURCE_EXTENSION_BYTES: usize = 8;
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
     /// Request IDs and resource labels are consumed by PageScript's fetch bridge.
@@ -25,29 +28,145 @@ extern "C" {
     fn js_fetch_resource(request_id: u32, url: &str, kind: &str, cors_mode: &str);
 }
 
+/// Owned byte payload for a resource response.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Bytes(Vec<u8>);
+
+impl Bytes {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<&[u8]> for Bytes {
+    fn from(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Small header bag carrying the request tags the fetch bridge reads.
+#[derive(Clone, Debug, Default)]
+pub struct HeaderMap {
+    entries: Vec<(String, String)>,
+}
+
+impl HeaderMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, name: &str, value: &str) {
+        if let Some((_, existing)) = self
+            .entries
+            .iter_mut()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
+            *existing = value.to_string();
+            return;
+        }
+        self.entries.push((name.to_string(), value.to_string()));
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Resource request handed to the host fetch bridge.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub url: Url,
+    pub headers: HeaderMap,
+    pub content_type: Option<String>,
+}
+
+impl Request {
+    pub fn get(url: Url) -> Self {
+        Self {
+            url,
+            headers: HeaderMap::new(),
+            content_type: None,
+        }
+    }
+}
+
+/// Receives the bytes for one resource request.
+pub trait NetHandler: Send {
+    fn bytes(self: Box<Self>, url: String, bytes: Bytes);
+
+    fn error(self: Box<Self>, url: String, error: String) {
+        let _ = error;
+        self.bytes(url, Bytes::new());
+    }
+}
+
+/// One settled resource delivery waiting for the document thread.
+#[derive(Clone, Debug)]
+pub struct Delivery {
+    pub url: String,
+    pub bytes: Vec<u8>,
+    pub kind: &'static str,
+    pub node_id: Option<wave_dom::NodeId>,
+    pub font_family: Option<String>,
+    pub font_descriptors: Option<FontFaceDescriptors>,
+    pub resource_key: u64,
+    pub dims: Option<(u32, u32)>,
+    pub failed: bool,
+}
+
 pub(crate) struct PendingRequest {
-    handler: Box<dyn NetHandler>,
-    url: String,
-    kind: &'static str,
+    pub(crate) handler: Box<dyn NetHandler>,
+    pub(crate) url: String,
+    pub(crate) kind: &'static str,
 }
 
 pub struct KitesurfNetProvider {
     next_id: Mutex<u32>,
-    pending: Mutex<std::collections::HashMap<u32, PendingRequest>>,
+    pending: Mutex<HashMap<u32, PendingRequest>>,
     /// Set when a synchronous data: fetch delivers a non-Image resource
     /// during a resolve pass.
     sync_layout_resource_delivered: AtomicBool,
     /// URLs of synchronous data: images delivered since the last settle pass.
     sync_image_urls: Mutex<Vec<String>>,
+    /// Settled deliveries drained by the document on its next handle_messages.
+    deliveries: Mutex<Vec<Delivery>>,
 }
 
 impl Default for KitesurfNetProvider {
     fn default() -> Self {
         Self {
             next_id: Mutex::new(1),
-            pending: Mutex::new(std::collections::HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             sync_layout_resource_delivered: AtomicBool::new(false),
             sync_image_urls: Mutex::new(Vec::new()),
+            deliveries: Mutex::new(Vec::new()),
         }
     }
 }
@@ -73,20 +192,50 @@ impl KitesurfNetProvider {
             .unwrap_or_default()
     }
 
-    fn record_sync_data_delivery(&self, url: String, kind: &str) {
-        if kind != "Image" {
-            self.sync_layout_resource_delivered
-                .store(true, Ordering::Relaxed);
-            return;
+    pub fn has_pending_sync_image(&self) -> bool {
+        self.sync_image_urls
+            .lock()
+            .is_ok_and(|urls| !urls.is_empty())
+    }
+
+    pub fn has_pending_sync_layout_resource(&self) -> bool {
+        self.sync_layout_resource_delivered.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn pending_request_count(&self) -> usize {
+        self.pending.lock().map_or(0, |pending| pending.len())
+    }
+
+    /// Drops every queued request and delivery with the document that owns this provider.
+    pub(crate) fn clear_pending(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+        if let Ok(mut deliveries) = self.deliveries.lock() {
+            deliveries.clear();
         }
         if let Ok(mut urls) = self.sync_image_urls.lock() {
-            urls.push(url);
+            urls.clear();
+        }
+        self.sync_layout_resource_delivered
+            .store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn push_delivery(&self, delivery: Delivery) {
+        if let Ok(mut deliveries) = self.deliveries.lock() {
+            deliveries.push(delivery);
         }
     }
-}
 
-impl NetProvider for KitesurfNetProvider {
-    fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+    pub(crate) fn take_deliveries(&self) -> Vec<Delivery> {
+        self.deliveries
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    pub fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
         let kind = infer_resource_kind(&request);
 
@@ -98,8 +247,13 @@ impl NetProvider for KitesurfNetProvider {
             let defer_stylesheet_to_pagescript =
                 kind == "Stylesheet" && cfg!(target_arch = "wasm32");
             if !defer_stylesheet_to_pagescript {
-                if deliver_decoded_data_url(&url, kind, handler) {
-                    self.record_sync_data_delivery(url, kind);
+                match decode_data_url(&url) {
+                    Ok(bytes) => {
+                        let bytes = font_bytes_for_session(kind, bytes, &url, 0);
+                        self.record_sync_data_delivery(&url, kind);
+                        handler.bytes(url, Bytes::from(bytes));
+                    }
+                    Err(_) => settle_unfetchable(handler, url, kind),
                 }
                 return;
             }
@@ -127,24 +281,29 @@ impl NetProvider for KitesurfNetProvider {
         }
 
         let cors_mode = cors_mode_from_content_type(&request);
+        #[cfg(target_arch = "wasm32")]
         js_fetch_resource(id, &url, kind, cors_mode);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = cors_mode;
+    }
+
+    fn record_sync_data_delivery(&self, url: &str, kind: &str) {
+        if kind != "Image" {
+            self.sync_layout_resource_delivered
+                .store(true, Ordering::Relaxed);
+            return;
+        }
+        if let Ok(mut urls) = self.sync_image_urls.lock() {
+            urls.push(url.to_string());
+        }
     }
 }
 
-/// Decode and deliver a `data:` subresource without leaving the Rust side.
-/// Returns `true` when bytes were decoded and delivered to `handler`.
-fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetHandler>) -> bool {
-    if let Ok(bytes) = decode_data_url(url) {
-        let bytes = if kind == "Font" {
-            strip_fetched_font_for_session(bytes, url, 0)
-        } else {
-            bytes
-        };
-        handler.bytes(url.to_string(), Bytes::from(bytes));
-        true
+fn font_bytes_for_session(kind: &str, bytes: Vec<u8>, url: &str, key: u64) -> Vec<u8> {
+    if kind == "Font" {
+        strip_fetched_font_for_session(bytes, url, key)
     } else {
-        settle_unfetchable(handler, url.to_string(), kind);
-        false
+        bytes
     }
 }
 
@@ -159,11 +318,7 @@ pub(crate) fn infer_resource_kind(request: &Request) -> &'static str {
             }
         }
     }
-    if let Some(accept) = request
-        .headers
-        .get(http::header::ACCEPT)
-        .and_then(|h| h.to_str().ok())
-    {
+    if let Some(accept) = request.headers.get("accept") {
         if let Some(kind) = kind_from_accept(accept) {
             return kind;
         }
@@ -216,26 +371,32 @@ fn cors_mode_from_content_type(request: &Request) -> &'static str {
     ""
 }
 
+const MIME_PREFIXES: &[(&str, &str)] = &[
+    ("text/css", "Stylesheet"),
+    ("image/", "Image"),
+    ("font/", "Font"),
+    ("audio/", "Media"),
+    ("video/", "Media"),
+    ("text/html", "Document"),
+    ("application/xhtml", "Document"),
+];
+
 fn kind_from_mime(mime: &str) -> Option<&'static str> {
-    let lower = mime.to_ascii_lowercase();
-    if lower.starts_with("text/css") {
-        return Some("Stylesheet");
+    let head = mime.as_bytes();
+    for (prefix, kind) in MIME_PREFIXES {
+        if head
+            .get(..prefix.len())
+            .is_some_and(|bytes| bytes.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
+            return Some(kind);
+        }
     }
-    if lower.starts_with("image/") {
-        return Some("Image");
-    }
-    if lower.starts_with("font/") || lower == "application/font-woff" {
+    if mime.eq_ignore_ascii_case("application/font-woff") {
         return Some("Font");
     }
-    if lower.starts_with("audio/") || lower.starts_with("video/") {
-        return Some("Media");
-    }
-    if lower.starts_with("text/html") || lower.starts_with("application/xhtml") {
-        return Some("Document");
-    }
-    if lower == "application/javascript"
-        || lower == "text/javascript"
-        || lower == "application/ecmascript"
+    if mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("text/javascript")
+        || mime.eq_ignore_ascii_case("application/ecmascript")
     {
         return Some("Script");
     }
@@ -277,14 +438,11 @@ pub(crate) fn decode_data_url(url: &str) -> Result<Vec<u8>, &'static str> {
     let meta = &after_scheme[..comma_idx];
     let payload = &after_scheme[comma_idx + 1..];
     let is_base64 = meta.split(';').any(|s| s.eq_ignore_ascii_case("base64"));
+    let body = percent_decode(payload.as_bytes());
     if is_base64 {
-        let cleaned: Vec<u8> = payload
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        decode_base64(&cleaned)
+        decode_base64(&body)
     } else {
-        Ok(percent_decode(payload.as_bytes()))
+        Ok(body.into_owned())
     }
 }
 
@@ -293,6 +451,9 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
     for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
         let v: u32 = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
             b'a'..=b'z' => (b - b'a' + 26) as u32,
@@ -313,7 +474,12 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn percent_decode(input: &[u8]) -> Vec<u8> {
+/// Decode percent-encoded bytes. A plus sign stays, because only form data uses it for a space,
+/// and a large base64 image without any escape is not copied.
+fn percent_decode(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !input.contains(&b'%') {
+        return input.into();
+    }
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
@@ -326,10 +492,10 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
                 continue;
             }
         }
-        out.push(if input[i] == b'+' { b' ' } else { input[i] });
+        out.push(input[i]);
         i += 1;
     }
-    out
+    out.into()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -339,6 +505,21 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+thread_local! {
+    static PENDING_IMAGE_META: std::cell::Cell<(u64, u32, u32)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Stage the resource key and dimensions the next delivered image adopts.
+pub(crate) fn set_pending_image(key: u64, width: u32, height: u32) {
+    PENDING_IMAGE_META.with(|cell| cell.set((key, width, height)));
+}
+
+/// Take the staged resource key and dimensions, clearing the staging slot.
+pub(crate) fn take_pending_image() -> (u64, u32, u32) {
+    PENDING_IMAGE_META.with(|cell| cell.replace((0, 0, 0)))
 }
 
 pub fn deliver_bytes(
@@ -351,23 +532,25 @@ pub fn deliver_bytes(
     let Some(req) = provider.take_pending(request_id) else {
         return false;
     };
-    let bytes = if req.kind == "Font" {
-        strip_fetched_font_for_session(bytes, &req.url, resource_key)
-    } else {
-        bytes
-    };
+    let bytes = font_bytes_for_session(req.kind, bytes, &req.url, resource_key);
     let (w, h) = dims.unwrap_or((0, 0));
-    kitesurf_set_pending_image(resource_key, w, h);
+    set_pending_image(resource_key, w, h);
     req.handler.bytes(req.url, Bytes::from(bytes));
-    kitesurf_set_pending_image(0, 0, 0);
+    set_pending_image(0, 0, 0);
     true
 }
 
 pub fn drop_pending(provider: &KitesurfNetProvider, request_id: u32) -> Option<&'static str> {
     let req = provider.take_pending(request_id)?;
     let kind = req.kind;
-    req.handler.bytes(req.url, Bytes::new());
+    req.handler.error(req.url, "network error".to_string());
     Some(kind)
+}
+
+/// The URL of a pending request, leaving the request in place.
+pub fn pending_url(provider: &KitesurfNetProvider, request_id: u32) -> Option<String> {
+    let pending = provider.pending.lock().ok()?;
+    pending.get(&request_id).map(|request| request.url.clone())
 }
 
 fn settle_unfetchable(handler: Box<dyn NetHandler>, url: String, kind: &str) {
@@ -399,6 +582,19 @@ mod tests {
     }
 
     #[test]
+    fn data_url_keeps_plus_and_unescapes_base64() {
+        for (url, expected) in [
+            ("data:text/css,i+b%2Bu%20p", "i+b+u p"),
+            ("data:text/plain;base64,SGVsbG8%3D", "Hello"),
+            ("data:text/plain;base64,Pj4+", ">>>"),
+            ("data:text/plain;base64,Pj4%2B", ">>>"),
+        ] {
+            let bytes = decode_data_url(url).unwrap();
+            assert_eq!(bytes, expected.as_bytes(), "{url}");
+        }
+    }
+
+    #[test]
     fn data_url_no_meta() {
         let bytes = decode_data_url("data:,Hi").unwrap();
         assert_eq!(bytes, b"Hi");
@@ -427,8 +623,7 @@ mod tests {
     fn req_with_accept(accept: &str, url: &str) -> Request {
         let mut r = Request::get(url::Url::parse(url).unwrap());
         if !accept.is_empty() {
-            r.headers
-                .insert(http::header::ACCEPT, accept.parse().unwrap());
+            r.headers.insert("accept", accept);
         }
         r
     }
@@ -538,7 +733,7 @@ mod tests {
 
     mod settle_policy {
         use super::super::settle_unfetchable;
-        use blitz_traits::net::{Bytes, NetHandler};
+        use super::super::{Bytes, NetHandler};
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -568,7 +763,10 @@ mod tests {
         #[test]
         fn deliver_resource_error_skips_layout_for_failed_image_but_not_stylesheet() {
             use super::super::PendingRequest;
-            let dom = crate::DomHandle::new("<p>hello</p>", "https://test.example/");
+            use crate::DomHandle;
+            use std::sync::Arc;
+
+            let dom = DomHandle::new("<p>hello</p>", "https://test.example/");
             dom.set_viewport(800, 600);
             dom.resolve_layout();
             let before = dom.resolve_counts()[0];
@@ -610,52 +808,29 @@ mod tests {
         }
     }
 
-    mod font_block_period {
-        use blitz_dom::net::{clear_unloaded_face, face_pending_for_style, note_unloaded_faces};
-        use parley::fontique::FontStyle;
-
-        fn note(family: &str, style: Option<FontStyle>) {
-            note_unloaded_faces([(family.to_string(), style)]);
+    #[test]
+    fn data_url_fetch_delivers_synchronously() {
+        let provider = KitesurfNetProvider::new();
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = delivered.clone();
+        struct Capture(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+        impl NetHandler for Capture {
+            fn bytes(self: Box<Self>, _url: String, bytes: Bytes) {
+                *self.0.lock().expect("lock") = Some(bytes.into_vec());
+            }
         }
-
-        #[test]
-        fn pending_face_blocks_only_its_own_style() {
-            note("ks-blocks-own", Some(FontStyle::Italic));
-            assert!(face_pending_for_style("ks-blocks-own", FontStyle::Italic));
-            assert!(!face_pending_for_style("ks-blocks-own", FontStyle::Normal));
-            clear_unloaded_face("ks-blocks-own", Some(FontStyle::Italic));
-        }
-
-        #[test]
-        fn delivery_unblocks_the_family() {
-            note("ks-unblocks", Some(FontStyle::Normal));
-            assert!(face_pending_for_style("ks-unblocks", FontStyle::Normal));
-            clear_unloaded_face("ks-unblocks", Some(FontStyle::Normal));
-            assert!(!face_pending_for_style("ks-unblocks", FontStyle::Normal));
-        }
-
-        #[test]
-        fn face_without_a_style_descriptor_blocks_every_style() {
-            note("ks-nodesc", None);
-            assert!(face_pending_for_style("ks-nodesc", FontStyle::Normal));
-            assert!(face_pending_for_style("ks-nodesc", FontStyle::Italic));
-            clear_unloaded_face("ks-nodesc", None);
-            assert!(!face_pending_for_style("ks-nodesc", FontStyle::Normal));
-        }
-
-        #[test]
-        fn clearing_one_face_leaves_a_sibling_pending() {
-            note("ks-two-faces", Some(FontStyle::Italic));
-            note("ks-two-faces", Some(FontStyle::Normal));
-            clear_unloaded_face("ks-two-faces", Some(FontStyle::Italic));
-            assert!(!face_pending_for_style("ks-two-faces", FontStyle::Italic));
-            assert!(face_pending_for_style("ks-two-faces", FontStyle::Normal));
-            clear_unloaded_face("ks-two-faces", Some(FontStyle::Normal));
-        }
-
-        #[test]
-        fn an_undeclared_family_never_blocks() {
-            assert!(!face_pending_for_style("ks-undeclared", FontStyle::Normal));
-        }
+        provider.fetch(
+            0,
+            Request::get(url::Url::parse("data:image/png;base64,SGVsbG8=").unwrap()),
+            Box::new(Capture(slot)),
+        );
+        assert_eq!(
+            delivered.lock().expect("lock").clone(),
+            Some(b"Hello".to_vec())
+        );
+        assert_eq!(
+            provider.take_sync_image_urls(),
+            vec!["data:image/png;base64,SGVsbG8=".to_string()]
+        );
     }
 }

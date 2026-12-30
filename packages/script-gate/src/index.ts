@@ -28,6 +28,11 @@ export {
   type CspVerdict,
 } from "./csp.ts";
 export {
+  isForbiddenRequestHeader,
+  isForbiddenRequestHeaderName,
+  isForbiddenResponseHeader,
+} from "./forbidden-headers.ts";
+export {
   committedOriginOfUrl,
   embeddingPolicyVerdict,
   sameCommittedOrigin,
@@ -36,13 +41,29 @@ export {
 } from "./frame-policy.ts";
 export {
   blockedByNosniff,
+  extractMimeType,
   hasNosniff,
   isJavaScriptMime,
   isJsonMime,
   isModuleMime,
+  mediaTypeEssence,
+  isXhtmlType,
+  mimeCharset,
   mimeEssence,
+  mimeMediaType,
+  normalizeBlobType,
+  parseMimeTypeEssence,
+  pickDomParserMime,
+  serializeMimeType,
+  type DomParserMime,
   type ModuleType,
 } from "./mime.ts";
+export {
+  leadingDoctypeOf,
+  parseLeadingDoctype,
+  type DoctypeIdentifiers,
+  type LeadingDoctype,
+} from "./doctype.ts";
 export {
   KITESURF_CORS_VERDICT_HEADER,
   KITESURF_NOSNIFF_HEADER,

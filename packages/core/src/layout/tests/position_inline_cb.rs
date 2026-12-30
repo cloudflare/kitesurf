@@ -352,6 +352,25 @@ fn plain_text_indent_still_offsets_an_inline_level_abspos() {
 }
 
 #[test]
+fn inline_abspos_static_position_includes_the_relative_inline_offset() {
+    let html = |span_style: &str| {
+        format!(
+            r#"<!DOCTYPE html><style>body{{margin:0}}b{{display:inline-block;width:20px;height:20px}}i{{position:absolute;width:5px;height:5px}}</style><div style="position:relative;font:20px/20px Ahem;width:200px"><b></b><span style="{span_style}"><b></b><i id=i></i><b id=b2></b></span></div>"#
+        )
+    };
+    let relative = html("position:relative;left:3px;top:4px");
+    let i = rect_of(&relative, "#i");
+    let b2 = rect_of(&relative, "#b2");
+    assert_close(i.0, 43.0, "relative inline static x");
+    assert_close(i.1, b2.1, "relative inline static y");
+    let plain = html("");
+    let i = rect_of(&plain, "#i");
+    let b2 = rect_of(&plain, "#b2");
+    assert_close(i.0, 40.0, "plain inline static x");
+    assert_close(i.1, b2.1, "plain inline static y");
+}
+
+#[test]
 fn a_right_float_narrows_the_line_from_the_other_side() {
     let html = r#"<!DOCTYPE html><body style="margin:0;line-height:20px">
       <div style="position:relative;width:100px;height:100px;text-align:center">

@@ -54,6 +54,27 @@ test("a click inside an SVG but off its link's shape does not follow the link", 
   await page.waitForFunction(() => location.hash === "#target", { timeout: 5_000 });
 });
 
+// A positioned ::after stretches an empty link over its card. The pseudo-element has no node of
+// its own, so the click belongs to the link, even when the link is display: contents.
+test("a click on a link's stretched ::after follows the link", async ({ page }) => {
+  for (const display of ["inline", "contents"]) {
+    await setContent(
+      page,
+      "<style>#card{position:relative;width:200px;height:80px;margin:0}" +
+        '#link::after{content:"";position:absolute;inset:0}</style>' +
+        `<div id="card"><a id="link" href="#target" style="display:${display}"></a></div>` +
+        '<p id="target">target</p>',
+    );
+    const box = await layoutBoxOf(page, "#card");
+    const point = { x: box.x + 100, y: box.y + 40 };
+
+    const hit = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.id, point);
+    expect(hit, display).toBe("link");
+    await page.mouse.click(point.x, point.y);
+    await page.waitForFunction(() => location.hash === "#target", { timeout: 5_000 });
+  }
+});
+
 test("a click on the link follows it", async ({ page }) => {
   await setContent(page, MARKUP);
   const box = await layoutBoxOf(page, "#link");

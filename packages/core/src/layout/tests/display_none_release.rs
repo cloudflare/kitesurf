@@ -5,26 +5,31 @@
 use crate::DomHandle;
 
 fn assert_released(dom: &DomHandle, id: u32) {
-    let doc = dom.doc.borrow();
-    let node = doc.get_node(dom.resolve_node_id(id).unwrap()).unwrap();
-    let element = node.element_data().unwrap();
+    let doc = dom.doc_for_test().borrow();
+    let node = dom.resolve_node_id(id).expect("mapped node");
+    let tree = doc.layout.fragments();
     assert!(
-        element.layout_data.get().is_none(),
-        "hidden descendant keeps box data"
+        tree.fragments_for_node(node).is_empty(),
+        "hidden descendant keeps a layout fragment"
     );
     assert!(
-        element.inline_layout_data().is_none(),
+        tree.inline_fragment_for_node(node).is_none(),
         "hidden descendant keeps shaped text"
     );
-    assert!(
-        element.list_item_data().is_none(),
-        "hidden descendant keeps its marker"
-    );
-    assert_eq!(
-        node.layout_parent_id(),
-        None,
-        "hidden descendant keeps a box parent"
-    );
+    let marker_has_fragment = doc
+        .pe_by_index(node, 2)
+        .is_some_and(|marker| !tree.fragments_for_node(marker).is_empty());
+    assert!(!marker_has_fragment, "hidden descendant keeps its marker");
+    let boxes = doc.layout.boxes();
+    let mut stack: Vec<_> = boxes.root().into_iter().collect();
+    while let Some(box_id) = stack.pop() {
+        assert_ne!(
+            boxes.get(box_id).and_then(|b| b.node_id),
+            Some(node),
+            "hidden descendant keeps box data"
+        );
+        stack.extend(boxes.children(box_id));
+    }
 }
 
 /// Hides the subtree that `style_owner` heads, checks `released` gives up its
@@ -98,9 +103,17 @@ fn hiding_a_flattened_inline_releases_its_atomic_descendant() {
     let outer = dom.query_selector("#outer").unwrap() as u32;
     let p = dom.query_selector("#p").unwrap() as u32;
     {
-        let doc = dom.doc.borrow();
-        let node = doc.get_node(dom.resolve_node_id(outer).unwrap()).unwrap();
-        assert!(node.layout_children().is_none(), "the inline is flattened");
+        let doc = dom.doc_for_test().borrow();
+        let node = dom.resolve_node_id(outer).expect("mapped node");
+        let tree = doc.layout.fragments();
+        assert!(
+            tree.fragments_for_node(node).is_empty(),
+            "the inline owns no fragment"
+        );
+        assert!(
+            tree.inline_fragment_for_node(node).is_some(),
+            "the inline is registered on its parent"
+        );
     }
 
     assert_hiding_releases_and_restores(&dom, outer, p);
@@ -119,9 +132,16 @@ fn hiding_an_ancestor_keeps_an_inner_scroll_offset() {
     let scroller = dom.query_selector("#s").expect("scroller") as u32;
     assert!(dom.write_scroll_offset(scroller, 0.0, 500.0).is_some());
     let scroll_offset = || {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         let id = dom.resolve_node_id(scroller).expect("scroller id");
-        doc.as_ref().tree()[id].scroll_offset().y
+        let tree = doc.layout.fragments();
+        let frag_id = tree
+            .fragments_for_node(id)
+            .first()
+            .copied()
+            .or_else(|| tree.inline_fragment_for_node(id))
+            .expect("scroller fragment");
+        doc.layout.scroll().get(frag_id).y
     };
     assert_eq!(scroll_offset(), 500.0);
 
@@ -156,11 +176,14 @@ fn a_shown_row_and_flattened_inline_read_as_boxed_again() {
     assert!(dom.set_attribute(s, "style", ""));
     dom.resolve_layout();
 
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
     for (id, what) in [(r, "row"), (s, "flattened inline")] {
-        let node = doc.get_node(dom.resolve_node_id(id).unwrap()).unwrap();
+        let node = dom.resolve_node_id(id).expect("mapped node");
         use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-        let display = node.display_constructed_as();
+        let styles = doc
+            .primary_styles(node)
+            .expect("shown element has computed style");
+        let display = *styles.get_box().get_display();
         assert!(
             !(display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None),
             "the shown {what} still records display:none"
@@ -185,11 +208,17 @@ fn a_shown_flattened_inline_keeps_its_layout_parent() {
     dom.resolve_layout();
 
     {
-        let doc = dom.doc.borrow();
-        let node = doc.get_node(dom.resolve_node_id(x).unwrap()).unwrap();
+        let doc = dom.doc_for_test().borrow();
+        let x_node = dom.resolve_node_id(x).expect("mapped node");
+        let r_node = dom.resolve_node_id(r).expect("mapped node");
+        let tree = doc.layout.fragments();
+        let frag_id = tree
+            .inline_fragment_for_node(x_node)
+            .expect("the shown inline has an inline fragment");
+        let parent = tree.get(frag_id).and_then(|fragment| fragment.node_id);
         assert_eq!(
-            node.layout_parent_id(),
-            Some(dom.resolve_node_id(r).unwrap()),
+            parent,
+            Some(r_node),
             "the shown inline lost its layout parent"
         );
     }

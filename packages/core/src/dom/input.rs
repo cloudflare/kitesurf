@@ -4,139 +4,177 @@
 
 //! Form-control state, focus, and the DOM selection.
 
+use html5ever::local_name;
 use wasm_bindgen::prelude::*;
+use wave_dom::element::{CaretHint, FormControlState};
+use wave_dom::{Damage, NodeId};
+use wave_layout::field_text::{Step, Unit, Way};
 
+use crate::paint::damage::DamageArea;
+use crate::layout::hit_test::viewport_point;
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
+
+/// Converts a JS UTF-16 code unit offset into a UTF-8 byte offset, clamped to `value`.
+fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
+    if value.is_ascii() {
+        return offset.min(value.len());
+    }
+    let mut units = 0;
+    for (index, ch) in value.char_indices() {
+        if units >= offset {
+            return index;
+        }
+        units += ch.len_utf16();
+        if units > offset {
+            return index;
+        }
+    }
+    value.len()
+}
+
+/// Scroll the field that lost the focus back to its start. A page without a style for the focus
+/// has no other damage that would paint the field again.
+fn leave_field(doc: &mut WaveDoc, field: Option<NodeId>) {
+    let moved = field.filter(|&field| doc.layout.rewind_field(field));
+    if let Some(field) = moved {
+        doc.repaint_scrolled_field(field);
+    }
+}
+
+/// The byte of a UTF-16 offset in the live value of a text field. A field that nobody has touched
+/// gets its live value here, or the offset would count in no text at all.
+fn value_byte(doc: &mut WaveDoc, field: NodeId, offset: usize) -> usize {
+    match doc.ensure_form_control_state(field) {
+        Some(FormControlState::TextInput { value, .. })
+        | Some(FormControlState::TextArea { value, .. }) => utf16_offset_to_byte(value, offset),
+        _ => offset,
+    }
+}
+
+fn keep_hint(doc: &mut WaveDoc, field: NodeId, caret: usize, hint: CaretHint) {
+    let caret = value_byte(doc, field, caret);
+    doc.keep_caret_hint(field, caret, hint);
+}
+
+/// The selection can span any number of lines, and no list of nodes names them. Without this,
+/// damage to anything else would hide that they changed.
+fn repaint_selection(doc: &mut WaveDoc) {
+    doc.moved_ink = DamageArea::WholePage;
+}
 
 #[wasm_bindgen]
 impl DomHandle {
+    /// Borrows the document, runs `edit` on a live node and marks layout dirty when it changes
+    /// something.
+    fn edit_node(&self, node_id: u32, edit: impl FnOnce(&mut WaveDoc, NodeId) -> bool) -> bool {
+        let Some(nid) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return false;
+        };
+        let changed = edit(&mut doc, nid);
+        drop(doc);
+        if changed {
+            self.layout_dirty.set(true);
+        }
+        changed
+    }
+
     /// Update live checkedness and restyle the input and parent for `:checked` siblings.
     /// The `checked` attribute is `defaultChecked` and stays untouched; rebuilt paint documents
     /// serialize live checkedness instead. Returns false for stale or non-checkable IDs.
     #[wasm_bindgen(js_name = "setCheckboxChecked")]
     pub fn set_checkbox_checked(&self, node_id: u32, checked: bool) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if doc.get_node(nid).is_none() {
-            return false;
-        }
-
-        doc.snapshot_node_state_only(nid);
-
-        {
-            use blitz_dom::local_name;
-            use blitz_dom::node::SpecialElementData;
-            let Some(node) = doc.get_node_mut(nid) else {
-                return false;
-            };
-            let Some(elem) = node.element_data_mut() else {
-                return false;
-            };
-            if elem.name.local != local_name!("input") {
-                return false;
-            }
-            match elem.special_data_mut() {
-                Some(SpecialElementData::CheckboxInput(slot)) => {
-                    *slot = checked;
-                }
-                // `special_data_mut` yields `None` for `SpecialElementData::None`.
-                None => {
-                    elem.set_special_data(SpecialElementData::CheckboxInput(checked));
-                }
-                Some(_) => return false,
-            }
-        }
-
-        {
-            use ::style::invalidation::element::restyle_hints::RestyleHint;
-            let parent_id = doc.get_node(nid).and_then(|n| n.parent_id());
-            if let Some(node) = doc.get_node_mut(nid) {
-                if let Some(mut data) = node.stylo_element_data_mut().get_mut() {
-                    data.hint |= RestyleHint::restyle_subtree();
-                }
-            }
-            if let Some(pid) = parent_id {
-                if let Some(parent) = doc.get_node_mut(pid) {
-                    if let Some(mut data) = parent.stylo_element_data_mut().get_mut() {
-                        data.hint |= RestyleHint::restyle_subtree();
-                    }
-                }
-            }
-            if let Some(node) = doc.get_node(nid) {
-                node.mark_ancestors_dirty();
-            }
-        }
-
-        drop(doc);
-        self.layout_dirty.set(true);
-        true
+        self.edit_node(node_id, |doc, nid| doc.set_checkbox_checked(nid, checked))
     }
 
     #[wasm_bindgen(js_name = "setInputText")]
     pub fn set_input_text(&self, node_id: u32, value: &str) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        {
-            use blitz_dom::node::SpecialElementData;
-            let is_range = doc
-                .get_node(nid)
-                .and_then(|n| n.element_data())
-                .map(|e| matches!(e.special_data(), SpecialElementData::RangeInput(_)))
-                .unwrap_or(false);
-            if is_range {
-                let Ok(v) = value.parse::<f64>() else {
-                    return false;
-                };
-                if !v.is_finite() {
-                    return false;
-                }
-                doc.snapshot_node_state_only(nid);
-                if let Some(elem) = doc.get_node_mut(nid).and_then(|n| n.element_data_mut()) {
-                    elem.set_special_data(SpecialElementData::RangeInput(Box::new(v)));
-                }
-                if let Some(node) = doc.get_node(nid) {
-                    node.mark_ancestors_dirty();
-                }
-                drop(doc);
-                self.layout_dirty.set(true);
-                return true;
+        self.edit_node(node_id, |doc, nid| {
+            let is_range = doc.element(nid).is_some_and(|el| {
+                *doc.tag_name(el) == local_name!("input")
+                    && doc
+                        .attr(nid, &local_name!("type"))
+                        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("range"))
+            });
+            if !is_range {
+                return doc.set_text_input_value(nid, value);
             }
-        }
-        let changed = doc.mutate().set_text_input_value(nid, value);
-        drop(doc);
-        if changed {
-            self.layout_dirty.set(true);
-        }
-        changed
+            value
+                .parse::<f64>()
+                .is_ok_and(|parsed| parsed.is_finite() && doc.set_range_input_value(nid, parsed))
+        })
     }
 
+    /// Select the text of a field between two UTF-16 offsets. The caret is at the second one, which
+    /// is the smaller one if the user selected backwards.
     #[wasm_bindgen(js_name = "setInputSelection")]
-    pub fn set_input_selection(&self, node_id: u32, start: u32, end: u32) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
-            return false;
+    pub fn set_input_selection(&self, node_id: u32, anchor: u32, caret: u32) -> bool {
+        self.edit_node(node_id, |doc, nid| {
+            let [anchor, caret] = [anchor, caret].map(|end| value_byte(doc, nid, end as usize));
+            doc.set_text_input_selection(nid, anchor, caret)
+        })
+    }
+
+    /// Scroll the focused text field to its caret, after the user moved it or came back to it. This
+    /// waits for the next layout, as automation can type many letters between two frames.
+    #[wasm_bindgen(js_name = "revealCaret")]
+    pub fn reveal_caret(&self, node_id: u32) {
+        let Some(node) = self.resolve_node_id(node_id) else {
+            return;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        let changed = doc
-            .mutate()
-            .set_text_input_selection(nid, start as usize, end as usize);
-        drop(doc);
-        if changed {
+        if let Ok(mut doc) = self.doc.try_borrow_mut() {
+            doc.field_to_reveal = Some(node);
             self.layout_dirty.set(true);
         }
-        changed
+    }
+
+    /// What a click at a document point selects in a text field, as two UTF-16 offsets. The point
+    /// can be outside the field, because a drag goes on there.
+    #[wasm_bindgen(js_name = "fieldRangeAt")]
+    pub fn field_range_at(&self, node_id: u32, x: f32, y: f32, unit: &str) -> Option<Vec<u32>> {
+        let node = self.resolve_node_id(node_id)?;
+        let unit = Unit::from_name(unit)?;
+        self.ensure_layout();
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        crate::layout::geometry::ensure_node_inline_shaped(&mut doc, node);
+        let point = viewport_point(&doc, x, y);
+        let WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        let clicked = layout.field_range_at(dom, text, node, point, unit);
+        let (range, hint) = clicked?;
+        keep_hint(&mut doc, node, range.end, hint);
+        Some(vec![range.start as u32, range.end as u32])
+    }
+
+    /// The UTF-16 offset that a key moves the caret of a text field to, or deletes up to. The page
+    /// script sets the selection, because it has the events for it.
+    #[wasm_bindgen(js_name = "movedFieldCaret")]
+    pub fn moved_field_caret(
+        &self,
+        node_id: u32,
+        unit: &str,
+        way: &str,
+        is_extending: bool,
+    ) -> Option<u32> {
+        let node = self.resolve_node_id(node_id)?;
+        let step = Step {
+            unit: Unit::from_name(unit)?,
+            way: Way::from_name(way)?,
+            extends: is_extending,
+        };
+        self.ensure_layout();
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        crate::layout::geometry::ensure_node_inline_shaped(&mut doc, node);
+        let WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        let (caret, hint) = layout.moved_field_caret(dom, text, node, step)?;
+        keep_hint(&mut doc, node, caret, hint);
+        Some(caret as u32)
     }
 
     #[wasm_bindgen(js_name = "setFocus")]
@@ -148,27 +186,26 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(node_id).is_none() {
+        if doc.links(node_id).is_none() {
             return false;
         }
+        let before = doc.get_focussed_node_id();
         let changed = doc.set_focus_to(node_id);
-        drop(doc);
         if changed {
+            leave_field(&mut doc, before);
+        }
+        let auto_changed = {
+            let inner = &mut *doc;
+            inner.layout.set_auto_focus(&inner.dom, Some(node_id))
+        };
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+        drop(doc);
+        if changed || auto_changed {
             self.layout_dirty.set(true);
         }
         changed
-    }
-
-    #[wasm_bindgen(js_name = "getFocusedNodeId")]
-    pub fn get_focused_node_id(&self) -> i32 {
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
-        };
-        match doc.get_focussed_node_id() {
-            Some(id) => self.external_node_id_i32(id),
-            None => -1,
-        }
     }
 
     #[wasm_bindgen(js_name = "clearFocus")]
@@ -177,10 +214,19 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return,
         };
-        let had_focus = doc.get_focussed_node_id().is_some();
+        let before = doc.get_focussed_node_id();
+        let had_focus = before.is_some();
         doc.clear_focus();
+        leave_field(&mut doc, before);
+        let auto_changed = {
+            let inner = &mut *doc;
+            inner.layout.set_auto_focus(&inner.dom, None)
+        };
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
         drop(doc);
-        if had_focus {
+        if had_focus || auto_changed {
             self.layout_dirty.set(true);
         }
     }
@@ -204,13 +250,10 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
+        let (anchor_offset, focus_offset) = (anchor_offset as usize, focus_offset as usize);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            doc.set_dom_selection(
-                anchor_id,
-                anchor_offset as usize,
-                focus_id,
-                focus_offset as usize,
-            )
+            repaint_selection(&mut doc);
+            doc.set_dom_selection(anchor_id, anchor_offset, focus_id, focus_offset)
         }));
         r.unwrap_or(false)
     }
@@ -218,6 +261,9 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "clearDomSelection")]
     pub fn clear_dom_selection(&self) {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
+            if doc.text_selection().is_some() {
+                repaint_selection(&mut doc);
+            }
             doc.clear_text_selection();
         }
     }

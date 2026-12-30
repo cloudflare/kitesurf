@@ -1,23 +1,23 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 83fa289dfae84ec3a7bd2224c7608e32a219d284 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
-Date: Wed, 16 Dec 2026 18:47:15 +0000
+Date: Thu, 24 Dec 2026 07:26:36 +0000
 Subject: [PATCH] Add try_skip_flat_curly_block with wasm32 SIMD128 scanning
  for lazy CSS parsing
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  src/parser.rs    |  11 ++
- src/tokenizer.rs | 301 +++++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 312 insertions(+)
+ src/tokenizer.rs | 477 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 487 insertions(+), 1 deletion(-)
 
 diff --git a/src/parser.rs b/src/parser.rs
-index 9fe2599..f5406f3 100644
+index ce45379..167cd7f 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
 @@ -431,6 +431,17 @@ impl<'i> Parser<'i> {
          result
      }
-
+ 
 +    /// Skips a flat `{ ... }` block body containing no nested `{`, `@`, escapes, or unbalanced
 +    /// delimiters, returning its inner slice and leaving the parser positioned before `}`.
 +    /// Returns `None` without modifying parser state if the block needs full tokenization.
@@ -29,17 +29,47 @@ index 9fe2599..f5406f3 100644
 +        let slice = self.tokenizer.try_skip_flat_curly_block()?;
 +        Some(slice)
 +    }
-
+ 
      /// Returns the next byte before any `stop_before` delimiter if no block skip is pending.
      #[inline]
 diff --git a/src/tokenizer.rs b/src/tokenizer.rs
-index 981a5ad..a8822b1 100644
+index 1bcf034..488f0c4 100644
 --- a/src/tokenizer.rs
 +++ b/src/tokenizer.rs
-@@ -574,6 +574,307 @@ impl<'a> Tokenizer<'a> {
+@@ -589,7 +589,6 @@ impl<'a> Tokenizer<'a> {
+         self.input.as_bytes()[self.position..].starts_with(needle)
+     }
+ 
+-    #[inline]
+     pub fn skip_whitespace(&mut self) {
+         let bytes = self.input.as_bytes();
+         if let Some(&b) = bytes.get(self.position) {
+@@ -607,6 +606,21 @@ impl<'a> Tokenizer<'a> {
+             }
+         }
+         while !self.is_eof() {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                let bytes = self.input.as_bytes();
++                while bytes.len() - self.position >= 16 {
++                    let mask = space_tab_run_mask(bytes, self.position);
++                    if mask != 0xFFFF {
++                        self.position += (!mask & 0xFFFF).trailing_zeros() as usize;
++                        break;
++                    }
++                    self.position += 16;
++                }
++                if self.is_eof() {
++                    return;
++                }
++            }
+             match_byte! { self.next_byte_unchecked(),
+                 b' ' | b'\t' => {
+                     self.advance(1)
+@@ -670,6 +684,348 @@ impl<'a> Tokenizer<'a> {
          }
      }
-
+ 
 +    pub(crate) fn try_skip_flat_curly_block(&mut self) -> Option<&'a str> {
 +        if self.arbitrary_substitution_functions != SeenStatus::DontCare {
 +            return None;
@@ -54,15 +84,8 @@ index 981a5ad..a8822b1 100644
 +        let mut depth: usize = 0;
 +
 +        while pos < len {
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+            if bytes[pos] < 0x80 && len - pos >= 16 {
-+                pos = skip_plain_flat_block_simd(bytes, pos);
-+                if pos >= len {
-+                    break;
-+                }
-+            }
-+            while pos < len && IS_PLAIN_FLAT_BLOCK_BYTE[bytes[pos] as usize] {
-+                pos += 1;
++            if !skip_plain_flat_block(bytes, start, &mut pos, &mut stack, &mut depth) {
++                return None;
 +            }
 +            if pos >= len {
 +                break;
@@ -81,34 +104,28 @@ index 981a5ad..a8822b1 100644
 +                }
 +                b'{' | b'@' | b'\\' => return None,
 +                b'(' => {
-+                    let is_url_name =
-+                        pos >= start + 3 && bytes[pos - 3..pos].eq_ignore_ascii_case(b"url");
-+                    if is_url_name && pos - 3 > start {
-+                        let prev = bytes[pos - 4];
++                    // Only a `url(`-prefixed paren reaches here; the fast scan handles the rest.
++                    let prev = (pos > start + 3).then(|| bytes[pos - 4]);
++                    let plain_boundary = match prev {
++                        None => true,
 +                        // A leading `-`, NUL, or non-ASCII byte makes the `url` token
 +                        // boundary ambiguous; fall back to full tokenization.
-+                        if prev == b'-' || prev >= 0x80 || prev == 0 {
-+                            return None;
-+                        }
-+                    }
-+                    if is_url_name
-+                        && (pos - 3 == start
-+                            || (!IS_SIMPLE_NAME_BYTE[bytes[pos - 4] as usize]
-+                                && bytes[pos - 4] < 0x80
-+                                && !matches!(bytes[pos - 4], b'#' | 0)))
-+                    {
++                        Some(c) if c == b'-' || c == 0 || c >= 0x80 => return None,
++                        Some(c) => !IS_SIMPLE_NAME_BYTE[c as usize] && c != b'#',
++                    };
++                    if plain_boundary {
 +                        let mut p = pos + 1;
-+                        while p < len && matches!(bytes[p], b' ' | b'\t') {
++                        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
 +                            p += 1;
 +                        }
-+                        if p >= len {
++                        let Some(&next) = bytes.get(p) else {
 +                            return None;
-+                        }
-+                        if matches!(bytes[p], b'"' | b'\'') {
-+                            if depth == stack.len() {
++                        };
++                        if matches!(next, b'"' | b'\'') {
++                            let Some(slot) = stack.get_mut(depth) else {
 +                                return None;
-+                            }
-+                            stack[depth] = b')';
++                            };
++                            *slot = b')';
 +                            depth += 1;
 +                            pos = p;
 +                        } else if skip_flat_block_unquoted_url(bytes, &mut p) {
@@ -116,30 +133,13 @@ index 981a5ad..a8822b1 100644
 +                        } else {
 +                            return None;
 +                        }
++                    } else if !step_flat_bracket(b'(', &mut stack, &mut depth) {
++                        return None;
 +                    } else {
-+                        if depth == stack.len() {
-+                            return None;
-+                        }
-+                        stack[depth] = b')';
-+                        depth += 1;
 +                        pos += 1;
 +                    }
 +                }
-+                b'[' => {
-+                    if depth == stack.len() {
-+                        return None;
-+                    }
-+                    stack[depth] = b']';
-+                    depth += 1;
-+                    pos += 1;
-+                }
-+                b')' | b']' => {
-+                    if depth == 0 || stack[depth - 1] != b {
-+                        return None;
-+                    }
-+                    depth -= 1;
-+                    pos += 1;
-+                }
++                b')' | b']' | b'[' => return None,
 +                b'"' | b'\'' => {
 +                    if !skip_flat_block_string(bytes, &mut pos, &mut line_start, b) {
 +                        return None;
@@ -217,16 +217,102 @@ index 981a5ad..a8822b1 100644
 +    table
 +};
 +
++/// Advances `pos` over plain bytes and balanced `()`/`[]`, stopping at the next byte the outer
++/// scanner must handle or at `len`. Returns `false` on an unmatched bracket or a full stack.
++#[inline]
++fn skip_plain_flat_block(
++    bytes: &[u8],
++    start: usize,
++    pos: &mut usize,
++    stack: &mut [u8; 16],
++    depth: &mut usize,
++) -> bool {
++    let len = bytes.len();
++    let mut p = *pos;
++    loop {
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        while len - p >= 16 {
++            let mask = plain_flat_special_mask(bytes, p);
++            if mask == 0 {
++                p += 16;
++                continue;
++            }
++            p += mask.trailing_zeros() as usize;
++            break;
++        }
++        while let Some(&b) = bytes.get(p) {
++            if !IS_PLAIN_FLAT_BLOCK_BYTE[b as usize] {
++                break;
++            }
++            p += 1;
++        }
++        let Some(&b) = bytes.get(p) else {
++            *pos = p;
++            return true;
++        };
++        if !matches!(b, b'(' | b')' | b'[' | b']') {
++            *pos = p;
++            return true;
++        }
++        if b == b'(' && is_url_paren(bytes, start, p) {
++            *pos = p;
++            return true;
++        }
++        if !step_flat_bracket(b, stack, depth) {
++            return false;
++        }
++        p += 1;
++    }
++}
++
++// Whether `bytes[pos - 3..pos]` spells `url` ignoring ASCII case.
++#[inline]
++fn is_url_paren(bytes: &[u8], start: usize, pos: usize) -> bool {
++    pos >= start + 3
++        && (bytes[pos - 1] | 0x20) == b'l'
++        && (bytes[pos - 2] | 0x20) == b'r'
++        && (bytes[pos - 3] | 0x20) == b'u'
++}
++
++// Pushes the closing byte for `(` / `[`, or pops the matching opening bracket. False on mismatch.
++#[inline]
++fn step_flat_bracket(b: u8, stack: &mut [u8; 16], depth: &mut usize) -> bool {
++    let expected = match b {
++        b'(' => b')',
++        b'[' => b']',
++        _ => {
++            let Some(top) = depth.checked_sub(1).and_then(|i| stack.get(i)) else {
++                return false;
++            };
++            if *top != b {
++                return false;
++            }
++            *depth -= 1;
++            return true;
++        }
++    };
++    let Some(slot) = stack.get_mut(*depth) else {
++        return false;
++    };
++    *slot = expected;
++    *depth += 1;
++    true
++}
++
++// Bit per lane set when the byte is one the flat block scanner must look at.
 +#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +#[inline]
-+fn skip_plain_flat_block_simd(bytes: &[u8], mut pos: usize) -> usize {
++fn plain_flat_special_mask(bytes: &[u8], pos: usize) -> u32 {
 +    use core::arch::wasm32::{
 +        i8x16_bitmask, i8x16_eq, u8x16, u8x16_shr, u8x16_splat, u8x16_swizzle, v128_and,
 +    };
-+    let len = bytes.len();
++    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++        return 0;
++    };
++    let v = load_v128(arr);
 +    let mask0f = u8x16_splat(0x0F);
 +    let zero = u8x16_splat(0);
-+    // High-nibble class masks: 0 -> \n/\f/\r, 2 -> "'()/, 4 -> @, 5 -> [\\], 7 -> {}, 8..15 -> non-ASCII.
++    // High nibble classes: 0 newlines, 2 quotes/brackets/slash, 4 @, 5 [\\], 7 {}, 8.. non-ASCII.
 +    let hi_lut = u8x16(
 +        0x01, 0x00, 0x02, 0x00, 0x04, 0x08, 0x00, 0x10, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
 +        0x20,
@@ -235,21 +321,10 @@ index 981a5ad..a8822b1 100644
 +        0x24, 0x20, 0x22, 0x20, 0x20, 0x20, 0x20, 0x22, 0x22, 0x22, 0x21, 0x38, 0x29, 0x39, 0x20,
 +        0x22,
 +    );
-+    while pos + 16 <= len {
-+        let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
-+            break;
-+        };
-+        let v = load_v128(arr);
-+        let lo_cls = u8x16_swizzle(lo_lut, v128_and(v, mask0f));
-+        let hi_cls = u8x16_swizzle(hi_lut, u8x16_shr(v, 4));
-+        let special = v128_and(lo_cls, hi_cls);
-+        let mask = !i8x16_bitmask(i8x16_eq(special, zero));
-+        if mask != 0 {
-+            return pos + mask.trailing_zeros() as usize;
-+        }
-+        pos += 16;
-+    }
-+    pos
++    let lo_cls = u8x16_swizzle(lo_lut, v128_and(v, mask0f));
++    let hi_cls = u8x16_swizzle(hi_lut, u8x16_shr(v, 4));
++    let special = v128_and(lo_cls, hi_cls);
++    ((!i8x16_bitmask(i8x16_eq(special, zero))) & 0xFFFF) as u32
 +}
 +
 +#[inline]
@@ -259,19 +334,16 @@ index 981a5ad..a8822b1 100644
 +    line_start: &mut usize,
 +    quote: u8,
 +) -> bool {
-+    let len = bytes.len();
 +    let mut p = *pos + 1;
-+    while p < len {
-+        let sb = bytes[p];
++    while let Some(&sb) = bytes.get(p) {
 +        if sb == quote {
 +            *pos = p + 1;
 +            return true;
 +        }
 +        if sb == b'\\' {
-+            if p + 1 >= len {
++            let Some(&next) = bytes.get(p + 1) else {
 +                return false;
-+            }
-+            let next = bytes[p + 1];
++            };
 +            if matches!(next, b'\n' | b'\r' | b'\x0C') || next >= 0x80 {
 +                return false;
 +            }
@@ -317,19 +389,18 @@ index 981a5ad..a8822b1 100644
 +
 +#[inline]
 +fn skip_flat_block_unquoted_url(bytes: &[u8], pos: &mut usize) -> bool {
-+    let len = bytes.len();
 +    let mut p = *pos;
-+    while p < len {
-+        match bytes[p] {
++    while let Some(&b) = bytes.get(p) {
++        match b {
 +            b')' => {
 +                *pos = p + 1;
 +                return true;
 +            }
 +            b' ' | b'\t' => {
-+                while p < len && matches!(bytes[p], b' ' | b'\t') {
++                while matches!(bytes.get(p), Some(b' ' | b'\t')) {
 +                    p += 1;
 +                }
-+                if p < len && bytes[p] == b')' {
++                if bytes.get(p) == Some(&b')') {
 +                    *pos = p + 1;
 +                    return true;
 +                }
@@ -342,5 +413,155 @@ index 981a5ad..a8822b1 100644
 +    }
 +    false
  }
-
+ 
  /// A position from the start of the input, counted in UTF-8 bytes.
+@@ -931,6 +1287,25 @@ fn consume_quoted_string<'a>(
+         if tokenizer.is_eof() {
+             return Ok(tokenizer.slice_from(start_pos).into());
+         }
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        {
++            let quote = if single_quote { b'\'' } else { b'"' };
++            let bytes = tokenizer.input.as_bytes();
++            let len = bytes.len();
++            let mut pos = tokenizer.position;
++            while len - pos >= 16 {
++                let mask = quoted_string_special_mask(bytes, pos, quote);
++                if mask != 0 {
++                    pos += mask.trailing_zeros() as usize;
++                    break;
++                }
++                pos += 16;
++            }
++            tokenizer.position = pos;
++            if tokenizer.is_eof() {
++                return Ok(tokenizer.slice_from(start_pos).into());
++            }
++        }
+         match_byte! { tokenizer.next_byte_unchecked(),
+             b'"' => {
+                 if !single_quote {
+@@ -1103,6 +1478,53 @@ static IS_ASCII_IDENT_BYTE: [bool; 256] = {
+     table
+ };
+ 
++// Mask of the 16 bytes at `pos` that are string special bytes for `quote`.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn quoted_string_special_mask(bytes: &[u8], pos: usize, quote: u8) -> u32 {
++    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_lt, u8x16_splat, v128_or};
++    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++        return 0;
++    };
++    let v = load_v128(arr);
++    let special = v128_or(
++        v128_or(
++            v128_or(
++                i8x16_eq(v, u8x16_splat(quote)),
++                i8x16_eq(v, u8x16_splat(b'\\')),
++            ),
++            v128_or(
++                i8x16_eq(v, u8x16_splat(b'\n')),
++                i8x16_eq(v, u8x16_splat(b'\r')),
++            ),
++        ),
++        v128_or(
++            v128_or(
++                i8x16_eq(v, u8x16_splat(b'\x0C')),
++                i8x16_eq(v, u8x16_splat(0)),
++            ),
++            i8x16_lt(v, u8x16_splat(0)),
++        ),
++    );
++    (i8x16_bitmask(special) & 0xFFFF) as u32
++}
++
++// Mask of the 16 bytes at `pos` that are spaces or tabs.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn space_tab_run_mask(bytes: &[u8], pos: usize) -> u32 {
++    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, u8x16_splat, v128_or};
++    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++        return 0;
++    };
++    let v = load_v128(arr);
++    let ws = v128_or(
++        i8x16_eq(v, u8x16_splat(b' ')),
++        i8x16_eq(v, u8x16_splat(b'\t')),
++    );
++    (i8x16_bitmask(ws) & 0xFFFF) as u32
++}
++
+ // Mask of the 16 bytes at `pos` that are ASCII identifier bytes: `a-z A-Z 0-9 _ -`.
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ #[inline]
+@@ -1252,6 +1674,10 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+         tokenizer.advance(1);
+     }
+ 
++    if let Some((value, int_value)) = consume_plain_integer(tokenizer, sign) {
++        return finish_numeric(tokenizer, value, Some(int_value), has_sign);
++    }
++
+     let mut integral_part: f64 = 0.;
+     while let Some(digit) = byte_to_decimal_digit(tokenizer.next_byte_unchecked()) {
+         integral_part = integral_part * 10. + digit as f64;
+@@ -1323,6 +1749,55 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+         None
+     };
+ 
++    finish_numeric(tokenizer, value, int_value, has_sign)
++}
++
++// Fast path for a plain 1..=9 digit integer with no fraction or exponent.
++#[inline]
++fn consume_plain_integer(tokenizer: &mut Tokenizer, sign: f64) -> Option<(f64, i32)> {
++    let bytes = tokenizer.input.as_bytes();
++    let mut pos = tokenizer.position;
++    let mut value: u32 = 0;
++    let mut digits = 0usize;
++    while let Some(&b) = bytes.get(pos) {
++        if !b.is_ascii_digit() {
++            break;
++        }
++        digits += 1;
++        if digits > 9 {
++            return None;
++        }
++        value = value * 10 + (b - b'0') as u32;
++        pos += 1;
++    }
++    if digits == 0 {
++        return None;
++    }
++    match bytes.get(pos).copied() {
++        Some(b'.') if bytes.get(pos + 1).is_some_and(|b| b.is_ascii_digit()) => return None,
++        Some(b'e' | b'E') => {
++            let after = bytes.get(pos + 1).copied();
++            let exponent = after.is_some_and(|b| b.is_ascii_digit())
++                || (matches!(after, Some(b'+' | b'-'))
++                    && bytes.get(pos + 2).is_some_and(|b| b.is_ascii_digit()));
++            if exponent {
++                return None;
++            }
++        },
++        _ => {},
++    }
++    let value = sign * value as f64;
++    tokenizer.position = pos;
++    Some((value, value as i32))
++}
++
++#[inline]
++fn finish_numeric<'a>(
++    tokenizer: &mut Tokenizer<'a>,
++    value: f64,
++    int_value: Option<i32>,
++    has_sign: bool,
++) -> Token<'a> {
+     if !tokenizer.is_eof() && tokenizer.next_byte_unchecked() == b'%' {
+         tokenizer.advance(1);
+         return Percentage {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Fri, 25 Dec 2026 05:54:00 +0000
+Subject: [PATCH] Trim per-tag dispatch and short-scan cost in the fast
+ tokenizer
+
+try_fast_parse_tag_at is the third hottest function in the engine profile
+(1.5% own CPU, 7.5% inclusive, 10.8M own instructions) and its callees add
+another 10M. Four changes, all preserving the exact fallback behaviour:
+
+- Read the byte after '<' once; the end-tag check and the start-tag
+  alphabetic check no longer load and bounds-check it twice.
+- Inline the two start-tag dispatchers (finish_fast_start_tag and
+  finish_interned_start_tag) into try_fast_parse_tag_at. Both are single
+  call sites, so this removes two call layers plus the 24-byte FastAttrScan
+  argument temporary from every start tag that carries attributes.
+- Scan names shorter than one SIMD chunk with the byte table inlined at the
+  call site, and keep the SIMD loop in scan_name_len_long. For a short name
+  the SIMD loop never ran, so this only drops the call and its setup; the
+  table walk is byte-for-byte the tail loop that already handled it.
+- Replace the four-way stop-byte test in scan_text_slice_len's byte tail
+  with a 256-byte stop table. Short text runs between tags are scanned
+  entirely by that tail, so it trades eight compare/branch instructions per
+  byte for one table load.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ src/tokenizer/mod.rs | 56 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index b47a4f3..3a54424 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -783,6 +783,20 @@ const fn name_char_table(stops: &[u8]) -> [u8; 256] {
+ const TAG_CHAR: [u8; 256] = name_char_table(TAG_NAME_STOPS);
+ const ATTR_CHAR: [u8; 256] = name_char_table(ATTR_NAME_STOPS);
+
++const fn text_stop_table(stop_amp: bool) -> [u8; 256] {
++    let mut t = [0u8; 256];
++    t[b'<' as usize] = 1;
++    t[b'\r' as usize] = 1;
++    t[b'\0' as usize] = 1;
++    if stop_amp {
++        t[b'&' as usize] = 1;
++    }
++    t
++}
++
++const TEXT_STOP_TABLE: [u8; 256] = text_stop_table(false);
++const TEXT_STOP_AMP_TABLE: [u8; 256] = text_stop_table(true);
++
+ // Nibble lookup: byte b matches when lo[b & 15] & hi[b >> 4] is non-zero; hi has one bit per high
+ // nibble, so any ASCII byte set is representable.
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+@@ -3276,9 +3290,36 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         v128_and(i8x16_swizzle(lo_map, lo), i8x16_swizzle(hi_map, hi))
+     }
+
++    /// Scans a name shorter than one SIMD chunk with the byte table, inlined into callers.
++    #[inline(always)]
++    fn scan_name_len_short<const ATTR: bool>(bytes: &[u8]) -> (usize, bool) {
++        let table = if ATTR { &ATTR_CHAR } else { &TAG_CHAR };
++        let mut has_upper = false;
++        let mut k = 0;
++        for &b in bytes {
++            match table[b as usize] {
++                0 => break,
++                2 => {
++                    has_upper = true;
++                    k += 1;
++                },
++                _ => k += 1,
++            }
++        }
++        (k, has_upper)
++    }
++
+     /// Scans a tag or attribute name, returning `(len, has_upper)`.
+-    #[inline(never)]
++    #[inline(always)]
+     fn scan_name_len<const ATTR: bool>(bytes: &[u8]) -> (usize, bool) {
++        if bytes.len() < 16 {
++            return Self::scan_name_len_short::<ATTR>(bytes);
++        }
++        Self::scan_name_len_long::<ATTR>(bytes)
++    }
++
++    #[inline(never)]
++    fn scan_name_len_long<const ATTR: bool>(bytes: &[u8]) -> (usize, bool) {
+         let table = if ATTR { &ATTR_CHAR } else { &TAG_CHAR };
+         let stop_lo = if ATTR { &ATTR_STOP_LO } else { &TAG_STOP_LO };
+         let mut has_upper = false;
+@@ -3472,11 +3513,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                 (true, 0usize)
+             }
+         };
++        let stop_table = if STOP_AMP { &TEXT_STOP_AMP_TABLE } else { &TEXT_STOP_TABLE };
+         let mut tail_or = 0u8;
+         let mut stop_byte = 0u8;
+         while i < bytes.len() {
+             let b = bytes[i];
+-            if matches!(b, b'<' | b'\r' | b'\0') || (STOP_AMP && b == b'&') {
++            if stop_table[b as usize] != 0 {
+                 stop_byte = b;
+                 break;
+             }
+@@ -4313,7 +4355,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         target_arch = "aarch64",
+         all(target_arch = "wasm32", target_feature = "simd128")
+     ))]
+-    #[inline(never)]
++    #[inline]
+     fn finish_fast_start_tag(
+         &self,
+         buf: &str,
+@@ -4368,7 +4410,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         target_arch = "aarch64",
+         all(target_arch = "wasm32", target_feature = "simd128")
+     ))]
+-    #[inline(never)]
++    #[inline]
+     fn finish_interned_start_tag(
+         &self,
+         buf: &str,
+@@ -4484,13 +4526,13 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             return None;
+         }
+
+-        // End tag fast path: `</[A-Za-z][A-Za-z0-9-]*>`
+-        if bytes.get(start + 1) == Some(&b'/') {
++        // One load of the byte after `<` drives both the end-tag and start-tag paths.
++        let b1 = *bytes.get(start + 1)?;
++        if b1 == b'/' {
+             return self.try_fast_end_tag(buf, bytes, start);
+         }
+
+         // Start tag fast path: `<[A-Za-z][A-Za-z0-9-]* ...>`
+-        let b1 = *bytes.get(start + 1)?;
+         if !b1.is_ascii_alphabetic() {
+             return None;
+         }

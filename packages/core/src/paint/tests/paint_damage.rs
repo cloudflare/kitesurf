@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Marked damage reads share blitz's one summary with the screencast's
+//! Marked damage reads share the document's one summary with the screencast's
 //! partial frames: neither reader may take damage the other still needs.
 
 #![cfg(test)]
@@ -102,4 +102,75 @@ fn a_read_without_a_mark_reports_nothing() {
     let (dom, mon, tue) = strip();
     select(&dom, mon, tue);
     assert_eq!(dom.paint_damage_since(tue), "");
+}
+
+#[test]
+fn a_restyled_pseudo_element_is_damage_beside_another_restyle() {
+    let page = "<!DOCTYPE html><style>#a.on{background:#c00} #b::before{content:'x';color:#333}\
+        #b.on::before{color:#c00}</style><body><p id=a>a</p><p id=b>b</p>";
+    let dom = DomHandle::new(page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let ids = ["#a", "#b"].map(|id| dom.query_selector(id).unwrap() as u32);
+    for id in ids {
+        dom.set_attribute(id, "class", "on");
+    }
+    dom.resolve_layout();
+    let summary = dom.take_damage_summary();
+    assert!(
+        summary.starts_with("{\"layout\":[],"),
+        "colors must not relayout: {summary}"
+    );
+    let damaged = screencast_ids(&summary);
+    assert!(
+        ids.iter().all(|id| damaged.contains(id)),
+        "a partial frame must repaint both: {summary}"
+    );
+}
+
+#[test]
+fn a_sibling_that_a_rule_restyles_is_damage() {
+    let page = "<!DOCTYPE html><style>#a.on ~ #c{color:#c00}</style>\
+        <body><p id=a>a</p><p id=b>b</p><p id=c>c</p>";
+    let dom = DomHandle::new(page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let [changed, between, restyled] =
+        ["#a", "#b", "#c"].map(|id| dom.query_selector(id).unwrap() as u32);
+    dom.set_attribute(changed, "class", "on");
+    dom.resolve_layout();
+    let summary = dom.take_damage_summary();
+    let damaged = screencast_ids(&summary);
+    assert!(
+        damaged.contains(&restyled),
+        "a partial frame must repaint it: {summary}"
+    );
+    assert!(!damaged.contains(&between), "only what changed: {summary}");
+}
+
+#[test]
+fn recoloring_a_shadow_wrapper_damages_the_elements_slotted_in_it() {
+    let page = "<!DOCTYPE html><body><div id=h><p id=x>slotted</p></div><p id=other>other</p>";
+    let dom = DomHandle::new(page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    let [host, slotted, other] =
+        ["#h", "#x", "#other"].map(|id| dom.query_selector(id).unwrap() as u32);
+    let root = dom.attach_shadow(host, "open") as u32;
+    let html = "<style>.on{color:#c00}</style><div id=wrap><slot></slot></div>";
+    let ops = serde_json::json!([{ "kind": "setInnerHtml", "node": root, "html": html }]);
+    dom.apply_ops(&ops.to_string()).unwrap();
+    dom.resolve_layout();
+    dom.take_damage_summary();
+    let wrapper = dom.query_selector_all_in_subtree(root, "#wrap").unwrap()[0] as u32;
+    dom.set_attribute(wrapper, "class", "on");
+    dom.resolve_layout();
+    let summary = dom.take_damage_summary();
+    let damaged = screencast_ids(&summary);
+    assert!(
+        damaged.contains(&wrapper) && damaged.contains(&slotted),
+        "a partial frame must repaint both: {summary}"
+    );
+    assert!(!damaged.contains(&other), "only what changed: {summary}");
 }

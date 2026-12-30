@@ -4,225 +4,141 @@
 
 //! Debug dumps of layout state, and test-only layout probes.
 
-use blitz_dom::CopyStyleGetters as _;
-use blitz_dom::BaseDocument;
-use blitz_traits::NodeId;
-use wasm_bindgen::prelude::*;
+use std::cell::Ref;
+use std::fmt::Write as _;
 
+use wave_dom::{Document, NodeId};
+use wave_layout::box_tree::BoxTree;
+use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
+use wave_layout::geometry::PhysicalRect;
+use wave_layout::query;
+use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use wave_layout::BoxId;
+
+use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
-use crate::dom::tree::{collect_descendants, collect_descendants_with_pseudos};
-#[cfg(test)]
-use crate::layout::geometry::bounding_rect_for_node;
 
-fn debug_write_pseudo_child(
-    handle: &DomHandle,
-    base: &BaseDocument,
-    child_id: NodeId,
-    out: &mut String,
-) {
-    use std::fmt::Write;
-    let Some(child) = base.get_node(child_id) else {
-        return;
-    };
-    if let Some(text) = child.text_data() {
-        let _ = writeln!(
-            out,
-            "    child #{}: text={:?}",
-            handle.external_node_id(child_id),
-            text.content.as_str()
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "    child #{}: (non-text)",
-            handle.external_node_id(child_id)
-        );
+impl DomHandle {
+    /// The document and internal node of a debug export, or its `no node` message.
+    fn debug_node(&self, node_id: u32) -> Result<(Ref<'_, WaveDoc>, NodeId), String> {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return Err(format!("no node #{}", node_id));
+        };
+        let doc = self.doc.borrow();
+        if doc.links(internal_id).is_none() {
+            return Err(format!("no node #{}", node_id));
+        }
+        Ok((doc, internal_id))
     }
 }
 
-#[wasm_bindgen]
-impl DomHandle {
-    #[wasm_bindgen(js_name = "debugDumpNodeChildren")]
-    pub fn debug_dump_node_children(&self, node_id: u32) -> String {
-        use std::fmt::Write;
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
-        let Some(node) = base.get_node(internal_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let mut out = String::new();
-        let _ = writeln!(out, "node #{} children:", node_id);
-        let _ = writeln!(
-            out,
-            "  before: {:?}",
-            node.pe_by_index(1).map(|id| self.external_node_id(id))
-        );
-        let _ = writeln!(
-            out,
-            "  after: {:?}",
-            node.pe_by_index(0).map(|id| self.external_node_id(id))
-        );
-        let children: Vec<u32> = node
-            .children()
-            .iter()
-            .map(|id| self.external_node_id(id))
-            .collect();
-        let _ = writeln!(out, "  children: {:?}", children);
-        if let Some(pc) = node.paint_children() {
-            let paint_children: Vec<u32> = pc.iter().map(|&id| self.external_node_id(id)).collect();
-            let _ = writeln!(out, "  paint_children: {:?}", paint_children);
-        } else {
-            let _ = writeln!(out, "  paint_children: None");
-        }
-        if let Some(sc) = node.stacking_context() {
-            let _ = writeln!(
-                out,
-                "  stacking_context children: {:?}",
-                sc.children
-                    .iter()
-                    .map(|c| {
-                        let position = c.position(base.tree(), internal_id);
-                        (
-                            self.external_node_id(c.node_id),
-                            c.z_index,
-                            (position.x, position.y),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            );
-        } else {
-            let _ = writeln!(out, "  stacking_context: None");
-        }
-        out
-    }
+fn node_display(styles: &style::properties::ComputedValues) -> String {
+    format!("{:?}", *styles.get_display())
+}
 
-    #[wasm_bindgen(js_name = "debugDumpNodeLayout")]
+fn inline_span_fragments(
+    tree: &FragmentTree,
+    fragment: &Fragment,
+) -> Vec<(usize, NodeId, PhysicalRect)> {
+    let mut out = Vec::new();
+    for (line_index, line) in tree.lines_for(fragment).iter().enumerate() {
+        for item in tree.line_items(line) {
+            let LineItem::InlineBoxDecoration {
+                node_id: Some(node_id),
+                rect,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            out.push((line_index, *node_id, *rect));
+        }
+    }
+    out
+}
+
+fn line_item_bounds(tree: &FragmentTree, line: &LineBox) -> Option<(f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for item in tree.line_items(line) {
+        match item {
+            LineItem::TextRun { x, width, .. } => {
+                min_x = min_x.min(*x);
+                max_x = max_x.max(*x + *width);
+            }
+            LineItem::InlineBoxDecoration { rect, .. } => {
+                min_x = min_x.min(rect.x);
+                max_x = max_x.max(rect.x + rect.width);
+            }
+            LineItem::AtomicBox { x, .. } => {
+                min_x = min_x.min(*x);
+                max_x = max_x.max(*x);
+            }
+        }
+    }
+    (min_x <= max_x).then_some((min_x, max_x))
+}
+
+impl DomHandle {
     pub fn debug_dump_node_layout(&self, node_id: u32) -> String {
-        use std::fmt::Write;
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
+        let (doc, internal_id) = match self.debug_node(node_id) {
+            Ok(node) => node,
+            Err(message) => return message,
         };
-        let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
-        let Some(node) = base.get_node(internal_id) else {
-            return format!("no node #{}", node_id);
+        let tree = doc.layout.fragments();
+        let Some(frag_id) = tree.fragments_for_node(internal_id).first().copied() else {
+            return format!("node #{}: no layout fragments", node_id);
+        };
+        let Some(fragment) = tree.get(frag_id) else {
+            return format!("node #{}: no layout fragments", node_id);
         };
         let mut out = String::new();
-        let lay = node.final_layout();
-        let abs = node.absolute_position(0.0, 0.0);
-        let parent = node.layout_parent_id().map(|id| self.external_node_id(id));
+        let rect = fragment.border_rect;
+        let origin = query::doc_position(tree, frag_id).unwrap_or_default();
+        let parent = fragment
+            .parent
+            .and_then(|id| tree.get(id))
+            .and_then(|parent| parent.node_id)
+            .map(|id| self.external_node_id(id));
         let _ = writeln!(
             out,
             "node #{}: location=({:.1},{:.1}), size={:.1}x{:.1}, absolute=({:.1},{:.1}), layout_parent={:?}",
-            node_id,
-            lay.location.x, lay.location.y,
-            lay.size.width, lay.size.height,
-            abs.x, abs.y,
-            parent,
+            node_id, rect.x, rect.y, rect.width, rect.height, origin.x, origin.y, parent,
         );
+        let border = fragment.border(tree);
+        let padding = fragment.padding(tree);
         let _ = writeln!(
             out,
             "  border=({:.1},{:.1},{:.1},{:.1}) padding=({:.1},{:.1},{:.1},{:.1})",
-            lay.border.left,
-            lay.border.right,
-            lay.border.top,
-            lay.border.bottom,
-            lay.padding.left,
-            lay.padding.right,
-            lay.padding.top,
-            lay.padding.bottom,
+            border.left,
+            border.right,
+            border.top,
+            border.bottom,
+            padding.left,
+            padding.right,
+            padding.top,
+            padding.bottom,
         );
-        if let Some(elem) = node.element_data() {
-            let _ = writeln!(out, "  tag=<{}>", elem.name.local);
+        if let Some(element) = doc.element(internal_id) {
+            let _ = writeln!(out, "  tag=<{}>", doc.tag_name(element));
         }
-        if let Some(styles) = node.primary_styles() {
-            let pos = *styles.get_box().get_position();
-            let _ = writeln!(out, "  position={:?}", pos);
+        if let Some(styles) = doc.primary_styles(internal_id) {
+            let position = *styles.get_box().get_position();
+            let _ = writeln!(out, "  position={:?}", position);
         }
         out
     }
 
-    #[wasm_bindgen(js_name = "debugDumpPseudoElements")]
-    pub fn debug_dump_pseudo_elements(&self, node_id: u32) -> String {
-        use std::fmt::Write;
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
-        let Some(node) = base.get_node(internal_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let mut out = String::new();
-        let lay = node.final_layout();
-        let _ = writeln!(
-            out,
-            "node #{} @ ({:.1}, {:.1}) {:.1}x{:.1} pseudo-elements:",
-            node_id, lay.location.x, lay.location.y, lay.size.width, lay.size.height,
-        );
-        for (label, pe_id) in [
-            ("::before", node.pe_by_index(1)),
-            ("::after", node.pe_by_index(0)),
-        ] {
-            match pe_id {
-                None => {
-                    let _ = writeln!(out, "  {}: none", label);
-                }
-                Some(id) => {
-                    let external_id = self.external_node_id(id);
-                    let _ = writeln!(out, "  {}: pe-node-id={}", label, external_id);
-                    if let Some(pe_node) = base.get_node(id) {
-                        let pl = pe_node.final_layout();
-                        let _ = writeln!(
-                            out,
-                            "    pe layout: ({:.1}, {:.1}) {:.1}x{:.1}",
-                            pl.location.x, pl.location.y, pl.size.width, pl.size.height,
-                        );
-                        let children: Vec<u32> = pe_node
-                            .children()
-                            .iter()
-                            .map(|id| self.external_node_id(id))
-                            .collect();
-                        let _ = writeln!(out, "    children: {:?}", children);
-                        if let Some(styles) = pe_node.primary_styles() {
-                            let f = styles.get_font();
-                            let _ =
-                                writeln!(out, "    font-size={:?}", f.font_size.used_size.0.px());
-                            let display = styles.clone_display();
-                            let _ = writeln!(out, "    display={:?}", display);
-                            let counters = styles.get_counters();
-                            let _ = writeln!(out, "    content={:?}", counters.content);
-                        } else {
-                            let _ = writeln!(out, "    no primary_styles");
-                        }
-                        for child_id in pe_node.children() {
-                            debug_write_pseudo_child(self, base, child_id, &mut out);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    #[wasm_bindgen(js_name = "debugDumpBorderColors")]
     pub fn debug_dump_border_colors(&self, node_id: u32) -> String {
-        use std::fmt::Write;
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
+        let (doc, internal_id) = match self.debug_node(node_id) {
+            Ok(node) => node,
+            Err(message) => return message,
         };
-        let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
-        let Some(node) = base.get_node(internal_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let Some(primary) = node.primary_styles() else {
+        let Some(primary) = doc.primary_styles(internal_id) else {
             return format!("node #{} has no primary_styles", node_id);
         };
-        let current_color = primary.clone_color();
+        let current_color = *primary.get_color();
         let border = primary.get_border();
         let top = border.border_top_color.resolve_to_absolute(&current_color);
         let right = border
@@ -257,38 +173,39 @@ impl DomHandle {
         out
     }
 
-    #[wasm_bindgen(js_name = "debugDumpLineOffsets")]
     pub fn debug_dump_line_offsets(&self) -> String {
-        use std::fmt::Write;
+        self.ensure_layout();
         let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
+        let tree = doc.layout.fragments();
         let mut out = String::new();
-        let mut all_ids: Vec<u32> = Vec::new();
-        let root_id = base.root_node().id();
-        all_ids.push(self.external_node_id(root_id));
-        collect_descendants(
-            base,
-            root_id,
-            &mut all_ids,
-            &mut self.node_handles.borrow_mut(),
-        );
-        for &nid in &all_ids {
-            let Some(node) = self.resolve_node_id(nid).and_then(|id| base.get_node(id)) else {
+        for (nid, _) in doc.iter_nodes() {
+            let Some(element) = doc.element(nid) else {
                 continue;
             };
-            let Some(elem) = node.element_data() else {
-                continue;
-            };
-            let Some(inline) = elem.inline_layout_data() else {
-                continue;
-            };
-            for (idx, line) in inline.layout(base.tree()).lines().enumerate() {
-                let m = line.metrics();
-                let _ = writeln!(
-                    out,
-                    "node #{} <{}> line#{}: offset={:.2}, inline_min_coord={:.2}, advance={:.2}",
-                    nid, elem.name.local, idx, m.offset, m.inline_min_coord, m.advance,
-                );
+            let tag = doc.tag_name(element).to_string();
+            for &frag_id in tree.fragments_for_node(nid) {
+                let Some(fragment) = tree.get(frag_id) else {
+                    continue;
+                };
+                let border = fragment.border(tree);
+                let padding = fragment.padding(tree);
+                let content_left = border.left + padding.left;
+                for (idx, line) in tree.lines_for(fragment).iter().enumerate() {
+                    let (min_x, max_x) =
+                        line_item_bounds(tree, line).unwrap_or((line.rect.x, line.rect.x));
+                    let offset = min_x - line.rect.x;
+                    let inline_min_coord = line.rect.x - content_left;
+                    let _ = writeln!(
+                        out,
+                        "node #{} <{}> line#{}: offset={:.2}, inline_min_coord={:.2}, advance={:.2}",
+                        self.external_node_id(nid),
+                        tag,
+                        idx,
+                        offset,
+                        inline_min_coord,
+                        max_x - min_x,
+                    );
+                }
             }
         }
         out
@@ -296,22 +213,30 @@ impl DomHandle {
 
     #[cfg(test)]
     pub fn debug_dump_background_images(&self) -> String {
-        use std::fmt::Write;
         let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
         let mut out = String::new();
-        for (id, node) in base.tree().iter() {
-            let Some(el) = node.element_data() else {
+        for (id, _) in doc.iter_nodes() {
+            let Some(styles) = doc.primary_styles(id) else {
                 continue;
             };
-            if el.background_images().is_empty() {
+            let mut states = Vec::new();
+            for image in &styles.get_background().background_image.0 {
+                let state = match image {
+                    style::values::computed::Image::None => continue,
+                    style::values::computed::Image::Url(url) => {
+                        let url_str = url.url().map(|u| u.as_str().to_string());
+                        match url_str {
+                            Some(url) if doc.image_cache_has(&url) => "Some",
+                            _ => "None",
+                        }
+                    }
+                    _ => continue,
+                };
+                states.push(state);
+            }
+            if states.is_empty() {
                 continue;
             }
-            let states: Vec<&str> = el
-                .background_images()
-                .iter()
-                .map(|s| if s.is_some() { "Some" } else { "None" })
-                .collect();
             let _ = writeln!(
                 out,
                 "node {} bg_images: [{}]",
@@ -322,77 +247,78 @@ impl DomHandle {
         out
     }
 
-    #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]
     pub fn debug_dump_inline_layouts(&self) -> String {
-        use std::fmt::Write;
+        self.ensure_layout();
         let doc = self.doc.borrow();
-        let base: &BaseDocument = doc.as_ref();
+        let tree = doc.layout.fragments();
         let mut out = String::new();
-        let mut all_ids: Vec<u32> = Vec::new();
-        let root_id = base.root_node().id();
-        all_ids.push(self.external_node_id(root_id));
-        collect_descendants_with_pseudos(
-            base,
-            root_id,
-            &mut all_ids,
-            &mut self.node_handles.borrow_mut(),
-        );
-
-        for &nid in &all_ids {
-            let Some(node) = self.resolve_node_id(nid).and_then(|id| base.get_node(id)) else {
+        for (nid, _) in doc.iter_nodes() {
+            let Some(element) = doc.element(nid) else {
                 continue;
             };
-            let Some(elem) = node.element_data() else {
-                continue;
-            };
-            let Some(inline) = elem.inline_layout_data() else {
-                continue;
-            };
-            let layout = inline.layout(base.tree());
-            let frags = layout.span_fragments();
-            let lay = node.final_layout();
-            let text_align = node
-                .primary_styles()
-                .map(|s| format!("{:?}", s.clone_text_align()))
-                .unwrap_or_else(|| "?".to_string());
-            let display = node
-                .primary_styles()
-                .map(|s| format!("{:?}", s.clone_display()))
-                .unwrap_or_else(|| "?".to_string());
-            let _ = writeln!(
-                out,
-                "node #{} <{}> @ ({:.1}, {:.1}) {:.1}x{:.1}: \
-                 display={}, text-align={}, {} fragment(s), text={:?}",
-                nid,
-                elem.name.local,
-                lay.location.x,
-                lay.location.y,
-                lay.size.width,
-                lay.size.height,
-                display,
-                text_align,
-                frags.len(),
-                inline.text(base.tree()),
-            );
-            for f in frags {
-                let style = layout.styles().get(f.style_index as usize);
-                let style_node_id = style.map(|s| s.brush.id).unwrap_or_default();
-                let style_node_tag = base
-                    .get_node(style_node_id)
-                    .and_then(|n| n.element_data())
-                    .map(|e| e.name.local.to_string())
-                    .unwrap_or_else(|| "?".to_string());
+            let tag = doc.tag_name(element).to_string();
+            for &frag_id in tree.fragments_for_node(nid) {
+                let Some(fragment) = tree.get(frag_id) else {
+                    continue;
+                };
+                let lines = tree.lines_for(fragment);
+                if lines.is_empty() {
+                    continue;
+                }
+                let rect = fragment.border_rect;
+                let styles = doc.primary_styles(nid);
+                let display = styles
+                    .as_deref()
+                    .map_or_else(|| "?".to_string(), node_display);
+                let text_align = styles.as_deref().map_or_else(
+                    || "?".to_string(),
+                    |styles| format!("{:?}", *styles.get_text_align()),
+                );
+                let text = doc.text_content(nid);
+                let frags = inline_span_fragments(tree, fragment);
                 let _ = writeln!(
                     out,
-                    "  frag: x_start={:.2}, x_end={:.2}, width={:.2}, line={}, \
-                     style_node_id={} <{}>",
-                    f.x_start,
-                    f.x_end,
-                    f.x_end - f.x_start,
-                    f.line_index,
-                    self.external_node_id(style_node_id),
-                    style_node_tag,
+                    "node #{} <{}> @ ({:.1}, {:.1}) {:.1}x{:.1}: display={}, text-align={}, {} fragment(s), text={:?}",
+                    self.external_node_id(nid),
+                    tag,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    display,
+                    text_align,
+                    frags.len(),
+                    text,
                 );
+                for (line_index, node_id, span) in frags {
+                    let style_node_id = self.external_node_id(node_id);
+                    let style_tag = doc.element(node_id).map_or_else(
+                        || "?".to_string(),
+                        |element| doc.tag_name(element).to_string(),
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  frag: x_start={:.2}, x_end={:.2}, width={:.2}, line={}, style_node_id={} <{}>",
+                        span.x,
+                        span.x + span.width,
+                        span.width,
+                        line_index,
+                        style_node_id,
+                        style_tag,
+                    );
+                }
+            }
+        }
+        let boxes = doc.layout.boxes();
+        for index in 0..boxes.len() as u32 {
+            let Some(id) = wave_layout::BoxId::from_index(index) else {
+                continue;
+            };
+            let Some(node) = boxes.get(id) else {
+                continue;
+            };
+            if let Some(text) = boxes.synthetic_text_of(id, node) {
+                let _ = writeln!(out, "synthetic text: {:?}", text);
             }
         }
         out
@@ -400,42 +326,191 @@ impl DomHandle {
 }
 
 #[cfg(test)]
+fn find_box_for_node(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
+    let root = tree.root()?;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if tree.get(id).is_some_and(|b| b.node_id == Some(node)) {
+            return Some(id);
+        }
+        stack.extend(tree.children(id));
+    }
+    None
+}
+
+#[cfg(test)]
+fn is_paint_layer_root(style: &BoxStyle) -> bool {
+    style.position != PositionKind::Static
+        || !matches!(style.overflow_x, OverflowMode::Visible)
+        || !matches!(style.overflow_y, OverflowMode::Visible)
+        || style.has_contain_cb()
+}
+
+#[cfg(test)]
+fn clips_descendants(style: &BoxStyle) -> bool {
+    !matches!(style.overflow_x, OverflowMode::Visible)
+        || !matches!(style.overflow_y, OverflowMode::Visible)
+        || style.has_contain_cb()
+}
+
+#[cfg(test)]
+fn containing_block_node(tree: &FragmentTree, boxes: &BoxTree, child: NodeId) -> Option<NodeId> {
+    let frag_id = *tree.fragments_for_node(child).first()?;
+    let parent_id = tree.get(frag_id)?.parent?;
+    let parent = tree.get(parent_id)?;
+    parent
+        .node_id
+        .or_else(|| boxes.get(parent.box_id).and_then(|b| b.node_id))
+}
+
+#[cfg(test)]
+fn containing_block_is_next_layer_root(boxes: &BoxTree, flow_box: BoxId, cb: NodeId) -> bool {
+    let mut current = boxes.get(flow_box).and_then(|b| b.parent);
+    while let Some(box_id) = current {
+        let Some(node) = boxes.get(box_id) else {
+            return false;
+        };
+        if node.node_id == Some(cb) {
+            return true;
+        }
+        let Some(style) = boxes.style(box_id) else {
+            return false;
+        };
+        if is_paint_layer_root(style) || style.creates_stacking_context(false) {
+            return false;
+        }
+        current = node.parent;
+    }
+    false
+}
+
+#[cfg(test)]
+fn clipped_below(boxes: &BoxTree, flow_box: BoxId, cb: NodeId) -> bool {
+    let mut current = boxes.get(flow_box).and_then(|b| b.parent);
+    for _ in 0..512 {
+        let Some(box_id) = current else {
+            return true;
+        };
+        let Some(node) = boxes.get(box_id) else {
+            return true;
+        };
+        if node.node_id == Some(cb) {
+            return false;
+        }
+        if boxes.style(box_id).is_some_and(clips_descendants) {
+            return true;
+        }
+        current = node.parent;
+    }
+    true
+}
+
+#[cfg(test)]
+fn is_rehomed_paint_child(
+    boxes: &BoxTree,
+    tree: &FragmentTree,
+    flow_node: NodeId,
+    flow_box: BoxId,
+    child_box: BoxId,
+) -> bool {
+    let Some(child_node) = boxes.get(child_box).and_then(|b| b.node_id) else {
+        return false;
+    };
+    let Some(style) = boxes.style(child_box) else {
+        return false;
+    };
+    if !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
+        return false;
+    }
+    if style.z_index().unwrap_or(0) != 0 {
+        return false;
+    }
+    let Some(cb) = containing_block_node(tree, boxes, child_node) else {
+        return false;
+    };
+    if cb == flow_node {
+        return false;
+    }
+    if style.position == PositionKind::Fixed && clipped_below(boxes, flow_box, cb) {
+        return false;
+    }
+    let flow_is_layer = boxes
+        .style(flow_box)
+        .is_some_and(|flow| is_paint_layer_root(flow) || flow.creates_stacking_context(false));
+    if flow_is_layer {
+        return true;
+    }
+    !containing_block_is_next_layer_root(boxes, flow_box, cb)
+}
+
+#[cfg(test)]
+fn is_dom_descendant(doc: &Document, node: NodeId, root: NodeId) -> bool {
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(parent) = current {
+        if parent == root {
+            return true;
+        }
+        current = doc.links(parent).and_then(|links| links.parent);
+    }
+    false
+}
+
+#[cfg(test)]
 impl DomHandle {
     /// getBoundingClientRect's rect as `(x, y, width, height)`, with no
     /// catch_unwind, so a panic in the geometry fails the test.
     pub fn test_bounding_rect(&self, node_id: u32) -> (f32, f32, f32, f32) {
-        self.ensure_layout();
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return (0.0, 0.0, 0.0, 0.0);
+        };
+        self.materialize_skipped_ancestors(Some(node_id));
         let doc = self.doc.borrow();
-        let node = self
-            .resolve_node_id(node_id)
-            .and_then(|id| doc.get_node(id))
-            .expect("node exists");
-        let r = bounding_rect_for_node(&doc, node);
-        (r.x, r.y, r.width, r.height)
+        let rect = bounding_rect_for_node(&doc, node_id);
+        (rect.x, rect.y, rect.width, rect.height)
     }
 
     /// The containing block that claimed an out-of-flow box, or `None`
     /// for an in-flow box.
     pub fn test_containing_block(&self, node_id: u32) -> Option<u32> {
+        use style::properties::generated::longhands::position::computed_value::T as Position;
         let node_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        let cb = doc.get_node(node_id)?.oof_containing_block()?;
-        Some(self.external_node_id(cb))
+        let position = doc
+            .primary_styles(node_id)
+            .map_or(Position::Static, |styles| *styles.get_box().get_position());
+        if !matches!(position, Position::Absolute | Position::Fixed) {
+            return None;
+        }
+        let tree = doc.layout.fragments();
+        let frag_id = tree.fragments_for_node(node_id).first().copied()?;
+        let parent = tree.get(frag_id)?.parent?;
+        let parent_node = tree.get(parent)?.node_id?;
+        Some(self.external_node_id(parent_node))
     }
 
-    /// Every `(out-of-flow box, containing block)` claim, sorted. A claim
-    /// lost by a skipped pass is invisible to geometry (the previous pass's
-    /// rect survives in cache) until paint.
+    /// Every `(out-of-flow box, containing block)` claim, sorted.
     pub fn test_oof_containing_blocks(&self) -> Vec<(u32, u32)> {
+        use style::properties::generated::longhands::position::computed_value::T as Position;
         let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
+        let tree = doc.layout.fragments();
         let mut claims: Vec<(u32, u32)> = doc
-            .tree()
-            .iter()
-            .filter_map(|(_, node)| {
-                let cb = node.oof_containing_block()?;
-                Some((self.external_node_id(node.id()), self.external_node_id(cb)))
+            .iter_nodes()
+            .filter_map(|(node_id, _)| {
+                let position = doc
+                    .primary_styles(node_id)
+                    .map_or(Position::Static, |styles| *styles.get_box().get_position());
+                if !matches!(position, Position::Absolute | Position::Fixed) {
+                    return None;
+                }
+                let frag_id = tree.fragments_for_node(node_id).first().copied()?;
+                let parent = tree.get(frag_id)?.parent?;
+                let parent_node = tree.get(parent)?.node_id?;
+                Some((
+                    self.external_node_id(node_id),
+                    self.external_node_id(parent_node),
+                ))
             })
             .collect();
         claims.sort_unstable();
@@ -447,24 +522,53 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
-        };
-        let Some(node) = doc.get_node(node_id) else {
+        let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
-        let kids = node
-            .layout_children()
-            .as_ref()
-            .map(|v| {
-                v.iter()
-                    .copied()
-                    .map(|id| self.external_node_id(id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        kids
+        let boxes = doc.layout.boxes();
+        let mut children = Vec::new();
+        if let Some(box_id) = find_box_for_node(boxes, node_id) {
+            for child in boxes.children(box_id) {
+                let Some(child_node) = boxes.get(child).and_then(|b| b.node_id) else {
+                    continue;
+                };
+                let ext = self.external_node_id(child_node);
+                if !children.contains(&ext) {
+                    children.push(ext);
+                }
+            }
+            return children;
+        }
+        let Some(root) = boxes.root() else {
+            return children;
+        };
+        let mut stack = vec![root];
+        while let Some(box_id) = stack.pop() {
+            let mut kids: Vec<BoxId> = boxes.children(box_id).collect();
+            kids.reverse();
+            stack.extend(kids);
+            let Some(node) = boxes.get(box_id) else {
+                continue;
+            };
+            let Some(child_node) = node.node_id else {
+                continue;
+            };
+            if !is_dom_descendant(&doc, child_node, node_id) {
+                continue;
+            }
+            let parent_node = node
+                .parent
+                .and_then(|parent| boxes.get(parent))
+                .and_then(|parent| parent.node_id);
+            if parent_node.is_some_and(|parent| is_dom_descendant(&doc, parent, node_id)) {
+                continue;
+            }
+            let ext = self.external_node_id(child_node);
+            if !children.contains(&ext) {
+                children.push(ext);
+            }
+        }
+        children
     }
 
     pub fn test_placed_floats(&self, node_id: u32) -> bool {
@@ -474,9 +578,21 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return false;
         };
-        doc.get_node(node_id)
-            .map(|n| n.placed_floats())
-            .unwrap_or(false)
+        let tree = doc.layout.fragments();
+        let Some(frag_id) = tree.fragments_for_node(node_id).first().copied() else {
+            return false;
+        };
+        let mut stack: Vec<_> = tree.children(frag_id).collect();
+        while let Some(id) = stack.pop() {
+            let Some(fragment) = tree.get(id) else {
+                continue;
+            };
+            if fragment.is_float() {
+                return true;
+            }
+            stack.extend(tree.children(id));
+        }
+        false
     }
 
     pub fn test_rehomed_paint_children(&self, node_id: u32) -> Vec<u32> {
@@ -486,39 +602,114 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
-        let Some(node) = doc.get_node(node_id) else {
+        let boxes = doc.layout.boxes();
+        let tree = doc.layout.fragments();
+        let Some(flow_box) = find_box_for_node(boxes, node_id) else {
             return Vec::new();
         };
-        node.rehomed_paint_children()
-            .map(|children| {
-                children
-                    .iter()
-                    .copied()
-                    .map(|id| self.external_node_id(id))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut children = Vec::new();
+        for child_box in boxes.children(flow_box) {
+            if !is_rehomed_paint_child(boxes, tree, node_id, flow_box, child_box) {
+                continue;
+            }
+            let Some(child_node) = boxes.get(child_box).and_then(|b| b.node_id) else {
+                continue;
+            };
+            let ext = self.external_node_id(child_node);
+            if !children.contains(&ext) {
+                children.push(ext);
+            }
+        }
+        children
     }
 
     pub fn test_rehomed_reach(&self, node_id: u32) -> Option<(f32, f32, f32, f32)> {
-        let node_id = self.resolve_node_id(node_id)?;
+        let children = self.test_rehomed_paint_children(node_id);
+        if children.is_empty() {
+            return None;
+        }
         let doc = self.doc.try_borrow().ok()?;
-        doc.get_node(node_id)?.rehomed_reach()
+        let tree = doc.layout.fragments();
+        let mut reach: Option<(f32, f32, f32, f32)> = None;
+        for external in children {
+            let Some(node) = self.resolve_node_id(external) else {
+                continue;
+            };
+            let Some(&frag_id) = tree.fragments_for_node(node).first() else {
+                continue;
+            };
+            let Some(fragment) = tree.get(frag_id) else {
+                continue;
+            };
+            let origin = query::doc_position(tree, frag_id).unwrap_or_default();
+            let rect = fragment.border_rect;
+            let next = (
+                origin.x + rect.x,
+                origin.y + rect.y,
+                origin.x + rect.x + rect.width,
+                origin.y + rect.y + rect.height,
+            );
+            reach = Some(match reach {
+                None => next,
+                Some(current) => (
+                    current.0.min(next.0),
+                    current.1.min(next.1),
+                    current.2.max(next.2),
+                    current.3.max(next.3),
+                ),
+            });
+        }
+        reach
     }
 
     pub fn test_get_inline_aware_rect(&self, node_id: u32) -> (f32, f32, f32, f32) {
-        self.ensure_layout();
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return (0.0, 0.0, 0.0, 0.0);
         };
+        self.materialize_skipped_ancestors(Some(node_id));
         let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
+            Ok(doc) => doc,
             Err(_) => return (0.0, 0.0, 0.0, 0.0),
         };
-        let Some(node) = doc.get_node(node_id) else {
-            return (0.0, 0.0, 0.0, 0.0);
+        let tree = doc.layout.fragments();
+        let mut scroll = query::ScrollState::default();
+        if let Some(root) = tree.root() {
+            scroll.set(root, doc.layout.scroll().get(root));
+        }
+        let rect = bounding_rect_for_node_with_scroll(&doc, node_id, &scroll);
+        let round = |value: f32| (value * 1000.0).round() / 1000.0;
+        (
+            round(rect.x),
+            round(rect.y),
+            round(rect.width),
+            round(rect.height),
+        )
+    }
+
+    pub fn test_client_rects(&self, node_id: u32) -> Vec<(f32, f32, f32, f32)> {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return Vec::new();
         };
-        let rect = bounding_rect_for_node(&doc, node);
-        (rect.x, rect.y, rect.width, rect.height)
+        self.materialize_skipped_ancestors(Some(node_id));
+        let doc = match self.doc.try_borrow() {
+            Ok(doc) => doc,
+            Err(_) => return Vec::new(),
+        };
+        let tree = doc.layout.fragments();
+        let mut scroll = query::ScrollState::default();
+        if let Some(root) = tree.root() {
+            scroll.set(root, doc.layout.scroll().get(root));
+        }
+        query::client_rects(tree, node_id, &scroll)
+            .into_iter()
+            .map(|r| {
+                (
+                    (r.x * 1000.0).round() / 1000.0,
+                    (r.y * 1000.0).round() / 1000.0,
+                    (r.width * 1000.0).round() / 1000.0,
+                    (r.height * 1000.0).round() / 1000.0,
+                )
+            })
+            .collect()
     }
 }

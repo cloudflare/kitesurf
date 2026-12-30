@@ -584,18 +584,18 @@ export interface DOMMatrixReadOnly {
   // readonly isIdentity: boolean;
   translate(tx?: number, ty?: number, tz?: number): DOMMatrix;
   scale(scaleX?: number, scaleY?: number, scaleZ?: number, originX?: number, originY?: number, originZ?: number): DOMMatrix;
-  // scaleNonUniform(scaleX?: number, scaleY?: number): DOMMatrix;
+  scaleNonUniform(scaleX?: number, scaleY?: number): DOMMatrix;
   // scale3d(scale?: number, originX?: number, originY?: number, originZ?: number): DOMMatrix;
   rotate(rotX?: number, rotY?: number, rotZ?: number): DOMMatrix;
-  // rotateFromVector(x?: number, y?: number): DOMMatrix;
+  rotateFromVector(x?: number, y?: number): DOMMatrix;
   rotateAxisAngle(x?: number, y?: number, z?: number, angle?: number): DOMMatrix;
   skewX(sx?: number): DOMMatrix;
   skewY(sy?: number): DOMMatrix;
   multiply(other?: DOMMatrixInit): DOMMatrix;
-  // flipX(): DOMMatrix;
-  // flipY(): DOMMatrix;
-  // inverse(): DOMMatrix;
-  // transformPoint(point?: DOMPointInit): DOMPoint;
+  flipX(): DOMMatrix;
+  flipY(): DOMMatrix;
+  inverse(): DOMMatrix;
+  transformPoint(point?: DOMPointInit): DOMPoint;
   toFloat32Array(): unknown;
   toFloat64Array(): unknown;
   toString(): string;
@@ -615,7 +615,7 @@ export interface DOMPointReadOnly {
   // readonly y: number;
   // readonly z: number;
   // readonly w: number;
-  // matrixTransform(matrix?: DOMMatrixInit): DOMPoint;
+  matrixTransform(matrix?: DOMMatrixInit): DOMPoint;
   toJSON(): object;
 }
 export interface DOMQuad {
@@ -805,7 +805,7 @@ export interface Document extends Node {
   // readonly all: HTMLAllCollection;
   // elementFromPoint(x: number, y: number): Element | null;
   // elementsFromPoint(x: number, y: number): Array<Element>;
-  // caretPositionFromPoint(x: number, y: number, options?: CaretPositionFromPointOptions): CaretPosition | null;
+  caretPositionFromPoint(x: number, y: number, options?: CaretPositionFromPointOptions): CaretPosition | null;
   readonly scrollingElement: Element | null;
   getSelection(): Selection | null;
   readonly fullscreenEnabled: boolean;
@@ -1138,17 +1138,17 @@ export interface Element extends Node {
   // ariaNotify(announcement: string, options?: AriaNotificationOptions): void;
 }
 export interface ElementInternals {
-  // readonly shadowRoot: ShadowRoot | null;
-  // setFormValue(value: (File | string | FormData) | null, state?: (File | string | FormData) | null): void;
-  // readonly form: HTMLFormElement | null;
-  // setValidity(flags?: ValidityStateFlags, message?: string, anchor?: HTMLElement): void;
-  // readonly willValidate: boolean;
-  // readonly validity: ValidityState;
-  // readonly validationMessage: string;
-  // checkValidity(): boolean;
-  // reportValidity(): boolean;
-  // readonly labels: NodeList;
-  // readonly states: CustomStateSet;
+  readonly shadowRoot: ShadowRoot | null;
+  setFormValue(value: (File | string | FormData) | null, state?: (File | string | FormData) | null): void;
+  readonly form: HTMLFormElement | null;
+  setValidity(flags?: ValidityStateFlags, message?: string, anchor?: HTMLElement): void;
+  readonly willValidate: boolean;
+  readonly validity: ValidityState;
+  readonly validationMessage: string;
+  checkValidity(): boolean;
+  reportValidity(): boolean;
+  readonly labels: NodeList;
+  readonly states: CustomStateSet;
   // role: string | null;
   // ariaActiveDescendantElement: Element | null;
   // ariaAtomic: string | null;

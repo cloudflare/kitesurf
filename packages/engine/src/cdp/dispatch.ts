@@ -11,7 +11,6 @@ import type {
   CdpRequest,
   CdpResponse,
   EventEmitter,
-  TargetState,
 } from "./types.ts";
 import type { RequestBlocker } from "../request-blocker.ts";
 import { CdpInvalidParams, CdpMethodNotFound, defineDomain, type CdpDomain } from "./domain.ts";
@@ -22,6 +21,8 @@ import {
   engineSession,
   oopifSession,
   findOopifFrameBySession,
+  pickTarget,
+  requireSessionOwner,
 } from "./target.ts";
 import { pageDomain } from "./page.ts";
 import { runtimeDomain } from "./runtime.ts";
@@ -136,6 +137,7 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
     }
+    if (req.sessionId) requireSessionOwner(ctx, req.sessionId);
     if (req.sessionId && !CONTEXT_STORAGE_METHODS.has(req.method)) {
       const oopif = findOopifFrameBySession(ctx, req.sessionId);
       if (oopif) {
@@ -300,20 +302,8 @@ function methodNotFound(req: CdpRequest): CdpResponse {
   };
 }
 
-function emulationTarget(ctx: DispatchCtx, sessionId: string | undefined): TargetState | null {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return null;
-}
-
 const emulationDomain = defineDomain("Emulation", {
-  context: (ctx, req) => ({ ctx, target: emulationTarget(ctx, req.sessionId) }),
+  context: (ctx, req) => ({ ctx, target: pickTarget(ctx, req.sessionId) }),
   methods: {
     "Emulation.setDeviceMetricsOverride": async ({ ctx, target }, req) => {
       if (!target) return {};

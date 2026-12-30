@@ -305,7 +305,7 @@ function declarativeSchema(form: DeclarativeForm): Record<string, unknown> {
         property.maximum = Number(control.max);
       }
     } else if (type === "radio") {
-      const current = properties[name];
+      const current = Object.hasOwn(properties, name) ? properties[name] : undefined;
       const values = Array.isArray(current?.enum) ? current.enum.slice() : [];
       const value = String(control.value ?? "on");
       if (!values.includes(value)) values.push(value);
@@ -325,7 +325,12 @@ function declarativeSchema(form: DeclarativeForm): Record<string, unknown> {
 
     const description = control?.getAttribute?.("toolparamdescription");
     if (description) property.description = description;
-    properties[name] = property;
+    Object.defineProperty(properties, name, {
+      value: property,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
     if (control?.required === true) required.add(name);
   }
   const schema: Record<string, unknown> = { type: "object", properties };

@@ -10,11 +10,10 @@ use crate::style::transitions::{occurrence_ordinals, AnimationEvent, TransitionE
 use crate::DomHandle;
 
 fn computed(dom: &DomHandle, node_id: u32, longhand: LonghandId) -> String {
-    let doc = dom.doc.borrow();
-    let node = doc
-        .get_node(crate::blitz_node_id(node_id))
-        .expect("node exists");
-    let styles = node.primary_styles().expect("node has primary styles");
+    let doc = dom.doc_for_test().borrow();
+    let styles = doc
+        .primary_styles(crate::wave_node_id(node_id))
+        .expect("node has primary styles");
     let mut out = String::new();
     styles
         .computed_or_resolved_value(longhand, None, &mut out)
@@ -251,13 +250,11 @@ fn transition_events_mint_handle_for_internal_inner_html_descendant() {
     dom.resolve_layout();
     let host = dom.query_selector("#host").expect("query ok") as u32;
     let stale_children: Vec<_> = {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         let handles = dom.node_handles.borrow();
         let host_internal = dom.resolve_node_id(host).expect("mapped host");
-        doc.get_node(host_internal)
-            .expect("live host")
-            .children()
-            .iter()
+        doc.children(host_internal)
+            .into_iter()
             .map(|id| {
                 (
                     id,
@@ -276,17 +273,16 @@ fn transition_events_mint_handle_for_internal_inner_html_descendant() {
     drain_events(&dom);
 
     let new_internal = {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         let host_internal = dom.resolve_node_id(host).expect("mapped host");
-        doc.get_node(host_internal)
-            .expect("live host")
-            .children()
+        doc.children(host_internal)
             .first()
-            .unwrap()
+            .copied()
+            .expect("live child")
     };
     let (stale_internal, stale_child) = stale_children
         .into_iter()
-        .find(|(id, _)| id.as_u64() as u32 == new_internal.as_u64() as u32)
+        .find(|(id, _)| id.index() == new_internal.index())
         .expect("setInnerHtml should reuse an explicitly dropped child slot");
     assert_ne!(stale_internal, new_internal);
     assert!(
@@ -323,20 +319,25 @@ fn opaque_node_of_a_reused_slot_resolves_to_its_current_id() {
     let ops = format!(r#"[{{"kind":"setInnerHtml","node":{host},"html":"<span>new</span>"}}]"#);
     assert_eq!(dom.apply_ops(&ops).expect("innerHTML applied"), 1);
 
-    let doc = dom.doc.borrow();
+    let doc = dom.doc_for_test().borrow();
     let host_internal = dom.resolve_node_id(host).expect("mapped host");
     let span = doc
-        .get_node(host_internal)
-        .expect("live host")
-        .children()
+        .children(host_internal)
         .first()
-        .unwrap();
-    assert_ne!(span.as_u64() >> 32, 1, "the span must sit in a reused slot");
-    let wasm32_opaque = span.as_u64() as u32 as usize;
-    assert_eq!(doc.tree().id_from_opaque(wasm32_opaque), Some(span));
+        .copied()
+        .expect("live child");
+    assert_ne!(span.generation(), 1, "the span must sit in a reused slot");
+    let wasm32_opaque = span.raw() as usize;
+    assert_eq!(wave_dom::NodeId::from_raw(wasm32_opaque as u32), Some(span));
     assert_eq!(
-        doc.tree().id_from_opaque(span.as_u64() as usize),
+        wave_dom::NodeId::from_raw(span.raw() as usize as u32),
         Some(span)
+    );
+    assert!(doc.links(span).is_some());
+    assert!(
+        doc.links(wave_dom::NodeId::from_index(span.index()).expect("slot"))
+            .is_none(),
+        "a stale version-1 id must not alias a reused slot"
     );
 }
 
@@ -946,5 +947,79 @@ fn renaming_an_animation_keeps_document_order_against_other_nodes() {
             (first, "animationstart", "c"),
             (second, "animationend", "b"),
         ],
+    );
+}
+
+fn animated_color(base_css: &str, appended: Option<&str>) -> String {
+    let html = format!(
+        r##"<!DOCTYPE html><html><head><style>{base_css}</style></head>\
+         <body><div id="t">x</div></body></html>"##
+    );
+    let dom = DomHandle::new(&html, "https://test.example/");
+    dom.resolve_layout();
+    if let Some(css) = appended {
+        let head = dom.query_selector("head").expect("query ok") as u32;
+        let style = dom.create_element("style");
+        let text = dom.create_text_node(css);
+        assert!(dom.append_child_node(style, text));
+        assert!(dom.append_child_node(head, style));
+        dom.resolve_layout();
+    }
+    let id = dom.query_selector("#t").expect("query ok") as u32;
+    computed(&dom, id, LonghandId::BackgroundColor)
+}
+
+#[test]
+fn appending_keyframes_updates_a_running_animation() {
+    let anim = "#t{animation:anim 1s paused}";
+    let green = "rgb(0, 128, 0)";
+    let red = "rgb(255, 0, 0)";
+    let unlayered = format!(
+        "{anim}@keyframes anim{{from{{background-color:green}}}}\
+         @layer{{@keyframes anim{{from{{background-color:red}}}}}}"
+    );
+    assert_eq!(
+        animated_color(&unlayered, None),
+        green,
+        "an unlayered keyframes rule beats a layered one"
+    );
+    let layered = format!(
+        "@layer base, override;{anim}\
+         @layer override{{@keyframes anim{{from{{background-color:green}}}}}}\
+         @layer base{{@keyframes anim{{from{{background-color:red}}}}}}"
+    );
+    assert_eq!(
+        animated_color(&layered, None),
+        green,
+        "layer order decides which keyframes rule wins"
+    );
+    let base = format!(
+        "@layer base, override;{anim}\
+         @layer override{{@keyframes anim{{from{{background-color:green}}}}}}"
+    );
+    assert_eq!(
+        animated_color(
+            &base,
+            Some("@layer base{@keyframes anim{from{background-color:red}}}")
+        ),
+        green,
+        "appending lower-priority keyframes leaves the color unchanged"
+    );
+    let lower = format!(
+        "@layer base, override;{anim}\
+         @layer base{{@keyframes anim{{from{{background-color:red}}}}}}"
+    );
+    assert_eq!(
+        animated_color(
+            &lower,
+            Some("@layer override{@keyframes anim{from{background-color:green}}}")
+        ),
+        green,
+        "appending higher-priority keyframes updates the animation"
+    );
+    assert_eq!(
+        animated_color(&lower, None),
+        red,
+        "without a stylesheet change the animation keeps its keyframes"
     );
 }

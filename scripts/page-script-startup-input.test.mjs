@@ -20,6 +20,9 @@ const engineCode = compile(
 const sourceScanCode = compile(
   readFileSync(new URL("../packages/page-script/src/source-scan.ts", import.meta.url), "utf8"),
 );
+const doctypeCode = compile(
+  readFileSync(new URL("../packages/script-gate/src/doctype.ts", import.meta.url), "utf8"),
+);
 const probeCode = compile(
   readFileSync(new URL("../packages/page-script/src/startup-probe.ts", import.meta.url), "utf8"),
 );
@@ -47,7 +50,9 @@ function dependency(values = {}) {
   );
 }
 
-const sourceScan = execute(sourceScanCode);
+const sourceScan = execute(sourceScanCode, {
+  "@kitesurf/script-gate/doctype": execute(doctypeCode),
+});
 const cachedFonts = new Map();
 let bufferCopies = [];
 let uaFontProfile = null;

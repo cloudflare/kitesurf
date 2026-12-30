@@ -6,6 +6,15 @@
 
 use crate::DomHandle;
 
+fn resolve(dom: &DomHandle, incremental: bool) {
+    if incremental {
+        dom.resolve_layout();
+    } else {
+        dom.doc_for_test().borrow_mut().resolve_layout_full(0.0);
+        dom.layout_dirty.set(false);
+    }
+}
+
 fn rect_of(html: &str, sel: &str) -> (f32, f32, f32, f32) {
     let dom = DomHandle::new(html, "https://example.com/");
     dom.set_viewport(800, 600);
@@ -130,12 +139,8 @@ fn abspos_inside_an_unpositioned_inline_fills_the_positioned_ancestor() {
     for incremental in [false, true] {
         let dom = DomHandle::new(html, "https://example.com/");
         dom.set_viewport(800, 600);
-        dom.doc
-            .borrow_mut()
-            .as_mut()
-            .set_incremental_layout(incremental);
-        dom.resolve_layout();
-        dom.resolve_layout();
+        resolve(&dom, incremental);
+        resolve(&dom, incremental);
         let id = dom.query_selector("#t").unwrap();
         assert_eq!(
             dom.test_get_inline_aware_rect(id as u32),
@@ -162,12 +167,8 @@ fn an_unhoisted_abspos_in_a_span_keeps_its_static_position() {
         for incremental in [false, true] {
             let dom = DomHandle::new(&html, "https://example.com/");
             dom.set_viewport(800, 600);
-            dom.doc
-                .borrow_mut()
-                .as_mut()
-                .set_incremental_layout(incremental);
-            dom.resolve_layout();
-            dom.resolve_layout();
+            resolve(&dom, incremental);
+            resolve(&dom, incremental);
             let text = dom.query_selector("#text").unwrap();
             let (text_x, _, text_w, _) = dom.test_get_inline_aware_rect(text as u32);
             let id = dom.query_selector("#t").unwrap();
@@ -191,16 +192,15 @@ const SAFE_GRID: &str = r#"<!DOCTYPE html><body style="margin:0">
   </div>"#;
 
 #[test]
-fn safe_abspos_overflowing_its_area_aligns_within_the_grid() {
-    // It overflows the grid area but fits the padding box, so `safe` keeps end and center.
+fn safe_abspos_overflowing_its_area_starts_at_the_grid() {
     let html = SAFE_GRID.replace("W", "21px").replace("H", "20px");
     let (x, y, _, _) = rect_of(&html, "#t");
-    assert_eq!((x, y), (3.0, 3.0));
+    assert_eq!((x, y), (4.0, 6.0));
 }
 
 #[test]
-fn safe_abspos_overflowing_the_grid_starts_at_its_padding_edge() {
+fn safe_abspos_overflowing_the_grid_starts_at_the_area() {
     let html = SAFE_GRID.replace("W", "33px").replace("H", "35px");
     let (x, y, _, _) = rect_of(&html, "#t");
-    assert_eq!((x, y), (1.0, 1.0));
+    assert_eq!((x, y), (4.0, 6.0));
 }

@@ -184,3 +184,28 @@ fn definite_width_table_honours_percentage_cell_width() {
         "1% of an 800px table should be ~8px; got {a_w}"
     );
 }
+
+#[test]
+fn a_table_is_never_shorter_than_its_content() {
+    // Table style and the expected height of the table around 300px of content.
+    for (table, expected) in [
+        ("height:100px", 300.0),
+        ("max-height:100px", 300.0),
+        ("height:400px;max-height:350px", 350.0),
+        ("height:400px;max-height:100px", 300.0),
+        ("height:100px;border:5px solid;box-sizing:border-box", 310.0),
+    ] {
+        let dom = crate::DomHandle::new(
+            &format!(
+                "<!DOCTYPE html><div id=t style=\"display:table;{table}\">\
+                 <div style=\"width:20px;height:300px\"></div></div>"
+            ),
+            "https://test.example/",
+        );
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let id = crate::test_support::query_selector_id(&dom, "#t");
+        let height = dom.test_get_inline_aware_rect(id).3;
+        assert_eq!(height, expected, "{table}");
+    }
+}

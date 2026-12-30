@@ -6,24 +6,50 @@ Subject: [PATCH] Fast-path simple selector, qualified name, and combinator
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
- parser.rs | 55 +++++++++++++++++++++++++++++++++++++++++++++++++++----
- 1 file changed, 51 insertions(+), 4 deletions(-)
+ parser.rs | 112 ++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 108 insertions(+), 4 deletions(-)
 
 diff --git a/parser.rs b/parser.rs
-index 0d50106..aa6d381 100644
+index 0d50106..1b9c962 100644
 --- a/parser.rs
 +++ b/parser.rs
-@@ -2848,6 +2848,9 @@ where
+@@ -2848,6 +2848,35 @@ where
  }
 
  fn try_parse_combinator(input: &mut CssParser) -> Result<Combinator, ()> {
 +    if input.is_at_end_fast() {
 +        return Err(());
 +    }
++    if let Some(b) = input.peek_byte() {
++        let direct = match b {
++            b'>' => Some(Combinator::Child),
++            b'~' if input.peek_byte_at(1) != Some(b'=') => Some(Combinator::LaterSibling),
++            b'+' => {
++                let numeric = match input.peek_byte_at(1) {
++                    Some(n) if n.is_ascii_digit() => true,
++                    Some(b'.') => matches!(input.peek_byte_at(2), Some(n) if n.is_ascii_digit()),
++                    _ => false,
++                };
++                if numeric {
++                    None
++                } else {
++                    Some(Combinator::NextSibling)
++                }
++            },
++            _ => None,
++        };
++        if let Some(combinator) = direct {
++            input.advance_one();
++            return Ok(combinator);
++        }
++        if matches!(b, b' ' | b'\t') && input.skip_spaces_before_compound() {
++            return Ok(Combinator::Descendant);
++        }
++    }
      let mut any_whitespace = false;
      loop {
          let before_this_token = input.state();
-@@ -2935,10 +2938,16 @@ where
+@@ -2935,10 +2964,16 @@ where
                  },
              }
              match local_name {
@@ -44,7 +70,7 @@ index 0d50106..aa6d381 100644
                  None => sink.push(Component::ExplicitUniversalType),
              }
              Ok(true)
-@@ -3003,10 +3012,39 @@ where
+@@ -3003,10 +3038,56 @@ where
              Err(e) => Err(e.into()),
          };
 
@@ -70,6 +96,23 @@ index 0d50106..aa6d381 100644
 +        }
 +    }
 +
++    if let Some(first) = input.peek_byte() {
++        if first.is_ascii_alphabetic() || first == b'_' || first == b'-' {
++            let start = input.state();
++            if let Some(name) = input.try_parse_ascii_ident() {
++                if !matches!(input.peek_byte(), Some(b'|' | b'/')) {
++                    let value: CowRcStr<'i> = name.into();
++                    return if in_attr_selector {
++                        Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
++                    } else {
++                        default_namespace(Some(value))
++                    };
++                }
++                input.reset(&start);
++            }
++        }
++    }
++
      let start = input.state();
      match input.next_including_whitespace() {
          Ok(Token::Ident(value)) => {
@@ -84,7 +127,7 @@ index 0d50106..aa6d381 100644
              let after_ident = input.state();
              match input.next_including_whitespace() {
                  Ok(&Token::Delim('|')) => {
-@@ -3028,6 +3066,9 @@ where
+@@ -3028,6 +3109,9 @@ where
              }
          },
          Ok(Token::Delim('*')) => {
@@ -94,7 +137,7 @@ index 0d50106..aa6d381 100644
              let after_star = input.state();
              match input.next_including_whitespace() {
                  Ok(&Token::Delim('|')) => {
-@@ -3601,6 +3642,12 @@ where
+@@ -3601,6 +3685,26 @@ where
      P: Parser<'i, Impl = Impl>,
      Impl: SelectorImpl,
  {
@@ -103,6 +146,20 @@ index 0d50106..aa6d381 100644
 +        Some(b'.' | b':' | b'[' | b'#' | b'&' | b'/')
 +    ) {
 +        return Ok(None);
++    }
++    if let Some(delim @ (b'.' | b'#')) = input.peek_byte() {
++        if let Some(name) = input.try_parse_ascii_name(delim) {
++            if state.intersects(SelectorParsingState::AFTER_PSEUDO) {
++                return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++            }
++            let value: CowRcStr<'i> = name.into();
++            let component = if delim == b'.' {
++                Component::Class(value.as_ref().into())
++            } else {
++                Component::ID(value.as_ref().into())
++            };
++            return Ok(Some(SimpleSelectorParseResult::SimpleSelector(component)));
++        }
 +    }
      let start = input.state();
      let token = match input.next_including_whitespace() {

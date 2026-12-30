@@ -54,6 +54,69 @@ function defineAttribute<P extends object, K extends keyof P & string>(
   });
 }
 
+type AttributeMethods = typeof elementAttributes;
+type Reflection = (attributes: AttributeMethods) => Pick<PropertyDescriptor, "get" | "set">;
+
+// How each attribute reflects, by prototype. Parsed elements reflect the same ones through methods
+// of their own, where those of page elements would look an id up in the page.
+const reflections = new Map<object, Map<PropertyKey, Reflection>>();
+
+function reflect(proto: object, name: PropertyKey, reflection: Reflection): void {
+  const own = reflections.get(proto) ?? new Map<PropertyKey, Reflection>();
+  reflections.set(proto, own.set(name, reflection));
+  Object.defineProperty(proto, name, {
+    configurable: true,
+    enumerable: true,
+    ...reflection(elementAttributes),
+  });
+}
+
+const reflectionsOf = (proto: object): Iterable<[PropertyKey, Reflection]> =>
+  reflections.get(proto) ?? [];
+
+const stringReflection =
+  (attrName: string): Reflection =>
+  (attributes) => ({
+    get(this: Element) {
+      const v = attributes.get.call(this, attrName);
+      return v == null ? "" : v;
+    },
+    set(this: Element, value: string) {
+      attributes.set.call(this, attrName, String(value));
+    },
+  });
+
+const booleanReflection =
+  (attrName: string): Reflection =>
+  (attributes) => ({
+    get(this: Element) {
+      return attributes.has.call(this, attrName);
+    },
+    set(this: Element, value: boolean) {
+      if (value) attributes.set.call(this, attrName, "");
+      else attributes.remove.call(this, attrName);
+    },
+  });
+
+// URL getters resolve against baseURI but preserve invalid raw values.
+// https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
+const urlReflection =
+  (attrName: string): Reflection =>
+  (attributes) => ({
+    get(this: Element) {
+      const raw = attributes.get.call(this, attrName);
+      if (raw == null) return "";
+      try {
+        return new URL(raw, this.baseURI || undefined).toString();
+      } catch {
+        return raw;
+      }
+    },
+    set(this: Element, value: string) {
+      attributes.set.call(this, attrName, String(value));
+    },
+  });
+
 // These helpers implement the common Web IDL reflection patterns. Each one
 // takes the prototype and checks the property name against its type, so a
 // typo or a reflection of the wrong kind fails to compile.
@@ -62,17 +125,7 @@ function defineReflectedString<P extends Element>(
   propName: ReflectKey<P, string>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
-      return v == null ? "" : v;
-    },
-    set(this: Element, value: string) {
-      elementAttributes.set.call(this, attrName, String(value));
-    },
-  });
+  reflect(proto, propName, stringReflection(attrName));
 }
 // [LegacyNullToEmptyString] maps null to an empty string.
 function defineReflectedStringNullEmpty<P extends Element>(
@@ -80,38 +133,26 @@ function defineReflectedStringNullEmpty<P extends Element>(
   propName: ReflectKey<P, string>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+      const v = attributes.get.call(this, attrName);
       return v == null ? "" : v;
     },
     set(this: Element, value: string | null) {
       if (value === null) {
-        elementAttributes.set.call(this, attrName, "");
+        attributes.set.call(this, attrName, "");
         return;
       }
-      elementAttributes.set.call(this, attrName, String(value));
+      attributes.set.call(this, attrName, String(value));
     },
-  });
+  }));
 }
 function defineReflectedBoolean<P extends Element>(
   proto: P,
   propName: ReflectKey<P, boolean>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      return elementAttributes.has.call(this, attrName);
-    },
-    set(this: Element, value: boolean) {
-      if (value) elementAttributes.set.call(this, attrName, "");
-      else elementAttributes.remove.call(this, attrName);
-    },
-  });
+  reflect(proto, propName, booleanReflection(attrName));
 }
 // The getter canonicalizes known keywords; the setter preserves the input.
 // https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
@@ -132,19 +173,17 @@ function defineReflectedEnumWithDefaults<P extends Element>(
   invalidDefault: string,
 ): void {
   const lookup = new Set(keywords.map(asciiLowercaseFast));
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+      const v = attributes.get.call(this, attrName);
       if (v == null) return missingDefault;
       const lc = asciiLowercaseFast(String(v));
       return lookup.has(lc) ? lc : invalidDefault;
     },
     set(this: Element, value: string) {
-      elementAttributes.set.call(this, attrName, String(value));
+      attributes.set.call(this, attrName, String(value));
     },
-  });
+  }));
 }
 // A DOMString? enumerated attribute limited to known values reads as null
 // while the content attribute is missing, and setting null removes it.
@@ -158,21 +197,19 @@ function defineReflectedNullableEnum<P extends Element>(
   invalidDefault: string | null,
 ): void {
   const lookup = new Set(keywords.map(asciiLowercaseFast));
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+      const v = attributes.get.call(this, attrName);
       if (v == null) return null;
       const lc = asciiLowercaseFast(String(v));
       if (lc === "") return emptyDefault;
       return lookup.has(lc) ? lc : invalidDefault;
     },
     set(this: Element, value: string | null | undefined) {
-      if (value == null) elementAttributes.remove.call(this, attrName);
-      else elementAttributes.set.call(this, attrName, String(value));
+      if (value == null) attributes.remove.call(this, attrName);
+      else attributes.set.call(this, attrName, String(value));
     },
-  });
+  }));
 }
 function htmlParseInteger(raw: string): number | null {
   const m = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
@@ -189,20 +226,18 @@ function defineReflectedLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+      const raw = attributes.get.call(this, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       return n == null ? def : n;
     },
     set(this: Element, value) {
       const n = value | 0;
-      elementAttributes.set.call(this, attrName, String(n));
+      attributes.set.call(this, attrName, String(n));
     },
-  });
+  }));
 }
 // Clamp parsed values to the element's allowed range.
 function defineClampedLong<P extends Element>(
@@ -213,11 +248,9 @@ function defineClampedLong<P extends Element>(
   max: number,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+      const raw = attributes.get.call(this, attrName);
       if (raw == null) return def;
       const m = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
       if (!m) return def;
@@ -231,33 +264,16 @@ function defineClampedLong<P extends Element>(
     set(this: Element, value) {
       const u = value >>> 0;
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      attributes.set.call(this, attrName, String(n));
     },
-  });
+  }));
 }
-// URL getters resolve against baseURI but preserve invalid raw values.
-// https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
 function defineReflectedUrl<P extends Element>(
   proto: P,
   propName: ReflectKey<P, string>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
-      if (raw == null) return "";
-      try {
-        return new URL(raw, this.baseURI || undefined).toString();
-      } catch {
-        return raw;
-      }
-    },
-    set(this: Element, value: string) {
-      elementAttributes.set.call(this, attrName, String(value));
-    },
-  });
+  reflect(proto, propName, urlReflection(attrName));
 }
 // Unsigned getters map negative and invalid values to their default.
 function defineReflectedUnsignedLong<P extends Element>(
@@ -266,11 +282,9 @@ function defineReflectedUnsignedLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+      const raw = attributes.get.call(this, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n < 0) return def;
@@ -279,9 +293,9 @@ function defineReflectedUnsignedLong<P extends Element>(
     set(this: Element, value) {
       const u = value >>> 0;
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      attributes.set.call(this, attrName, String(n));
     },
-  });
+  }));
 }
 
 // Getters use the default for zero; setters reject it.
@@ -291,11 +305,9 @@ function defineReflectedLimitedPositiveUnsignedLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+      const raw = attributes.get.call(this, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n <= 0 || n > 2147483647) return def;
@@ -313,9 +325,9 @@ function defineReflectedLimitedPositiveUnsignedLong<P extends Element>(
         );
       }
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      attributes.set.call(this, attrName, String(n));
     },
-  });
+  }));
 }
 
 // Textarea dimensions use the default instead of throwing on zero.
@@ -325,11 +337,9 @@ function defineReflectedLimitedPositiveUnsignedLongFallback<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+      const raw = attributes.get.call(this, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n <= 0 || n > 2147483647) return def;
@@ -338,9 +348,9 @@ function defineReflectedLimitedPositiveUnsignedLongFallback<P extends Element>(
     set(this: Element, value) {
       const u = value >>> 0;
       const n = u === 0 || u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      attributes.set.call(this, attrName, String(n));
     },
-  });
+  }));
 }
 
 // Non-negative long setters reject negative values.
@@ -350,11 +360,9 @@ function defineReflectedNonNegativeLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, propName, (attributes) => ({
     get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+      const raw = attributes.get.call(this, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n < 0) return def;
@@ -372,9 +380,9 @@ function defineReflectedNonNegativeLong<P extends Element>(
           "IndexSizeError",
         );
       }
-      elementAttributes.set.call(this, attrName, String(n));
+      attributes.set.call(this, attrName, String(n));
     },
-  });
+  }));
 }
 function asciiLowercaseFast(s: string): string {
   return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 0x20));
@@ -403,11 +411,9 @@ function defineReflectedCrossOrigin<P extends Element>(
       ? unknown
       : { crossOrigin: "a writable string | null attribute" }),
 ): void {
-  Object.defineProperty(proto, "crossOrigin", {
-    configurable: true,
-    enumerable: true,
+  reflect(proto, "crossOrigin", (attributes) => ({
     get(this: Element) {
-      const v = elementAttributes.get.call(this, "crossorigin");
+      const v = attributes.get.call(this, "crossorigin");
       if (v == null) return null;
       const lc = String(v).toLowerCase();
       if (lc === "use-credentials") return "use-credentials";
@@ -415,17 +421,18 @@ function defineReflectedCrossOrigin<P extends Element>(
     },
     set(this: Element, value: string | null) {
       if (value === null || value === undefined) {
-        elementAttributes.remove.call(this, "crossorigin");
+        attributes.remove.call(this, "crossorigin");
         return;
       }
-      elementAttributes.set.call(this, "crossorigin", String(value));
+      attributes.set.call(this, "crossorigin", String(value));
     },
-  });
+  }));
 }
 
 export {
   defineAttribute,
   asciiLowercaseFast,
+  booleanReflection,
   defineClampedLong,
   defineReflectedBoolean,
   defineReflectedCrossOrigin,
@@ -442,4 +449,8 @@ export {
   defineReflectedUrl,
   htmlParseInteger,
   REFERRER_POLICY_KEYWORDS,
+  reflectionsOf,
+  stringReflection,
+  urlReflection,
 };
+export type { AttributeMethods, Reflection };

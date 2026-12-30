@@ -137,14 +137,14 @@ fn a_disconnected_subtree_keeps_its_ancestor_language() {
     let child = element(&dom, "#child");
     assert!(matches(&dom, container, ":lang(de)"));
 
-    let doc_id = dom.doc.borrow().root_node().id();
+    let doc_id = dom.doc.borrow().root();
     assert!(dom.remove_node(root));
     let new_root = dom.create_element("html");
     assert!(dom.set_attribute(new_root, "lang", "zh"));
     let new_root_internal = dom.resolve_node_id(new_root).expect("live node");
     {
         let mut doc = dom.doc.borrow_mut();
-        doc.mutate().append_children(doc_id, &[new_root_internal]);
+        doc.append_child(doc_id, new_root_internal);
     }
 
     assert!(matches(&dom, container, ":lang(de)"));

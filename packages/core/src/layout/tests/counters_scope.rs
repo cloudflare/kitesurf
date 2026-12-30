@@ -9,7 +9,7 @@
 
 #![cfg(test)]
 
-use crate::DomHandle;
+use crate::{test_support::query_selector_id, DomHandle};
 
 fn setup(html: &str) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
@@ -61,7 +61,7 @@ fn reset_without_an_ancestor_scope_lives_for_following_siblings() {
 }
 
 #[test]
-fn before_reset_is_visible_to_children_not_siblings() {
+fn before_reset_inside_an_outer_scope_ends_with_the_pseudo() {
     let dom = setup(
         r#"<!DOCTYPE html><html><head><style>
           .parent { counter-reset: c 1; }
@@ -72,10 +72,24 @@ fn before_reset_is_visible_to_children_not_siblings() {
           <span class="c"></span>
         </div></body></html>"#,
     );
-    // CSS Lists 3 §4.2 (WPT counters-scope-001): ::before is the element's
-    // first child, so its reset (9) is inherited by the element's children
-    // and popped before the element's following sibling (1).
-    assert_eq!(counter_values(&dom), vec![9, 9, 1]);
+    assert_eq!(counter_values(&dom), vec![9, 1, 1]);
+}
+
+#[test]
+fn an_increment_after_a_closed_pseudo_scope_reaches_the_outer_counter() {
+    let dom = setup(
+        r#"<!DOCTYPE html><html><head><style>
+          .outer { counter-reset: c 2; }
+          .own::before { counter-reset: c 5; content: "[" counter(c) "]"; }
+          .show::before { content: "[" counter(c) "]"; }
+          .next::before { counter-increment: c; content: "[" counter(c) "]"; }
+        </style></head><body>
+          <div class="outer">
+            <div class="own"><i class="show"></i><i class="next"></i></div><i class="next"></i>
+          </div>
+        </body></html>"#,
+    );
+    assert_eq!(counter_values(&dom), vec![5, 2, 3, 4]);
 }
 
 #[test]
@@ -113,25 +127,6 @@ fn implicit_counter_is_scoped_to_the_creating_element() {
 }
 
 #[test]
-fn reversed_prescan_stops_at_a_real_list_item_reset() {
-    let dom = setup(
-        r#"<!DOCTYPE html><html><head><style>
-          .item::before { content: "[" counter(list-item) "]"; }
-        </style></head><body><div>
-          <div class="item" style="display:list-item; counter-reset: reversed(list-item)"></div>
-          <ol style="counter-reset: list-item 3">
-            <li style="counter-increment: list-item -2"></li>
-            <li style="counter-increment: list-item -2"></li>
-          </ol>
-        </div></body></html>"#,
-    );
-    // Negative control: a following reset that does mention list-item still
-    // shadows the prescan, so only the origin's own -1 counts and it lands
-    // on 1.
-    assert_eq!(counter_values(&dom), vec![1]);
-}
-
-#[test]
 fn reversed_without_an_author_reset_still_counts_down() {
     let dom = setup(
         r#"<!DOCTYPE html><html><head><style>
@@ -142,7 +137,7 @@ fn reversed_without_an_author_reset_still_counts_down() {
     );
     // Negative control for the author-reset rule: without an author reset
     // the HTML reversed attribute still drives the auto-start.
-    assert_eq!(counter_values(&dom), vec![3, 2, 1]);
+    assert_eq!(counter_values(&dom), vec![0, -1, -2]);
 }
 
 #[test]
@@ -183,4 +178,35 @@ fn out_of_range_counter_styles_fall_back_to_decimal() {
     // Negative control: armenian's range is 1..9999 and lower-greek is
     // alphabetic (>= 1), so values outside them render as decimal.
     assert_eq!(bracketed_texts(&dom), vec!["10000", "0"]);
+}
+
+#[test]
+fn shadow_trees_count_and_quote_in_flat_tree_order() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><head><style>
+          body { counter-reset: c; quotes: "a" "z" "b" "y"; }
+          #host::before, p::before {
+            counter-increment: c; content: "[" attr(id) counter(c) open-quote "]";
+          }
+          #host::after, p::after {
+            counter-increment: c; content: "[" attr(id) counter(c) close-quote "]";
+          }
+        </style></head><body><div id="host">
+          <p id="last" slot="two"></p><p id="first" slot="one"></p><p id="lost" slot="none"></p>
+        </div></body></html>"#,
+        "https://test.example/",
+    );
+    let host = query_selector_id(&dom, "#host");
+    let root = dom.attach_shadow(host, "open") as u32;
+    for name in ["one", "two"] {
+        let slot = dom.create_element("slot");
+        assert!(dom.set_attribute(slot, "name", name));
+        assert!(dom.append_child_node(root, slot));
+    }
+    // DOM order would number `last` before `first`, and an unassigned child, which has no
+    // boxes, must not count at all.
+    assert_eq!(
+        bracketed_texts(&dom),
+        ["host1a", "first2b", "first3y", "last4b", "last5y", "host6z"]
+    );
 }

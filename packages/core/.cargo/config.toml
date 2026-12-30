@@ -52,6 +52,14 @@ build-std = ["std", "panic_unwind"]
 #
 # `+sign-ext` enables i32.extend8_s / i32.extend16_s. Tiny but
 # ubiquitous; saves a couple of bytes per use.
+#
+# `+multivalue`, `+tail-call`, `+extended-const` and `+reference-types` are
+# wasm proposals workerd's V8 supports: LLVM can return pairs in registers,
+# emit `return_call` for tail recursion and fold const expressions.
+# scripts/build-wasm.mjs passes the binaryen `--enable-*` flags for all four.
+# Keep `+relaxed-simd` off: its NaN and rounding results depend on the CPU, and
+# vello's strip coverage needs exact NaN rules on edges that lie on a pixel edge.
+#
 # `-C panic=unwind` here is the SOLE source of the unwind strategy
 # since the profiles moved to the workspace root, whose
 # [profile.release] carries no `panic` key (scene-host-wasm must stay on
@@ -66,7 +74,14 @@ rustflags = [
   "-C",
   "panic=unwind",
   "-C",
-  "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+tail-call",
+  "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+multivalue,+tail-call,+extended-const,+reference-types",
   '--cfg',
   'getrandom_backend="wasm_js"',
+  # Strip file:line:col from panic locations and fold identical panic branches.
+  # Unwind still works; panic logs lose source locations.
+  "-Z",
+  "location-detail=none",
+  # wasm-ld merges data segments by default; pin it explicitly.
+  "-C",
+  "link-arg=--merge-data-segments",
 ]

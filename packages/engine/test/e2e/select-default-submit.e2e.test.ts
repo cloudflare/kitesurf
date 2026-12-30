@@ -5,6 +5,31 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
+test("a listbox reveals its initial selection without pinning later scrolls", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><select size="2" style="width:1ch;overflow:scroll">
+       <option selected>AAAAAA</option>
+     </select>
+     <script>
+       const box = document.querySelector("select");
+       box.focus();
+       box.scrollLeft = 1000;
+       box.dataset.initial = box.scrollLeft;
+     </script>`,
+  );
+  expect(
+    await page.evaluate(async () => {
+      const box = document.querySelector("select")!;
+      await new Promise(requestAnimationFrame);
+      const revealed = box.scrollLeft;
+      box.scrollLeft = 1000;
+      await new Promise(requestAnimationFrame);
+      return [Number(box.dataset.initial) > 0, revealed, box.scrollLeft > 0];
+    }),
+  ).toEqual([true, 0, true]);
+});
+
 const FORM = `<!doctype html><title>f</title>
 <form id=f method=GET action="about:blank">
   <input name=query value="quantum computing">

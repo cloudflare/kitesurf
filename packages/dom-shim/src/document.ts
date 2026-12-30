@@ -4,6 +4,7 @@
 
 // Live and detached Document implementations; parser-backed documents live in parser.ts.
 
+import type { KsNodeIdentity } from "../../core/pkg/kitesurf_core";
 import {
   dom,
   liveDocument,
@@ -17,6 +18,8 @@ import {
   mintedNode,
   makeNodeList,
   makeHtmlCollection,
+  makeTreeCollection,
+  makeClassCollection,
   makeChildrenCollection,
   activeElement,
   readyState,
@@ -36,12 +39,15 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   opts,
-  customElementIsValue,
 } from "./state.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
+import { copyControlState } from "./element/forms/input-state.js";
 import {
   elemNs,
+  localNameSelector,
+  tagNameSelector,
   xmlOwned,
+  detachedDocuments,
   hostIdToDoc,
   elementOwnerIsHtml,
   nodeOwnerDoc,
@@ -50,7 +56,7 @@ import {
   stampedPiIds,
   commentData,
   formBehindProxy,
-  hasParsedHandle,
+  childrenCache,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import {
@@ -66,7 +72,6 @@ import {
   SVG_NS,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
-  MAX_NODE_ANCESTOR_HOPS,
   DOCUMENT_POSITION_PRECEDING,
   DOCUMENT_POSITION_FOLLOWING,
   DOCUMENT_POSITION_CONTAINS,
@@ -125,6 +130,7 @@ import {
   elementsFromPointForRoot,
 } from "./collections.js";
 import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
+import { caretPositionFromPoint, caretRangeFromPoint } from "./caret-position.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
@@ -139,13 +145,26 @@ import {
   adoptSubtree,
   stampOwnerDocument,
   cloneWrapper,
+  cloneSubtreeNode,
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  isEqualNode,
+  nodeHandle,
+  usableBaseURL,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals, nativeDate } from "./internals.js";
-import { withCustomElementReactions } from "./custom-element-reactions.js";
+import {
+  deferReactions,
+  enterSuppressedCloneUpgrades,
+  leaveSuppressedCloneUpgrades,
+  runAsOwnOperation,
+  setIsValue,
+  upgradeCopied,
+  upgradeCreated,
+  withCustomElementReactions,
+} from "./custom-element-reactions.js";
 
 function ksState() {
   return getInternalState();
@@ -170,14 +189,6 @@ function rootViewport(): { w: number; h: number } {
   };
 }
 
-function upgradeIfCustomElement(node: unknown, tag: string): void {
-  const hook: unknown = ksInternals.upgradeCustomElement;
-  if (typeof hook !== "function") return;
-  try {
-    hook(node, tag);
-  } catch {}
-}
-
 // adoptNode and importNode must reject a shadow root but accept a plain
 // DocumentFragment. The input is page-controlled, so every property read is
 // narrowed first. blitz's shadowHostId is >= 0 only for real shadow roots.
@@ -187,6 +198,7 @@ function isShadowRootNode(node: unknown): boolean {
   if (!("_id" in node) || typeof node._id !== "number" || node._id < 0) {
     return false;
   }
+  if (fragmentIds.has(node._id)) return false;
   return dom.shadowHostId(node._id) >= 0;
 }
 
@@ -283,11 +295,17 @@ interface DocumentImpl
     >,
     SharedDocumentTypeGaps {}
 
-type ForeignDocumentMethod =
-  | "querySelector"
-  | "querySelectorAll"
-  | "getElementById"
-  | "getElementsByTagName";
+// What wasm says about a new HTML element depends on its name alone. Pages create thousands of one
+// name, and each answer is an object with three strings.
+const createdIdentities = new Map<string, KsNodeIdentity>();
+const MAX_CREATED_IDENTITIES = 2048;
+const SHARED_FRAGMENT_DIV_INFO: KsNodeIdentity = Object.freeze({
+  nodeType: ELEMENT_NODE,
+  nodeName: "DIV",
+  localName: "div",
+  nodeValue: "",
+});
+
 const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
 const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
 
@@ -318,20 +336,6 @@ function doctypeCompatMode(
   return /^-\/\/w3c\/\/dtd html 4\.01 transitional\/\//i.test(publicId)
     ? "BackCompat"
     : "CSS1Compat";
-}
-
-// DOMPurify calls document.getElementsByTagName on a parsed document, which
-// must not answer from the live DOM. Such a receiver (a registered parsed
-// document) answers with its own method. It isn't a DocumentImpl, whatever the
-// method's `this` type says, so the cast below carries the same fiction.
-function foreignDocumentMethod<K extends ForeignDocumentMethod>(
-  self: unknown,
-  name: K,
-): DocumentImpl[K] | null {
-  if (!self || typeof self !== "object" || !hasParsedHandle(self)) return null;
-  const method: unknown = Reflect.get(self, name);
-  if (typeof method !== "function" || method === DocumentImpl.prototype[name]) return null;
-  return method as DocumentImpl[K];
 }
 
 const documentStyleSheets = new WeakMap<object, ReturnType<typeof makeStyleSheetList>>();
@@ -450,12 +454,37 @@ function parseFontLoadRequest(
   };
 }
 
+function wasmDoctypeChild(docId: number): DocumentTypeNode | null {
+  if (docId < 0) return null;
+  for (const cid of dom.childIds(docId)) {
+    const child = nodeFor(cid);
+    if (child && child.nodeType === DOCTYPE_NODE) return child as DocumentTypeNode;
+  }
+  return null;
+}
+
+const PLAIN_HTML_LOCAL = /^[a-z][a-z0-9_-]*$/;
+
+// Trees with a custom element stay on the node-by-node path until clone-gaps upgrades clones;
+// pages without a definition skip the candidate walk entirely.
+function hasCustomElementCandidates(rootId: number): boolean {
+  if (typeof ksInternals.upgradeParsedCustomElements !== "function") return false;
+  const is = ksInternals.isCustomizedBuiltin ? "*" : "";
+  return dom.customElementCandidates(rootId, true, "", is).length > 0;
+}
+
+function importTemplateContents(doc: DocumentImpl, content: Element, clone: Element): void {
+  for (const child of Array.from(content.childNodes)) {
+    const childClone = doc.importNode(child, true);
+    if (childClone && "_id" in childClone) clone.content?.appendChild(childClone);
+  }
+}
+
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
   declare _writtenDoctype: { name: string; publicId: string; systemId: string } | null | undefined;
   declare _docChildNodes: NodeListCls<NodeBase> | undefined;
-  declare _doctypeMarker: string | null;
   declare _implementation: DOMImplementationCls | undefined;
   // Set on createHTMLDocument documents; undefined on the live document.
   declare _baseUrl: string;
@@ -592,12 +621,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     applyLocalCookieWrite(raw);
     cookieWrites.push(raw);
   }
-  // Blitz drops doctypes during parse, so keep a synthetic node for this document.
   get doctype(): DocumentTypeNode | null {
+    if (this._writtenDoctype === undefined) {
+      const real = wasmDoctypeChild(this._id);
+      if (real) {
+        const info = opts?.doctypeInfo;
+        if (info && !Object.prototype.hasOwnProperty.call(real, "name")) {
+          Object.defineProperty(real, "name", { value: info.name, enumerable: false });
+          Object.defineProperty(real, "publicId", {
+            value: info.publicId,
+            enumerable: false,
+          });
+          Object.defineProperty(real, "systemId", {
+            value: info.systemId,
+            enumerable: false,
+          });
+        }
+        return real;
+      }
+    }
     const info = this._writtenDoctype !== undefined ? this._writtenDoctype : opts?.doctypeInfo;
-    // A null hint says the source has no doctype; undefined keeps the
-    // marker-based fallback for callers that do not pass the hint.
-    if (info === null && !this._doctypeMarker) return null;
+    if (info === null) return null;
     if (!this._doctype) {
       const { name, publicId, systemId } = info ?? { name: "html", publicId: "", systemId: "" };
       const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
@@ -638,7 +682,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     return this._doctype;
   }
-  // Keep the synthetic doctype at its source position without changing Blitz's XHTML sniff.
   get childNodes(): NodeListCls<NodeBase> {
     if (!this._docChildNodes) {
       const self = this;
@@ -646,21 +689,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const list = makeNodeList(() => {
         const ids = Array.from(dom.childIds(id));
         const wasmKids = ids.map((cid) => nodeFor(cid)).filter((n): n is NodeBase => n !== null);
-        // Keep the marker at its source position; leading comments alter Blitz's XHTML sniff.
-        let doctypeIdx = self._doctypeMarker
-          ? wasmKids.findIndex(
-              (n) => n?.nodeType === COMMENT_NODE && n.data === self._doctypeMarker,
-            )
-          : -1;
-        if (doctypeIdx >= 0) {
-          wasmKids.splice(doctypeIdx, 1);
-        } else {
-          doctypeIdx = wasmKids.findIndex((n) => n && n.nodeType === ELEMENT_NODE);
-          if (doctypeIdx < 0) doctypeIdx = wasmKids.length;
-        }
         const doctype = self.doctype;
         if (!doctype || syntheticParent.get(doctype) !== self) return wasmKids;
-        return [...wasmKids.slice(0, doctypeIdx), doctype, ...wasmKids.slice(doctypeIdx)];
+        const index = wasmKids.findIndex((n) => n.nodeType === ELEMENT_NODE);
+        wasmKids.splice(index < 0 ? wasmKids.length : index, 0, doctype);
+        return wasmKids;
       });
       Object.defineProperty(this, "_docChildNodes", {
         value: list,
@@ -709,7 +742,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (isShadowRootNode(node)) {
       throw new DOMException("importNode: cannot import a ShadowRoot", "NotSupportedError");
     }
-    if (node.nodeType === ELEMENT_NODE) {
+    const isDeep =
+      typeof deep === "object" && deep !== null ? !Reflect.get(deep, "selfOnly") : Boolean(deep);
+    const nt = node.nodeType;
+    if (
+      isDeep &&
+      (nt === ELEMENT_NODE || nt === DOCUMENT_FRAGMENT_NODE) &&
+      typeof node._id === "number" &&
+      node._id >= 0 &&
+      nodeHandle(node) === dom &&
+      !hasCustomElementCandidates(node._id)
+    ) {
+      return cloneSubtreeNode(node, true);
+    }
+    if (nt === ELEMENT_NODE) {
       // An element clones through createElementNS, which records its
       // namespace and qualified name; only attribute names and values are
       // copied.
@@ -718,11 +764,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const localName = el.localName || el._info?.localName || "";
       const prefix = el.prefix || null;
       const qname = prefix ? `${prefix}:${localName}` : localName;
-      const clone = this.createElementNS(ns, qname);
+      const clone =
+        ns === HTML_NS && !prefix && localName !== "script" && PLAIN_HTML_LOCAL.test(localName)
+          ? this.createElement(localName)
+          : this.createElementNS(ns, qname);
       try {
         copyImportedAttributes(el, clone);
       } catch {}
-      if (deep && node.childNodes) {
+      upgradeCopied(el, clone);
+      if (localName === "input" || localName === "textarea") copyControlState(el, clone);
+      // The content of a template is not among its children. Reading it first also takes it out of
+      // them in a template that the parser made.
+      const content = isDeep && ns === HTML_NS && localName === "template" ? el.content : undefined;
+      if (content) {
+        enterSuppressedCloneUpgrades();
+        try {
+          importTemplateContents(this, content, clone);
+        } finally {
+          leaveSuppressedCloneUpgrades();
+        }
+      }
+      if (isDeep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
           const childClone = this.importNode(child, true);
@@ -754,7 +816,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
       const frag = this.createDocumentFragment();
-      if (deep && node.childNodes) {
+      if (isDeep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const childClone = this.importNode(node.childNodes[i], true);
           // A child is never a document, so its import is a wrapper (with an _id).
@@ -818,7 +880,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ParentNode mixin members. children is a live HTMLCollection of the
   // element nodes in childNodes.
   get children(): Idl.HTMLCollection {
-    return makeChildrenCollection(this._id);
+    let coll = childrenCache.get(this)?.deref();
+    if (!coll) {
+      coll = makeChildrenCollection(this._id, this);
+      childrenCache.set(this, new WeakRef(coll));
+    }
+    return coll;
   }
   get firstElementChild(): Idl.Element | null {
     const docEl = this.documentElement;
@@ -836,7 +903,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // document.forms is a live, tree-ordered collection with indexed and
   // named access by id or name.
   get forms() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("form");
       const out: Element[] = [];
       for (const id of ids) {
@@ -847,11 +914,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get applets() {
-    return makeHtmlCollection(() => []);
+    return makeTreeCollection(() => []);
   }
   // Plugins never render, but pages probe document.embeds.length.
   get embeds() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("embed");
       const out: Element[] = [];
       for (const id of ids) {
@@ -862,7 +929,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get scripts() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("script");
       const out: Element[] = [];
       for (const id of ids) {
@@ -873,7 +940,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get images() {
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       const ids = dom.querySelectorAll("img");
       const out: Element[] = [];
       for (const id of ids) {
@@ -895,15 +962,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     });
   }
   get anchors() {
-    return makeHtmlCollection(() => {
-      const ids = dom.querySelectorAll("a[name]");
-      const out: Element[] = [];
-      for (const id of ids) {
-        const n = elementFor(id);
-        if (n) out.push(n);
-      }
-      return out;
-    });
+    return makeHtmlCollection(
+      () => {
+        const ids = dom.querySelectorAll("a[name]");
+        const out: Element[] = [];
+        for (const id of ids) {
+          const n = elementFor(id);
+          if (n) out.push(n);
+        }
+        return out;
+      },
+      undefined,
+      undefined,
+      "name",
+    );
   }
   // One live list per document, one sheet per <style> or stylesheet <link>.
   // CSS-in-JS libraries iterate it at boot. insertRule mirrors rules into
@@ -943,9 +1015,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.",
       );
     }
-    // Cross-doc receiver, see getElementsByTagName.
-    const foreign = foreignDocumentMethod(this, "querySelector");
-    if (foreign) return foreign.call(this, selector);
     return scopedQuerySelector(DOCUMENT_ID, selector);
   }
   querySelectorAll(selector: string): NodeListCls<Element> {
@@ -954,14 +1023,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.",
       );
     }
-    const foreign = foreignDocumentMethod(this, "querySelectorAll");
-    if (foreign) return foreign.call(this, selector);
     return scopedQuerySelectorAll(DOCUMENT_ID, selector);
   }
   getElementById(id: string): Element | null {
-    // Cross-doc receiver, see getElementsByTagName.
-    const foreign = foreignDocumentMethod(this, "getElementById");
-    if (foreign) return foreign.call(this, id);
     // DOMString conversion: null searches for "null". No element matches "".
     const key = String(id);
     if (key === "") return null;
@@ -969,14 +1033,14 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return nid >= 0 ? elementFor(nid) : null;
   }
   getElementsByTagName(name: string): HtmlCollectionCls {
-    const foreign = foreignDocumentMethod(this, "getElementsByTagName");
-    if (foreign) return foreign.call(this, name);
-    // Filter `*` in JS: the wasm case-insensitive selector is wrong for
-    // non-ASCII tags (see Element.getElementsByTagName).
+    // The query only narrows the candidates: the name the page sees, with its prefix and case, is
+    // in elemNs rather than in the wasm node, so the filter still decides.
     const qname = String(name);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
-        const cand = scopedQueryElements(DOCUMENT_ID, "*");
+        const cand = Array.from<Element>(
+          scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(qname)),
+        );
         if (qname === "*") return cand;
         return filterByQualifiedName(cand, qname);
       } catch {
@@ -989,9 +1053,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const ns =
       namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
     const ln = String(localName);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
-        const cand = scopedQueryElements(DOCUMENT_ID, "*");
+        const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, localNameSelector(ns, ln)));
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;
@@ -1021,9 +1085,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const cls = String(name)
       .split(/[\t\n\f\r ]+/)
       .filter(Boolean);
-    if (cls.length === 0) return makeHtmlCollection(() => []);
+    if (cls.length === 0) return makeTreeCollection(() => []);
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
-    return makeHtmlCollection(() => {
+    return makeClassCollection(() => {
       try {
         return scopedQueryElements(DOCUMENT_ID, sel);
       } catch {
@@ -1037,17 +1101,32 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createElement(localName: string, options?: string | Idl.ElementCreationOptions): Element;
   createElement(tagName: string, options?: string | Idl.ElementCreationOptions): Element {
     const t = String(tagName);
-    if (t.length === 0 || !isValidXmlName(t)) {
-      throw new DOMException(
-        "createElement: '" + t + "' is not a valid Name",
-        "InvalidCharacterError",
-      );
-    }
-    // DOM 4.5: an HTML document ASCII-lowercases the name; an XML/XHTML
-    // document keeps it, so createElement("I") and createElement("i") stay
-    // distinct there. Both create an element in the HTML namespace.
     const isHtmlDocument = this.contentType === "text/html";
-    const localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
+    const knownHtml = isHtmlDocument ? createdIdentities.get(t) : undefined;
+    let localName: string;
+    let nonAscii = false;
+    if (knownHtml) {
+      localName = t;
+    } else {
+      if (t.length === 0 || !isValidXmlName(t)) {
+        throw new DOMException(
+          "createElement: '" + t + "' is not a valid Name",
+          "InvalidCharacterError",
+        );
+      }
+      // DOM 4.5: an HTML document ASCII-lowercases the name; an XML/XHTML
+      // document keeps it, so createElement("I") and createElement("i") stay
+      // distinct there. Both create an element in the HTML namespace.
+      localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
+      if (isHtmlDocument) {
+        for (let i = 0; i < localName.length; i++) {
+          if (localName.charCodeAt(i) > 0x7f) {
+            nonAscii = true;
+            break;
+          }
+        }
+      }
+    }
     // The HTML entry point lowercases its wasm tag; the verbatim one keeps
     // the case an XML document needs for selectors and serialization.
     const id = isHtmlDocument
@@ -1060,15 +1139,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // HTML elements with pure-ASCII names match wasm's lowercase localName and
     // uppercase nodeName, so elemNs is only needed for XML documents or non-ASCII
     // names (where Rust's to_lowercase differs from ASCII lowercasing).
-    let nonAscii = false;
-    if (isHtmlDocument) {
-      for (let i = 0; i < localName.length; i++) {
-        if (localName.charCodeAt(i) > 0x7f) {
-          nonAscii = true;
-          break;
-        }
-      }
-    }
     if (!isHtmlDocument || nonAscii) {
       // createElement never splits on a colon: prefix is null. viaNS=false
       // keeps the localName getter from slicing the qname.
@@ -1081,15 +1151,24 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The fast path answers from the wasm node name, not this qname; keep it
     // away from an XML element whose case it cannot reproduce.
     if (!isHtmlDocument) fastpathMarkSpecial(id);
-    const node = mintedNode(id, ELEMENT_NODE);
-    if (typeof options === "object" && options !== null && typeof options.is === "string") {
-      customElementIsValue.set(node, options.is);
+    const is = typeof options === "object" && options !== null ? options.is : undefined;
+    if (is !== undefined) setIsValue(id, String(is));
+    const isPlain = isHtmlDocument && !nonAscii;
+    let known = knownHtml;
+    if (isPlain && !known) {
+      const created: KsNodeIdentity = Object.freeze({
+        nodeType: ELEMENT_NODE,
+        nodeName: localName.toUpperCase(),
+        localName,
+        nodeValue: "",
+      });
+      if (createdIdentities.size < MAX_CREATED_IDENTITIES) {
+        createdIdentities.set(localName, created);
+      }
+      known = created;
     }
-    // A defined custom element is constructed synchronously, so its
-    // constructor has run when createElement returns. github's behaviors.js
-    // reads `createElement("turbo-frame").delegate`, set in the constructor.
-    // No connectedCallback: the element is detached.
-    upgradeIfCustomElement(node, localName);
+    const node = mintedNode(id, ELEMENT_NODE, known);
+    upgradeCreated(node, localName, is !== undefined);
     return node;
   }
 
@@ -1161,14 +1240,37 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The namespace lives in elemNs, not in blitz, so the boa-to-blitz
     // fast path must never answer for this node (fastpath.ts).
     fastpathMarkSpecial(id);
-    const node = mintedNode(id, ELEMENT_NODE);
-    if (isHtmlNs) upgradeIfCustomElement(node, localForWasm);
+    const identity: KsNodeIdentity =
+      ns !== null && !isHtmlNs
+        ? {
+            nodeType: ELEMENT_NODE,
+            nodeName: nameForWasm,
+            localName: localForWasm,
+            nodeValue: "",
+            namespaceURI: ns,
+          }
+        : {
+            nodeType: ELEMENT_NODE,
+            nodeName: isHtmlNs
+              ? nameForWasm.replace(/[a-z]/g, (c) => c.toUpperCase())
+              : nameForWasm,
+            localName: localForWasm,
+            nodeValue: "",
+          };
+    const node = mintedNode(id, ELEMENT_NODE, identity);
+    if (isHtmlNs) upgradeCreated(node, localForWasm);
     return node;
   }
   createTextNode(data: string): TextNode {
     // WebIDL DOMString conversion preserves "null" and "undefined".
-    const id = dom.createTextNode(String(data));
-    return mintedNode(id, TEXT_NODE);
+    const text = String(data);
+    const id = dom.createTextNode(text);
+    return mintedNode(id, TEXT_NODE, {
+      nodeType: TEXT_NODE,
+      nodeName: "#text",
+      localName: "",
+      nodeValue: text,
+    });
   }
   // Blitz has no detached attributes, so this builds the same Attr object
   // that .attributes uses, with no owner element.
@@ -1196,7 +1298,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const id = dom.createComment(text);
     // Blitz's create_comment_node takes no data, so keep it here.
     commentData.set(id, text);
-    return mintedNode(id, COMMENT_NODE);
+    return mintedNode(id, COMMENT_NODE, {
+      nodeType: COMMENT_NODE,
+      nodeName: "#comment",
+      localName: "",
+      nodeValue: text,
+    });
   }
   // Limitation: wasm has no PI nodes, so a PI is a Text node stamped with
   // nodeType 7, nodeName and target. DetachedDocument does the same.
@@ -1248,7 +1355,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createDocumentFragment(): DocumentFragmentImpl {
     const id = dom.createElement("div");
     fragmentIds.add(id);
-    return mintedNode(id, DOCUMENT_FRAGMENT_NODE);
+    return mintedNode(id, DOCUMENT_FRAGMENT_NODE, SHARED_FRAGMENT_DIV_INFO);
   }
   createTreeWalker(root: Idl.Node, whatToShow?: number, filter?: Idl.NodeFilter | null) {
     // A non-Node root is a TypeError. A numeric nodeType stands in for the
@@ -1336,7 +1443,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         while (tmp.firstChild) {
           const child = tmp.firstChild;
           inserted.push(child);
-          target.host.insertBefore(child, target.before);
+          // A written script finds the elements written before it upgraded, as the parser would
+          // have left them.
+          runAsOwnOperation(() => target.host.insertBefore(child, target.before));
         }
         // HTML document.write() parses with declarative shadow roots enabled.
         // Run after insertion so a top-level `<template shadowrootmode>` attaches
@@ -1367,19 +1476,17 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     this._writtenCompatMode = "CSS1Compat";
     if (this._doctype) syntheticParent.delete(this._doctype);
     this._doctype = undefined;
-    if (this._doctypeMarker) {
-      const marker = this._doctypeMarker;
-      try {
-        for (const cid of dom.childIds(this._id)) {
-          const n = nodeFor(cid);
-          if (n && n.nodeType === COMMENT_NODE && n.nodeValue === marker) {
-            dom.removeNode(cid);
-            break;
-          }
+    let removedDoctype = false;
+    try {
+      for (const cid of dom.childIds(this._id)) {
+        const n = nodeFor(cid);
+        if (n?.nodeType === DOCTYPE_NODE) {
+          dom.removeNode(cid);
+          removedDoctype = true;
         }
-      } catch {}
-    }
-    this._doctypeMarker = null;
+      }
+    } catch {}
+    if (removedDoctype) bumpMutationSeq(undefined, true);
     this._writeAnchors.clear();
     return this;
   }
@@ -1628,7 +1735,19 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   elementsFromPoint(x: number, y: number): Element[] {
     return elementsFromPointForRoot(x, y, this);
   }
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): ReturnType<typeof caretPositionFromPoint> {
+    return caretPositionFromPoint(arguments.length, x, y, options);
+  }
+  caretRangeFromPoint(x?: number, y?: number): ReturnType<typeof caretRangeFromPoint> {
+    return caretRangeFromPoint(x, y);
+  }
 }
+
+deferReactions(DocumentImpl.prototype, ["adoptNode", "execCommand"]);
 
 // Document's [Unscopable] ParentNode names, plus the ChildNode names it
 // inherits from NodeBase but should not have. Event handler content
@@ -1849,6 +1968,7 @@ class DetachedDocument implements Idl.Document {
   declare _baseUrl: string;
   declare _contentType: string;
   declare _isHtml: boolean;
+  declare _base: { readonly seq: number; readonly url: string } | undefined;
   declare _implementation: DOMImplementationCls | undefined;
   // The namespace createDocument() was given; null for createHTMLDocument
   // and DOMParser. contentType and the element factories branch on it.
@@ -1867,8 +1987,16 @@ class DetachedDocument implements Idl.Document {
   get documentURI() {
     return this._baseUrl || "about:blank";
   }
-  get baseURI() {
-    return documentBaseURI(this._baseUrl || "about:blank");
+  // The page's own <base> says nothing about another document. Each URL that an element reflects
+  // asks for this, so it is looked up once until something changes.
+  get baseURI(): string {
+    const seq = getInternalState().mutationSeq | 0;
+    if (this._base?.seq !== seq) {
+      const href = this.querySelector("base[href]")?.getAttribute("href");
+      const url = (href && usableBaseURL(href, this.URL)) || this.URL;
+      Object.defineProperty(this, "_base", { value: { seq, url }, configurable: true });
+    }
+    return this._base?.url ?? this.URL;
   }
   get characterSet() {
     return "UTF-8";
@@ -1921,6 +2049,7 @@ class DetachedDocument implements Idl.Document {
       enumerable: false,
     });
     hostIdToDoc.set(hostId, this);
+    detachedDocuments.add(this);
     fastpathMarkSpecial(hostId);
     Object.defineProperty(this, "nodeType", {
       value: DOCUMENT_NODE,
@@ -2396,19 +2525,7 @@ class DetachedDocument implements Idl.Document {
     return this.lookupNamespaceURI(null) === ns;
   }
   isEqualNode(other: Idl.Node | null) {
-    if (!other || other.nodeType !== DOCUMENT_NODE) return false;
-    // Documents compare by children only, not by URL or other metadata.
-    const a = this.childNodes;
-    const b = other.childNodes;
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      const ai = a[i],
-        bi = b[i];
-      if (!ai || !bi) return ai === bi;
-      if (typeof ai.isEqualNode !== "function") return false;
-      if (!ai.isEqualNode(bi)) return false;
-    }
-    return true;
+    return isEqualNode(this, other);
   }
   cloneNode(deep?: boolean): DetachedDocument {
     const c = new DetachedDocument();
@@ -2476,12 +2593,11 @@ class DetachedDocument implements Idl.Document {
     }
     // Wasm-backed descendants reach _hostId through their parent chain.
     const otherId = (other as { _id?: unknown })._id;
-    if (typeof otherId !== "number") return false;
+    if (typeof otherId !== "number" || nodeHandle(other) !== dom) return false;
     try {
       if (otherId === this._hostId) return true;
       let cur = otherId;
-      let safety = 0;
-      while (safety < MAX_NODE_ANCESTOR_HOPS) {
+      while (true) {
         let p;
         try {
           p = dom.parentId(cur);
@@ -2491,7 +2607,6 @@ class DetachedDocument implements Idl.Document {
         if (p < 0 || p === cur) return false;
         if (p === this._hostId) return true;
         cur = p;
-        safety++;
       }
     } catch {}
     return false;
@@ -2863,6 +2978,12 @@ class DetachedDocument implements Idl.Document {
     return [];
   }
   set adoptedStyleSheets(_v) {}
+  caretPositionFromPoint(_x: number, _y: number): null {
+    return null;
+  }
+  caretRangeFromPoint(_x?: number, _y?: number): null {
+    return null;
+  }
   getSelection(): null {
     return null;
   }
@@ -3176,6 +3297,16 @@ for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
   Object.defineProperties(proto, Object.getOwnPropertyDescriptors(sharedDocumentMembers));
 }
 
+deferReactions(DetachedDocument.prototype, [
+  "appendChild",
+  "insertBefore",
+  "replaceChild",
+  "append",
+  "prepend",
+  "replaceChildren",
+  "adoptNode",
+]);
+
 // Keep XMLDocument's interface identity separate from other Document nodes.
 class XMLDocument extends DetachedDocument implements Idl.XMLDocument {
   static [Symbol.hasInstance](v: unknown): boolean {
@@ -3278,9 +3409,10 @@ ksInternals.reportException = reportException;
 // For page-script's HTMLElement constructor: a wrapper with no upgrade.
 // `new CustomElementCtor()` already runs the user constructor, and a
 // second run throws when V8 re-initializes private fields.
-ksInternals.createElementNoUpgrade = (tag: string) => {
+ksInternals.createElementNoUpgrade = (tag, is) => {
   try {
     const id = dom.createElement(String(tag).toLowerCase());
+    if (is !== undefined) setIsValue(id, is);
     return nodeFor(id);
   } catch {
     return null;

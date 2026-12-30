@@ -10,6 +10,8 @@ import {
   HTMLOptionsCollectionCls,
   OPTIONS_OWNER_SYM,
   elementDocument,
+  elementFor,
+  dom,
   ksGlobal,
 } from "../../state.js";
 import { optionSelected, optionsCache } from "../../registries.js";
@@ -17,6 +19,8 @@ import { NodeBase } from "../../node-base.js";
 import { defineReflectedUnsignedLong } from "../reflect.js";
 import { resolveFormOwner } from "./listed.js";
 import {
+  selectOptionAt,
+  selectOptionIndex,
   selectOptions,
   resyncSelectLabel,
   selectedOptionsOf,
@@ -24,6 +28,8 @@ import {
   ownerSelectOf,
   cachedSingleSelectChoice,
   explicitlySelected,
+  storeSelectedness,
+  clearOptionSelectedness,
 } from "./select-options.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
@@ -86,6 +92,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
       () => selectOptions(this),
       HTMLOptionsCollectionCls,
       OPTIONS_OWNER_SYM ? { [OPTIONS_OWNER_SYM]: this } : undefined,
+      "tree",
     );
     optionsCache.set(this, coll);
     return coll;
@@ -109,9 +116,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     resyncSelectLabel(this);
   }
   item(index: number) {
-    const opts = selectOptions(this);
-    const i = Number(index) >>> 0;
-    return i < opts.length ? opts[i] : null;
+    return selectOptionAt(this, Number(index) >>> 0);
   }
   namedItem(name: string) {
     if (!name) return null;
@@ -129,15 +134,21 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   set selectedIndex(n) {
     const idx = Number(n);
     const opts = selectOptions(this);
+    let chosen: HTMLOptionElement | null = null;
     for (let i = 0; i < opts.length; i++) {
-      opts[i].selected = i === idx;
+      if (i === idx) {
+        storeSelectedness(opts[i], { selected: true, dirty: true });
+        chosen = opts[i];
+      } else {
+        clearOptionSelectedness(opts[i]);
+      }
     }
-    if (idx >= 0 && idx < opts.length) selectClearedWith.delete(this);
+    if (chosen) selectClearedWith.delete(this);
     else selectClearedWith.set(this, opts);
-    resyncSelectLabel(this);
+    resyncSelectLabel(this, chosen);
   }
   get selectedOptions() {
-    return makeHtmlCollection(() => selectedOptionsOf(this));
+    return makeHtmlCollection(() => selectedOptionsOf(this), undefined, undefined, "select");
   }
   get value() {
     const first = selectedOptionsOf(this)[0];
@@ -146,15 +157,18 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   set value(v) {
     const str = String(v);
     const opts = selectOptions(this);
-    let matched = false;
+    let matched: HTMLOptionElement | null = null;
     for (const o of opts) {
-      const match = !matched && o.value === str;
-      o.selected = match;
-      if (match) matched = true;
+      if (matched === null && o.value === str) {
+        storeSelectedness(o, { selected: true, dirty: true });
+        matched = o;
+      } else {
+        clearOptionSelectedness(o);
+      }
     }
     if (matched) selectClearedWith.delete(this);
     else selectClearedWith.set(this, opts);
-    resyncSelectLabel(this);
+    resyncSelectLabel(this, matched);
   }
   add(
     item: Idl.HTMLOptionElement | Idl.HTMLOptGroupElement,
@@ -170,8 +184,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     if (before == null) {
       refNode = null;
     } else if (typeof before === "number") {
-      const opts = selectOptions(this);
-      refNode = before >= 0 && before < opts.length ? opts[before] : null;
+      refNode = before >= 0 ? selectOptionAt(this, before) : null;
     } else if (before instanceof NodeBase) {
       refNode = before;
     } else {
@@ -187,10 +200,8 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
       if (this.parentNode) this.parentNode.removeChild(this);
       return;
     }
-    const opts = selectOptions(this);
-    const i = Number(index) | 0;
-    if (i >= 0 && i < opts.length) {
-      const o = opts[i];
+    const o = selectOptionAt(this, Number(index) | 0);
+    if (o) {
       if (o.parentNode) o.parentNode.removeChild(o);
       resyncSelectLabel(this);
     }
@@ -248,7 +259,7 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     const bool = !!v;
     const owner = ownerSelectOf(this);
     if (owner) selectClearedWith.delete(owner);
-    optionSelected.set(this._id, { selected: bool, dirty: true });
+    storeSelectedness(this, { selected: bool, dirty: true });
     let p = this.parentNode;
     while (p && !(p instanceof HTMLSelectElement)) {
       p = p.parentNode;
@@ -257,12 +268,12 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
       if (bool && !p.multiple) {
         const siblings = selectOptions(p);
         for (const o of siblings) {
-          if (o !== this) {
-            optionSelected.set(o._id, { selected: false, dirty: true });
-          }
+          if (o !== this) clearOptionSelectedness(o);
         }
+        resyncSelectLabel(p, p === owner ? this : undefined);
+      } else {
+        resyncSelectLabel(p);
       }
-      resyncSelectLabel(p);
     }
   }
   __ksSetSelectednessUndirty(bool: unknown): void {
@@ -287,8 +298,7 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
       p = p.parentNode;
     }
     if (!p) return 0;
-    const opts = selectOptions(p);
-    const i = opts.indexOf(this);
+    const i = selectOptionIndex(p, this);
     return i >= 0 ? i : 0;
   }
   get form(): HTMLFormElement | null {
@@ -334,5 +344,27 @@ class HTMLOptGroupElement extends HTMLElement implements Idl.HTMLOptGroupElement
 installValidityMixin(HTMLSelectElement);
 
 defineReflectedUnsignedLong(HTMLSelectElement.prototype, "size", "size", 0);
+
+// Reveal the initial selection at the first rendering opportunity, after
+// parser scripts can set offsets. Later user scrolling must stick.
+export function revealInitialListboxSelections(ids: readonly number[]): void {
+  const owner = dom;
+  ksGlobal.requestAnimationFrame?.(() => {
+    if (owner !== dom) return;
+    for (const id of ids) {
+      const select = elementFor(id);
+      if (!(select instanceof HTMLSelectElement) || !select.isConnected) continue;
+      if (!select.multiple && select.size <= 1) continue;
+      const option = selectedOptionsOf(select)[0];
+      if (!option) continue;
+      const top = select.getBoundingClientRect().top + select.clientTop;
+      const bottom = top + select.clientHeight;
+      const row = option.getBoundingClientRect();
+      if (row.top < top) select.scrollTop += row.top - top;
+      else if (row.bottom > bottom) select.scrollTop += row.bottom - bottom;
+      if (select.scrollLeft !== 0) select.scrollLeft = 0;
+    }
+  });
+}
 
 export { HTMLOptGroupElement, HTMLOptionElement, HTMLSelectElement };

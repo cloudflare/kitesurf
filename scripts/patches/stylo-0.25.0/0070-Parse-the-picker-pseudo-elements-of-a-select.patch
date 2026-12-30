@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Parse the picker pseudo-elements of a select
+
+css-forms names the icon of a select ::picker-icon and its popup
+::picker(select). The servo build knew neither, so a rule that lists one of
+them next to the select itself was dropped as a whole.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ servo/selector_parser.rs | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
+index cf46523..69c2b02 100644
+--- a/servo/selector_parser.rs
++++ b/servo/selector_parser.rs
+@@ -56,6 +56,8 @@ pub enum PseudoElement {
+     // their appropriate styles.
+     ColorSwatch,
+     FileSelectorButton,
++    Picker,
++    PickerIcon,
+     Placeholder,
+     SliderFill,
+     SliderThumb,
+@@ -95,6 +97,8 @@ impl ToCss for PseudoElement {
+             Marker => "::marker",
+             ColorSwatch => "::color-swatch",
+             FileSelectorButton => "::file-selector-button",
++            Picker => "::picker(select)",
++            PickerIcon => "::picker-icon",
+             Placeholder => "::placeholder",
+             SliderFill => "::slider-fill",
+             SliderTrack => "::slider-track",
+@@ -123,6 +127,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
+                 | Self::Marker
+                 | Self::Placeholder
+                 | Self::FileSelectorButton
++                | Self::PickerIcon
+                 | Self::DetailsContent
+         )
+     }
+@@ -268,6 +273,8 @@ impl PseudoElement {
+             | PseudoElement::ColorSwatch
+             | PseudoElement::FileSelectorButton
+             | PseudoElement::Marker
++            | PseudoElement::Picker
++            | PseudoElement::PickerIcon
+             | PseudoElement::Placeholder
+             | PseudoElement::DetailsContent
+             | PseudoElement::SliderFill
+@@ -741,6 +748,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+             "backdrop" => Backdrop,
+             "selection" => Selection,
+             "file-selector-button" => FileSelectorButton,
++            "picker-icon" => PickerIcon,
+             "first-letter" => FirstLetter,
+             "first-line" => FirstLine,
+             "marker" => Marker,
+@@ -809,6 +817,21 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+         Ok(pseudo_element)
+     }
+
++    fn parse_functional_pseudo_element(
++        &self,
++        name: &str,
++        parser: &mut CssParser<'i>,
++    ) -> Result<PseudoElement, ParseError> {
++        if name.eq_ignore_ascii_case("picker")
++            && parser.expect_ident()?.eq_ignore_ascii_case("select")
++        {
++            return Ok(PseudoElement::Picker);
++        }
++        Err(ParseError::custom(
++            SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
++        ))
++    }
++
+     fn default_namespace(&self) -> Option<Namespace> {
+         self.namespaces.default.as_ref().map(|ns| ns.clone())
+     }

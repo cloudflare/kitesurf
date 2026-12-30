@@ -5,7 +5,6 @@
 #![cfg(test)]
 
 use crate::DomHandle;
-use blitz_dom::node::{ImageData, SpecialElementData};
 
 fn first_fill_rgb(tree: &usvg::Tree) -> Option<(u8, u8, u8)> {
     fn walk(node: &usvg::Node) -> Option<(u8, u8, u8)> {
@@ -27,16 +26,9 @@ fn icon_tree(html: &str) -> usvg::Tree {
     dom.resolve_layout();
     let id = dom.query_selector(".icon").unwrap_or(-1);
     assert!(id > 0, ".icon must match");
-    let doc = dom.doc.borrow();
-    let node = doc.get_node(crate::blitz_node_id(id as u32)).expect("node");
-    let elem = node.element_data().expect("element");
-    match elem.special_data() {
-        SpecialElementData::Image(data) => match &**data {
-            ImageData::Svg(svg) => (*svg.tree).clone(),
-            _ => panic!("expected svg image data"),
-        },
-        _ => panic!("no image data on .icon"),
-    }
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.svgs.tree(crate::wave_node_id(id as u32));
+    usvg::Tree::clone(tree.expect("svg tree"))
 }
 
 #[test]

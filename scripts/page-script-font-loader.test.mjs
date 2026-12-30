@@ -15,14 +15,23 @@ const compilerOptions = {
   target: ts.ScriptTarget.ES2022,
   esModuleInterop: true,
 };
-const transpile = (file) =>
+const transpile = (file, packageName = "page-script") =>
   ts.transpileModule(
-    readFileSync(new URL(`../packages/page-script/src/${file}`, import.meta.url), "utf8"),
+    readFileSync(new URL(`../packages/${packageName}/src/${file}`, import.meta.url), "utf8"),
     { compilerOptions },
   ).outputText;
 const fontLoaderCode = transpile("font-loader.ts");
+const doctype = {};
+runInContext(transpile("doctype.ts", "script-gate"), createContext({ exports: doctype }));
 const sourceScan = {};
-runInContext(transpile("source-scan.ts"), createContext({ exports: sourceScan }));
+const requireDoctype = (name) => {
+  assert.equal(name, "@kitesurf/script-gate/doctype");
+  return doctype;
+};
+runInContext(
+  transpile("source-scan.ts"),
+  createContext({ exports: sourceScan, require: requireDoctype }),
+);
 // The loader takes the engine's scan of the page source.
 const scan = (html) => sourceScan.scanSourceFonts(html);
 
@@ -51,8 +60,11 @@ const FACES = {
   Arab: { url: "NotoSansArabic.shaping.otf", fallback: "NotoSansArabic.ttf", size: 1800 },
   Hebr: { url: "NotoSansHebrew.shaping.otf", fallback: "NotoSansHebrew.ttf", size: 1900 },
   Deva: { url: "NotoSansDevanagari.shaping.otf", fallback: "NotoSansDevanagari.ttf", size: 2000 },
+  Thai: { url: "NotoSansThai.shaping.otf", fallback: "NotoSansThai.ttf", size: 2300 },
 };
 const size = (face) => FACES[face].size;
+const THAI_DICT = "Thai.linebreak.bin";
+const DICT_BYTES = 640;
 
 const REGISTER_EXPORTS = [
   "register_ua_fonts",
@@ -62,6 +74,7 @@ const REGISTER_EXPORTS = [
   "register_cjk_font",
   "register_cjk_region_font",
   "register_script_font",
+  "register_line_dictionary",
 ];
 
 // core's NOTO_PROFILE (packages/core/src/resources/fonts.rs), in register_ua_fonts face order.
@@ -100,6 +113,7 @@ const emojiCall = ["register_emoji_font", size("emoji")];
 const cjkCall = ["register_cjk_font", size("cjk")];
 const cjkRegionCall = (region) => ["register_cjk_region_font", size(region), region];
 const scriptCall = (tag) => ["register_script_font", size(tag), tag];
+const dictCall = (tag) => ["register_line_dictionary", DICT_BYTES, tag];
 
 function dependency(values = {}) {
   return new Proxy(
@@ -198,13 +212,13 @@ function loadFontLoader(
     if (failing.has(url)) return Promise.resolve(response(404));
     return new Promise((resolve) => pending.set(url, resolve));
   };
-  const respond = (face, result) => {
-    const url = ASSET_ORIGIN + FACES[face].url;
+  const respondUrl = (url, result) => {
     const resolve = pending.get(url);
     assert.ok(resolve, `${url} was not requested`);
     pending.delete(url);
     resolve(result);
   };
+  const respond = (face, result) => respondUrl(ASSET_ORIGIN + FACES[face].url, result);
 
   const modules = {
     "./wasm-glue.js": dependency(wasmGlue),
@@ -240,6 +254,11 @@ function loadFontLoader(
     finishUpgradeCalls: () => finishUpgradeCalls,
     requested,
     arrive: (...faces) => faces.forEach((face) => respond(face, response(200, size(face)))),
+    arrivePath: (path, byteLength) => respondUrl(ASSET_ORIGIN + path, response(200, byteLength)),
+    failPath: (path) => {
+      failing.add(ASSET_ORIGIN + path);
+      respondUrl(ASSET_ORIGIN + path, response(404));
+    },
     arriveFull: (face) => {
       const url = ASSET_ORIGIN + FACES[face].fallback;
       const resolve = pending.get(url);
@@ -269,7 +288,9 @@ function assertRegistered(calls, core, groups) {
 
 test("bytes-only prefetch stages without registering; demand releases groups", async () => {
   const page = loadFontLoader();
-  const faces = Object.keys(FACES).filter((face) => !["Hebr", "Deva", "JP", "math"].includes(face));
+  const faces = Object.keys(FACES).filter(
+    (face) => !["Hebr", "Deva", "JP", "math", "Thai"].includes(face),
+  );
   page.loader.startFontPrefetch(
     scan('<p style="font-family: serif">中 ع 😀</p><pre>x</pre><ul><li>a</li></ul>'),
   );
@@ -396,10 +417,10 @@ test("a page with named references probes its parsed text once", () => {
 
 test("the probe leaves faces the deferred stash is fetching to the stash", async () => {
   const page = loadFontLoader();
-  page.loader.startFontPrefetch(scan("<p>&#x21BB; &#x25BE;</p>"));
+  page.loader.startFontPrefetch(scan("<p>&#x21BB; &#x25BE; \u65E5\u304B \u0639 \u{1F600}</p>"));
   const dom = { nonLatinTextWrites: () => 1, textUsesCodepoints: () => true };
   page.loader.demandFacesForScriptText(dom);
-  for (const face of ["symbols", "symbols2", "math"]) {
+  for (const face of ["symbols", "symbols2", "math", "cjk", "JP", "Arab", "emoji"]) {
     const url = ASSET_ORIGIN + FACES[face].url;
     assert.equal(page.requested.filter((u) => u === url).length, 1, `${face} fetched once`);
   }
@@ -448,6 +469,68 @@ test("script-inserted symbol and math text demands its faces, in phases", async 
     ["register_symbol_fonts", 0, size("symbols2")],
     ["register_symbol_fonts", size("symbols"), 0],
   ]);
+});
+
+test("Thai text on the late path registers its dictionary before the font", async () => {
+  const page = loadFontLoader();
+  const done = page.loader.ensureFontsRegistered(scan("<p>สวัสดี</p>"));
+  assert.ok([FACES.Thai.url, THAI_DICT].every((p) => page.requested.includes(ASSET_ORIGIN + p)));
+  // The font lands before the dictionary; the dictionary still registers first.
+  page.arrive("sans", "sansItalic", "Thai");
+  await drainFetchCallbacks();
+  assert.equal(
+    page.calls.some(([n]) => n === "register_script_font"),
+    false,
+  );
+  page.arrivePath(THAI_DICT, DICT_BYTES);
+  await done;
+  await Promise.all(page.loader.scriptPendingPromises());
+  assert.deepEqual(page.calls.slice(1), [dictCall("Thai"), scriptCall("Thai")]);
+});
+
+test("Thai text on the prefetch path stages its dictionary before the font", async () => {
+  const page = loadFontLoader();
+  page.loader.startFontPrefetch(scan("<p>สวัสดี</p>"));
+  assert.ok([FACES.Thai.url, THAI_DICT].every((p) => page.requested.includes(ASSET_ORIGIN + p)));
+  page.arrive("sans", "sansItalic", "Thai");
+  page.arrivePath(THAI_DICT, DICT_BYTES);
+  await page.loader.awaitDeferredFontBytes();
+  assert.equal(page.loader.demandDeferredFonts(), true);
+  assert.deepEqual(page.calls.slice(1), [dictCall("Thai"), scriptCall("Thai")]);
+});
+
+test("Hebrew requests no line-break dictionary on either path", () => {
+  for (const start of [
+    (loader) => loader.ensureFontsRegistered(scan("<p>שלום</p>")),
+    (loader) => loader.startFontPrefetch(scan("<p>שלום</p>")),
+  ]) {
+    const page = loadFontLoader();
+    start(page.loader);
+    assert.ok(page.requested.includes(ASSET_ORIGIN + FACES.Hebr.url));
+    assert.equal(
+      page.requested.some((u) => u.endsWith(".linebreak.bin")),
+      false,
+    );
+  }
+});
+
+test("a dictionary that fails to load still registers the script font", async () => {
+  const page = loadFontLoader();
+  const done = page.loader.ensureFontsRegistered(scan("<p>สวัสดี</p>"));
+  page.failPath(THAI_DICT);
+  page.arrive("sans", "sansItalic", "Thai");
+  await done;
+  await Promise.all(page.loader.scriptPendingPromises());
+  assert.deepEqual(page.calls, [uaCall(), scriptCall("Thai")]);
+});
+
+test("plannedStartupFontPaths lists the Thai dictionary only for Thai pages", () => {
+  const paths = (html) => sourceScan.plannedStartupFontPaths(NOTO_PROFILE, scan(html), null, true);
+  assert.ok(paths("<p>สวัสดี</p>").includes("/fonts/Thai.linebreak.bin"));
+  assert.equal(
+    paths("<p>hello</p>").some((p) => p.endsWith(".linebreak.bin")),
+    false,
+  );
 });
 
 test("script faces release only successful registrations and skip no entry", async () => {

@@ -4,15 +4,22 @@
 
 // Queues Canvas 2D operations in JavaScript and flushes them to wasm-backed canvas surfaces.
 
+import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import type * as Idl from "./idl/types.generated.js";
 import { SVG_NS } from "./constants.js";
 import { ksGlobal, ksGlobalByKey, dom, getDocumentUrl } from "./state.js";
 import { getInternalState } from "./internal-state.js";
-import { canvas2dCache, postMutationHooks } from "./registries.js";
+import { canvas2dCache, parsedHandle, postMutationHooks } from "./registries.js";
 import { DOMRectReadOnly } from "./element/rect.js";
 import { markBrandWrapped } from "./webidl.js";
 import { ksInternals, nativeDateNow } from "./internals.js";
 import { errorMessage } from "./util/strings.js";
+
+declare global {
+  interface Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> {
+    toBase64(): string;
+  }
+}
 
 // Origin checks must not read URL intrinsics after page code can replace them.
 const CanvasURL = URL;
@@ -32,6 +39,7 @@ const NativeBlob = Blob;
 const nativeBlobArrayBuffer = NativeBlob.prototype.arrayBuffer;
 const nativeBlobType = Object.getOwnPropertyDescriptor(NativeBlob.prototype, "type")?.get;
 const nativeApply = Reflect.apply;
+const nativeToBase64 = Uint8Array.prototype.toBase64;
 const nativeCall = Function.prototype.call;
 const nativeBind = Function.prototype.bind;
 // `bind.call(bind, call)` with all three intrinsics captured at module load: the
@@ -159,7 +167,7 @@ function bumpPaintNeutral(nodeId?: number): void {
   } catch {}
 }
 
-const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+const MAX_IMAGE_DATA_PIXELS = 16384 * 16384;
 
 // The renderer clamps a canvas surface to 4096 per axis, so a pattern copy
 // larger than that would be truncated. Those sources keep sampling live.
@@ -1561,6 +1569,8 @@ export class Path2D implements Idl.Path2D {
   }
 }
 
+Object.defineProperty(Path2D, "name", { value: "Path2D", configurable: true });
+
 const pathMethodNames = pathBuilders(() => {});
 function isPathMethod(name: string): name is keyof typeof pathMethodNames {
   return Object.hasOwn(pathMethodNames, name);
@@ -1957,6 +1967,31 @@ function buildContextImpl(canvas: CanvasHost) {
     }
   }
 
+  // The handle of a node that a parsed document owns, whose id is another node's in the page.
+  // Such a document loads no image, so its images and canvases are sources that draw nothing.
+  function foreignHandle(source: object): DomHandle | null {
+    const handle = parsedHandle(source);
+    return handle === undefined || handle === dom ? null : handle;
+  }
+  function isForeignSource(handle: DomHandle, id: number): boolean {
+    try {
+      const info = handle.nodeInfo(id);
+      const name = info ? stringToLowerCase(info.localName) : "";
+      if (name === "image") return info?.namespaceURI === SVG_NS;
+      return name === "img" || name === "canvas" || name === "video";
+    } catch {
+      return false;
+    }
+  }
+  // Unlike an image that did not load, a canvas always makes a pattern. One of a parsed document is
+  // blank, and a blank canvas of the page can stand in for it.
+  function patternSource(image: object): object {
+    const id = Reflect.get(image, "_id");
+    const handle = typeof id === "number" ? foreignHandle(image) : null;
+    if (!handle || handle.nodeInfo(id)?.localName !== "canvas") return image;
+    return makeTempCanvas(1, 1)?.canvas ?? image;
+  }
+
   // allowSvgImage stays off for drawImage: the renderer resolves only <img>
   // pixels, so createPattern is the caller that must accept an SVG <image>
   // instead of rejecting it as a non-source.
@@ -1965,8 +2000,8 @@ function buildContextImpl(canvas: CanvasHost) {
     if (!img || typeof img !== "object") return null;
     // Resolve source type and URL from wasm instead of trusting page-writable wrapper attributes.
     const id = Reflect.get(img, "_id");
-    if (typeof id !== "number" || id < 0) return null;
-    let info: { kind: string; src: string } | null;
+    if (typeof id !== "number" || id < 0 || foreignHandle(img)) return null;
+    let info: { kind: string; src: string; opaque: boolean } | null;
     try {
       info = dom.canvasSourceInfo(id);
     } catch {
@@ -1977,7 +2012,12 @@ function buildContextImpl(canvas: CanvasHost) {
     }
     if (info.kind === "canvas") return { id, kind: "canvas" };
     if (info.kind === "img") {
-      return { id, kind: "img", oc: isImgOriginClean(id, info.src), src: info.src };
+      return {
+        id,
+        kind: "img",
+        oc: !info.opaque && isImgOriginClean(id, info.src),
+        src: info.src,
+      };
     }
     return null;
   }
@@ -1985,7 +2025,9 @@ function buildContextImpl(canvas: CanvasHost) {
   function isPixelLessSourceValue(img: unknown): boolean {
     if (!img || typeof img !== "object") return false;
     const id = Reflect.get(img, "_id");
-    return typeof id === "number" && id >= 0 && isPixelLessSource(id);
+    if (typeof id !== "number" || id < 0) return false;
+    const handle = foreignHandle(img);
+    return handle ? isForeignSource(handle, id) : isPixelLessSource(id);
   }
 
   // Draw queued operations from a canvas source before the renderer snapshots
@@ -2927,7 +2969,7 @@ function buildContextImpl(canvas: CanvasHost) {
       if (!allFinite(v)) throw new TypeError("gradient coordinates must be finite");
       return new CanvasGradientShim(CANVAS_STYLE_TOKEN, { k: "conic", v, stops: [] });
     },
-    createPattern(image: unknown, repetition?: string) {
+    createPattern(source: unknown, repetition?: string) {
       // [LegacyNullToEmptyString]: null becomes "", but undefined stays
       // "undefined" and is not a valid repetition keyword.
       let rep: string;
@@ -2939,12 +2981,13 @@ function buildContextImpl(canvas: CanvasHost) {
         throw domExc("invalid repetition", "SyntaxError");
       }
       if (
-        image === null ||
-        image === undefined ||
-        (typeof image !== "object" && typeof image !== "function")
+        source === null ||
+        source === undefined ||
+        (typeof source !== "object" && typeof source !== "function")
       ) {
         throw new TypeError("createPattern: image is not a CanvasImageSource");
       }
+      const image = patternSource(source);
       const src = imageSource(image, true);
       // A video with no frame is a valid source that simply makes no pattern.
       if (!src) {
@@ -3001,7 +3044,9 @@ function buildContextImpl(canvas: CanvasHost) {
       if (src.kind === "canvas") {
         try {
           clean = !!dom.canvasIsOriginClean(src.id);
-        } catch {}
+        } catch {
+          clean = false;
+        }
       } else if (src.kind === "img") {
         clean = src.oc;
       }
@@ -3477,12 +3522,8 @@ function pixelsFromImage(image: ImageElementLike): BitmapPixels {
   return readCanvasPixels(temp.ctx, width, height);
 }
 
-function base64FromBytes(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binary += Reflect.apply(String.fromCharCode, null, bytes.subarray(i, i + 0x8000));
-  }
-  return ksGlobal.btoa(binary);
+export function base64FromBytes(bytes: Uint8Array): string {
+  return nativeApply(nativeToBase64, bytes, []) as string;
 }
 
 async function readBlobBytes(blob: BlobLike): Promise<ArrayBuffer> {
@@ -3679,6 +3720,11 @@ export async function createImageBitmap(
 
   return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data);
 }
+
+Object.defineProperty(createImageBitmap, "name", {
+  value: "createImageBitmap",
+  configurable: true,
+});
 
 // Queue materialization: pixels become a hidden canvas once, then drawImage
 // and createPattern use it as a canvas source.

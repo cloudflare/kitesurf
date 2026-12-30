@@ -8,6 +8,7 @@
 // Opaque Blobs submit an empty body but keep their name and type.
 
 import type * as Idl from "./idl/types.generated.js";
+import { tablesByNodeId } from "./registries.js";
 import { ksGlobal, ksGlobalByKey } from "./state.js";
 import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 
@@ -83,6 +84,7 @@ export function setInputFiles(nodeId: number, files: File[]): void {
 // `input.files = list` keeps the list's identity (WPT files.html: "FileList
 // should not be copied"). The parallel array feeds the submission encoders.
 export const fileInputLists = new Map<number, KsFileList>();
+tablesByNodeId.push(fileInputFiles, fileInputLists);
 
 export function setInputFileList(nodeId: number, list: KsFileList): void {
   const files: File[] = [];

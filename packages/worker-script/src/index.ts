@@ -28,6 +28,7 @@ import { state } from "@kitesurf/page-script/state";
 // Imported statically so it binds the native console before the page's worker script loads.
 import { setTailToken, writeIsolateKillLine } from "@kitesurf/page-script/tail-channel";
 import { captureTrustedFetch } from "@kitesurf/page-script/trusted-fetch";
+import { installWebSocketFacade } from "@kitesurf/page-script/websocket";
 import {
   deliverToScope,
   errorInfo,
@@ -133,6 +134,9 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
         // stream would reach the gateway as an uncarried page-realm request. Install the page
         // shim over the gated path so `withCredentials` selects the request's credentials mode.
         installEventSource();
+        // The native WebSocket would egress without the fetch shim's carriers; the facade
+        // handshakes through trustedFetch, so a worker's socket takes its fetch route.
+        installWebSocketFacade();
         installScope(params, send);
         let mod: typeof import("./__ks_worker_script.js");
         try {

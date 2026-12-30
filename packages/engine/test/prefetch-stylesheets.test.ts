@@ -10,6 +10,8 @@ import {
   type SandboxOutboundOverride,
 } from "../src/eval/outbound.ts";
 import {
+  LinkPrefetchCollector,
+  LinkTagScanner,
   scanLinkPrefetches,
   type ScannedStylesheetLink,
   startStylesheetPrefetch,
@@ -75,6 +77,24 @@ describe("scanLinkPrefetches", () => {
       { url: "https://example.com/c.css", corsMode: "cors" },
     ]);
     expect(scanned.preloadScripts).toEqual([]);
+  });
+
+  it("resolves later links of a document in pieces against its first base", () => {
+    const collector = new LinkPrefetchCollector("https://example.com/dir/page");
+    const scanner = new LinkTagScanner(
+      (attrs) => collector.visit(attrs),
+      undefined,
+      (href) => collector.setBase(new URL(href, "https://example.com/dir/page").href),
+    );
+    const html =
+      '<link rel="stylesheet" href="a.css"><base target="_top"><base href="/one/">' +
+      '<link rel="stylesheet" href="b.css"><base href="/two/"><link rel="stylesheet" href="c.css">';
+    for (let at = 0; at < html.length; at += 7) scanner.push(html.slice(at, at + 7));
+    expect(collector.stylesheets.map((link) => link.url)).toEqual([
+      "https://example.com/dir/a.css",
+      "https://example.com/one/b.css",
+      "https://example.com/one/c.css",
+    ]);
   });
 
   it("decodes character references once, so an escaped ampersand stays escaped", () => {

@@ -47,9 +47,11 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
     const beforeValue = this.value;
     s.valueDirty = true;
     s.value = str;
-    const changed = this.value !== beforeValue;
-    ksPushInputText(this, str);
-    if (changed) ksCollapseSelectionToEnd(this);
+    // Offsets count in the value that a page reads, where each line break is one character.
+    // With the raw text, the caret would be off by one for each "\r\n" before it.
+    const value = this.value;
+    ksPushInputText(this, value);
+    if (value !== beforeValue) ksCollapseSelectionToEnd(this);
   }
   get defaultValue() {
     return this.textContent || "";

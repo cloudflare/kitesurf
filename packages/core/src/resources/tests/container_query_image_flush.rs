@@ -29,7 +29,7 @@ fn settle_cascade_background_reaches_slot_in_first_resolve() {
     let dom = init();
     dom.resolve_layout();
 
-    let pending_style_images = dom.doc.borrow().as_ref().pending_style_image_count();
+    let pending_style_images = dom.doc.borrow().pending_background_images.len();
     assert_eq!(
         pending_style_images, 0,
         "style-image queue still holds {pending_style_images} node(s) after one \

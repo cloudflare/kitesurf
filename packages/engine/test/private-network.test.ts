@@ -45,6 +45,29 @@ describe("addressSpaceOf", () => {
     }
   });
 
+  it("blocks special-use and transition ranges", () => {
+    for (const url of [
+      "http://198.18.0.1/",
+      "http://198.19.255.254/",
+      "http://192.0.0.8/",
+      "http://192.0.2.1/",
+      "http://192.88.99.1/",
+      "http://198.51.100.1/",
+      "http://203.0.113.1/",
+      "http://[::7f00:1]/",
+      "http://[::ffff:0:7f00:1]/",
+      "http://[::ffff:7f00:1]/",
+      "http://[2002:7f00:1::]/",
+      "http://[2001::1]/",
+      "http://[64:ff9b::7f00:1]/",
+      "http://[64:ff9b:1::1]/",
+      "http://[2001:db8::1]/",
+      "http://[fec0::1]/",
+    ]) {
+      expect(space(url), url).not.toBe("public");
+    }
+  });
+
   it("treats other literals and names as public", () => {
     for (const url of [
       "https://example.com/",
@@ -67,6 +90,8 @@ describe("privateNetworkRefusal", () => {
     expect(refused("http://localhost/", "http://192.168.1.5")).toBe(true);
     // An opaque initiator counts as public.
     expect(refused("http://10.0.0.1/", "")).toBe(true);
+    expect(refused("http://198.18.0.1/", "https://example.com")).toBe(true);
+    expect(refused("http://[64:ff9b::7f00:1]/", "https://example.com")).toBe(true);
   });
 
   it("allows requests within the same space or towards a more public one", () => {

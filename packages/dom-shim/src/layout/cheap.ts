@@ -338,6 +338,15 @@ export function cheapHit(x: number, y: number): number {
   return bestId;
 }
 
+export function isContentSkipped(nodeId: number): boolean {
+  if (typeof nodeId !== "number" || nodeId < 0) return false;
+  try {
+    return dom.isContentSkipped(nodeId);
+  } catch {
+    return false;
+  }
+}
+
 export function hasLayoutBox(nodeId: number): boolean {
   if (typeof nodeId !== "number" || nodeId < 0) return true;
   try {

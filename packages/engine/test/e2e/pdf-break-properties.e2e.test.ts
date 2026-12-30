@@ -6,6 +6,7 @@ import type { Page } from "@cloudflare/puppeteer";
 import { createHash } from "node:crypto";
 
 import { expect, test } from "./harness";
+import { pdfPages } from "./pdf-structure";
 import { setContent } from "./set-content";
 
 const ZERO_MARGIN = {
@@ -23,13 +24,17 @@ function countPdfPages(buf: Uint8Array): number {
   return m ? m.length : 0;
 }
 
-async function printPdf(page: Page, html: string): Promise<{ pages: number; hash: string }> {
+async function printPdf(
+  page: Page,
+  html: string,
+): Promise<{ bytes: Uint8Array; pages: number; hash: string }> {
   await setContent(page, html);
   const cdp = await page.createCDPSession();
   const reply = (await cdp.send("Page.printToPDF", ZERO_MARGIN)) as { data: string };
-  const bytes = Buffer.from(reply.data, "base64");
+  const bytes = new Uint8Array(Buffer.from(reply.data, "base64"));
   return {
-    pages: countPdfPages(new Uint8Array(bytes)),
+    bytes,
+    pages: countPdfPages(bytes),
     hash: createHash("sha256").update(bytes).digest("hex"),
   };
 }
@@ -48,29 +53,60 @@ test("break-before:page forces one PDF page per section", async ({ page }) => {
 <section>three</section>
 <div class="keep">keep-together</div>`,
   );
+  const pages = pdfPages(printed.bytes);
 
   expect(printed.hash, "printToPDF bytes").toBe(
-    "f62f70b2c10a1ded5aa4382771ead99dc0dea6dfcc74bc313d4a277d12d807b7",
+    "687d30a05c2fb1628274d579337fb9dc6aeef06b8ea5e60f5e4ed643a8cdf25a",
   );
   expect(printed.pages).toBe(3);
+  expect(pages).toHaveLength(3);
+  for (const p of pages) expect([p.widthPt, p.heightPt]).toEqual([612, 792]);
+  // Section one starts at the top of page 1; a forced break separates the sections.
+  expect(pages[0]?.firstText).toEqual({ x: 0, y: 18 });
+  expect(pages[0]?.text).toContain("one");
+  expect(pages[0]?.text).not.toContain("two");
+  expect(pages[0]?.text).not.toContain("three");
+  expect(pages[0]?.text).not.toContain("keep-together");
+  expect(pages[1]?.text).toContain("two");
+  expect(pages[1]?.text).not.toContain("one");
+  expect(pages[1]?.text).not.toContain("three");
+  expect(pages[1]?.text).not.toContain("keep-together");
+  expect(pages[2]?.text).toContain("three");
+  expect(pages[2]?.text).toContain("keep-together");
+  expect(pages[2]?.text).not.toContain("one");
+  expect(pages[2]?.text).not.toContain("two");
+  // break-inside:avoid kept the 300px block whole at the top of its own page area.
+  expect(pages[2]?.firstText).toEqual({ x: 0, y: 18 });
 }, 120_000);
 
 test("break-inside:avoid moves blocks the heuristic would cut", async ({ page }) => {
   const printed = await printPdf(
     page,
     `<style>
-  body { margin: 0; }
+  body { margin: 0; font: 16px/1.5 sans-serif; }
   .filler { height: 500px; background: #eee; }
   .keep { height: 600px; break-inside: avoid; background: #cde; }
   .keep + .keep { background: #dec; }
 </style>
-<div class="filler"></div>
-<div class="keep"></div>
-<div class="keep"></div>`,
+<div class="filler">pad</div>
+<div class="keep">keep-one</div>
+<div class="keep">keep-two</div>`,
   );
+  const pages = pdfPages(printed.bytes);
 
   expect(printed.hash, "printToPDF bytes").toBe(
-    "3ecbc951780bb11759c8941afcc76efdf6b894ebcab0efe31b62b5e0c86d04d0",
+    "4d8a489535ef2a415632a86355b3d0c8372fac4287b3e72b6011ae91110bc9b2",
   );
   expect(printed.pages).toBe(3);
+  expect(pages).toHaveLength(3);
+  for (const p of pages) expect([p.widthPt, p.heightPt]).toEqual([612, 792]);
+  expect(pages[0]?.text).toContain("pad");
+  expect(pages[0]?.text).not.toContain("keep-one");
+  expect(pages[0]?.text).not.toContain("keep-two");
+  expect(pages[1]?.text).toContain("keep-one");
+  expect(pages[1]?.text).not.toContain("keep-two");
+  expect(pages[2]?.text).toContain("keep-two");
+  // Each keep block starts at the top of its own page, 18px to the first baseline.
+  expect(pages[1]?.firstText).toEqual({ x: 0, y: 18 });
+  expect(pages[2]?.firstText).toEqual({ x: 0, y: 18 });
 }, 120_000);

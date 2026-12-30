@@ -34,6 +34,7 @@ vi.mock("../../page-script/src/wasm-glue.js", () => ({
   register_math_font: () => {},
   register_cjk_font: () => {},
   register_script_font: () => {},
+  register_line_dictionary: () => {},
   setFontShapingLazy: () => {},
   pendingLazyFontPaths: () => [],
   upgradeFontFace: () => {},

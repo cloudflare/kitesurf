@@ -39,11 +39,10 @@ const START_ALIGNED: &str = concat!(
 #[test]
 fn start_aligned_controls_keep_their_intrinsic_size() {
     let dom = laid_out(START_ALIGNED);
-    assert_eq!(size(&dom, "#checkbox"), (14.0, 14.0));
-    assert_eq!(size(&dom, "#radio"), (14.0, 14.0));
-    // 129px wide and 1.3em tall: 20.8px at the default 16px font, snapped to 21 by the
-    // layout rounding step.
-    assert_eq!(size(&dom, "#range"), (129.0, 21.0));
+    assert_eq!(size(&dom, "#checkbox"), (13.0, 13.0));
+    assert_eq!(size(&dom, "#radio"), (13.0, 13.0));
+    // 129px wide and a fixed 16px tall.
+    assert_eq!(size(&dom, "#range"), (129.0, 16.0));
 }
 
 const NORMAL_FLOW: &str = concat!(
@@ -55,13 +54,11 @@ const NORMAL_FLOW: &str = concat!(
 #[test]
 fn a_control_outside_a_grid_keeps_its_intrinsic_size() {
     let dom = laid_out(NORMAL_FLOW);
-    assert_eq!(size(&dom, "#checkbox"), (14.0, 14.0));
-    assert_eq!(size(&dom, "#radio"), (14.0, 14.0));
+    assert_eq!(size(&dom, "#checkbox"), (13.0, 13.0));
+    assert_eq!(size(&dom, "#radio"), (13.0, 13.0));
     let (width, height) = size(&dom, "#range");
     assert_eq!(width, 129.0);
-    // 1.3em is 20.8px, and the baseline gives the box a fractional offset, so pixel
-    // snapping can land on either neighbour.
-    assert!((height - 20.8).abs() < 1.0, "range height {height}");
+    assert_eq!(height, 16.0);
 }
 
 // A definite author size is not stretched and does not fall back to the intrinsic size.

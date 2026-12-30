@@ -57,20 +57,22 @@ it("skips non-cue blocks and malformed timing lines", () => {
   expect(cues).toEqual([{ id: "", startTime: 2, endTime: 3, text: "kept" }]);
 });
 
-it("caps the number of parsed cues", () => {
+it("keeps every parsed cue", () => {
   const blocks: string[] = ["WEBVTT", ""];
   for (let i = 0; i < 10_001; i++) {
     blocks.push("00:00:00.000 --> 00:00:01.000", "text", "");
   }
   const cues = parseWebVtt(blocks.join("\n"));
   expect(cues).not.toBeNull();
-  expect(cues).toHaveLength(10_000);
+  expect(cues).toHaveLength(10_001);
 });
 
-it("rejects a source larger than the byte cap", () => {
+it("accepts a large source", () => {
   const oversized = `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${"x".repeat(2 * 1024 * 1024)}`;
   expect(oversized.length).toBeGreaterThan(2 * 1024 * 1024);
-  expect(parseWebVtt(oversized)).toBeNull();
+  expect(parseWebVtt(oversized)).toEqual([
+    { id: "", startTime: 0, endTime: 1, text: "x".repeat(2 * 1024 * 1024) },
+  ]);
 });
 
 it("rejects a cue whose hour field overflows the timestamp sum", () => {

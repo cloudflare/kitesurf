@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sun, 27 Dec 2026 06:00:00 +0000
+Subject: [PATCH] Restore #[css(skip)] on keyword_enum! enums that derive Parse
+
+Patch 0080 dropped #[css(skip)] when switching TimelineRangeName, Appearance,
+and OffsetRotateDirection to keyword_enum!, but stylo_derive::Parse reads
+#[css(skip)] to exclude internal variants from keyword parsing. Restore it so
+values like `animation-range-start: none` are rejected as invalid.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ values/specified/animation.rs | 2 ++
+ values/specified/box.rs       | 2 ++
+ values/specified/motion.rs    | 1 +
+ 3 files changed, 5 insertions(+)
+
+diff --git a/values/specified/animation.rs b/values/specified/animation.rs
+index 188c4cb..41a1682 100644
+--- a/values/specified/animation.rs
++++ b/values/specified/animation.rs
+@@ -853,8 +853,10 @@ impl ViewTransitionClass {
+ #[repr(u8)]
+ pub enum TimelineRangeName {
+     /// The default normal value.
++    #[css(skip)]
+     Normal,
+     /// No timeline range name specified.
++    #[css(skip)]
+     None,
+     /// Represents the full range of the view progress timeline
+     Cover,
+diff --git a/values/specified/box.rs b/values/specified/box.rs
+index fcdd142..4885d2d 100644
+--- a/values/specified/box.rs
++++ b/values/specified/box.rs
+@@ -1998,9 +1998,11 @@ pub enum Appearance {
+     /// A themed focus outline (for outline:auto).
+     ///
+     /// This isn't exposed to CSS at all, just here for convenience.
++    #[css(skip)]
+     FocusOutline,
+
+     /// A dummy variant that should be last to let the GTK widget do hackery.
++    #[css(skip)]
+     Count,
+ }
+
+diff --git a/values/specified/motion.rs b/values/specified/motion.rs
+index e37ad1f..338ec4d 100644
+--- a/values/specified/motion.rs
++++ b/values/specified/motion.rs
+@@ -205,6 +205,7 @@ impl Parse for OffsetPath {
+ #[repr(u8)]
+ pub enum OffsetRotateDirection {
+     /// Unspecified direction keyword.
++    #[css(skip)]
+     None,
+     /// 0deg offset (face forward).
+     Auto,

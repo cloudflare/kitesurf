@@ -16,9 +16,6 @@ import { responseOk, responseStatus, responseText } from "./native-http.ts";
 const loadedSprites = new Map<string, Set<string>>();
 const failedSprites = new Set<string>();
 
-const MAX_SPRITES = 8;
-const MAX_SPRITE_BYTES = 2 * 1024 * 1024;
-
 interface ExternalRef {
   url: string;
   id: string;
@@ -92,11 +89,9 @@ async function loadSprite(url: string): Promise<void> {
       return;
     }
     const text = await responseText(response);
-    if (!text || text.length > MAX_SPRITE_BYTES) {
+    if (!text) {
       try {
-        console.warn(
-          `[ks-sprites] sprite rejected ${url}: ${text ? text.length : 0} bytes (cap ${MAX_SPRITE_BYTES})`,
-        );
+        console.warn(`[ks-sprites] sprite rejected ${url}: empty body`);
       } catch {}
       failedSprites.add(url);
       return;
@@ -136,14 +131,10 @@ export function resolveExternalSvgSprites(preScannedUses?: ShimElement[]): Promi
     const ref = externalRef(use);
     if (!ref) continue;
     if (loadedSprites.has(ref.url) || failedSprites.has(ref.url)) continue;
-    if (!wanted.includes(ref.url)) {
-      wanted.push(ref.url);
-      if (wanted.length >= MAX_SPRITES) break;
-    }
+    if (!wanted.includes(ref.url)) wanted.push(ref.url);
   }
   if (wanted.length === 0) {
     rewriteSpriteUses(uses);
-    return Promise.resolve();
   }
   try {
     console.warn(`[ks-sprites] fetching ${wanted.length} sprite(s): ${wanted.join(", ")}`);

@@ -69,6 +69,20 @@ fn orphans_widows_and_color_interpolation_filters_inherit() {
 }
 
 #[test]
+fn column_height_and_column_wrap_compute() {
+    assert_eq!(value("", "column-height"), "auto");
+    assert_eq!(value("", "column-wrap"), "auto");
+    assert_eq!(
+        value("column-height: 45px; column-wrap: wrap", "column-height"),
+        "45px"
+    );
+    assert_eq!(
+        value("column-height: 45px; column-wrap: wrap", "column-wrap"),
+        "wrap"
+    );
+}
+
+#[test]
 fn text_indent_parses_hanging_and_each_line() {
     assert_eq!(
         value("text-indent: 10px hanging each-line", "text-indent"),
@@ -300,4 +314,44 @@ fn box_shadow_offset_is_none_or_a_length_pair() {
         value("box-shadow-offset: inset", "box-shadow-offset"),
         "none"
     );
+}
+
+#[test]
+fn a_font_size_relative_to_a_keyword_stays_at_the_smallest_keyword() {
+    let nested = |parent: &str, child: &str| {
+        let dom = document(&format!(
+            "<!DOCTYPE html><html><body><b style=\"{parent}\">\
+             <i id=\"target\" style=\"font-size:{child}\">x</i></b></body></html>"
+        ));
+        computed(&dom, "#target", "font-size")
+    };
+    for child in [".5em", "20%", ".01em", "1ex"] {
+        assert_eq!(nested("", child), "9px", "{child}");
+    }
+    assert_eq!(nested("font-size: xx-small", "smaller"), "9px");
+    assert_eq!(nested("font-family: monospace", ".5em"), "9px");
+    assert_eq!(nested("font-size: 200%", ".5em"), "16px");
+    // Zero, absolute, root-relative and calc() sizes are exact.
+    assert_eq!(nested("", "0em"), "0px");
+    assert_eq!(nested("", "5px"), "5px");
+    assert_eq!(nested("", ".5rem"), "8px");
+    assert_eq!(nested("", "calc(.5em + 0px)"), "8px");
+    // So are sizes relative to a length.
+    assert_eq!(nested("font-size: 16px", ".5em"), "8px");
+    assert_eq!(nested("font-size: 1rem", "25%"), "4px");
+}
+
+#[test]
+fn lengths_relative_to_a_raised_font_size_use_the_size_before_the_minimum() {
+    let dom = document(
+        "<!DOCTYPE html><html style=\"font-size:25%\"><body>\
+         <div id=\"rem\" style=\"width:25rem\"></div>\
+         <b style=\"font-size:medium\"><i id=\"small\" style=\"font-size:.3em;line-height:2\">\
+         <u id=\"em\" style=\"font-size:2em\">x</u></i></b></body></html>",
+    );
+    assert_eq!(computed(&dom, "html", "font-size"), "9px");
+    assert_eq!(computed(&dom, "#rem", "width"), "100px");
+    assert_eq!(computed(&dom, "#small", "font-size"), "9px");
+    assert_eq!(computed(&dom, "#small", "line-height"), "18px");
+    assert_eq!(computed(&dom, "#em", "font-size"), "9.6px");
 }

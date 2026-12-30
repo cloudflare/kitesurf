@@ -4,8 +4,8 @@
 
 //! CSS Grid baseline-sharing groups, inline-axis baseline alignment, and
 //! out-of-flow replaced sizing. Block-axis groups split by writing-mode
-//! compatibility, `justify-items: baseline` aligns inline-start edges, and an
-//! abspos replaced box keeps its intrinsic size in a narrower grid area.
+//! compatibility, `justify-items: baseline` synthesizes an inline baseline, and
+//! an abspos replaced box keeps its intrinsic size in a narrower grid area.
 
 #![cfg(test)]
 
@@ -14,38 +14,26 @@ use crate::DomHandle;
 
 /// Border box of `selector` after layout, as `(x, y, width, height)`.
 fn border_box(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
-    let id = query_selector_id(dom, selector);
-    let doc = dom.doc_for_test().borrow();
-    let layout = doc
-        .get_node(crate::blitz_node_id(id))
-        .expect("node exists")
-        .final_layout();
-    (
-        layout.location.x,
-        layout.location.y,
-        layout.size.width,
-        layout.size.height,
-    )
+    dom.test_get_inline_aware_rect(query_selector_id(dom, selector))
 }
 
 /// First-line baseline of `selector`'s inline content, measured from its border-box top edge.
 fn first_line_baseline(dom: &DomHandle, selector: &str) -> f32 {
     let id = query_selector_id(dom, selector);
+    let node = dom.resolve_node_id(id).expect("node exists");
     let doc = dom.doc_for_test().borrow();
-    let node = doc.get_node(crate::blitz_node_id(id)).expect("node exists");
-    let text = node
-        .element_data()
-        .and_then(|element| element.inline_layout_data())
+    let tree = doc.layout.fragments();
+    let frag_id = tree
+        .fragments_for_node(node)
+        .first()
+        .copied()
+        .expect("a layout fragment");
+    let fragment = tree.get(frag_id).expect("a layout fragment");
+    let line = tree
+        .lines_for(fragment)
+        .first()
         .expect("an inline formatting context");
-    let line_baseline = text
-        .layout(node.tree())
-        .lines()
-        .next()
-        .expect("a line box")
-        .metrics()
-        .baseline;
-    let layout = node.final_layout();
-    layout.border.top + layout.padding.top + line_baseline
+    line.rect.y + line.baseline
 }
 
 /// An 8x16 opaque raster image, used to give an `<img>` an intrinsic size without a CSS size.
@@ -214,24 +202,26 @@ fn orthogonal_items_match_their_inline_block_reference() {
     );
     dom.resolve_layout();
 
+    let grid_top = border_box(&dom, "#grid").1;
+    let line_top = border_box(&dom, "#line").1;
     let bottom = |id: &str| {
         let (_, y, _, h) = border_box(&dom, id);
         y + h
     };
-    let grid_bottom = bottom("#g1");
-    let line_bottom = bottom("#l1");
+    let grid_bottom = bottom("#g1") - grid_top;
+    let line_bottom = bottom("#l1") - line_top;
     for id in ["#g2", "#g3"] {
         assert!(
-            (bottom(id) - grid_bottom).abs() < 0.5,
+            ((bottom(id) - grid_top) - grid_bottom).abs() < 0.5,
             "every grid item must share the row baseline, got {grid_bottom} and {}",
-            bottom(id)
+            bottom(id) - grid_top
         );
     }
     for id in ["#l2", "#l3"] {
         assert!(
-            (bottom(id) - line_bottom).abs() < 0.5,
+            ((bottom(id) - line_top) - line_bottom).abs() < 0.5,
             "every reference item must share the line baseline, got {line_bottom} and {}",
-            bottom(id)
+            bottom(id) - line_top
         );
     }
     // The two paths round the text advance differently by up to a pixel.
@@ -274,8 +264,8 @@ fn orthogonal_items_are_unchanged_by_start_alignment() {
 
 #[test]
 fn inline_axis_baseline_aligns_content_edges() {
-    // Both items are in the same column. `justify-items: baseline` aligns their inline-start
-    // content edges, so the unpadded item is shifted right by the padded item's 20px padding.
+    // Both items are parallel to the grid, so neither has a baseline in the inline axis.
+    // `justify-items: baseline` synthesizes one from each border box and ignores padding.
     let dom = DomHandle::new(
         r##"<!DOCTYPE html><html><head><style>
           body { margin: 0; }
@@ -297,8 +287,8 @@ fn inline_axis_baseline_aligns_content_edges() {
         "the padded item stays at the column start, got x={padded_x}"
     );
     assert!(
-        (plain_x - 20.0).abs() < 0.5,
-        "the unpadded item must be shifted by the padded item's 20px baseline, got x={plain_x}",
+        plain_x.abs() < 0.5,
+        "the unpadded item ignores the other item's padding, got x={plain_x}",
     );
 }
 
@@ -422,7 +412,7 @@ fn abspos_non_replaced_in_a_small_grid_area_resolves_percentages() {
 }
 
 #[test]
-fn abspos_grid_children_keep_the_static_area_on_an_auto_axis() {
+fn abspos_grid_children_start_at_the_padding_edge_on_an_unplaced_axis() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><style>
           body { margin: 0 }
@@ -439,6 +429,6 @@ fn abspos_grid_children_keep_the_static_area_on_an_auto_axis() {
 
     let (column_x, column_y, _, _) = border_box(&dom, "#column");
     let (row_x, row_y, _, _) = border_box(&dom, "#row");
-    assert_eq!((column_x, column_y), (46.0, 11.0));
-    assert_eq!((row_x, row_y), (6.0, 51.0));
+    assert_eq!((column_x, column_y), (46.0, 5.0));
+    assert_eq!((row_x, row_y), (4.0, 51.0));
 }

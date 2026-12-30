@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 09:29:21 +0000
+Subject: [PATCH] Use static parse-error messages in the tokenizer and tree
+ builder
+
+Every parse error emitted by the tokenizer and tree builder now uses one short Cow::Borrowed string. The exact_errors branches formatted token and state details with format!, which no sink reads and which kept formatting code and strings in the wasm. Remove unexpected_error_exact and keep every parse_error call and its control flow.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/tokenizer/mod.rs    | 24 +++----------------
+ src/tree_builder/mod.rs | 52 +++++++----------------------------------
+ 2 files changed, 11 insertions(+), 65 deletions(-)
+
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index 3a54424..2c502e9 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -325,8 +325,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                 _ => false,
+             }
+         {
+-            let msg = format!("Bad character {c}");
+-            self.emit_error(Cow::Owned(msg));
++            self.emit_error(Cow::Borrowed("Bad character"));
+         }
+
+         trace!("got character {c}");
+@@ -436,33 +435,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         TokenizerResult::Done
+     }
+
+-    #[inline]
+     fn bad_char_error(&self) {
+         #[cfg(feature = "trace_tokenizer")]
+         trace!("  error");
+-
+-        let msg = if self.opts.exact_errors {
+-            Cow::from("Bad character")
+-        } else {
+-            let c = self.current_char.get();
+-            let state = self.state.get();
+-            Cow::from(format!("Saw {c} in state {state:?}"))
+-        };
+-        self.emit_error(msg);
++        self.emit_error(Cow::Borrowed("Bad character"));
+     }
+
+-    #[inline]
+     fn bad_eof_error(&self) {
+         #[cfg(feature = "trace_tokenizer")]
+         trace!("  error_eof");
+-
+-        let msg = if self.opts.exact_errors {
+-            Cow::from("Unexpected EOF")
+-        } else {
+-            let state = self.state.get();
+-            Cow::from(format!("Saw EOF in state {state:?}"))
+-        };
+-        self.emit_error(msg);
++        self.emit_error(Cow::Borrowed("Unexpected EOF"));
+     }
+
+     fn emit_char(&self, c: char) {
+diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
+index 436c231..6b63704 100644
+--- a/src/tree_builder/mod.rs
++++ b/src/tree_builder/mod.rs
+@@ -603,11 +603,7 @@ where
+                 if self.mode.get() == InsertionMode::Initial {
+                     let (err, quirk) = data::doctype_error_and_quirks(&dt, self.opts.iframe_srcdoc);
+                     if err {
+-                        self.sink.parse_error(if self.opts.exact_errors {
+-                            Cow::from(format!("Bad DOCTYPE: {dt:?}"))
+-                        } else {
+-                            Cow::from("Bad DOCTYPE")
+-                        });
++                        self.sink.parse_error(Cow::Borrowed("Bad DOCTYPE"));
+                     }
+                     let Doctype {
+                         name,
+@@ -627,11 +623,7 @@ where
+                     self.mode.set(InsertionMode::BeforeHtml);
+                     return tokenizer::TokenSinkResult::Continue;
+                 } else {
+-                    self.sink.parse_error(if self.opts.exact_errors {
+-                        Cow::from(format!("DOCTYPE in insertion mode {:?}", self.mode.get()))
+-                    } else {
+-                        Cow::from("DOCTYPE in body")
+-                    });
++                    self.sink.parse_error(Cow::Borrowed("DOCTYPE in body"));
+                     return tokenizer::TokenSinkResult::Continue;
+                 }
+             },
+@@ -1426,28 +1418,14 @@ macro_rules! qualname {
+     };
+ }
+
+-#[cold]
+-#[inline(never)]
+-fn unexpected_error_exact(thing: &dyn fmt::Debug, mode: InsertionMode) -> Cow<'static, str> {
+-    Cow::from(format!(
+-        "Unexpected token {} in insertion mode {:?}",
+-        to_escaped_string(&thing),
+-        mode
+-    ))
+-}
+-
+ #[doc(hidden)]
+ impl<Handle, Sink> TreeBuilder<Handle, Sink>
+ where
+     Handle: Clone,
+     Sink: FastTreeSink<Handle = Handle>,
+ {
+-    fn unexpected<T: fmt::Debug>(&self, thing: &T) -> ProcessResult<Handle> {
+-        self.sink.parse_error(if self.opts.exact_errors {
+-            unexpected_error_exact(thing, self.mode.get())
+-        } else {
+-            Cow::Borrowed("Unexpected token")
+-        });
++    fn unexpected<T: fmt::Debug>(&self, _thing: &T) -> ProcessResult<Handle> {
++        self.sink.parse_error(Cow::Borrowed("Unexpected token"));
+         ProcessResult::Done
+     }
+
+@@ -2027,11 +2005,7 @@ where
+                     continue;
+                 }
+
+-                if self.opts.exact_errors {
+-                    Cow::from(format!("Unexpected open tag {name:?} at end of body"))
+-                } else {
+-                    Cow::from("Unexpected open tag at end of body")
+-                }
++                Cow::Borrowed("Unexpected open tag at end of body")
+             };
+             self.sink.parse_error(error);
+             // FIXME: Do we keep checking after finding one bad tag?
+@@ -2163,11 +2137,7 @@ where
+     /// Signal an error if it was not the first one.
+     fn expect_to_close(&self, name: LocalName) {
+         if self.pop_until_named(name.clone()) != 1 {
+-            self.sink.parse_error(if self.opts.exact_errors {
+-                Cow::from(format!("Unexpected open element while closing {name:?}"))
+-            } else {
+-                Cow::from("Unexpected open element")
+-            });
++            self.sink.parse_error(Cow::Borrowed("Unexpected open element"));
+         }
+     }
+
+@@ -2216,14 +2186,8 @@ where
+             self.orig_mode.set(Some(self.mode.get()));
+             ProcessResult::Reprocess(InsertionMode::InTableText, token)
+         } else {
+-            self.sink.parse_error(if self.opts.exact_errors {
+-                Cow::from(format!(
+-                    "Unexpected characters {} in table",
+-                    to_escaped_string(&token)
+-                ))
+-            } else {
+-                Cow::from("Unexpected characters in table")
+-            });
++            self.sink
++                .parse_error(Cow::Borrowed("Unexpected characters in table"));
+             self.foster_parent_in_body(token)
+         }
+     }

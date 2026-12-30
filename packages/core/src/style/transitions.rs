@@ -9,9 +9,12 @@ use std::collections::{HashMap, HashSet};
 
 use ::style::animation::{AnimationState, KeyframesIterationState};
 use ::style::properties::OwnedPropertyDeclarationId;
-use blitz_dom::BaseDocument;
-use blitz_traits::NodeId;
 use stylo_atoms::Atom;
+use wave_dom::flat_tree;
+use wave_dom::{Document, NodeId};
+use wave_layout::sort::stable_by;
+
+use crate::wave_doc::count_visits;
 
 pub(crate) type TransitionKey = (usize, OwnedPropertyDeclarationId);
 
@@ -50,12 +53,6 @@ pub(crate) struct Tracked {
     duration: f64,
 }
 
-impl Tracked {
-    fn phase_at(&self, now: f64) -> Phase {
-        phase_at(now, self.start_time, self.duration)
-    }
-}
-
 fn phase_at(now: f64, start_time: f64, duration: f64) -> Phase {
     if now >= start_time + duration {
         Phase::Finished
@@ -69,7 +66,7 @@ fn phase_at(now: f64, start_time: f64, duration: f64) -> Phase {
 #[derive(Clone, Debug)]
 pub(crate) struct TrackedAnimation {
     node_id: u32,
-    name: String,
+    name: Atom,
     position: usize,
     rank: usize,
     start_time: f64,
@@ -107,25 +104,24 @@ pub(crate) struct AnimationEvent {
 }
 
 fn live_animations(
-    doc: &BaseDocument,
+    doc: &Document,
     now: f64,
     prev: &AnimationStates,
     need_ranks: bool,
     has_construct_damage: bool,
     mut external_node_id: impl FnMut(usize) -> Option<u32>,
-) -> (
-    HashMap<AnimationKey, TrackedAnimation>,
-    HashMap<usize, usize>,
-) {
+) -> (AnimationStates, HashMap<usize, usize>) {
     let sets = doc.animations().sets.read();
-    let mut live = HashMap::new();
+    let mut live = HashMap::with_capacity(prev.len());
     let mut known_ranks: HashMap<usize, usize> = HashMap::new();
     let mut ranks = HashMap::new();
     if need_ranks {
+        // The sets also hold transitions. Those have no rank, so counting them would walk the tree
+        // on every frame while two links fade.
         let mut needed: HashSet<usize> = sets
-            .keys()
-            .filter(|key| key.pseudo_element.is_none())
-            .map(|key| key.node.id())
+            .iter()
+            .filter(|(key, set)| key.pseudo_element.is_none() && !set.animations.is_empty())
+            .map(|(key, _)| key.node.id())
             .collect();
         needed.extend(prev.keys().map(|key| key.0));
         if needed.len() > 1 {
@@ -152,8 +148,14 @@ fn live_animations(
         let Some(external_node_id) = external_node_id(node_id) else {
             continue;
         };
-        let ordinals = occurrence_ordinals(set.animations.iter().map(|a| &a.name));
-        for (position, (animation, occurrence)) in set.animations.iter().zip(ordinals).enumerate() {
+        // One animation has ordinal 0; only repeated names need the occurrence map.
+        let ordinals = if set.animations.len() > 1 {
+            occurrence_ordinals(set.animations.iter().map(|a| &a.name))
+        } else {
+            Vec::new()
+        };
+        for (position, animation) in set.animations.iter().enumerate() {
+            let occurrence = ordinals.get(position).copied().unwrap_or(0);
             if animation.state == AnimationState::Canceled {
                 continue;
             }
@@ -172,8 +174,7 @@ fn live_animations(
             };
             let start_time = animation.started_at - iteration * animation.duration;
             let end_time = total_duration.map(|duration| start_time + duration);
-            let time_finished = animation.has_ended(now);
-            let phase = if time_finished {
+            let phase = if animation.has_ended(now) {
                 Phase::Finished
             } else if now >= animation.started_at {
                 Phase::Running
@@ -191,7 +192,7 @@ fn live_animations(
                 animation_key,
                 TrackedAnimation {
                     node_id: external_node_id,
-                    name: animation.name.to_string(),
+                    name: animation.name.clone(),
                     position,
                     rank: ranks.get(&node_id).copied().unwrap_or(cached_rank),
                     start_time,
@@ -209,16 +210,17 @@ fn live_animations(
     (live, ranks)
 }
 
-fn tree_ranks(doc: &BaseDocument, needed: &HashSet<usize>) -> HashMap<usize, usize> {
+fn tree_ranks(doc: &Document, needed: &HashSet<usize>) -> HashMap<usize, usize> {
     let mut ranks = HashMap::new();
     if needed.is_empty() {
         return ranks;
     }
     let mut counter = 0usize;
     let mut found = 0usize;
-    let mut stack: Vec<NodeId> = vec![doc.root_node().id()];
+    let mut stack: Vec<NodeId> = vec![doc.root()];
     while let Some(id) = stack.pop() {
-        let opaque = id.as_u64() as usize;
+        count_visits(1);
+        let opaque = id.raw() as usize;
         if needed.contains(&opaque) {
             ranks.insert(opaque, counter);
             found += 1;
@@ -227,15 +229,12 @@ fn tree_ranks(doc: &BaseDocument, needed: &HashSet<usize>) -> HashMap<usize, usi
             }
         }
         counter += 1;
-        let node = &doc.tree()[id];
-        for child in node.flat_children().iter().rev() {
-            stack.push(child);
-        }
+        stack.extend(flat_tree::flat_children(doc, id).into_iter().rev());
     }
     ranks
 }
 
-pub(crate) fn refresh_tracked_ranks(doc: &BaseDocument, states: &mut AnimationStates) {
+pub(crate) fn refresh_tracked_ranks(doc: &Document, states: &mut AnimationStates) {
     if states.is_empty() {
         return;
     }
@@ -261,7 +260,7 @@ fn push_animation_event(
         AnimationEvent {
             node_id,
             kind,
-            animation_name: animation.name.clone(),
+            animation_name: animation.name.to_string(),
             elapsed_time,
         },
     ));
@@ -285,10 +284,7 @@ fn emit_animation_iterations(
     from: f64,
     to: f64,
 ) {
-    if animation.phase != Phase::Running {
-        return;
-    }
-    if to <= from {
+    if animation.phase != Phase::Running || to <= from {
         return;
     }
     push_animation_event(
@@ -332,7 +328,7 @@ fn retire_animation(
 }
 
 pub(crate) fn collect_animation_events(
-    doc: &BaseDocument,
+    doc: &Document,
     now: f64,
     prev: &mut AnimationStates,
     need_ranks: bool,
@@ -370,18 +366,12 @@ pub(crate) fn collect_animation_events(
                     emit_animation_end(&mut ordered, current.node_id, &current);
                 }
             }
-            Some(previous) => {
-                let mut previous = previous.clone();
-                previous.rank = ranks.get(&key.0).copied().unwrap_or(previous.rank);
-                retire_animation(&mut ordered, previous.node_id, &previous, now);
-                if current.phase >= Phase::Running {
-                    emit_animation_start(&mut ordered, current.node_id, &current);
+            other => {
+                if let Some(previous) = other {
+                    let mut previous = previous.clone();
+                    previous.rank = ranks.get(&key.0).copied().unwrap_or(previous.rank);
+                    retire_animation(&mut ordered, previous.node_id, &previous, now);
                 }
-                if current.phase == Phase::Finished {
-                    emit_animation_end(&mut ordered, current.node_id, &current);
-                }
-            }
-            None => {
                 if current.phase >= Phase::Running {
                     emit_animation_start(&mut ordered, current.node_id, &current);
                 }
@@ -402,8 +392,23 @@ pub(crate) fn collect_animation_events(
     }
 
     *prev = next;
-    ordered.sort_by_key(|(order, _)| *order);
+    stable_by(&mut ordered, &mut |a, b| a.0.cmp(&b.0));
     out.extend(ordered.into_iter().map(|(_, event)| event));
+}
+
+fn push_transition(
+    out: &mut Vec<TransitionEvent>,
+    node_id: u32,
+    kind: &'static str,
+    property: &OwnedPropertyDeclarationId,
+    elapsed_time: f64,
+) {
+    out.push(TransitionEvent {
+        node_id,
+        kind,
+        property_name: property.as_borrowed().name().into_owned(),
+        elapsed_time,
+    });
 }
 
 fn emit_span(
@@ -421,17 +426,12 @@ fn emit_span(
             2 => ("transitionstart", 0.0),
             _ => ("transitionend", duration),
         };
-        out.push(TransitionEvent {
-            node_id,
-            kind,
-            property_name: property.as_borrowed().name().into_owned(),
-            elapsed_time: elapsed,
-        });
+        push_transition(out, node_id, kind, property, elapsed);
     }
 }
 
 fn live_transitions(
-    doc: &BaseDocument,
+    doc: &Document,
     mut external_node_id: impl FnMut(usize) -> Option<u32>,
 ) -> HashMap<TransitionKey, (u32, f64, f64)> {
     let sets = doc.animations().sets.read();
@@ -465,7 +465,7 @@ fn live_transitions(
 }
 
 pub(crate) fn collect_events(
-    doc: &BaseDocument,
+    doc: &Document,
     now: f64,
     prev: &mut TransitionStates,
     out: &mut Vec<TransitionEvent>,
@@ -512,7 +512,7 @@ fn retire(
     tracked: Tracked,
     now: f64,
 ) {
-    if tracked.phase_at(now) == Phase::Finished {
+    if phase_at(now, tracked.start_time, tracked.duration) == Phase::Finished {
         emit_span(
             out,
             tracked.node_id,
@@ -533,10 +533,5 @@ fn cancel(
     now: f64,
 ) {
     let active = (now - tracked.start_time).clamp(0.0, tracked.duration);
-    out.push(TransitionEvent {
-        node_id: tracked.node_id,
-        kind: "transitioncancel",
-        property_name: property.as_borrowed().name().into_owned(),
-        elapsed_time: active,
-    });
+    push_transition(out, tracked.node_id, "transitioncancel", property, active);
 }

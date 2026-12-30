@@ -4,27 +4,24 @@
 
 //! Web Animations timing and Stylo keyframe integration.
 
-use std::collections::BTreeMap;
-
-use blitz_dom::BaseDocument;
-use blitz_traits::NodeId;
 use cssparser::{Parser, SourceLocation};
 use servo_arc::Arc;
 use style::animation::{AnimationSetKey, ScriptAnimation};
-use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::parser::{Parse, ParserContext};
-use style::properties::declaration_block::{parse_one_declaration_into, Importance};
-use style::properties::{PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration};
+use style::parser::Parse;
+use style::properties::declaration_block::Importance;
+use style::properties::{PropertyDeclarationBlock, PropertyId};
 use style::stylesheets::keyframes_rule::{
     Keyframe, KeyframePercentage, KeyframeSelectors, KeyframesAnimation,
 };
-use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
+use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::TimingFunction as ComputedTimingFunction;
 use style::values::generics::easing::BeforeFlag;
 use style::values::specified::TimingFunction;
-use style_traits::ParsingMode;
+use wave_dom::{Document, NodeId};
+
+use crate::style::cssom::{context_with_rule, parse_declaration};
 
 /// Blink's kBezierEpsilon. Solving tighter or looser than Blink shifts the digits pages
 /// read back, and pages expect Blink's exact output.
@@ -77,17 +74,7 @@ pub(crate) struct ComputedTiming {
 
 pub(crate) fn parse_easing(text: &str) -> Result<ComputedTimingFunction, String> {
     let url = UrlExtraData::from(url::Url::parse("about:kitesurf-easing").expect("static url"));
-    let context = ParserContext::new(
-        Origin::Author,
-        &url,
-        None,
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    );
+    let context = context_with_rule(&url, None);
     let mut parser = Parser::new(text);
     parser
         .parse_entirely(|p| TimingFunction::parse(&context, p))
@@ -176,11 +163,11 @@ pub(crate) fn computed_timing(t: &Timing, local_time: Option<f64>, rate: f64) ->
     } else {
         active_time / t.duration
     } + t.iteration_start;
-    let mut simple = if overall.is_infinite() {
-        t.iteration_start % 1.0
+    let mut simple = (if overall.is_infinite() {
+        t.iteration_start
     } else {
-        overall % 1.0
-    };
+        overall
+    }) % 1.0;
     if simple == 0.0
         && matches!(phase, Phase::Active | Phase::After)
         && active_time == active_duration
@@ -198,7 +185,7 @@ pub(crate) fn computed_timing(t: &Timing, local_time: Option<f64>, rate: f64) ->
     let forwards = match t.direction {
         Direction::Normal => true,
         Direction::Reverse => false,
-        Direction::Alternate | Direction::AlternateReverse => {
+        _ => {
             let d = current_iteration + f64::from(t.direction == Direction::AlternateReverse);
             d.is_infinite() || d % 2.0 == 0.0
         }
@@ -227,10 +214,10 @@ pub(crate) struct KeyframeIn {
 
 /// Keyframes arrive with computed offsets, in order. Each value parses on its own, as a
 /// property in a keyframe block would, so a bad value drops alone and can't inject others.
-fn parse_keyframes(doc: &BaseDocument, json: &str) -> Result<Arc<KeyframesAnimation>, String> {
+fn parse_keyframes(doc: &Document, json: &str) -> Result<Arc<KeyframesAnimation>, String> {
     let frames: Vec<KeyframeIn> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let url = UrlExtraData::from(doc.url().clone());
-    let lock = doc.guard();
+    let url = UrlExtraData::from(doc.base_url().clone());
+    let lock = doc.shared_lock();
     let mut keyframes = Vec::with_capacity(frames.len());
     for frame in &frames {
         let mut block = PropertyDeclarationBlock::new();
@@ -238,22 +225,12 @@ fn parse_keyframes(doc: &BaseDocument, json: &str) -> Result<Arc<KeyframesAnimat
             let Ok(id) = PropertyId::parse_enabled_for_all_content(name) else {
                 return false;
             };
-            let mut declarations = SourcePropertyDeclaration::default();
-            let parsed = parse_one_declaration_into(
-                &mut declarations,
-                id,
-                value,
-                Origin::Author,
-                &url,
-                None,
-                ParsingMode::DEFAULT,
-                QuirksMode::NoQuirks,
-                CssRuleType::Keyframe,
-            );
-            if parsed.is_ok() {
-                block.extend(declarations.drain(), Importance::Normal);
-            }
-            parsed.is_ok()
+            let Some(mut declarations) = parse_declaration(id, value, &url, CssRuleType::Keyframe)
+            else {
+                return false;
+            };
+            block.extend(declarations.drain(), Importance::Normal);
+            true
         };
         for (name, value) in &frame.props {
             add(name, value);
@@ -304,66 +281,73 @@ struct Effect {
 }
 
 /// Every live `Animation` with a keyframe effect, by id. Ids are creation order, which is
-/// also script-animation composite order, so a BTreeMap keeps stylo's sets sorted.
+/// also script-animation composite order, so the list stays sorted by id.
 #[derive(Default)]
 pub(crate) struct Waapi {
-    effects: BTreeMap<u32, Effect>,
+    effects: Vec<(u32, Effect)>,
     detached: Vec<(u32, NodeId)>,
 }
 
 fn set_key(node: NodeId) -> AnimationSetKey {
-    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.as_u64() as usize))
+    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.raw() as usize))
 }
 
 impl Waapi {
+    fn position(&self, id: u32) -> Result<usize, usize> {
+        self.effects
+            .binary_search_by_key(&id, |&(effect_id, _)| effect_id)
+    }
+
+    fn remove_at(&mut self, index: usize) -> Effect {
+        let (id, effect) = self.effects.remove(index);
+        if let Some((node, _)) = &effect.attached {
+            self.detached.push((id, *node));
+        }
+        effect
+    }
+
     pub(crate) fn set_effect(
         &mut self,
-        doc: &BaseDocument,
+        doc: &Document,
         id: u32,
         target: Option<NodeId>,
         keyframes_json: &str,
         timing: Timing,
     ) -> Result<(), String> {
-        let keyframes = match target {
-            Some(_) => Some(parse_keyframes(doc, keyframes_json)?),
-            None => None,
+        let keyframes = target
+            .map(|_| parse_keyframes(doc, keyframes_json))
+            .transpose()?;
+        let position = self.position(id);
+        let playback = match position {
+            Ok(index) => self.remove_at(index).playback,
+            Err(_) => Playback::default(),
         };
-        let playback = self
-            .effects
-            .get(&id)
-            .map(|e| e.playback)
-            .unwrap_or_default();
-        if let Some(old) = self.effects.remove(&id) {
-            if let Some((node, _)) = old.attached {
-                self.detached.push((id, node));
-            }
-        }
+        let at = position.unwrap_or_else(|index| index);
         self.effects.insert(
-            id,
-            Effect {
-                target,
-                keyframes,
-                timing,
-                playback,
-                attached: None,
-            },
+            at,
+            (
+                id,
+                Effect {
+                    target,
+                    keyframes,
+                    timing,
+                    playback,
+                    attached: None,
+                },
+            ),
         );
         Ok(())
     }
 
     pub(crate) fn set_playback(&mut self, id: u32, playback: Playback) {
-        if let Some(effect) = self.effects.get_mut(&id) {
-            effect.playback = playback;
+        if let Ok(index) = self.position(id) {
+            self.effects[index].1.playback = playback;
         }
     }
 
     pub(crate) fn remove(&mut self, id: u32) {
-        if let Some(Effect {
-            attached: Some((node, _)),
-            ..
-        }) = self.effects.remove(&id)
-        {
-            self.detached.push((id, node));
+        if let Ok(index) = self.position(id) {
+            self.remove_at(index);
         }
     }
 
@@ -373,7 +357,7 @@ impl Waapi {
 
     /// Push every effect's progress at `now_ms` into stylo and restyle the targets whose
     /// output changed. Returns whether any effect will change as the clock advances.
-    pub(crate) fn sample(&mut self, doc: &mut BaseDocument, now_ms: f64) -> bool {
+    pub(crate) fn sample(&mut self, doc: &mut Document, now_ms: f64) -> bool {
         let mut restyle = Vec::new();
         let mut running = false;
         {
@@ -385,15 +369,13 @@ impl Waapi {
                     restyle.push(node);
                 }
             }
-            for (&id, effect) in self.effects.iter_mut() {
+            for (id, effect) in self.effects.iter_mut() {
+                let id = u64::from(*id);
                 let (Some(target), Some(keyframes)) = (effect.target, effect.keyframes.clone())
                 else {
                     continue;
                 };
-                if !doc
-                    .get_node(target)
-                    .is_some_and(|n| n.flags.is_in_document())
-                {
+                if !doc.is_in_document(target) {
                     continue;
                 }
                 let local = effect.playback.local_time(now_ms);
@@ -405,24 +387,15 @@ impl Waapi {
                     .attached
                     .as_ref()
                     .is_some_and(|(n, k)| *n == target && Arc::ptr_eq(k, &keyframes))
-                    || !set
-                        .script_animations
-                        .iter()
-                        .any(|a| a.id() == u64::from(id));
+                    || !set.script_animations.iter().any(|a| a.id() == id);
                 if fresh {
-                    set.script_animations.retain(|a| a.id() != u64::from(id));
-                    let at = set
-                        .script_animations
-                        .partition_point(|a| a.id() < u64::from(id));
+                    set.script_animations.retain(|a| a.id() != id);
+                    let at = set.script_animations.partition_point(|a| a.id() < id);
                     set.script_animations
-                        .insert(at, ScriptAnimation::new(u64::from(id), keyframes.clone()));
+                        .insert(at, ScriptAnimation::new(id, keyframes.clone()));
                     effect.attached = Some((target, keyframes));
                 }
-                let Some(entry) = set
-                    .script_animations
-                    .iter_mut()
-                    .find(|a| a.id() == u64::from(id))
-                else {
+                let Some(entry) = set.script_animations.iter_mut().find(|a| a.id() == id) else {
                     continue;
                 };
                 if entry.set_progress(timing.progress) || fresh {
@@ -442,11 +415,11 @@ impl Waapi {
             }
         }
         for node in restyle {
-            if let Some(node) = doc.get_node_mut(node) {
-                // Stylo skips the animation sets of an element without this mark.
-                node.set_may_have_animations();
-                node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            // Stylo skips the animation sets of an element without this mark.
+            if let Some(el) = doc.element_mut(node) {
+                el.set_may_have_animations();
             }
+            doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
         }
         running
     }
@@ -543,46 +516,28 @@ mod tests {
     }
 
     #[test]
-    fn script_animation_does_not_reach_a_reused_wasm32_slot() {
-        let (dom, old) = animated_dom(
-            "<div id=host><div id=old></div><div id=dummy></div></div>",
-            "#old",
-        );
+    fn script_animation_does_not_reach_a_reused_slot() {
+        let (dom, old) = animated_dom("<div id=host><div id=old></div></div>", "#old");
         let host = query_selector_id(&dom, "#host");
-        let dummy = query_selector_id(&dom, "#dummy");
         assert_eq!(opacity(&dom, old), "0.25");
 
         let old_internal = dom.resolve_node_id(old).expect("mapped old child");
-        // wasm32's OpaqueNode is the slot index alone; forge that key form on the 64-bit host.
-        let truncated_key =
-            AnimationSetKey::new_for_non_pseudo(OpaqueNode(old_internal.as_u64() as u32 as usize));
-        let doc = dom.doc.borrow();
-        let mut sets = doc.animations().sets.write();
-        let old_set = sets
-            .remove(&set_key(old_internal))
-            .expect("old child has an animation set");
-        assert_eq!(old_set.script_animations.len(), 1);
-        sets.insert(truncated_key.clone(), old_set);
-        drop(sets);
-        drop(doc);
+        {
+            let doc = dom.doc.borrow();
+            let sets = doc.animations().sets.read();
+            let old_set = sets
+                .get(&set_key(old_internal))
+                .expect("old child has an animation set");
+            assert_eq!(old_set.script_animations.len(), 1);
+        }
 
         assert!(dom.drop_node(old), "old child dropped explicitly");
-        let doc = dom.doc.borrow();
-        assert!(
-            !doc.animations().sets.read().contains_key(&truncated_key),
-            "the truncated animation set must be gone before the slot is reused"
-        );
-        drop(doc);
-        assert!(dom.drop_node(dummy), "reuse spacer dropped explicitly");
-        let ops =
-            format!(r#"[{{"kind":"setInnerHtml","node":{host},"html":"<div id=new></div>"}}]"#);
-        assert_eq!(dom.apply_ops(&ops).expect("innerHTML applied"), 1);
-        dom.resolve_layout();
-
-        let new = query_selector_id(&dom, "#new");
-        let new_internal = dom.resolve_node_id(new).expect("mapped new child");
+        let fresh = dom.create_element("div");
+        let new_internal = dom.resolve_node_id(fresh).expect("mapped fresh element");
         assert_ne!(old_internal, new_internal);
-        assert_eq!(old_internal.as_u64() as u32, new_internal.as_u64() as u32);
-        assert_eq!(opacity(&dom, new), "1");
+        assert_eq!(old_internal.index(), new_internal.index());
+        assert!(dom.append_child_node(host, fresh));
+        dom.resolve_layout();
+        assert_eq!(opacity(&dom, fresh), "1");
     }
 }

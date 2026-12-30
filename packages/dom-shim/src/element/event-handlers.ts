@@ -4,35 +4,68 @@
 
 // Installs IDL event-handler properties and connects content attributes to listeners.
 
-import { documentImpl as document, ksGlobal, ksGlobalByKey } from "../state.js";
+import { documentImpl as document, ksGlobal, ksGlobalByKey, windowProxy } from "../state.js";
+import { ELEMENT_NODE } from "../constants.js";
 import {
   ALL_EVENT_HANDLERS,
   WINDOW_EVENT_HANDLERS,
   LEGACY_LENIENT_THIS,
 } from "../event-handler-names.js";
 import type { EventHandlerName } from "../event-handler-names.js";
+import { hasParsedHandle } from "../registries.js";
 import { BRAND_WRAPPED } from "../webidl.js";
-import { setContentAttrHydrator } from "../events/dispatch.js";
+import { KEYED_BY_OBJECT } from "../node-base.js";
+import { getIdlHandler, setContentAttrHydrator, setIdlHandler } from "../events/dispatch.js";
 
 const idlEventHandlerNames = ALL_EVENT_HANDLERS;
 
-const idlHandlerSym = Symbol.for("kitesurf.idlEventHandlers");
+type HandlerKeyTarget = {
+  _id?: number;
+  _hostId?: number;
+  readonly [KEYED_BY_OBJECT]?: true;
+};
 
-type HandlerWrapper = (this: HandlerSlotOwner, event: unknown) => unknown;
-type HandlerSlot = { fn: Function; wrapper: HandlerWrapper };
-type HandlerSlots = Record<string, HandlerSlot | undefined>;
-type HandlerSlotOwner = { [idlHandlerSym]?: HandlerSlots };
-type HandlerReceiver = HandlerSlotOwner & {
+type HandlerReceiver = HandlerKeyTarget & {
   nodeType: number;
   tagName?: unknown;
-  addEventListener?(type: string, listener: HandlerWrapper, capture: boolean): void;
-  removeEventListener?(type: string, listener: HandlerWrapper, capture: boolean): void;
 };
-type ContentAttrTarget = HandlerSlotOwner & {
+
+type ContentAttrTarget = HandlerKeyTarget & {
   _id: number;
   getAttribute(name: string): unknown;
   tagName?: unknown;
 };
+
+type AttributeHandlerElement = HandlerKeyTarget & {
+  tagName?: unknown;
+  getAttribute(name: string): string | null;
+};
+
+function handlerTargetKey(target: HandlerKeyTarget): number | object {
+  if (typeof target._id === "number" && !target[KEYED_BY_OBJECT]) return target._id;
+  if (typeof target._hostId === "number") return target._hostId;
+  return target;
+}
+
+// Track explicit null assignments apart from hydratedAttrHandlers so policy resets cannot
+// resurrect a content attribute that page script cleared.
+const clearedHandlers = new WeakMap<object, string | Set<string>>();
+
+function markHandlerCleared(target: object, eventType: string): void {
+  const prev = clearedHandlers.get(target);
+  if (prev === undefined) {
+    clearedHandlers.set(target, eventType);
+  } else if (typeof prev === "string") {
+    if (prev !== eventType) clearedHandlers.set(target, new Set([prev, eventType]));
+  } else {
+    prev.add(eventType);
+  }
+}
+
+function isHandlerCleared(target: object, eventType: string): boolean {
+  const prev = clearedHandlers.get(target);
+  return prev === eventType || (prev instanceof Set && prev.has(eventType));
+}
 
 const idlEventHandlerNameSet: ReadonlySet<string> = new Set(idlEventHandlerNames);
 
@@ -59,8 +92,9 @@ function isObjectLike(value: unknown): value is object {
 function isContentAttrTarget(value: unknown): value is ContentAttrTarget {
   return (
     isObjectLike(value) &&
-    typeof Reflect.get(value, "getAttribute") === "function" &&
-    typeof Reflect.get(value, "_id") === "number"
+    Reflect.get(value, "nodeType") === ELEMENT_NODE &&
+    typeof Reflect.get(value, "_id") === "number" &&
+    typeof Reflect.get(value, "getAttribute") === "function"
   );
 }
 
@@ -79,9 +113,13 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
   const propName = "on" + type;
   if (!idlEventHandlerNameSet.has(propName)) return;
   let target = rawTarget;
-  if (
+  if (rawTarget === windowProxy) {
+    if (!windowForwardedEventNames.has(propName)) return;
+    if (!document || !document.body) return;
+    target = document.body;
+  } else if (
     isObjectLike(target) &&
-    typeof Reflect.get(target, "getAttribute") !== "function" &&
+    Reflect.get(target, "nodeType") !== ELEMENT_NODE &&
     windowForwardedEventNames.has(propName)
   ) {
     try {
@@ -91,6 +129,9 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
     } catch {}
   }
   if (!isContentAttrTarget(target)) return;
+  if (getIdlHandler(handlerTargetKey(target), type) !== null || isHandlerCleared(target, type)) {
+    return;
+  }
   let done = hydratedAttrHandlers.get(target);
   if (done && done.has(type)) return;
   if (!done) {
@@ -98,8 +139,6 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
     hydratedAttrHandlers.set(target, done);
   }
   done.add(type);
-  const slots = target[idlHandlerSym];
-  if (slots && slots[type]) return;
   let val: unknown = null;
   try {
     val = target.getAttribute(propName);
@@ -117,6 +156,18 @@ let inlineHandlerGate: ((name: string) => boolean) | null = null;
 /** Installs the check an inline on* attribute must pass before it compiles. */
 export function setInlineHandlerGate(gate: ((name: string) => boolean) | null): void {
   inlineHandlerGate = gate;
+}
+
+/**
+ * Compiles the handler that an element's attribute names, unless a script set the property: also
+ * after `el.onload = null` the attribute is still there, and must not come back.
+ */
+function installHandlerOfAttribute(element: AttributeHandlerElement, type: string): void {
+  if (getIdlHandler(handlerTargetKey(element), type) !== null || isHandlerCleared(element, type)) {
+    return;
+  }
+  const source = element.getAttribute("on" + type);
+  if (source) installAttrEventHandler(element, "on" + type, source);
 }
 
 function installAttrEventHandler(
@@ -191,7 +242,9 @@ function isWindowForwardedReceiver(el: { tagName?: unknown }, propName: string) 
   try {
     tag = String(el.tagName || "").toLowerCase();
   } catch {}
-  return tag === "body" || tag === "frameset";
+  // The body of a parsed document has no window to forward to.
+  // Its handler would otherwise become one of the page's.
+  return (tag === "body" || tag === "frameset") && !hasParsedHandle(el);
 }
 
 function windowHandlerValue(propName: string): unknown {
@@ -218,45 +271,21 @@ function installIdlHandlersOn(
       if (isWindowForwardedReceiver(this, propName)) {
         return windowHandlerValue(propName);
       }
-      const slots = this[idlHandlerSym];
-      if (!slots) return null;
-      const entry = slots[eventType];
-      return entry ? entry.fn : null;
+      return getIdlHandler(handlerTargetKey(this), eventType);
     }, "get " + propName);
     const setter = nameHandlerAccessor(function (this: unknown, value: unknown) {
       if (!handlerReceiverOk(this)) {
         if (lenient) return;
         throw new TypeError("Illegal invocation");
       }
-      markHandlerExplicitlySet(this, eventType);
       if (isWindowForwardedReceiver(this, propName)) {
+        markHandlerExplicitlySet(this, eventType);
         forwardHandlerToWindow(propName, value);
         return;
       }
-      const existingSlots = this[idlHandlerSym];
-      const slots: HandlerSlots = existingSlots || Object.create(null);
-      if (!existingSlots) {
-        Object.defineProperty(this, idlHandlerSym, {
-          value: slots,
-          enumerable: false,
-          configurable: true,
-          writable: false,
-        });
-      }
-      const prev = slots[eventType];
-      if (prev) {
-        this.removeEventListener?.(eventType, prev.wrapper, false);
-        delete slots[eventType];
-      }
-      if (typeof value !== "function") return;
-      const wrapper: HandlerWrapper = function (event) {
-        const slot = (this[idlHandlerSym] || {})[eventType];
-        const fn = slot && slot.fn;
-        if (typeof fn !== "function") return undefined;
-        return fn.call(this, event);
-      };
-      slots[eventType] = { fn: value, wrapper };
-      this.addEventListener?.(eventType, wrapper, false);
+      const fn = typeof value === "function" ? value : null;
+      if (fn === null) markHandlerCleared(this, eventType);
+      setIdlHandler(handlerTargetKey(this), eventType, fn);
     }, "set " + propName);
     descs[propName] = {
       configurable: true,
@@ -268,4 +297,9 @@ function installIdlHandlersOn(
   Object.defineProperties(proto, descs);
 }
 
-export { idlEventHandlerNameSet, installAttrEventHandler, installIdlHandlersOn };
+export {
+  idlEventHandlerNameSet,
+  installAttrEventHandler,
+  installHandlerOfAttribute,
+  installIdlHandlersOn,
+};

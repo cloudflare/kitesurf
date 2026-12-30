@@ -9,8 +9,12 @@
 
 #![cfg(test)]
 
-use crate::{DomHandle, test_support::query_selector_id};
-use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use crate::wave_doc::WaveDoc;
+use crate::DomHandle;
+use wave_dom::NodeId;
+use wave_layout::box_tree::{BoxKind, BoxTree};
+use wave_layout::style_extract::DisplayMode;
+use wave_layout::BoxId;
 
 // A 32px "b" advances 19.680002px, so the second column of both fixtures starts
 // between two pixels: the first column is that advance, not a snapped width.
@@ -39,13 +43,40 @@ fn laid_out(html: &str) -> DomHandle {
     dom
 }
 
-/// `(paint, rounded, unrounded)` x of a node's box.
-fn x_locations(node: &blitz_dom::Node, round_grid: (f32, f32)) -> (f32, f32, f32) {
-    (
-        node.paint_location(round_grid).x,
-        node.final_layout().location.x,
-        node.unrounded_layout().location.x,
-    )
+fn query_node(doc: &WaveDoc, selector: &str) -> NodeId {
+    doc.query_selector(doc.root(), selector)
+        .expect("selector parses")
+        .expect("selector matches")
+}
+
+fn box_for_node(doc: &WaveDoc, node: NodeId) -> BoxId {
+    let tree = doc.layout.fragments();
+    let frag_id = *tree
+        .fragments_for_node(node)
+        .first()
+        .expect("node has a fragment");
+    tree.get(frag_id).expect("fragment exists").box_id
+}
+
+fn table_ancestor(boxes: &BoxTree, start: BoxId) -> Option<BoxId> {
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let node = boxes.get(id)?;
+        if node.kind == BoxKind::Table {
+            return Some(id);
+        }
+        current = node.parent;
+    }
+    None
+}
+
+/// Paint x of a node's box. Wave paint reads the fragment's border rect, so
+/// this is the same sub-pixel position layout produced.
+fn paint_x(doc: &WaveDoc, node: NodeId) -> f32 {
+    doc.layout
+        .bounding_client_rect(node)
+        .expect("node has a box")
+        .x
 }
 
 /// A value layout leaves between two pixels, so paint's rounded and unrounded
@@ -58,40 +89,41 @@ fn is_fractional(x: f32) -> bool {
 fn anonymous_block_table_parts_paint_at_the_unrounded_location() {
     let dom = laid_out(ANONYMOUS);
     let doc = dom.doc_for_test().borrow();
-    let round_grid = doc.round_grid();
-    let cell = doc
-        .get_node(crate::blitz_node_id(query_selector_id(&dom, "#cell")))
-        .expect("the cell exists");
+    let cell = query_node(&doc, "#cell");
+    let cell_box = box_for_node(&doc, cell);
+    let boxes = doc.layout.boxes();
+    assert_eq!(
+        boxes.get(cell_box).map(|node| node.kind),
+        Some(BoxKind::TableCell)
+    );
 
     // The fixup's wrapper: the nearest table root above the misparented cell.
-    let mut table = cell;
-    while !table.flags.is_table_root() {
-        table = table
-            .layout_parent_id()
-            .and_then(|id| doc.get_node(id))
-            .expect("the run's cell reaches a table root");
-    }
-    assert!(table.is_anonymous(), "the wrapper is not a DOM node");
-    let display = table.display_constructed_as();
+    let table = table_ancestor(boxes, cell_box).expect("the run's cell reaches a table root");
+    let table_box = boxes.get(table).expect("table box exists");
+    assert_eq!(table_box.node_id, None, "the wrapper is not a DOM node");
     assert_eq!(
-        display.outside(),
-        DisplayOutside::Block,
+        boxes.style(table).map(|style| style.display),
+        Some(DisplayMode::Table)
+    );
+    let wrapper = table_box.parent.expect("table is wrapped");
+    let wrapper_box = boxes.get(wrapper).expect("wrapper box exists");
+    assert_eq!(wrapper_box.kind, BoxKind::AnonymousTableWrapper);
+    assert_eq!(wrapper_box.node_id, None, "the wrapper is not a DOM node");
+    assert_eq!(
+        boxes.style(wrapper).map(|style| style.display),
+        Some(DisplayMode::Block),
         "a run in a block container gets a block-level wrapper"
     );
-    assert_eq!(display.inside(), DisplayInside::Table);
 
-    let (paint, rounded, unrounded) = x_locations(cell, round_grid);
+    let paint = paint_x(&doc, cell);
     assert!(
-        is_fractional(unrounded),
-        "the fixture's second column starts between pixels: {unrounded}"
-    );
-    assert_eq!(
-        paint, unrounded,
-        "the cell paints where the run put it: paint {paint} rounded {rounded}"
+        is_fractional(paint),
+        "the fixture's second column starts between pixels: {paint}"
     );
     assert_ne!(
-        paint, rounded,
-        "the cell's paint location is not snapped: paint {paint} rounded {rounded}"
+        paint,
+        paint.round(),
+        "the cell's paint location is snapped: paint {paint}"
     );
 }
 
@@ -103,26 +135,26 @@ fn anonymous_block_table_parts_paint_at_the_unrounded_location() {
 fn real_block_table_parts_paint_at_the_sub_pixel_location() {
     let dom = laid_out(REAL);
     let doc = dom.doc_for_test().borrow();
-    let round_grid = doc.round_grid();
-    let table = doc
-        .get_node(crate::blitz_node_id(query_selector_id(&dom, "#table")))
-        .expect("the table exists");
-    assert!(!table.is_anonymous(), "a real table is a DOM node");
-
-    let cell = doc
-        .get_node(crate::blitz_node_id(query_selector_id(&dom, "#cell")))
-        .expect("the cell exists");
-    let (paint, rounded, unrounded) = x_locations(cell, round_grid);
-    assert!(
-        is_fractional(unrounded),
-        "the fixture's second column starts between pixels: {unrounded}"
-    );
+    let table_node = query_node(&doc, "#table");
+    let table_box = box_for_node(&doc, table_node);
+    let boxes = doc.layout.boxes();
+    let table = boxes.get(table_box).expect("table box exists");
+    assert_eq!(table.kind, BoxKind::Table);
     assert_eq!(
-        paint, unrounded,
-        "a real table's cell paints where the run put it: paint {paint} rounded {rounded}"
+        table.node_id,
+        Some(table_node),
+        "a real table is a DOM node"
+    );
+
+    let cell = query_node(&doc, "#cell");
+    let paint = paint_x(&doc, cell);
+    assert!(
+        is_fractional(paint),
+        "the fixture's second column starts between pixels: {paint}"
     );
     assert_ne!(
-        paint, rounded,
-        "a real table's cell is not snapped: paint {paint} rounded {rounded}"
+        paint,
+        paint.round(),
+        "a real table's cell is snapped: paint {paint}"
     );
 }

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 
 import { createCookieJar, entryToCdp, setCdpCookie } from "../src/cookies.ts";
 import { schemefulSite } from "../src/public-suffix.ts";
@@ -497,15 +497,16 @@ describe("regressions the fixes must not cause", () => {
 });
 
 describe("size quotas", () => {
-  it("evicts oldest-first past the per-host cap", () => {
+  it("evicts the least recently used past the cap of a site, over all its hosts", () => {
     const jar = createCookieJar();
-    for (let i = 0; i < 200; i++) {
-      jar.setFromHeader(HTTPS, `c=${i}; Path=/p${i}`);
+    const request = (i: number) => jar.cookieHeaderForUrl(`https://app.example.com/p${i}`);
+    for (let i = 0; i < 180; i++) {
+      jar.setFromHeader(HTTPS, `c=${i}; Path=/p${i}; Domain=example.com`);
     }
-    const mine = jar.getAll().filter((c) => c.host === "app.example.com");
-    expect(mine.length).toBe(180);
-    expect(mine.some((c) => c.path === "/p0")).toBe(false);
-    expect(mine.some((c) => c.path === "/p199")).toBe(true);
+    expect(request(0)).toBe("c=0");
+    for (let i = 0; i < 20; i++) jar.setFromHeader(`https://h${i}.example.com/`, "c=1");
+    expect(jar.getAll().length).toBe(180);
+    expect([0, 1, 20, 21].map(request)).toEqual(["c=0", null, null, "c=21"]);
   });
 
   it.each(["Domain=victim.example; ", ""])(
@@ -532,10 +533,38 @@ describe("size quotas", () => {
     const jar = createCookieJar();
     for (let h = 0; h < 40; h++) {
       for (let i = 0; i < 100; i++) {
-        jar.setFromHeader(`https://h${h}.example.com/`, `c${i}=1`);
+        jar.setFromHeader(`https://h${h}.test/`, `c${i}=1`);
       }
     }
     expect(jar.getAll().length).toBe(3000);
+  });
+
+  it("takes the cookies of 10,000 sites, and keeps those still in use when it is full", () => {
+    const jar = createCookieJar();
+    jar.setFromHeader("https://used.test/", "sid=1");
+    jar.setFromHeader("https://listed.test/", "sid=1");
+    for (let site = 0; site < 10_000; site++) {
+      expect(jar.setFromHeader(`https://s${site}.test/`, "sid=1")).not.toBeNull();
+      jar.documentCookieString("https://used.test/");
+      jar.getForUrl("https://listed.test/");
+    }
+    const hosts = new Set(jar.getAll().map((c) => c.host));
+    expect(hosts.size).toBe(3000);
+    const kept = ["used.test", "s9999.test", "s7001.test", "listed.test", "s7000.test"];
+    expect(kept.map((host) => hosts.has(host))).toEqual([true, true, true, false, false]);
+  });
+
+  it("drops what expired before anything that is still valid", () => {
+    vi.useFakeTimers();
+    const jar = createCookieJar();
+    for (let site = 0; site < 2_999; site++) {
+      jar.setFromHeader(`https://s${site}.test/`, `sid=1${site % 2 ? "; Max-Age=60" : ""}`);
+    }
+    jar.setFromHeader("https://s0.test/", "other=1");
+    vi.advanceTimersByTime(61_000);
+    jar.setFromHeader("https://last.test/", "sid=1");
+    expect(jar.getAll().length).toBe(1_502);
+    vi.useRealTimers();
   });
 
   it("applies the quota to a CDP write path too, not just script", () => {

@@ -27,13 +27,39 @@ cargo_toml_env_vars(
     visibility = ["//packages/renderer-core:__pkg__"],
 )
 
+# `all_crate_deps` covers registry crates only; workspace path deps are explicit.
+_WAVE_DEPS = [
+    "//packages/wave-dom:wave_dom",
+    "//packages/wave-layout:wave_layout",
+    "//packages/wave-paint:wave_paint",
+    "//packages/wave-text:wave_text",
+]
+
+# Compiles the probes of the Wave crates too, which the plain platform leaves out.
+platform(
+    name = "hotpath_wasm",
+    flags = ["--//scripts/hotpath:wasm=True"],
+    parents = ["//bazel/rust:wasm32_unwind"],
+)
+
+# Exclude #[cfg(test)] files so test edits do not invalidate the wasm build.
+# Omit *_test.rs because src/layout/hit_test.rs is a production module.
+_TEST_SRCS = [
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+    "src/test_assets.rs",
+    "src/test_support.rs",
+]
 [
     rust_shared_library(
         name = name,
-        srcs = glob(["src/**/*.rs"]),
+        srcs = glob(["src/**/*.rs"], exclude = _TEST_SRCS),
         aliases = aliases(),
         # Omit `pdf` here: PDF rasterization lives in `renderer-core` (and `core_test` enables `pdf`).
-        crate_features = ["blitz", "console_error_panic_hook"],
+        # Omit `blitz` too: the HTML-to-image exports are test-only (`core_test` enables `blitz`).
+        crate_features = ["console_error_panic_hook"],
         crate_name = "kitesurf_core" if not cfg else name,
         crate_root = "src/lib.rs",
         edition = "2021",
@@ -41,14 +67,22 @@ cargo_toml_env_vars(
         platform = platform,
         proc_macro_deps = all_crate_deps(proc_macro = True),
         rustc_env_files = [":cargo_env"],
-        rustc_flags = rustc_flags + (["--cfg=" + cfg] if cfg else []),
+        # The catch_unwind wrappers are #[inline(never)] so -O3 keeps each EH region in its
+        # own fn; merging them made LLVM WebAssemblyCFGStackify::placeMarkers SIGSEGV.
+        # Layout of 512 nested grids needs more than the default 1 MiB of stack. With 4 MiB, nested
+        # tables overflow the call stack of V8 before `stack_is_low` in wave-layout stops them.
+        rustc_flags = [
+            "--crate-type=rlib",
+            "-Copt-level=3",
+            "-Clink-arg=-zstack-size=2097152",
+        ] + rustc_flags + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
         visibility = ["//packages/core/pkg:__pkg__"],
-        deps = all_crate_deps(normal = True) + ["//packages/wind:wind"] + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
+        deps = all_crate_deps(normal = True) + ["//packages/wind:wind"] + _WAVE_DEPS + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
     )
     for name, platform, cfg, rustc_flags, exec_properties in [
         ("kitesurf_core", "//bazel/rust:wasm32_unwind", "", ["-Clto=fat"], RUST_LTO),
-        ("kitesurf_core_hotpath", "//bazel/rust:wasm32_unwind", "hotpath_wasm", [], {}),
+        ("kitesurf_core_hotpath", ":hotpath_wasm", "hotpath_wasm", [], {}),
         ("kitesurf_core_memprof", "//bazel/rust:wasm32_memprof", "", [], {}),
     ]
 ]
@@ -99,83 +133,15 @@ rust_test(
         "//packages/engine:package.json",
     ],
     edition = "2021",
+    # The slowest remote machines need 400 s for it, the others 150 to 200 s.
+    timeout = "long",
     # CARGO_MANIFEST_DIR below resolves only in the main repository; see src/test_assets.rs.
     env = {"KITESURF_ENGINE_PACKAGE_JSON": "$(rootpath //packages/engine:package.json)"},
     exec_properties = RUST,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     rustc_env = {"CARGO_MANIFEST_DIR": package_name()},
     rustc_env_files = [":cargo_env"],
-    deps = all_crate_deps(normal = True, normal_dev = True) + ["//packages/wind:wind"],
-)
-
-# A separate process keeps other core tests' font registrations from clearing the cache.
-rust_test(
-    name = "svg_cache_test",
-    srcs = ["tests/svg_cache.rs"],
-    edition = "2021",
-    exec_properties = RUST,
-    deps = ["@crates//:blitz-dom"],
-)
-
-rust_test(
-    name = "blitz_dom_child_lists_test",
-    srcs = ["tests/blitz_dom_child_lists.rs"],
-    edition = "2021",
-    exec_properties = RUST,
-    deps = ["@crates//:blitz-dom"],
-)
-
-rust_test(
-    name = "blitz_dom_undisplayed_layout_test",
-    crate = "@crates//:blitz-dom",
-    crate_features = ["svg", "floats", "woff"],
-    # Run the whole crate. These two upstream tests have failed since patch 0001 and are unrelated
-    # to this series, so they are skipped by name rather than by filtering everything else out.
-    args = [
-        "--skip",
-        "hover_styles_apply_and_clear",
-        "--skip",
-        "scroll_by_clamps_and_bubbles",
-    ],
-    exec_properties = RUST,
-)
-
-rust_test(
-    name = "blitz_traits_node_id_test",
-    crate = "@crates//:blitz-traits",
-    args = ["halves_round_trip_and_hash_order_like_the_raw_u64"],
-    exec_properties = RUST,
-)
-
-rust_test(
-    name = "taffy_cache_test",
-    srcs = ["tests/taffy_cache.rs"],
-    edition = "2021",
-    exec_properties = RUST,
-    deps = ["@crates//:taffy"],
-)
-
-rust_test(
-    name = "taffy_test",
-    crate = "@crates__taffy-0.16.1//:taffy",
-    # rust_test does not inherit the library's features. taffy_tree adds the TaffyTree that the
-    # patch series' regression tests lay their cases out in.
-    crate_features = [
-        "block_layout",
-        "calc",
-        "content_size",
-        "detailed_layout_info",
-        "flexbox",
-        "flexbox_balance",
-        "float_layout",
-        "grid",
-        "std",
-        "taffy_tree",
-    ],
-    deps = [
-        "@crates__slotmap-1.1.1//:slotmap_std",  # no other crate turns on slotmap's std
-        "@crates//:rustc-hash",  # taffy_tree's hasher since taffy 0.16
-    ],
+    deps = all_crate_deps(normal = True, normal_dev = True) + ["//packages/wind:wind"] + _WAVE_DEPS,
 )
 
 rust_test(
@@ -193,15 +159,13 @@ build_test(
 test_suite(
     name = "host_tests",
     tests = [
-        ":blitz_dom_child_lists_test",
-        ":blitz_dom_undisplayed_layout_test",
-        ":blitz_traits_node_id_test",
         ":core_test",
-        ":svg_cache_test",
-        ":taffy_cache_test",
-        ":taffy_test",
         ":vello_common_test",
         ":vello_cpu_fallback_test",
+        "//packages/wave-dom:wave_dom_test",
+        "//packages/wave-layout:wave_layout_test",
+        "//packages/wave-paint:wave_paint_test",
+        "//packages/wave-text:wave_text_test",
     ],
 )
 
@@ -227,21 +191,18 @@ copy_to_bin(
 
 rust_nesting_test(
     name = "nesting_test",
-    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
 )
 
 rust_comments_test(
     name = "comments_test",
-    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
 )
 
 rust_lint_tests(
     targets = [
-        "blitz_dom_child_lists_test",
         "core_test",
         "kitesurf_core",
         "kitesurf_core_memprof",
-        "svg_cache_test",
-        "taffy_cache_test",
     ],
 )

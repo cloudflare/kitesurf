@@ -5,62 +5,60 @@
 //! Scene rendering, paint damage tracking, ink rects, and the RBI image cache.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::panic;
 use std::rc::Rc;
-use std::sync::Arc;
 
-use blitz_html::HtmlDocument;
-use blitz_traits::NodeId;
+use html5ever::local_name;
 use kurbo::Affine;
-use peniko::Fill;
 use wasm_bindgen::prelude::*;
+use wave_dom::{Damage, NodeId, BOX_PSEUDOS};
+use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
 
-use crate::{DomHandle, LayoutMode};
-use crate::layout::geometry::{bounding_rect_for_node, composed_transform_for_node, doc_position};
-use crate::layout::scroll::overflow_clips;
+use crate::paint::canvas::raster_hash;
+use crate::paint::damage::{damage_area, spread, DamageArea};
 use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
+use crate::wave_doc::{count_visits, WaveDoc};
+use crate::{DomHandle, LayoutMode};
 
-// Mirrors blitz-dom's private DAMAGE_SUMMARY_CAP: past it a list reads as overflow,
+// Mirrors the damage-summary cap: past it a list reads as overflow,
 // which the screencast's partial-frame gate already turns into a full frame.
 const SCREENCAST_DAMAGE_CAP: usize = 64;
 
 /// True when an iframe's already-resolved box (CSS px) matches the pushed OOPIF bitmap
 /// dimensions (border box or content box, within 1px for `Math.floor` rounding), so storing
 /// the bitmap only needs paint damage and can skip a full-document relayout.
-fn iframe_layout_matches_bitmap(
-    doc: &blitz_dom::BaseDocument,
-    node_id: NodeId,
-    width: u32,
-    height: u32,
-) -> bool {
-    let Some(node) = doc.get_node(node_id) else {
-        return false;
-    };
-    let layout = node.final_layout();
-    let border_w = layout.size.width;
-    let border_h = layout.size.height;
-    if border_w <= 0.0 || border_h <= 0.0 {
-        return false;
-    }
-    let target_w = width as f32;
-    let target_h = height as f32;
-    let matches = |w: f32, h: f32| (w - target_w).abs() <= 1.0 && (h - target_h).abs() <= 1.0;
-    if matches(border_w, border_h) {
-        return true;
-    }
-    let content_w = (layout.size.width
-        - layout.padding.left
-        - layout.padding.right
-        - layout.border.left
-        - layout.border.right)
-        .max(0.0);
-    let content_h = (layout.size.height
-        - layout.padding.top
-        - layout.padding.bottom
-        - layout.border.top
-        - layout.border.bottom)
-        .max(0.0);
-    matches(content_w, content_h)
+fn iframe_layout_matches_bitmap(doc: &WaveDoc, node_id: NodeId, width: u32, height: u32) -> bool {
+    doc.layout.with_view(&doc.dom, |view| {
+        let Some(piece) = view.own_pieces(node_id).next() else {
+            return false;
+        };
+        let Some(Rounded(rect)) = view.border_box(piece) else {
+            return false;
+        };
+        let border_w = rect.width;
+        let border_h = rect.height;
+        if border_w <= 0.0 || border_h <= 0.0 {
+            return false;
+        }
+        let target_w = width as f32;
+        let target_h = height as f32;
+        let matches = |w: f32, h: f32| (w - target_w).abs() <= 1.0 && (h - target_h).abs() <= 1.0;
+        if matches(border_w, border_h) {
+            return true;
+        }
+        let Some(edges) = view.edges(piece) else {
+            return false;
+        };
+        let padding = edges.padding;
+        let border = edges.border;
+        let content_w =
+            (border_w - padding.left - padding.right - border.left - border.right).max(0.0);
+        let content_h =
+            (border_h - padding.top - padding.bottom - border.top - border.bottom).max(0.0);
+        matches(content_w, content_h)
+    })
 }
 // Enough to tell a page that reacted to an input from one that did not; past it the
 // read reports overflow, which callers treat as "changed".
@@ -74,11 +72,23 @@ struct SceneClip {
     height: u32,
 }
 
-// blitz keeps one damage summary and taking it drains it, so a second reader would
-// starve the screencast; a marked read hands what it took on to the next screencast take.
+/// Per-node damage summary shaped like the screencast's partial-frame contract.
+#[derive(Default, Clone)]
+struct DamageSummary {
+    layout_nodes: Vec<NodeId>,
+    paint_nodes: Vec<NodeId>,
+    ink_nodes: Vec<NodeId>,
+    layout_overflow: bool,
+    paint_overflow: bool,
+    ink_overflow: bool,
+    area: DamageArea,
+}
+
+// One damage summary is drained per read, so a second reader would starve the
+// screencast; a marked read hands what it took on to the next screencast take.
 #[derive(Default)]
 pub(crate) struct DamageFanout {
-    owed: Option<blitz_dom::DamageSummary>,
+    owed: Option<DamageSummary>,
     marked: Option<(Vec<NodeId>, bool)>,
 }
 
@@ -95,7 +105,7 @@ fn merge_damage_ids(into: &mut Vec<NodeId>, overflow: &mut bool, from: &[NodeId]
     }
 }
 
-fn merge_damage(into: &mut blitz_dom::DamageSummary, from: &blitz_dom::DamageSummary) {
+fn merge_damage(into: &mut DamageSummary, from: &DamageSummary) {
     merge_damage_ids(
         &mut into.layout_nodes,
         &mut into.layout_overflow,
@@ -117,14 +127,15 @@ fn merge_damage(into: &mut blitz_dom::DamageSummary, from: &blitz_dom::DamageSum
     into.layout_overflow |= from.layout_overflow;
     into.paint_overflow |= from.paint_overflow;
     into.ink_overflow |= from.ink_overflow;
+    into.area.add(from.area);
 }
 
 impl DamageFanout {
-    fn owe(&mut self, s: &blitz_dom::DamageSummary) {
+    fn owe(&mut self, s: &DamageSummary) {
         merge_damage(self.owed.get_or_insert_with(Default::default), s);
     }
 
-    fn feed_marked(&mut self, s: &blitz_dom::DamageSummary) {
+    fn feed_marked(&mut self, s: &DamageSummary) {
         if let Some((ids, overflow)) = self.marked.as_mut() {
             for list in [&s.layout_nodes, &s.paint_nodes, &s.ink_nodes] {
                 merge_damage_ids(ids, overflow, list, MARKED_DAMAGE_CAP);
@@ -179,92 +190,118 @@ impl RbiImageRecency {
     ) {
         self.note(scene.image_hashes());
         self.last_seen.retain(|h, _| cache.contains_key(h));
-        let encoded: usize = cache
+        // The document still has the bytes of most images as they were loaded, and those cost
+        // nothing here. The rest is only for a renderer that asks for it after the frame.
+        let is_shared = |i: &crate::paint::scene_record::ImageInfo| i.wire_bytes.strong_count() > 1;
+        let held: usize = cache
             .values()
-            .filter(|i| i.format == 1)
+            .filter(|i| !is_shared(i))
             .map(|i| i.wire_bytes.data().len())
             .sum();
-        if encoded <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
+        if held <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
             return;
         }
         let oldest_kept = self.record.saturating_sub(RBI_IMAGE_KEEP_RECORDS - 1);
         let last_seen = &self.last_seen;
-        cache.retain(|h, i| i.format != 1 || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
+        cache.retain(|h, i| is_shared(i) || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
         self.last_seen.retain(|h, _| cache.contains_key(h));
     }
 }
 
 fn unpack_u64_set(bytes: &[u8]) -> std::collections::HashSet<u64> {
-    bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| u64::from_le_bytes(*chunk))
-        .collect()
+    let chunks = bytes.as_chunks::<8>().0;
+    let mut out = std::collections::HashSet::with_capacity(chunks.len());
+    out.extend(chunks.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+    out
 }
 
-fn ink_rect_for_node(doc: &HtmlDocument, node_id: NodeId) -> Option<kurbo::Rect> {
+#[cfg(test)]
+fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
-    let node = doc.get_node(node_id)?;
-    let visible = node.primary_styles()?.get_inherited_box().visibility == Visibility::Visible;
+    let visible = doc.dom.with_computed_style(node_id, |styles| {
+        styles.get_inherited_box().visibility == Visibility::Visible
+    })?;
     if !visible {
         return None;
     }
-    ink_bounds(doc, node_id)
+    let bounds = ink_bounds(doc, node_id)?;
+    let reach = paint_outset(doc, node_id).unwrap_or(0.0);
+    Some(bounds.inflate(reach, reach))
 }
 
 const SHADOW_BLUR_REACH: f64 = 2.5;
 
-fn paint_outset(doc: &HtmlDocument, node_id: NodeId) -> Option<f64> {
+/// How far from its box or text an element draws, or `None` if a filter carries that further. One
+/// that only recolors does not.
+pub(super) fn outset_reach(styles: &::style::properties::ComputedValues) -> Option<f64> {
+    use ::style::computed_values::border_collapse::T as BorderCollapse;
+    let effects = styles.get_effects();
+    if spread(&effects.filter.0) > 0.0 {
+        return None;
+    }
+    let shadow = |dx: f32, dy: f32, blur: f32, spread: f32| {
+        (dx.hypot(dy) + spread.max(0.0)) as f64 + SHADOW_BLUR_REACH * blur as f64
+    };
+    let mut own: f64 = 0.0;
+    for s in effects.box_shadow.0.iter().filter(|s| !s.inset) {
+        let b = &s.base;
+        own = own.max(shadow(
+            b.horizontal.px(),
+            b.vertical.px(),
+            b.blur.px(),
+            s.spread.px(),
+        ));
+    }
+    for b in styles.get_inherited_text().text_shadow.0.iter() {
+        own = own.max(shadow(b.horizontal.px(), b.vertical.px(), b.blur.px(), 0.0));
+    }
+    let outline = styles.get_outline();
+    if !outline.outline_style.none_or_hidden() {
+        let width = outline.outline_width.0.to_f64_px();
+        let offset = match outline.outline_offset {
+            ::style::values::computed::BorderSideOffset::Length(offset) => offset.to_f64_px(),
+            // `inset` draws the outline inside the border box.
+            ::style::values::computed::BorderSideOffset::Inset => 0.0,
+        };
+        own = own.max(width + offset);
+    }
+    if styles.get_inherited_table().border_collapse == BorderCollapse::Collapse {
+        // Collapsed borders lie half in the cells beside them.
+        // The side that wins is as wide as it was declared.
+        let border = wave_paint::style_extract::computed_border_widths(styles);
+        let sides = [border.top, border.right, border.bottom, border.left];
+        own = own.max(sides.into_iter().fold(0.0, f32::max).into());
+    }
+    Some(own)
+}
+
+fn pseudo_outset_reach(
+    doc: &WaveDoc,
+    node_id: NodeId,
+    pseudo: ::style::selector_parser::PseudoElement,
+) -> Option<Option<f64>> {
+    let data = doc.dom.stylo_data(node_id)?.borrow();
+    let style = data.styles.pseudos.get(&pseudo)?;
+    Some(outset_reach(style))
+}
+
+fn paint_outset(doc: &WaveDoc, node_id: NodeId) -> Option<f64> {
     let mut reach: f64 = 0.0;
     let mut stack = vec![node_id];
     while let Some(id) = stack.pop() {
-        let Some(node) = doc.get_node(id) else {
+        count_visits(1);
+        stack.extend(doc.dom.children(id));
+        let Some(computed) = doc.dom.with_computed_style(id, outset_reach) else {
             continue;
         };
-        stack.extend(
-            node.children()
-                .iter()
-                .chain(node.before())
-                .chain(node.after()),
-        );
-        let Some(styles) = node.primary_styles() else {
-            continue;
-        };
-        let effects = styles.get_effects();
-        if !effects.filter.0.is_empty() {
-            return None;
+        let mut own = computed?;
+        for pseudo in BOX_PSEUDOS {
+            if let Some(pseudo_reach) = pseudo_outset_reach(doc, id, pseudo) {
+                own = own.max(pseudo_reach?);
+            }
         }
-        let shadow = |dx: f32, dy: f32, blur: f32, spread: f32| {
-            (dx.hypot(dy) + spread.max(0.0)) as f64 + SHADOW_BLUR_REACH * blur as f64
-        };
-        let mut own: f64 = 0.0;
-        for s in effects.box_shadow.0.iter().filter(|s| !s.inset) {
-            let b = &s.base;
-            own = own.max(shadow(
-                b.horizontal.px(),
-                b.vertical.px(),
-                b.blur.px(),
-                s.spread.px(),
-            ));
-        }
-        for b in styles.get_inherited_text().text_shadow.0.iter() {
-            own = own.max(shadow(b.horizontal.px(), b.vertical.px(), b.blur.px(), 0.0));
-        }
-        let outline = styles.get_outline();
-        if !outline.outline_style.none_or_hidden() {
-            let width = outline.outline_width.0.to_f64_px();
-            let offset = match outline.outline_offset {
-                ::style::values::computed::BorderSideOffset::Length(offset) => offset.to_f64_px(),
-                // `inset` draws the outline inside the border box.
-                ::style::values::computed::BorderSideOffset::Inset => 0.0,
-            };
-            own = own.max(width + offset);
-        }
-        drop(styles);
         if own > 0.0 {
-            let scale =
-                composed_transform_for_node(doc, id).map_or(1.0, |(t, _)| max_linear_scale(t));
+            let scale = node_affine(doc, id).map_or(1.0, max_linear_scale);
             reach = reach.max(own * scale);
         }
     }
@@ -278,80 +315,282 @@ fn max_linear_scale(t: Affine) -> f64 {
     ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt()
 }
 
-fn ink_bounds(doc: &HtmlDocument, node_id: NodeId) -> Option<kurbo::Rect> {
-    let node = doc.get_node(node_id)?;
-    if bounding_rect_for_node(doc, node).width < 0.0 {
-        return None;
-    }
-    let scale = doc.viewport().scale_f64();
-    let layout = node.final_layout();
-    let (w, h) = (
-        layout.size.width as f64 * scale,
-        layout.size.height as f64 * scale,
-    );
-    // Physical in both directions, relative to the inner border edge.
-    let o = layout.scrollable_overflow_rect.rect();
-    let b = layout.border;
-    let content = kurbo::Rect::new(
-        (b.left + o.left) as f64,
-        (b.top + o.top) as f64,
-        (b.left + o.right) as f64,
-        (b.top + o.bottom) as f64,
-    )
-    .scale_from_origin(scale);
-    let mut local = node
-        .scrollable_overflow()
-        .union(kurbo::Rect::new(0.0, 0.0, w, h))
-        .union(content);
-    let (clip_x, clip_y) = overflow_clips(node);
-    if clip_x {
-        (local.x0, local.x1) = (0.0, w);
-    }
-    if clip_y {
-        (local.y0, local.y1) = (0.0, h);
-    }
-    let composed = match composed_transform_for_node(doc, node_id) {
-        Some((composed, _)) => composed,
-        None => {
-            let p = doc_position(doc, node);
-            Affine::translate((
-                (p.x as f64 + node.scroll_offset().x) * scale,
-                (p.y as f64 + node.scroll_offset().y) * scale,
-            ))
+fn walk_piece_subtree(view: LayoutView<'_>, root: Piece, visit: &mut impl FnMut(Piece)) {
+    let mut stack = vec![root];
+    while let Some(piece) = stack.pop() {
+        if view.border_box(piece).is_none() {
+            continue;
         }
+        count_visits(1);
+        visit(piece);
+        for child in view.children(piece) {
+            stack.push(child);
+        }
+    }
+}
+
+pub(super) fn fragment_document_affine(
+    view: LayoutView<'_>,
+    piece: Piece,
+    scroll: &wave_layout::query::ScrollState,
+) -> Affine {
+    let root = view.root_piece();
+    let root_offset = root.map_or(PhysicalPoint::default(), |root| {
+        view.scroll_offset_in(scroll, root)
+    });
+    let mut affine = Affine::IDENTITY;
+    let mut current = Some(piece);
+    let mut fixed_below = false;
+    while let Some(id) = current {
+        let Some(Rounded(rect)) = view.border_box(id) else {
+            break;
+        };
+        if view.is_fixed_position(id) {
+            fixed_below = true;
+        }
+        if let Some(t) = view.transform(id) {
+            let origin = view.transform_origin_pct(id);
+            let ox = f64::from(rect.width * origin[0]);
+            let oy = f64::from(rect.height * origin[1]);
+            let matrix = Affine::new(t.map(f64::from));
+            let about = Affine::translate((ox, oy)) * matrix * Affine::translate((-ox, -oy));
+            affine = about * affine;
+        }
+        affine = Affine::translate((f64::from(rect.x), f64::from(rect.y))) * affine;
+        if id == piece && root == Some(id) && !fixed_below {
+            let offset = view.scroll_offset_in(scroll, id);
+            affine = Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
+        }
+        current = view.parent(id);
+        if let Some(parent_id) = current {
+            if view.border_box(parent_id).is_some()
+                && (view.clips_overflow(parent_id) || root == Some(parent_id))
+                && !fixed_below
+            {
+                let offset = view.scroll_offset_in(scroll, parent_id);
+                affine = Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
+            }
+        }
+    }
+    for shift in view.sticky_shifts(piece, scroll) {
+        if shift.x != 0.0 || shift.y != 0.0 {
+            affine = Affine::translate((f64::from(shift.x), f64::from(shift.y))) * affine;
+        }
+    }
+    Affine::translate((f64::from(root_offset.x), f64::from(root_offset.y))) * affine
+}
+
+fn node_affine(doc: &WaveDoc, node_id: NodeId) -> Option<Affine> {
+    let scroll = doc.layout.scroll();
+    doc.layout.with_view(&doc.dom, |view| {
+        let piece = view.first_piece(node_id)?;
+        Some(fragment_document_affine(view, piece, scroll))
+    })
+}
+
+pub(super) fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
+    let rect = kurbo::Rect::new(
+        f64::from(local.x),
+        f64::from(local.y),
+        f64::from(local.x + local.width),
+        f64::from(local.y + local.height),
+    );
+    affine.transform_rect_bbox(rect)
+}
+
+pub(super) fn fragment_local_ink(view: LayoutView<'_>, piece: Piece) -> PhysicalRect {
+    let Rounded(border) = view
+        .border_box(piece)
+        .unwrap_or(Rounded(PhysicalRect::default()));
+    let ink = view.ink_overflow(piece).unwrap_or(border);
+    let border_local = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: border.width,
+        height: border.height,
     };
-    let r = composed.transform_rect_bbox(local);
-    (r.width() > 0.0 && r.height() > 0.0).then(|| r.scale_from_origin(1.0 / scale))
+    // Out-of-flow fragments may carry their parent-relative box as ink;
+    // treat that as the border box so the fragment affine does not add it twice.
+    if ink == border {
+        border_local
+    } else {
+        ink
+    }
+}
+
+pub(super) fn clamped_root_scroll(
+    doc: &WaveDoc,
+    view: LayoutView<'_>,
+) -> wave_layout::query::ScrollState {
+    let viewport = doc.dom.viewport();
+    view.clamped_root_scroll(viewport.width, viewport.height)
+}
+
+pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
+    use ::style::values::computed::Overflow;
+    doc.layout.with_view(&doc.dom, |view| {
+        let scroll = clamped_root_scroll(doc, view);
+        let mut roots: Vec<Piece> = view.own_pieces(node_id).collect();
+        if roots.is_empty() {
+            if let Some(piece) = view.first_piece(node_id) {
+                roots.push(piece);
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        let mut bounds: Option<kurbo::Rect> = None;
+        let mut add_rect = |rect: kurbo::Rect| {
+            bounds = Some(match bounds {
+                Some(existing) => existing.union(rect),
+                None => rect,
+            });
+        };
+        for root in &roots {
+            walk_piece_subtree(view, *root, &mut |piece| {
+                let affine = fragment_document_affine(view, piece, &scroll);
+                add_rect(transform_local_rect(
+                    affine,
+                    fragment_local_ink(view, piece),
+                ));
+                for line in view.lines(piece) {
+                    let line_rect = line.rect();
+                    add_rect(transform_local_rect(affine, line_rect));
+                    for item in line.items() {
+                        match item {
+                            ViewItem::TextRun {
+                                x,
+                                y,
+                                width,
+                                vertical,
+                                ..
+                            } => {
+                                let run = if vertical {
+                                    PhysicalRect {
+                                        x,
+                                        y,
+                                        width: line_rect.width,
+                                        height: width,
+                                    }
+                                } else {
+                                    PhysicalRect {
+                                        x,
+                                        y,
+                                        width,
+                                        height: line_rect.height,
+                                    }
+                                };
+                                add_rect(transform_local_rect(affine, run));
+                            }
+                            ViewItem::Decoration {
+                                rect,
+                                margin_offset_x,
+                                ..
+                            } => {
+                                let local = PhysicalRect {
+                                    x: rect.x + margin_offset_x,
+                                    y: rect.y,
+                                    width: rect.width,
+                                    height: rect.height,
+                                };
+                                add_rect(transform_local_rect(affine, local));
+                            }
+                            ViewItem::Atomic { .. } => {}
+                        }
+                    }
+                }
+            });
+        }
+        let mut local = bounds?;
+        let (clip_x, clip_y) = doc
+            .dom
+            .with_computed_style(node_id, |styles| {
+                let box_style = styles.get_box();
+                (
+                    box_style.overflow_x != Overflow::Visible,
+                    box_style.overflow_y != Overflow::Visible,
+                )
+            })
+            .unwrap_or((false, false));
+        if clip_x || clip_y {
+            let first = roots[0];
+            if let Some(Rounded(rect)) = view.border_box(first) {
+                let border = transform_local_rect(
+                    fragment_document_affine(view, first, &scroll),
+                    PhysicalRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                );
+                if clip_x {
+                    local.x0 = local.x0.max(border.x0);
+                    local.x1 = local.x1.min(border.x1);
+                }
+                if clip_y {
+                    local.y0 = local.y0.max(border.y0);
+                    local.y1 = local.y1.min(border.y1);
+                }
+            }
+        }
+        (local.width() > 0.0 && local.height() > 0.0).then_some(local)
+    })
 }
 
 /// Pinned candidates in tree order, valid until the next layout epoch. `None` when any
 /// node has a fixed background, so a scroll cannot be shifted at all.
-fn pinned_candidates(doc: &HtmlDocument) -> Option<Rc<[NodeId]>> {
+fn pinned_candidates(doc: &WaveDoc) -> Option<Rc<[NodeId]>> {
     use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
     let mut ids = Vec::new();
-    for (id, node) in doc.tree().iter() {
-        let Some(styles) = node.primary_styles() else {
+    count_visits(doc.dom.node_count());
+    for (id, _) in doc.dom.iter_nodes() {
+        let Some(check) = doc.dom.with_computed_style(id, |styles| {
+            if styles
+                .get_background()
+                .background_attachment
+                .0
+                .contains(&Attachment::Fixed)
+            {
+                return None;
+            }
+            Some(matches!(
+                *styles.get_box().get_position(),
+                Position::Fixed | Position::Sticky
+            ))
+        }) else {
             continue;
         };
-        if styles
-            .get_background()
-            .background_attachment
-            .0
-            .contains(&Attachment::Fixed)
-        {
-            return None;
-        }
-        let pinned = matches!(
-            *styles.get_box().get_position(),
-            Position::Fixed | Position::Sticky
-        );
-        drop(styles);
+        let pinned = check?;
         if pinned {
             ids.push(id);
         }
+        if has_pinned_pseudo(doc, id) {
+            return None;
+        }
     }
     Some(Rc::from(ids))
+}
+
+/// Whether a pseudo-element box of `id` stays put while the page scrolls. A pinned rect
+/// names a node and measures its box, which a pseudo-element lacks, so its page cannot shift.
+fn has_pinned_pseudo(doc: &WaveDoc, id: NodeId) -> bool {
+    use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
+    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    let Some(wrapper) = doc.dom.stylo_data(id) else {
+        return false;
+    };
+    let data = wrapper.borrow();
+    BOX_PSEUDOS
+        .iter()
+        .filter_map(|pseudo| data.styles.pseudos.get(pseudo))
+        .any(|styles| {
+            let attachments = &styles.get_background().background_attachment.0;
+            let position = *styles.get_box().get_position();
+            attachments.contains(&Attachment::Fixed)
+                || matches!(position, Position::Fixed | Position::Sticky)
+        })
 }
 
 // PageScript keeps at most this many pinned scroll rects and drops the whole set past it
@@ -362,7 +601,7 @@ const MAX_PINNED_SCROLL_RECTS: usize = 8;
 /// reach, which makes the scroll take a full frame, or when more than
 /// `MAX_PINNED_SCROLL_RECTS` nodes pin, which PageScript discards whole.
 fn pinned_rects_for(
-    doc: &HtmlDocument,
+    doc: &WaveDoc,
     ids: &[NodeId],
     external_id: &dyn Fn(NodeId) -> u32,
 ) -> Option<Vec<f64>> {
@@ -385,8 +624,274 @@ fn pinned_rects_for(
     Some(out)
 }
 
+pub(crate) fn root_scroll(doc: &WaveDoc) -> PhysicalPoint {
+    doc.layout.with_view(&doc.dom, |view| {
+        view.root_piece()
+            .map_or(PhysicalPoint::default(), |root| view.scroll_offset(root))
+    })
+}
+
+/// Scroll the page to the first of the document `rows` that a frame paints, and shape their text.
+/// A capture can have more rows than layout and scrolling keep shaped below the screen.
+fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
+    let WaveDoc {
+        dom, layout, text, ..
+    } = doc;
+    // This comes before the page moves, because a capture moves it back. A hit test then reads the
+    // lines that are on screen, and shapes none.
+    layout.evict_far_text();
+    let keep = layout.inline_keep_extent();
+    let extent = keep.map_or(rows, |keep| (keep.0.min(rows.0), keep.1.max(rows.1)));
+    layout.set_scroll_and_keep_extent(x, rows.0, Some(extent));
+    let mut fragments_changed = false;
+    let relaid = layout.auto_visibility_changed();
+    if relaid {
+        fragments_changed = true;
+        layout.layout_document_incremental(dom, text);
+    }
+    fragments_changed |= layout.ensure_visible_inline_shaped(dom, text) > 0;
+    layout.finish_scroll_frame(keep, fragments_changed);
+    if relaid {
+        doc.clear_plan_style_cache();
+    }
+}
+
+/// Shape the text in the document `rows` of a clip that starts at `x`. One on the screen takes what
+/// a frame of the whole screen has, so that a small repaint does not look for text around itself.
+fn scroll_to_clip(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
+    let scroll = root_scroll(doc);
+    let screen = (scroll.y, scroll.y + doc.dom.viewport().height);
+    // Clips start on whole pixels, and the page can be scrolled by less than one.
+    // Text is shaped far enough around the screen to cover the difference.
+    if rows.0 > screen.0 - 1.0 && rows.1 < screen.1 + 1.0 {
+        scroll_to_rows(doc, scroll.x, screen);
+    } else {
+        scroll_to_rows(doc, x, rows);
+    }
+}
+
+#[cfg(feature = "blitz")]
+pub(crate) fn has_evicted_inline(view: LayoutView<'_>) -> bool {
+    let Some(root) = view.root_piece() else {
+        return false;
+    };
+    let mut found = false;
+    walk_piece_subtree(view, root, &mut |piece| {
+        if view.is_evicted_inline(piece) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn push_damage_nodes(
+    dom: &wave_dom::Document,
+    ids: &[NodeId],
+    out: &mut Vec<NodeId>,
+    overflow: &mut bool,
+) {
+    for &id in ids {
+        if dom.element(id).is_none() || !dom.is_in_document(id) {
+            continue;
+        }
+        if out.contains(&id) {
+            continue;
+        }
+        if out.len() >= SCREENCAST_DAMAGE_CAP {
+            *overflow = true;
+            break;
+        }
+        out.push(id);
+    }
+}
+
+/// Drops damage a full frame already painted so a later partial summary cannot replay it.
+fn clear_full_frame_damage(doc: &mut WaveDoc) {
+    doc.pending_summary_damage = Damage::NONE;
+    doc.last_resolve_damage = Damage::NONE;
+    clear_damaged_nodes(doc);
+    // The layout for the frame left this flag in the document. The next reader would take it for
+    // damage that no list names, which is the whole page.
+    if doc.dom.damage() == Damage::PAINT {
+        let _ = doc.dom.take_damage();
+    }
+}
+
+fn clear_damaged_nodes(doc: &mut WaveDoc) {
+    doc.last_resolve_changed_nodes.clear();
+    doc.last_resolve_paint_nodes.clear();
+    doc.last_resolve_ink_nodes.clear();
+    doc.repainted_nodes.clear();
+    doc.moved_ink = DamageArea::Nothing;
+}
+
+/// Where the page changed, if all that did is a restyle or repaint of nodes that are listed. Their
+/// lists have no limit, because one rect takes the place of any number of nodes.
+fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> DamageArea {
+    let restyled = &doc.last_resolve_paint_nodes;
+    let is_empty = restyled.is_empty() && doc.repainted_nodes.is_empty();
+    // The ticks of an animation leave no flags, whatever they change.
+    // Only the lists tell that there were any.
+    if flags.is_empty() && is_list_complete && is_empty {
+        return DamageArea::Nothing;
+    }
+    if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || is_empty {
+        return DamageArea::WholePage;
+    }
+    let nodes: Vec<NodeId> = restyled
+        .iter()
+        .chain(&doc.repainted_nodes)
+        .copied()
+        .collect();
+    let (are_fields, has_evicted) = doc.layout.with_view(&doc.dom, |view| {
+        (
+            nodes.iter().all(|&node| view.has_field(node)),
+            view.has_evicted(),
+        )
+    });
+    if has_evicted && !are_fields {
+        // A layout far down the page leaves its text without lines until a frame needs them.
+        // Without lines, nothing tells where the text is. The box of a field needs none.
+        let (scroll, height) = (root_scroll(doc), doc.dom.viewport().height);
+        scroll_to_rows(doc, scroll.x, (scroll.y, scroll.y + height));
+    }
+    let mut area = doc.moved_ink;
+    area.add(damage_area(doc, &nodes, &[]));
+    area
+}
+
+fn push_all_elements(dom: &wave_dom::Document, out: &mut Vec<NodeId>, overflow: &mut bool) {
+    for (id, _) in dom.iter_nodes() {
+        if dom.element(id).is_none() {
+            continue;
+        }
+        if out.len() >= SCREENCAST_DAMAGE_CAP {
+            *overflow = true;
+            break;
+        }
+        out.push(id);
+    }
+}
+
+fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSummary {
+    let resolved = doc.pending_summary_damage | doc.last_resolve_damage;
+    let flags = resolved | doc.dom.take_damage();
+    doc.pending_summary_damage = Damage::NONE;
+    doc.last_resolve_damage = Damage::NONE;
+    // A restyled pseudo-element is only a changed node, since its box may lie outside its
+    // element. The paint list alone would then leave its old pixels in a partial frame.
+    let paint_list_is_complete =
+        doc.last_resolve_paint_nodes.len() == doc.last_resolve_changed_nodes.len();
+    let mut summary = DamageSummary {
+        area: changed_area(doc, flags, paint_list_is_complete),
+        ..Default::default()
+    };
+    if flags.is_empty() {
+        clear_damaged_nodes(doc);
+        return summary;
+    }
+    let layout = flags.contains(Damage::CONSTRUCT_BOX)
+        || flags.contains(Damage::LAYOUT)
+        || flags.contains(Damage::STYLE)
+        || flags.contains(Damage::COUNTERS)
+        || flags.contains(Damage::SLOTS);
+    let resolved_nodes = !resolved.is_empty();
+    if layout {
+        if resolved_nodes && !doc.last_resolve_changed_nodes.is_empty() {
+            push_damage_nodes(
+                &doc.dom,
+                &doc.last_resolve_changed_nodes,
+                &mut summary.layout_nodes,
+                &mut summary.layout_overflow,
+            );
+        } else {
+            push_all_elements(
+                &doc.dom,
+                &mut summary.layout_nodes,
+                &mut summary.layout_overflow,
+            );
+        }
+    } else if flags.contains(Damage::PAINT) {
+        let is_named = !(doc.last_resolve_paint_nodes.is_empty() && doc.repainted_nodes.is_empty());
+        if paint_list_is_complete && is_named {
+            push_damage_nodes(
+                &doc.dom,
+                &doc.repainted_nodes,
+                &mut summary.paint_nodes,
+                &mut summary.paint_overflow,
+            );
+            push_damage_nodes(
+                &doc.dom,
+                &doc.last_resolve_paint_nodes,
+                &mut summary.paint_nodes,
+                &mut summary.paint_overflow,
+            );
+            push_damage_nodes(
+                &doc.dom,
+                &doc.last_resolve_ink_nodes,
+                &mut summary.ink_nodes,
+                &mut summary.ink_overflow,
+            );
+        } else {
+            push_all_elements(
+                &doc.dom,
+                &mut summary.paint_nodes,
+                &mut summary.paint_overflow,
+            );
+        }
+    }
+    clear_damaged_nodes(doc);
+    summary
+}
+
+fn store_iframe_image(
+    doc: &mut WaveDoc,
+    node: NodeId,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> i32 {
+    let is_iframe = doc
+        .element(node)
+        .is_some_and(|el| *doc.tag_name(el) == local_name!("iframe"));
+    if !is_iframe {
+        return -1;
+    }
+    let size_changed = doc
+        .iframe_images
+        .get(&node)
+        .is_none_or(|image| image.width != width || image.height != height);
+    let hash = raster_hash(width, height, &rgba);
+    doc.set_iframe_image(node, hash, width, height, rgba);
+    if size_changed {
+        doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        1
+    } else {
+        doc.mark_repainted(node);
+        0
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
+    /// Drain glyph outlines, cache resources, evict stale images, and frame the scene.
+    fn finish_recording_scene(
+        &self,
+        mut scene: RecordingScene,
+        cache: &mut HashMap<u64, Vec<u8>>,
+        fonts: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
+        images: &mut HashMap<u64, crate::paint::scene_record::ImageInfo>,
+    ) -> Vec<u8> {
+        for (hash, path_bytes) in scene.drain_glyph_outlines() {
+            cache.entry(hash).or_insert(path_bytes);
+        }
+        cache_recorded_resources(&mut scene, fonts, images);
+        if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
+            recency.evict_stale(images, &scene);
+        }
+        scene.finish_framed()
+    }
+
     #[wasm_bindgen(js_name = "renderSceneClip")]
     #[allow(
         clippy::too_many_arguments,
@@ -453,7 +958,6 @@ impl DomHandle {
         raw_images: bool,
         document_crop: bool,
     ) -> Vec<u8> {
-        use anyrender::PaintScene as _;
         let SceneClip {
             x: clip_x,
             y: clip_y,
@@ -466,10 +970,9 @@ impl DomHandle {
         if clip_w == 0 || clip_h == 0 {
             return Vec::new();
         }
-        self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        self.resolve_until_images_settle_boxes();
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return Vec::new();
         };
         // Raster coordinates are u16.
         const MAX_CLIP_DIM: u32 = u16::MAX as u32;
@@ -494,56 +997,46 @@ impl DomHandle {
             Ok(i) => i,
             Err(_) => return Vec::new(),
         };
-        let entry_scroll = doc.viewport_scroll();
-        let clip_origin = blitz_dom::Point {
-            x: sx as f64,
-            y: sy as f64,
-        };
-        // A document crop paints as if the page were scrolled to the clip, like Chrome's
-        // beyond-viewport capture; a viewport fragment keeps fixed boxes where the page shows them.
-        let fixed_anchor = if document_crop {
-            clip_origin
+        let entry_scroll = root_scroll(&doc);
+        scroll_to_clip(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
+        // A document crop paints at scroll 0 so fixed boxes stay at the clip origin;
+        // a viewport fragment keeps the entry scroll so fixed boxes stay pinned.
+        if document_crop {
+            doc.layout.set_page_scroll(0.0, 0.0);
         } else {
-            entry_scroll
-        };
-        doc.set_viewport_scroll_with_fixed_anchor(clip_origin, fixed_anchor);
+            doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+        }
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
             let mut scene = if client_wire {
                 RecordingScene::new()
             } else {
                 RecordingScene::for_replay()
             };
-            scene.set_viewport(w, h, sx, sy);
             scene.raw_images = raw_images;
             scene.set_render_region(sy, h);
-            if !omit_background {
-                use blitz_dom::util::Color;
-                use peniko::kurbo::Rect;
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::WHITE,
-                    None,
-                    &Rect::new(0.0, 0.0, w as f64, h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
+            let (clip_x, clip_y) = if document_crop {
+                (sx as f32, sy as f32)
+            } else {
+                (sx as f32 - entry_scroll.x, sy as f32 - entry_scroll.y)
+            };
+            let clip_rect = PhysicalRect {
+                x: clip_x,
+                y: clip_y,
+                width: w as f32,
+                height: h as f32,
+            };
+            if doc.refresh_svgs_in_clip(clip_rect) {
+                doc.layout_only();
             }
-            blitz_paint::paint_scene(&mut scene, base, 1.0, w, h, 0, 0);
-            for (hash, path_bytes) in scene.drain_glyph_outlines() {
-                cache_ref.entry(hash).or_insert(path_bytes);
-            }
-            cache_recorded_resources(&mut scene, &mut fonts_ref, &mut images_ref);
-            if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
-                recency.evict_stale(&mut images_ref, &scene);
-            }
-            scene.finish_framed()
+            doc.paint_into_recording_scene(&mut scene, clip_rect, omit_background);
+            scene.set_viewport(w, h, sx, sy);
+            self.finish_recording_scene(scene, &mut cache_ref, &mut fonts_ref, &mut images_ref)
         }));
-        doc.set_viewport_scroll(entry_scroll);
-        // Scrolling paints through strips, so this path must age layouts too;
-        // after the restore, so the band follows the viewport, not the strip.
-        let base: &mut blitz_dom::BaseDocument = &mut doc;
-        base.evict_offscreen_inline_layouts();
+        let auto_changed = doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            self.layout_dirty.set(true);
+        }
         result.unwrap_or_default()
     }
 
@@ -560,22 +1053,19 @@ impl DomHandle {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return -2,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return -2;
         };
         let layout_matches = !self.layout_dirty.get()
             && iframe_layout_matches_bitmap(&doc, internal_id, width, height);
-        // The bitmap replaces a loaded subdocument. Unload it first, or layout keeps its node id
-        // after the iframe is gone.
-        if doc.subdoc(internal_id).is_some() {
-            doc.remove_sub_document(internal_id);
-        }
-        let rc = doc.kitesurf_set_iframe_image(internal_id, width, height, Arc::new(rgba.to_vec()));
+        let rc = store_iframe_image(&mut doc, internal_id, width, height, rgba.to_vec());
         drop(doc);
         if rc == 1 {
             if layout_matches {
-                let mut summary = blitz_dom::DamageSummary::default();
+                let mut summary = DamageSummary {
+                    area: DamageArea::WholePage,
+                    ..Default::default()
+                };
                 summary.paint_nodes.push(internal_id);
                 let mut fan = self.damage_fanout.borrow_mut();
                 fan.owe(&summary);
@@ -594,27 +1084,32 @@ impl DomHandle {
             return;
         };
         if let Ok(mut d) = self.doc.try_borrow_mut() {
-            d.kitesurf_clear_iframe_image(node_id);
-            drop(d);
-            self.layout_dirty.set(true);
+            let is_iframe = d
+                .element(node_id)
+                .is_some_and(|el| *d.tag_name(el) == local_name!("iframe"));
+            if is_iframe {
+                d.clear_iframe_image(node_id);
+                d.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+                drop(d);
+                self.layout_dirty.set(true);
+            }
         }
     }
 
     #[wasm_bindgen(js_name = "takeDamageSummary")]
     pub fn take_damage_summary(&self) -> String {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
-        let base: &mut blitz_dom::BaseDocument = &mut doc;
-        let mut s = base.take_damage_summary();
         let mut fan = self.damage_fanout.borrow_mut();
+        let mut s = wave_damage_summary(&mut doc, &mut fan);
         fan.feed_marked(&s);
         if let Some(mut owed) = fan.owed.take() {
             merge_damage(&mut owed, &s);
             s = owed;
         }
         drop(fan);
+        let area = s.area.to_json(root_scroll(&doc));
         let mut node_handles = self.node_handles.borrow_mut();
         let mut ids = |v: &[NodeId]| {
             let mut out = String::from("[");
@@ -628,7 +1123,8 @@ impl DomHandle {
             out
         };
         format!(
-            "{{\"layout\":{},\"paint\":{},\"ink\":{},\"layoutOverflow\":{},\"paintOverflow\":{}}}",
+            "{{\"layout\":{},\"paint\":{},\"ink\":{},\"layoutOverflow\":{},\"paintOverflow\":{},\
+             \"area\":{area}}}",
             ids(&s.layout_nodes),
             ids(&s.paint_nodes),
             ids(&s.ink_nodes),
@@ -642,14 +1138,12 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "paintDamageMark")]
     pub fn paint_damage_mark(&self) {
         self.ensure_layout();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return;
         };
-        let base: &mut blitz_dom::BaseDocument = &mut doc;
-        let s = base.take_damage_summary();
-        drop(doc);
         let mut fan = self.damage_fanout.borrow_mut();
+        let s = wave_damage_summary(&mut doc, &mut fan);
+        drop(doc);
         fan.owe(&s);
         fan.marked = Some((Vec::new(), false));
     }
@@ -659,13 +1153,11 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "paintDamageSince")]
     pub fn paint_damage_since(&self, exclude: u32) -> String {
         self.ensure_layout();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
-        let base: &mut blitz_dom::BaseDocument = &mut doc;
-        let s = base.take_damage_summary();
         let mut fan = self.damage_fanout.borrow_mut();
+        let s = wave_damage_summary(&mut doc, &mut fan);
         fan.owe(&s);
         fan.feed_marked(&s);
         let Some((ids, overflow)) = fan.marked.replace((Vec::new(), false)) else {
@@ -673,7 +1165,7 @@ impl DomHandle {
         };
         drop(fan);
         let target = self.resolve_node_id(exclude);
-        let parent = |id: NodeId| base.get_node(id).and_then(|n| n.parent_id());
+        let parent = |id: NodeId| doc.dom.links(id).and_then(|links| links.parent);
         let mut lineage = std::collections::HashSet::new();
         let mut cur = target;
         while let Some(id) = cur {
@@ -692,29 +1184,20 @@ impl DomHandle {
         };
         let kept: Vec<NodeId> = ids
             .into_iter()
-            .filter(|&id| base.get_node(id).is_some() && !lineage.contains(&id) && !inside(id))
+            .filter(|&id| doc.dom.links(id).is_some() && !lineage.contains(&id) && !inside(id))
             .collect();
         drop(doc);
-        let external: Vec<u32> = kept.iter().map(|&id| self.external_node_id(id)).collect();
-        format!("{{\"ids\":{:?},\"overflow\":{}}}", external, overflow)
-    }
-
-    /// Document-space ink bounds for the transformed border box and descendants.
-    /// Null means no box. Partial frames use it for transform-only damage.
-    #[wasm_bindgen(js_name = "inkRect")]
-    pub fn ink_rect(&self, node_id: u32) -> Option<Vec<f64>> {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return None;
+        let mut out = String::from("{\"ids\":[");
+        for (index, &id) in kept.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{}", self.external_node_id(id));
         }
-        self.ensure_layout_for_read();
-        let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.doc.try_borrow().ok()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            ink_rect_for_node(&doc, internal_id)
-        }))
-        .ok()
-        .flatten()
-        .map(|r| vec![r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
+        out.push_str("],\"overflow\":");
+        out.push_str(if overflow { "true" } else { "false" });
+        out.push('}');
+        out
     }
 
     #[wasm_bindgen(js_name = "pinnedRects")]
@@ -736,7 +1219,7 @@ impl DomHandle {
             }
             drop(cache);
         }
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = self.borrow_doc()?;
         // Candidates outlive scroll offsets and transform/relayout ticks: only box construction
         // (`position`) or `background-attachment: fixed` changes advance `pinned_candidates_epoch`.
         let candidates_epoch = self.pinned_candidates_epoch.get();
@@ -768,11 +1251,7 @@ impl DomHandle {
     }
 
     /// Scan the tree once per epoch and cache the result; a panicked scan stays uncached.
-    fn scan_pinned_candidates(
-        &self,
-        epoch: u32,
-        doc: &HtmlDocument,
-    ) -> Option<Option<Rc<[NodeId]>>> {
+    fn scan_pinned_candidates(&self, epoch: u32, doc: &WaveDoc) -> Option<Option<Rc<[NodeId]>>> {
         let scanned = panic::catch_unwind(panic::AssertUnwindSafe(|| pinned_candidates(doc))).ok();
         if let Some(found) = scanned.as_ref() {
             if let Ok(mut cache) = self.pinned_candidates_cache.try_borrow_mut() {
@@ -783,7 +1262,7 @@ impl DomHandle {
         scanned
     }
 
-    fn compute_pinned_rects(&self, doc: &HtmlDocument, ids: &[NodeId]) -> Option<Vec<f64>> {
+    fn compute_pinned_rects(&self, doc: &WaveDoc, ids: &[NodeId]) -> Option<Vec<f64>> {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             pinned_rects_for(doc, ids, &|id| self.external_node_id(id))
         }))
@@ -793,40 +1272,29 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "renderSceneStats")]
     pub fn render_scene_stats(&self, scroll_x: i32, scroll_y: i32) -> String {
-        use anyrender::PaintScene as _;
-
         if self.layout_mode.get() == LayoutMode::Off {
             return String::new();
         }
         self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
-        let viewport = doc.viewport();
-        let (w, h) = viewport.window_size;
+        let viewport = doc.dom.viewport();
+        let w = viewport.width as u32;
+        let h = viewport.height as u32;
 
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: scroll_x.max(0) as f64,
-            y: scroll_y.max(0) as f64,
-        });
+        let top = scroll_y.max(0) as f32;
+        scroll_to_rows(&mut doc, scroll_x.max(0) as f32, (top, top + h as f32));
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
             let mut scene = RecordingScene::new();
-            {
-                use blitz_dom::util::Color;
-                use peniko::kurbo::Rect;
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::WHITE,
-                    None,
-                    &Rect::new(0.0, 0.0, w as f64, h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
-            }
-            blitz_paint::paint_scene(&mut scene, base, 1.0, w, h, 0, 0);
+            let clip = PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: w as f32,
+                height: h as f32,
+            };
+            doc.paint_into_recording_scene(&mut scene, clip, false);
             scene.stats_json()
         }));
         result.unwrap_or_default()
@@ -904,6 +1372,13 @@ impl DomHandle {
         self.staged_scene.borrow().as_ptr() as u32
     }
 
+    /// Drops the staged scene once JS has its copy. It would lie beside the next one until that
+    /// is recorded, and linear memory never gives back what both took.
+    #[wasm_bindgen(js_name = "releaseStagedScene")]
+    pub fn release_staged_scene(&self) {
+        drop(self.staged_scene.take());
+    }
+
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn render_scene_inner(
         &self,
@@ -914,7 +1389,6 @@ impl DomHandle {
         client_wire: bool,
         raw_images: bool,
     ) -> Vec<u8> {
-        use anyrender::PaintScene as _;
         let (scroll_x, scroll_y) = scroll;
         let _ks_span = tracing::info_span!("wasm.record_scene").entered();
 
@@ -925,12 +1399,12 @@ impl DomHandle {
             let _sp = tracing::info_span!("wasm.record_scene.layout").entered();
             self.resolve_until_images_settle();
         }
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return Vec::new();
         };
-        let viewport = doc.viewport();
-        let (w, h) = viewport.window_size;
+        let viewport = doc.dom.viewport();
+        let w = viewport.width as u32;
+        let h = viewport.height as u32;
         let sx = scroll_x.max(0) as u32;
         let sy = scroll_y.max(0) as u32;
         let effective_overdraw_top = overdraw_top.min(sy);
@@ -938,10 +1412,8 @@ impl DomHandle {
         let render_h = h
             .saturating_add(effective_overdraw_top)
             .saturating_add(overdraw_bottom);
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: sx as f64,
-            y: render_top_y as f64,
-        });
+        let rows = (render_top_y as f32, (render_top_y + render_h) as f32);
+        scroll_to_rows(&mut doc, sx as f32, rows);
 
         let mut cache_ref = match self.rbi_glyph_cache.try_borrow_mut() {
             Ok(c) => c,
@@ -967,13 +1439,11 @@ impl DomHandle {
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let _sp = tracing::info_span!("wasm.record_scene.paint").entered();
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
             let mut scene = if client_wire {
                 RecordingScene::new()
             } else {
                 RecordingScene::for_replay()
             };
-            scene.set_viewport(w, h, sx, sy);
             scene.raw_images = raw_images;
             scene.set_render_region(render_top_y, render_h);
             fn harvest_glyphs(
@@ -991,38 +1461,45 @@ impl DomHandle {
             if let Err(panic) = panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 scene.set_glyph_seen(std::mem::take(&mut *seen_ref));
                 scene.set_font_tables(std::mem::take(&mut *tables_ref));
-                if !omit_background {
-                    use blitz_dom::util::Color;
-                    use peniko::kurbo::Rect;
-                    scene.fill(
-                        Fill::NonZero,
-                        Affine::IDENTITY,
-                        Color::WHITE,
-                        None,
-                        &Rect::new(0.0, 0.0, w as f64, render_h as f64),
-                        anyrender::AntiAliasing::Enabled,
-                    );
-                }
-                blitz_paint::paint_scene(&mut scene, base, 1.0, w, render_h, 0, 0);
+                let clip = PhysicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f32,
+                    height: render_h as f32,
+                };
+                doc.paint_into_recording_scene(&mut scene, clip, omit_background);
+                scene.set_viewport(w, h, sx, sy);
             })) {
                 harvest_glyphs(&mut scene, &mut cache_ref, &mut seen_ref, &mut tables_ref);
                 panic::resume_unwind(panic);
             }
             harvest_glyphs(&mut scene, &mut cache_ref, &mut seen_ref, &mut tables_ref);
-            cache_recorded_resources(&mut scene, &mut fonts_ref, &mut images_ref);
-            if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
-                recency.evict_stale(&mut images_ref, &scene);
-            }
-            // Scrolling resolves nothing, so this is where text that scrolled
-            // far out of view drops its shaped layout again.
-            base.evict_offscreen_inline_layouts();
-            scene.finish_framed()
+            self.finish_recording_scene(scene, &mut cache_ref, &mut fonts_ref, &mut images_ref)
         }));
-        result.unwrap_or_default()
+        let Ok(scene) = result else {
+            return Default::default();
+        };
+        clear_full_frame_damage(&mut doc);
+        scene
     }
 
     #[wasm_bindgen(js_name = "renderRbiResources")]
     pub fn render_rbi_resources(
+        &self,
+        glyph_hashes: &[u8],
+        font_metric_hashes: &[u8],
+        image_hashes: &[u8],
+        font_data_hashes: &[u8],
+    ) -> Vec<u8> {
+        self.render_rbi_resources_vec(
+            glyph_hashes,
+            font_metric_hashes,
+            image_hashes,
+            font_data_hashes,
+        )
+    }
+
+    fn render_rbi_resources_vec(
         &self,
         glyph_hashes: &[u8],
         font_metric_hashes: &[u8],
@@ -1076,6 +1553,8 @@ impl DomHandle {
             }
         }
         enum FontDataRef<'a> {
+            /// A static engine asset name, which needs no copy.
+            StaticAsset(&'static str),
             Asset(String),
             Blob(&'a [u8]),
         }
@@ -1092,7 +1571,7 @@ impl DomHandle {
         for h in &font_datas {
             if let Some(name) = crate::resources::fonts::font_asset_name_for_hash(*h) {
                 let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
-                resolved_font_datas.push((*h, idx, FontDataRef::Asset(name.to_string())));
+                resolved_font_datas.push((*h, idx, FontDataRef::StaticAsset(name)));
             } else if let Some(key) = crate::resources::fonts::font_engine_key_for_hash(*h) {
                 let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
                 resolved_font_datas.push((*h, idx, FontDataRef::Asset(key)));
@@ -1150,6 +1629,7 @@ impl DomHandle {
             + resolved_font_datas
                 .iter()
                 .map(|(_, _, r)| match r {
+                    FontDataRef::StaticAsset(n) => n.len() + 5,
                     FontDataRef::Asset(n) => n.len() + 5,
                     FontDataRef::Blob(b) => b.len() + 5,
                 })
@@ -1197,6 +1677,10 @@ impl DomHandle {
             out.push(crate::paint::scene_record::RBI_RESOURCE_KIND_FONT_DATA);
             out.extend_from_slice(&hash.to_le_bytes());
             let (ref_type, body): (u8, &[u8]) = match r {
+                FontDataRef::StaticAsset(n) => (
+                    crate::paint::scene_record::FONT_DATA_REF_ASSET,
+                    n.as_bytes(),
+                ),
                 FontDataRef::Asset(n) => (
                     crate::paint::scene_record::FONT_DATA_REF_ASSET,
                     n.as_bytes(),
@@ -1222,19 +1706,20 @@ impl DomHandle {
             Ok(h) => h,
             Err(_) => return Vec::new(),
         };
-        let resources = match crate::paint::scene_decode::parse_resources(scene, &header) {
+        // The ref parse borrows every payload, so only the sizes cross the walk.
+        let resources = match crate::paint::scene_decode::parse_resource_refs(scene, &header) {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
         let have_img = unpack_u64_set(have_images);
         let have_fnt = unpack_u64_set(have_fonts);
-        let mut image_hashes: Vec<u8> = Vec::new();
+        let mut image_hashes: Vec<u8> = Vec::with_capacity(resources.by_hash.len() * 8);
         for (hash, res) in &resources.by_hash {
             if res.format != 0 && !have_img.contains(hash) {
                 image_hashes.extend_from_slice(&hash.to_le_bytes());
             }
         }
-        let mut font_data_hashes: Vec<u8> = Vec::new();
+        let mut font_data_hashes: Vec<u8> = Vec::with_capacity(resources.font_meta.len() * 8);
         let mut seen = std::collections::HashSet::new();
         for meta in resources.font_meta.values() {
             if meta.blob_hash != 0 {
@@ -1250,145 +1735,25 @@ impl DomHandle {
         }
         self.render_rbi_resources(&[], &[], &image_hashes, &font_data_hashes)
     }
+}
 
-    #[wasm_bindgen(js_name = "renderSceneRoundtrip")]
-    pub fn render_scene_roundtrip(&self, scroll_x: i32, scroll_y: i32) -> String {
-        use anyrender::PaintScene as _;
-
+#[cfg(test)]
+impl DomHandle {
+    /// Document-space ink bounds for the transformed border box and descendants.
+    /// Null means no box. Partial frames use it for transform-only damage.
+    pub fn ink_rect(&self, node_id: u32) -> Option<Vec<f64>> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return String::new();
+            return None;
         }
-        self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
-        };
-        let viewport = doc.viewport();
-        let (w, h) = viewport.window_size;
-        let sx = scroll_x.max(0) as u32;
-        let sy = scroll_y.max(0) as u32;
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: sx as f64,
-            y: sy as f64,
-        });
-
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
-            let mut scene = RecordingScene::new();
-            scene.set_viewport(w, h, sx, sy);
-            {
-                use blitz_dom::util::Color;
-                use peniko::kurbo::Rect;
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::WHITE,
-                    None,
-                    &Rect::new(0.0, 0.0, w as f64, h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
-            }
-            blitz_paint::paint_scene(&mut scene, base, 1.0, w, h, 0, 0);
-
-            let enc_fill = scene.fill_count();
-            let enc_stroke = scene.stroke_count();
-            let enc_push_layer = scene.push_layer_count();
-            let enc_push_clip = scene.push_clip_layer_count();
-            let enc_pop = scene.pop_layer_count();
-            let enc_glyph_runs = scene.glyph_run_count();
-            let enc_glyphs = scene.glyph_count();
-            let enc_fonts = scene.font_count();
-            let enc_images = scene.image_count();
-            let enc_ops = scene.op_count();
-            let op_stream_len = scene.op_stream().len();
-
-            let framed = scene.finish_framed();
-            let framed_len = framed.len();
-
-            let mut vis = crate::paint::scene_decode::StatsVisitor::default();
-            let header_res = crate::paint::scene_decode::parse_header(&framed);
-            let (decode_ok, decode_err) =
-                match crate::paint::scene_decode::decode(&framed, &mut vis) {
-                    Ok(_h) => (true, String::new()),
-                    Err(e) => (false, e.to_string()),
-                };
-            let (dec_res_count, dec_res_bytes, dec_glyph_outlines, dec_font_meta, resources_ok) =
-                match header_res.as_ref() {
-                    Ok(h) => match crate::paint::scene_decode::parse_resources(&framed, h) {
-                        Ok(r) => {
-                            let bytes_total: usize = r.by_hash.values().map(|e| e.data.len()).sum();
-                            let all_op_hashes_resolved = vis
-                                .distinct_image_hashes
-                                .iter()
-                                .all(|h| r.by_hash.contains_key(h));
-                            let all_fonts_resolved = vis
-                                .distinct_font_ids
-                                .iter()
-                                .all(|fid| r.font_meta.contains_key(fid));
-                            let ok = r.by_hash.len() == enc_images
-                                && all_op_hashes_resolved
-                                && all_fonts_resolved;
-                            (
-                                r.by_hash.len(),
-                                bytes_total,
-                                r.glyph_outlines.len(),
-                                r.font_meta.len(),
-                                ok,
-                            )
-                        }
-                        Err(_) => (0, 0, 0, 0, false),
-                    },
-                    Err(_) => (0, 0, 0, 0, false),
-                };
-
-            let round_trip_ok = decode_ok
-                && resources_ok
-                && vis.fill == enc_fill
-                && vis.stroke == enc_stroke
-                && vis.push_layer == enc_push_layer
-                && vis.push_clip_layer == enc_push_clip
-                && vis.pop_layer == enc_pop
-                && (vis.glyph_run + vis.text_run) == enc_glyph_runs
-                && vis.distinct_font_ids.len() == enc_fonts
-                && vis.distinct_image_hashes.len() == enc_images;
-
-            format!(
-                concat!(
-                    "{{",
-                    "\"framedBytes\":{fb},",
-                    "\"headerBytes\":{hb},",
-                    "\"opStreamBytes\":{ob},",
-                    "\"encoder\":{{\"opCount\":{eo},\"fill\":{ef},\"stroke\":{es},\"pushLayer\":{epl},\"pushClipLayer\":{epc},\"popLayer\":{epo},\"glyphRun\":{egr},\"glyphs\":{egs},\"fonts\":{efc},\"images\":{eic}}},",
-                    "\"decoder\":{{\"fill\":{df},\"stroke\":{ds},\"pushLayer\":{dpl},\"pushClipLayer\":{dpc},\"popLayer\":{dpo},\"glyphRun\":{dgr},\"glyphs\":{dgs},\"fonts\":{dfc},\"images\":{dic}}},",
-                    "\"paints\":{{\"solid\":{dps},\"gradient\":{dpg},\"image\":{dpi},\"gradientStops\":{dgst}}},",
-                    "\"resources\":{{\"count\":{drc},\"totalBytes\":{drb},\"ok\":{ro},\"glyphOutlines\":{dgo},\"fontMeta\":{dfm}}},",
-                    "\"roundTripOk\":{rt},",
-                    "\"decodeOk\":{dk},",
-                    "\"decodeError\":\"{de}\"",
-                    "}}"
-                ),
-                fb = framed_len,
-                hb = crate::paint::scene_record::HEADER_SIZE,
-                ob = op_stream_len,
-                eo = enc_ops,
-                ef = enc_fill, es = enc_stroke,
-                epl = enc_push_layer, epc = enc_push_clip, epo = enc_pop,
-                egr = enc_glyph_runs, egs = enc_glyphs,
-                efc = enc_fonts, eic = enc_images,
-                df = vis.fill, ds = vis.stroke,
-                dpl = vis.push_layer, dpc = vis.push_clip_layer, dpo = vis.pop_layer,
-                dgr = vis.glyph_run, dgs = vis.glyph_total,
-                dfc = vis.distinct_font_ids.len(), dic = vis.distinct_image_hashes.len(),
-                dps = vis.solid_paints, dpg = vis.gradient_paints, dpi = vis.image_paints,
-                dgst = vis.gradient_stops,
-                drc = dec_res_count, drb = dec_res_bytes, ro = resources_ok,
-                dgo = dec_glyph_outlines, dfm = dec_font_meta,
-                rt = round_trip_ok,
-                dk = decode_ok,
-                de = decode_err.replace('"', "'"),
-            )
-        }));
-        result.unwrap_or_default()
+        self.ensure_layout_for_read();
+        let internal_id = self.resolve_node_id(node_id)?;
+        let doc = self.borrow_doc()?;
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            ink_rect_for_node(&doc, internal_id)
+        }))
+        .ok()
+        .flatten()
+        .map(|r| vec![r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
     }
 }
 

@@ -33,8 +33,8 @@ async function run() {
     external: ["cloudflare:*", "node:*", "./__ks_worker_script.js"],
     inject: [resolve(PKG_ROOT, "../dom-shim/src/engine-url.ts")],
     define: CAPTURED_DEFINE,
+    // Page-visible interface names are pinned at runtime by the modules that define them.
     minify: true,
-    keepNames: true,
     sourcemap: false,
     logLevel: "warning",
     conditions: ["workerd", "worker", "browser"],

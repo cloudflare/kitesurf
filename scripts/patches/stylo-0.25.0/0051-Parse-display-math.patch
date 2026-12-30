@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 09:17:59 +0000
+Subject: [PATCH] Parse display: math
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ style_adjuster.rs       | 23 +++++++++++++++++++++++
+ values/specified/box.rs |  5 ++++-
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/style_adjuster.rs b/style_adjuster.rs
+index cbd0d44..1c55cec 100644
+--- a/style_adjuster.rs
++++ b/style_adjuster.rs
+@@ -583,6 +583,28 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+         }
+     }
+
++    /// `display: math` computes to `flow` outside MathML: the element keeps its outside type and
++    /// loses the math inside value.
++    fn adjust_for_math_display<E>(&mut self, element: Option<E>)
++    where
++        E: TElement,
++    {
++        use crate::values::specified::box_::DisplayInside;
++
++        if self.style.get_box().get_display().inside() != DisplayInside::Math {
++            return;
++        }
++        let Some(element) = element else { return };
++        if element.is_mathml_element() {
++            return;
++        }
++        let outside = self.style.get_box().get_display().outside();
++        let list_item = self.style.get_box().get_display().is_list_item();
++        self.style
++            .mutate_box()
++            .set_display(Display::from3(outside, DisplayInside::Flow, list_item));
++    }
++
+     /// <textarea>'s editor root needs to inherit the overflow value from its
+     /// parent, but we need to make sure it's still scrollable.
+     #[cfg(feature = "gecko")]
+@@ -1135,6 +1157,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+
+         self.adjust_for_links(element);
+         self.adjust_for_prohibited_display_contents(element);
++        self.adjust_for_math_display(element);
+         #[cfg(feature = "gecko")]
+         {
+             self.adjust_for_fieldset_content();
+diff --git a/values/specified/box.rs b/values/specified/box.rs
+index e8cf959..eea03b8 100644
+--- a/values/specified/box.rs
++++ b/values/specified/box.rs
+@@ -176,6 +176,7 @@ pub enum DisplayInside {
+     RubyText,
+     RubyTextContainer,
+     WebkitBox,
++    Math,
+ }
+
+ impl DisplayInside {
+@@ -192,7 +193,7 @@ impl DisplayInside {
+     ///     — except for ruby, which defaults to inline.
+     fn default_display_outside(self) -> DisplayOutside {
+         match self {
+-            DisplayInside::Ruby => DisplayOutside::Inline,
++            DisplayInside::Ruby | DisplayInside::Math => DisplayOutside::Inline,
+             _ => DisplayOutside::Block,
+         }
+     }
+@@ -531,6 +532,7 @@ impl DisplayKeyword {
+             "grid" => Inside(DisplayInside::Grid),
+             "grid-lanes" if is_display_grid_lanes_enabled() => Inside(DisplayInside::GridLanes),
+             "ruby" if is_display_ruby_enabled() => Inside(DisplayInside::Ruby),
++            "math" => Inside(DisplayInside::Math),
+         })
+     }
+ }
+@@ -666,6 +668,7 @@ impl SpecifiedValueInfo for Display {
+             "inline list-item",
+             "inline flow-root list-item",
+             "list-item",
++            "math",
+             "none",
+             "block ruby",
+             "ruby",

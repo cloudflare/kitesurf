@@ -34,6 +34,6 @@ test("a canvas keeps its natural size in a narrower container, as in Chrome", as
     abspos: [400, 300],
     default: [300, 150],
     capped: [200, 150],
-    img: [200, 150],
+    img: [400, 300],
   });
 });

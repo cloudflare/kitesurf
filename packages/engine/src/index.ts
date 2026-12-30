@@ -22,6 +22,8 @@ import { FONT_PROFILES } from "./cdp/font-profile.ts";
 export { SandboxOutbound } from "./eval/outbound.ts";
 // Deny-all gateway used as the pageRenderer's globalOutbound.
 export { DeniedOutbound } from "./eval/denied-outbound.ts";
+// A wrapping Worker must re-export this to get more than 6 parallel page requests.
+export { FetchLane } from "./eval/fetch-lanes.ts";
 export { SpanSink } from "./eval/span-sink.ts";
 export { PageScriptTail } from "./eval/page-script-tail.ts";
 export { PageIsolateHost } from "./eval/page-isolate-host.ts";

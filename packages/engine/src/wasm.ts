@@ -4,6 +4,7 @@
 
 // Initializes core WebAssembly on demand and exposes document, render, and font helpers.
 
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import wasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
 import type { NavigateSourceScan } from "@kitesurf/page-script/source-scan";
@@ -14,11 +15,9 @@ import { forEachUtf8ByteChunk, forEachUtf8Chunk } from "./utf8-chunks.ts";
 import {
   initSync,
   DomHandle,
+  DomParse,
   DocScanner,
-  ZlibTextEncoder,
-  ZlibTextDecoder,
   ks_parse_stylesheet_structured,
-  ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
   uaFontProfile as ks_ua_font_profile,
   __setBridgeFetchResource,
@@ -80,59 +79,71 @@ function ensureInit(): void {
   initialized = true;
 }
 
-// `scripting` is on for a document whose scripts run, so its <noscript> stays inert; it is off
-// for frames whose scripts were stripped, which keep their fallback content.
-export function createDom(html: string, baseUrl: string, scripting: boolean): DomHandle {
+// Bytes fed to the wasm parser per call, so a document never sits in wasm memory whole.
+const DOM_PARSE_FEED_BYTES = 64 * 1024;
+
+function parseDom(
+  html: string,
+  baseUrl: string,
+  scripting: boolean,
+  xml: boolean,
+  width?: number,
+  height?: number,
+  defaultStyle?: string,
+): DomHandle {
   ensureInit();
-  return scripting ? DomHandle.scripted(html, baseUrl) : new DomHandle(html, baseUrl);
+  const parse = new DomParse(baseUrl, scripting, xml, width, height);
+  try {
+    if (defaultStyle) parse.setDefaultStyle(defaultStyle);
+    const bytes = new TextEncoder().encode(html);
+    for (let offset = 0; offset < bytes.byteLength; offset += DOM_PARSE_FEED_BYTES) {
+      parse.feed(bytes.subarray(offset, offset + DOM_PARSE_FEED_BYTES));
+    }
+    return parse.finish();
+  } finally {
+    parse.free();
+  }
 }
 
-setDomFactory((html, baseUrl) => createDom(html, baseUrl, true));
+// `scripting` is on for a document whose scripts run, so its <noscript> stays inert; it is off
+// for frames whose scripts were stripped, which keep their fallback content.
+export function createDom(
+  html: string,
+  baseUrl: string,
+  scripting: boolean,
+  xml: boolean,
+  defaultStyle?: string,
+): DomHandle {
+  return parseDom(html, baseUrl, scripting, xml, undefined, undefined, defaultStyle);
+}
 
-const ZLIB_ENCODE_CHUNK_UNITS = 32 * 1024;
-const ZLIB_DECODE_CHUNK_BYTES = 64 * 1024;
+// A scripted document at an explicit viewport, for frames recorded without a page document.
+export function createSizedDom(
+  html: string,
+  baseUrl: string,
+  width: number,
+  height: number,
+): DomHandle {
+  return parseDom(html, baseUrl, true, false, width, height);
+}
 
-// Compress only once core wasm is already initialized so retention never forces eager initSync.
-let zlibUtf8Decoder: TextDecoder | null = null;
+setDomFactory((html, baseUrl) => createDom(html, baseUrl, true, false));
+
+// zstd reads may overshoot the cap by up to this much before the exact check refuses them.
+const ZSTD_DECODE_SLACK_BYTES = 20_000;
 
 setTextCodec({
-  compress(text: string): Uint8Array | null {
-    if (!initialized) return null;
-    const encoder = new ZlibTextEncoder();
-    try {
-      forEachUtf8Chunk(text, ZLIB_ENCODE_CHUNK_UNITS, (chunk) => {
-        encoder.push(chunk);
-      });
-      return encoder.finish();
-    } finally {
-      encoder.free();
-    }
+  compress(text: string): Uint8Array {
+    return new Uint8Array(zstdCompressSync(text));
   },
   decompress(bytes: Uint8Array, maxUtf8Bytes: number): string {
-    ensureInit();
-    const decoder = new ZlibTextDecoder(bytes, maxUtf8Bytes);
-    const utf8 = (zlibUtf8Decoder ??= new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }));
-    const parts: string[] = [];
-    try {
-      for (;;) {
-        const chunk = decoder.readChunk(ZLIB_DECODE_CHUNK_BYTES);
-        if (chunk.byteLength === 0) break;
-        parts.push(utf8.decode(chunk, { stream: true }));
-      }
-      const tail = utf8.decode();
-      if (tail.length > 0) parts.push(tail);
-      return parts.length === 1 ? (parts[0] ?? "") : parts.join("");
-    } catch (err) {
-      // Discard the streaming decoder after a fatal error so no buffered bytes leak into the next
-      // decompression call.
-      zlibUtf8Decoder = null;
-      throw err;
-    } finally {
-      decoder.free();
+    const output = zstdDecompressSync(bytes, {
+      maxOutputLength: maxUtf8Bytes + ZSTD_DECODE_SLACK_BYTES,
+    });
+    if (output.byteLength > maxUtf8Bytes) {
+      throw new Error(`zstd decompress: output exceeds ${maxUtf8Bytes} bytes`);
     }
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(output);
   },
 });
 
@@ -185,23 +196,7 @@ export interface DocScan {
 const SCAN_CHUNK_UNITS = 32 * 1024;
 const SCAN_CHUNK_BYTES = 64 * 1024;
 
-/**
- * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
- * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
- */
-export function scanDocument(html: string | Uint8Array): DocScan {
-  ensureInit();
-  const scanner = new DocScanner();
-  try {
-    if (typeof html === "string") {
-      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
-    } else {
-      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => scanner.push(bytes));
-    }
-  } catch (error) {
-    scanner.free();
-    throw error;
-  }
+function finishDocScanner(scanner: DocScanner): DocScan {
   // `finishParts` consumes the scanner: JSON with inline bodies blanked, plus those bodies.
   const [metaJson, bodies] = scanner.finishParts() as [string, Array<string | undefined>];
   const scan = JSON.parse(metaJson) as DocScan;
@@ -218,6 +213,129 @@ export function scanDocument(html: string | Uint8Array): DocScan {
   return scan;
 }
 
+/** Bytes needed for a UTF-8 sequence led by `lead`, or 0 for a byte that cannot lead one. */
+function utf8SequenceLength(lead: number): number {
+  if ((lead & 0x80) === 0) return 1;
+  if ((lead & 0xe0) === 0xc0) return 2;
+  if ((lead & 0xf0) === 0xe0) return 3;
+  if ((lead & 0xf8) === 0xf0) return 4;
+  return 0;
+}
+
+/** Length of an incomplete UTF-8 sequence at the end of `bytes`, at most 3 bytes. */
+function incompleteUtf8TailLength(bytes: Uint8Array, start: number): number {
+  const len = bytes.length;
+  if (len <= start) return 0;
+  let i = len - 1;
+  let continuations = 0;
+  while (i >= start && continuations < 3 && (bytes[i]! & 0xc0) === 0x80) {
+    i--;
+    continuations++;
+  }
+  if (i < start) return len - start;
+  const need = utf8SequenceLength(bytes[i]!);
+  if (need === 0) return 0;
+  const available = continuations + 1;
+  return available < need ? available : 0;
+}
+
+/**
+ * Feeds a document scan in pieces as they arrive, holding back an unfinished trailing UTF-8
+ * sequence so the scanner never sees a cut character.
+ */
+export class DocumentScanStream {
+  private scanner: DocScanner | null;
+  private carry: Uint8Array | null = null;
+
+  constructor(xml: boolean) {
+    ensureInit();
+    this.scanner = new DocScanner(xml);
+  }
+
+  push(bytes: Uint8Array): void {
+    const scanner = this.scanner;
+    if (!scanner || bytes.byteLength === 0) return;
+    let offset = 0;
+    if (this.carry !== null) {
+      const carry = this.carry;
+      const need = utf8SequenceLength(carry[0]!);
+      if (need === 0 || carry.byteLength >= need) {
+        this.carry = null;
+        scanner.push(carry);
+      } else {
+        const take = Math.min(need - carry.byteLength, bytes.byteLength);
+        const combined = new Uint8Array(carry.byteLength + take);
+        combined.set(carry, 0);
+        combined.set(bytes.subarray(0, take), carry.byteLength);
+        if (take < need - carry.byteLength) {
+          this.carry = combined;
+          return;
+        }
+        this.carry = null;
+        scanner.push(combined);
+        offset = take;
+      }
+    }
+    if (offset >= bytes.byteLength) return;
+    const rest = bytes.subarray(offset);
+    const hold = incompleteUtf8TailLength(rest, 0);
+    if (hold === 0) {
+      scanner.push(rest);
+      return;
+    }
+    const complete = rest.byteLength - hold;
+    if (complete > 0) scanner.push(rest.subarray(0, complete));
+    this.carry = rest.subarray(complete).slice();
+  }
+
+  finish(): DocScan {
+    const scanner = this.scanner;
+    if (!scanner) throw new Error("DocumentScanStream already finished or cancelled");
+    this.scanner = null;
+    if (this.carry !== null) {
+      scanner.push(this.carry);
+      this.carry = null;
+    }
+    try {
+      return finishDocScanner(scanner);
+    } catch (error) {
+      try {
+        scanner.free();
+      } catch {}
+      throw error;
+    }
+  }
+
+  cancel(): void {
+    if (this.scanner) {
+      try {
+        this.scanner.free();
+      } catch {}
+      this.scanner = null;
+    }
+    this.carry = null;
+  }
+}
+
+/**
+ * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
+ * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
+ */
+export function scanDocument(html: string | Uint8Array, xml: boolean): DocScan {
+  const stream = new DocumentScanStream(xml);
+  try {
+    if (typeof html === "string") {
+      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => stream.push(bytes));
+    } else {
+      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => stream.push(bytes));
+    }
+    return stream.finish();
+  } catch (error) {
+    stream.cancel();
+    throw error;
+  }
+}
+
 export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];
 
 // Stylesheet text the page cannot read is parsed here, in the engine's own realm, so no page
@@ -225,18 +343,6 @@ export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];
 export function parseStyleSheetRules(css: string): ParsedStyleSheetRules {
   ensureInit();
   return ks_parse_stylesheet_structured(css).rules;
-}
-
-export function renderHtmlToImage(
-  html: string,
-  baseUrl: string,
-  width: number,
-  height: number,
-  format: "png" | "jpeg" | "webp",
-  quality: number,
-): Uint8Array {
-  ensureInit();
-  return ks_render_html_to_image(html, baseUrl, width, height, format, quality);
 }
 
 export function stripFontForShaping(bytes: Uint8Array): Uint8Array | undefined {

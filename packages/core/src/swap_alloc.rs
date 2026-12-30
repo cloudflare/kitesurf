@@ -8,8 +8,11 @@
 use crate::small_alloc::{Slabs, chunk_layout, class_of, is_small};
 use crate::talc_heap::{PageSource, TalcHeap, WASM_PAGE};
 use std::alloc::{GlobalAlloc, Layout};
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::Relaxed};
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+#[cfg(target_feature = "atomics")]
+compile_error!("SwapAlloc is single-threaded and unsound with wasm atomics");
 
 const STEP: usize = 4 << 20;
 
@@ -17,7 +20,9 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 static BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 static TRIGGER: AtomicUsize = AtomicUsize::new(usize::MAX);
 static IN_ROUND: AtomicBool = AtomicBool::new(false);
-static HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+thread_local! {
+    static HOOK: Cell<Option<fn() -> usize>> = const { Cell::new(None) };
+}
 static ROUNDS: AtomicUsize = AtomicUsize::new(0);
 static RESCUED: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
@@ -32,6 +37,20 @@ static NEXT_CHECK: AtomicUsize = AtomicUsize::new(0);
 // `TRIGGER` is above `BUDGET`, so a dealloc under `BUDGET - STEP` can lower it again; every
 // write to `TRIGGER` keeps it in sync.
 static REARM: AtomicBool = AtomicBool::new(false);
+
+#[cfg(hotpath_wasm)]
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(hotpath_wasm)]
+static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(hotpath_wasm)]
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Allocation counts for the profiling build: requests, requested bytes, live bytes.
+#[cfg(hotpath_wasm)]
+pub(crate) fn alloc_counters() -> [u64; 3] {
+    let requests = ALLOCATIONS.load(Relaxed) + REALLOCATIONS.load(Relaxed);
+    [requests, REQUESTED.load(Relaxed), LIVE.load(Relaxed)].map(|value| value as u64)
+}
 
 struct SlabCell(UnsafeCell<Slabs>);
 
@@ -236,6 +255,11 @@ unsafe impl GlobalAlloc for SwapAlloc {
 
     #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(hotpath_wasm)]
+        {
+            REALLOCATIONS.fetch_add(1, Relaxed);
+            REQUESTED.fetch_add(new_size, Relaxed);
+        }
         let grows = new_size.saturating_sub(layout.size());
         if grows > 0 && LIVE.load(Relaxed).saturating_add(grows) > NEXT_CHECK.load(Relaxed) {
             pressure_slow(grows);
@@ -281,6 +305,11 @@ unsafe impl GlobalAlloc for SwapAlloc {
 #[inline(always)]
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     let size = layout.size();
+    #[cfg(hotpath_wasm)]
+    {
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        REQUESTED.fetch_add(size, Relaxed);
+    }
     let live = LIVE.load(Relaxed).wrapping_add(size);
     if live > NEXT_CHECK.load(Relaxed) {
         // SAFETY: the caller upholds the allocation contract for `layout`.
@@ -410,13 +439,12 @@ fn released_budget_slow(live: usize) {
 #[cold]
 #[inline(never)]
 fn round(size: usize) -> bool {
-    let hook = HOOK.load(Relaxed);
-    if hook.is_null() || IN_ROUND.swap(true, Relaxed) {
+    let Some(hook) = HOOK.get() else {
+        return false;
+    };
+    if IN_ROUND.swap(true, Relaxed) {
         return false;
     }
-    // SAFETY: HOOK only ever holds a `fn() -> usize` or null, both stored by `set_hook`, and
-    // null returned above.
-    let hook: fn() -> usize = unsafe { std::mem::transmute::<*mut (), fn() -> usize>(hook) };
     let before = LIVE.load(Relaxed);
     let freed = std::panic::catch_unwind(hook).unwrap_or(0); // an allocator must not unwind
     let after = LIVE.load(Relaxed);
@@ -439,7 +467,7 @@ fn round(size: usize) -> bool {
 /// What memory pressure calls: Wind's forced swap round once a code store is installed,
 /// else nothing.
 pub fn set_hook(hook: Option<fn() -> usize>) {
-    HOOK.store(hook.map_or(std::ptr::null_mut(), |f| f as *mut ()), Relaxed);
+    HOOK.set(hook);
 }
 
 /// Bytes of wasm linear memory this instance holds, which only ever grows: the pages behind

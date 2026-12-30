@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 25 Dec 2026 19:46:36 +0000
+Subject: [PATCH] Decide the pseudo content or display check before the rule
+ node
+
+The check only needs to know whether any collected block declares content or
+display. The collected blocks are the same blocks compute_rule_node inserts;
+it only collapses adjacent duplicate source and priority entries, which share
+one block. Scan them before compute_rule_node so rejected ::before and ::after
+pseudos never build a rule node, and keep the check on the unvisited pass and
+the Force resolution as before.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ style_resolver.rs | 34 +++++++++++++++++-----------------
+ 1 file changed, 17 insertions(+), 17 deletions(-)
+
+diff --git a/style_resolver.rs b/style_resolver.rs
+index f1ff4cb..c541be0 100644
+--- a/style_resolver.rs
++++ b/style_resolver.rs
+@@ -162,19 +162,17 @@ fn eager_pseudo_is_definitely_not_generated(
+     *style.get_box().get_display() == Display::None || style.ineffective_content_property()
+ }
+
+-/// Whether any rule in the path declares `content` or `display`.
++/// Whether any collected rule declares `content` or `display`.
+ ///
+ /// Both are stored under their longhand id, including through `all` and `var()`.
+ /// Reading a block also materializes a lazily parsed one.
+-fn pseudo_rules_declare_content_or_display(
+-    rule_node: &StrongRuleNode,
++fn pseudo_declarations_declare_content_or_display(
++    declarations: &ApplicableDeclarationList<'_>,
+     guards: &StylesheetGuards,
+ ) -> bool {
+-    rule_node.self_and_ancestors().any(|node| {
+-        let Some(source) = node.style_source() else {
+-            return false;
+-        };
+-        let block = source.read(node.cascade_level().guard(guards));
++    declarations.iter().any(|declaration| {
++        let level = declaration.level();
++        let block = declaration.source.read(level.guard(guards));
+         block.contains(PropertyDeclarationId::Longhand(LonghandId::Content))
+             || block.contains(PropertyDeclarationId::Longhand(LonghandId::Display))
+     })
+@@ -701,15 +699,6 @@ where
+                 });
+         }
+
+-        // Without `content` or `display` declared, `::before` and `::after` cannot
+-        // generate a box, so the cascade is dead work.
+-        if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+-            && pseudo.is_before_or_after()
+-            && !pseudo_rules_declare_content_or_display(&rule_node, &self.context.shared.guards)
+-        {
+-            return None;
+-        }
+-
+         Some(self.cascade_pseudo_style(
+             CascadeInputs {
+                 rules: Some(rule_node),
+@@ -890,6 +879,17 @@ where
+             return None;
+         }
+
++        if visited_handling == VisitedHandlingMode::AllLinksUnvisited
++            && !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
++            && pseudo_element.is_before_or_after()
++            && !pseudo_declarations_declare_content_or_display(
++                &applicable_declarations,
++                &self.context.shared.guards,
++            )
++        {
++            return None;
++        }
++
+         let rule_node = stylist
+             .rule_tree()
+             .compute_rule_node(&mut applicable_declarations, &self.context.shared.guards);

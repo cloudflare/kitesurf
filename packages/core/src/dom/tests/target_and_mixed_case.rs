@@ -74,6 +74,41 @@ fn set_url_moves_and_clears_the_target() {
 }
 
 #[test]
+fn a_history_url_moves_the_base_but_not_the_target() {
+    let mut dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><div id="target"></div><div id="second"></div></body></html>"#,
+        "https://example.test/page#target",
+    );
+    let first = element(&dom, "#target");
+    let second = element(&dom, "#second");
+    let pushed = "https://example.test/deep/page#second";
+
+    assert!(dom.set_history_url(pushed));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(first).unwrap()]);
+    assert_eq!(dom.base_url(), pushed);
+    assert_eq!(dom.document_base_url(), pushed);
+
+    assert!(dom.set_url(pushed));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(second).unwrap()]);
+}
+
+#[test]
+fn a_url_that_cannot_be_a_base_still_names_the_target() {
+    let mut dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><div id="target"></div><div id="second"></div></body></html>"#,
+        "data:text/html,page#target",
+    );
+    let first = element(&dom, "#target");
+    let second = element(&dom, "#second");
+    assert_eq!(target_ids(&dom), vec![i32::try_from(first).unwrap()]);
+
+    assert!(dom.set_url("data:text/html,page#second"));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(second).unwrap()]);
+    assert!(dom.set_url("data:text/html,page"));
+    assert!(target_ids(&dom).is_empty());
+}
+
+#[test]
 fn set_url_keeps_the_base_href_base() {
     let mut dom = DomHandle::new(
         r#"<!DOCTYPE html><head><base href="/b/"></head><body><div id="target"></div></body></html>"#,
@@ -107,7 +142,28 @@ fn inserting_an_earlier_match_or_changing_an_id_moves_the_target() {
 }
 
 #[test]
-fn attribute_selectors_keep_svg_case_but_lower_html_case() {
+fn a_match_that_arrives_or_leaves_with_its_parent_moves_the_target() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><div id="list"></div></body></html>"#,
+        "https://example.test/page#target",
+    );
+    let list = element(&dom, "#list");
+    let row = dom.create_element("div");
+    let link = dom.create_element("span");
+    assert!(dom.set_attribute(link, "id", "target"));
+    assert!(dom.append_child_node(row, link));
+    assert!(target_ids(&dom).is_empty());
+
+    assert!(dom.append_child_node(list, row));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(link).unwrap()]);
+
+    assert!(dom.remove_node(row));
+    assert!(target_ids(&dom).is_empty());
+    assert!(!matches(&dom, link, ":target"));
+}
+
+#[test]
+fn attribute_selectors_fold_the_case_of_svg_names() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><html><body><div id="html" viewBox="1"></div><svg id="svg" viewBox="2"></svg></body></html>"#,
         PAGE,
@@ -128,12 +184,12 @@ fn attribute_selectors_keep_svg_case_but_lower_html_case() {
     assert!(matches(&dom, html, "[viewBox]"));
     assert!(matches(&dom, svg, "[viewBox]"));
 
-    // Lowercase only matches the HTML element: the SVG attribute keeps its case.
+    let both: Vec<i32> = both.iter().map(|&id| i32::try_from(id).unwrap()).collect();
     assert_eq!(
         dom.query_selector_all("[viewbox]").expect("query parses"),
-        vec![i32::try_from(html).unwrap()]
+        both
     );
-    assert!(!matches(&dom, svg, "[viewbox]"));
+    assert!(matches(&dom, svg, "[viewbox]"));
 }
 
 #[test]

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 24 Dec 2026 01:00:21 +0000
+Subject: [PATCH] Let revalidation selector matching inline after bloom
+
+matches_for_revalidation_after_bloom is a thin wrapper over matches_selector, but #[inline(never)] left a call with its own cold blocks on every selector matched by Stylist::match_revalidation_selectors.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ stylist.rs | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/stylist.rs b/stylist.rs
+index f375761..65bc7e1 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -2691,7 +2691,6 @@ impl RevalidationSelectorAndHashes {
+         self.matches_for_revalidation_after_bloom(element, matching_context)
+     }
+ 
+-    #[inline(never)]
+     pub(crate) fn matches_for_revalidation_after_bloom<E: TElement>(
+         &self,
+         element: E,

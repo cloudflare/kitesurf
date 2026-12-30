@@ -4,6 +4,12 @@
 
 // Implements page-fetch CORS checks, preflight requests, and response-header filtering.
 
+import {
+  isForbiddenRequestHeaderName,
+  isForbiddenResponseHeader,
+} from "@kitesurf/script-gate/forbidden-headers";
+import { parseMimeTypeEssence } from "@kitesurf/script-gate/mime";
+
 export type CredentialsMode = "omit" | "same-origin" | "include";
 
 // A script's crossorigin attribute is an HTML enumerated attribute: its keywords are ASCII
@@ -36,33 +42,7 @@ const SAFELISTED_RESPONSE_HEADERS = new Set([
   "pragma",
 ]);
 
-const FORBIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
-
 const PLUMBING_PREFIX = "x-kitesurf-";
-
-const UA_OWNED_REQUEST_HEADERS = new Set([
-  "accept-charset",
-  "accept-encoding",
-  "access-control-request-headers",
-  "access-control-request-method",
-  "connection",
-  "content-length",
-  "cookie",
-  "cookie2",
-  "date",
-  "dnt",
-  "expect",
-  "host",
-  "keep-alive",
-  "origin",
-  "referer",
-  "set-cookie",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "via",
-]);
 
 const SAFELISTED_METHODS = new Set(["GET", "HEAD", "POST"]);
 
@@ -117,19 +97,6 @@ function hasCorsUnsafeByte(value: string): boolean {
   return false;
 }
 
-function mimeEssence(input: string): string | null {
-  const s = stripHttpWhitespace(input);
-  const slash = s.indexOf("/");
-  if (slash < 0) return null;
-  const type = s.slice(0, slash);
-  if (!isHttpToken(type)) return null;
-  const rest = s.slice(slash + 1);
-  const semi = rest.indexOf(";");
-  const subtype = (semi < 0 ? rest : rest.slice(0, semi)).replace(/[\t\n\r ]+$/, "");
-  if (!isHttpToken(subtype)) return null;
-  return `${type}/${subtype}`.toLowerCase();
-}
-
 function safelistedRangeStart(value: string): number | null {
   if (!value.startsWith("bytes=")) return null;
   let i = 6;
@@ -163,7 +130,7 @@ export function isSafelistedRequestHeader(name: string, value: string): boolean 
       return /^[0-9A-Za-z *,\-.;=]*$/.test(value);
     case "content-type": {
       if (hasCorsUnsafeByte(value)) return false;
-      const essence = mimeEssence(value);
+      const essence = parseMimeTypeEssence(value);
       return (
         essence === "application/x-www-form-urlencoded" ||
         essence === "multipart/form-data" ||
@@ -196,9 +163,8 @@ export function corsUnsafeRequestHeaderNames(headers: Headers): string[] {
   for (const [rawName, value] of headers.entries()) {
     const name = rawName.toLowerCase();
     if (name.startsWith("x-kitesurf-")) continue;
-    if (UA_OWNED_REQUEST_HEADERS.has(name)) continue;
+    if (isForbiddenRequestHeaderName(name)) continue;
     if (fromCacheMode.has(name)) continue;
-    if (name.startsWith("proxy-") || name.startsWith("sec-")) continue;
     if (!isSafelistedRequestHeader(name, value)) unsafe.add(name);
   }
   return [...unsafe].sort();
@@ -220,7 +186,7 @@ export function filterCorsResponseHeaders(headers: Headers, credentialsInclude: 
   const out = new Headers();
   for (const [name, value] of headers.entries()) {
     const lower = name.toLowerCase();
-    if (FORBIDDEN_RESPONSE_HEADERS.has(lower)) continue;
+    if (isForbiddenResponseHeader(name)) continue;
     if (lower.startsWith(PLUMBING_PREFIX)) continue;
     if (SAFELISTED_RESPONSE_HEADERS.has(lower)) {
       out.append(name, value);

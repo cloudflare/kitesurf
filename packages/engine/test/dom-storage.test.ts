@@ -68,6 +68,10 @@ describe("DOMStorage sessions", () => {
         sessions: new Set([session]),
         frames: new Map<string, FrameState>(),
         domStorageSessions: new Map(),
+        debuggerEnabledSessions: new Set<string>(),
+        cssEnabledSessions: new Set<string>(),
+        domEnabledSessions: new Set<string>(),
+        webmcpSessions: new Set<string>(),
       } as TargetState;
       targets.set(id, target);
       return target;
@@ -191,8 +195,7 @@ describe("DOMStorage sessions", () => {
     const { ctx, send, seen, target, child } = setup();
     await send("f1", "DOMStorage.enable");
     detachSessions(ctx, child.sessions, target.targetId);
-    // A navigation revives the frame in place.
-    child.sessions.add("f2");
+    child.sessions.add("f2"); // the client attaches to the frame again
     expect(await seen()).toEqual([]);
   });
 

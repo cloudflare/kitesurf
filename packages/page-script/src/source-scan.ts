@@ -11,6 +11,7 @@ import type {
   SourceFontScan,
   SourceOutlineGroups,
 } from "@kitesurf/jsrpc-types/page-script";
+import { parseLeadingDoctype, type LeadingDoctype } from "@kitesurf/script-gate/doctype";
 
 // These BMP characters use emoji presentation by default. Most loaded fonts do not contain them.
 // U+FE0F requests emoji presentation for other characters. Keep the escapes for classRanges.
@@ -265,7 +266,7 @@ export const MATH_EXCLUSIVE =
 const MONO_FACE = /(?:monospace|font-mono|DM(?:%20|\+|\s)+Mono)/i;
 
 export function needsMono(html: string): boolean {
-  if (/<(pre|code|kbd|samp|tt|xmp|listing|plaintext)[\s/>]/i.test(html)) return true;
+  if (/<(pre|code|kbd|samp|tt|xmp|listing|plaintext|textarea)[\s/>]/i.test(html)) return true;
   if (!MONO_FACE.test(html)) return false;
   return hasMonoStyleBlock(html) || hasMonoAttribute(html);
 }
@@ -696,83 +697,22 @@ export function scanSourceFonts(html: string): SourceFontScan {
   return scan;
 }
 
-// A comment ends at its first `-->`, and a declaration at its first `?>`. Lazy matches span
-// several tokens and backtrack exponentially on repeated empty comments/declarations.
-const LEADING_COMMENTS = String.raw`(?:\s|<!--(?:(?!-->)[\s\S])*-->|<\?(?:(?!\?>)[\s\S])*\?>)*`;
-const SOURCE_DOCTYPE = new RegExp(String.raw`^(${LEADING_COMMENTS})(<!doctype\b[^>]*>)`, "i");
-
-interface ParsedSourceDoctype {
-  markup: string;
-  name: string;
-  publicId: string;
-  systemId: string;
-}
-
 /** The leading doctype, normalised, its original-case fields, and the UTF-16 offset past it. */
-export function sourceDoctypeOf(
-  html: string,
-): { markup: string; name: string; publicId: string; systemId: string; end: number } | null {
-  const match = html.match(SOURCE_DOCTYPE);
-  const raw = match?.[2];
-  if (!raw) return null;
-  const prefix = match?.[1] ?? "";
-  return { ...parseDoctype(raw), end: prefix.length + raw.length };
+export function sourceDoctypeOf(html: string): LeadingDoctype | null {
+  return parseLeadingDoctype(html);
 }
 
-function takeQuotedDoctypeId(text: string): { value: string; rest: string } | null {
-  const match = /^\s*("([^"]*)"|'([^']*)')/.exec(text);
-  if (!match) return null;
-  return { value: match[2] ?? match[3] ?? "", rest: text.slice(match[0].length) };
-}
-
-function parseDoctypeFields(body: string): { name: string; publicId: string; systemId: string } {
-  const nameMatch = /^([^\s>]+)/.exec(body);
-  if (!nameMatch) return { name: "", publicId: "", systemId: "" };
-  const name = nameMatch[1] ?? "";
-  let rest = body.slice(nameMatch[0].length).trimStart();
-  if (rest.length === 0) return { name, publicId: "", systemId: "" };
-  const keywordMatch = /^(public|system)(?=[\s"']|$)/i.exec(rest);
-  if (!keywordMatch) return { name, publicId: "", systemId: "" };
-  const isPublic = (keywordMatch[1] ?? "").toLowerCase() === "public";
-  rest = rest.slice(keywordMatch[0].length);
-  const first = takeQuotedDoctypeId(rest);
-  if (!first) return { name, publicId: "", systemId: "" };
-  if (!isPublic) return { name, publicId: "", systemId: first.value };
-  const second = takeQuotedDoctypeId(first.rest);
-  return { name, publicId: first.value, systemId: second?.value ?? "" };
-}
-
-/** The doctype markup normalised to `<!DOCTYPE name ...>`, or `raw` when it does not parse. */
-function parseDoctype(raw: string): ParsedSourceDoctype {
-  const body = raw.slice("<!doctype".length, -1).trim();
-  const fields = parseDoctypeFields(body);
-  const parsed = body.match(
-    /^([^\s>]+)(?:\s+(PUBLIC|SYSTEM)\s*(?:"([^"]*)"|'([^']*)')(?:\s*(?:"([^"]*)"|'([^']*)'))?)?$/i,
-  );
-  if (!parsed) return { markup: raw, ...fields };
-
-  const name = parsed[1]?.toLowerCase() ?? "html";
-  const keyword = parsed[2]?.toUpperCase();
-  const firstId = parsed[3] ?? parsed[4];
-  const secondId = parsed[5] ?? parsed[6];
-  const quote = (value: string) => (value.includes('"') ? `'${value}'` : `"${value}"`);
-  if (keyword === "PUBLIC" && firstId !== undefined) {
-    const system = secondId === undefined ? "" : ` ${quote(secondId)}`;
-    return { markup: `<!DOCTYPE ${name} PUBLIC ${quote(firstId)}${system}>`, ...fields };
+/** Frees `bytes` now when the view owns its whole buffer; a shared buffer is left alone. */
+export function releaseNavigateBytes(bytes: Uint8Array): void {
+  const buffer = bytes.buffer;
+  if (buffer instanceof ArrayBuffer && !buffer.detached && buffer.byteLength === bytes.byteLength) {
+    buffer.transfer(0);
   }
-  if (keyword === "SYSTEM" && firstId !== undefined) {
-    return { markup: `<!DOCTYPE ${name} SYSTEM ${quote(firstId)}>`, ...fields };
-  }
-  return { markup: `<!DOCTYPE ${name}>`, ...fields };
 }
 
 /** Frees `source`'s bytes now rather than at the next GC. Its scans stay readable. */
 export function releaseNavigateSource(source: NavigateSource): void {
-  const { buffer, byteLength } = source.utf8;
-  // Detach only a buffer the view owns whole; another view may share a larger one.
-  if (buffer instanceof ArrayBuffer && !buffer.detached && buffer.byteLength === byteLength) {
-    buffer.transfer(0);
-  }
+  releaseNavigateBytes(source.utf8);
 }
 
 export type NavigateSourceScan = Omit<NavigateSource, "utf8">;
@@ -834,6 +774,19 @@ export function shapingFontPath(path: string): string {
   return path.replace(/\.ttf$/, ".shaping.otf");
 }
 
+// Scripts that need a dictionary for word segmentation (Thai, Lao, Khmer, Burmese).
+const LINE_BREAK_DICTIONARY_FILES: Record<string, string> = {
+  Thai: "Thai.linebreak.bin",
+  Laoo: "Laoo.linebreak.bin",
+  Khmr: "Khmr.linebreak.bin",
+  Mymr: "Mymr.linebreak.bin",
+};
+
+export function lineBreakDictionaryPath(tag: string): string | undefined {
+  const file = LINE_BREAK_DICTIONARY_FILES[tag];
+  return file ? `/fonts/${file}` : undefined;
+}
+
 export interface StartupFontProfile {
   faces: readonly string[];
   serifOnDemand: boolean;
@@ -885,6 +838,8 @@ export function plannedStartupFontPaths(
   }
   for (const tag of scan.scripts) {
     if (tag === "Latn" && !profile.latinFallback) continue;
+    const dictionaryPath = lineBreakDictionaryPath(tag);
+    if (dictionaryPath) wanted.add(dictionaryPath);
     const file = SCRIPT_FONT_FILES[tag];
     if (!file) continue;
     wanted.add(

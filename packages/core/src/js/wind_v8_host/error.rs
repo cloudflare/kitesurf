@@ -4,11 +4,11 @@
 
 //! Runtime errors crossing the Wind/V8 boundary with their original V8 objects.
 
-use js_sys::Reflect;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast as _, JsValue};
 use wind::error::{ErrorKind, JsError};
 
 use super::backend::js_error_from_v8;
+use super::glue;
 use super::handles::SharedRef;
 use crate::js::wind_eval::{FormattedError, line_column};
 
@@ -96,8 +96,13 @@ impl RuntimeError {
     }
 }
 
-fn set_string_prop(target: &JsValue, key: &str, value: &str) {
-    let _ = Reflect::set(target, &JsValue::from_str(key), &JsValue::from_str(value));
+/// Defines the `stack` of an error, which scripts can write but not enumerate.
+fn define_stack(error: &JsValue, stack: &str) {
+    let none = JsValue::UNDEFINED;
+    let (yes, no) = (JsValue::TRUE, JsValue::FALSE);
+    let stack = JsValue::from_str(stack);
+    let descriptor = glue::descriptor(1 | 8 | 16 | 32, &stack, &none, &none, &yes, &no, &yes);
+    let _ = js_sys::Reflect::define_property(error.unchecked_ref(), &"stack".into(), &descriptor);
 }
 
 pub(crate) fn error_to_js(error: &RuntimeError) -> JsValue {
@@ -118,7 +123,7 @@ pub(crate) fn error_to_js(error: &RuntimeError) -> JsValue {
     };
     // Always use the Wind stack format; V8's stack was captured inside wasm-glue.
     if !error.stack.is_empty() {
-        set_string_prop(&value, "stack", &error.stack);
+        define_stack(&value, &error.stack);
     }
     value
 }

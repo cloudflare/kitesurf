@@ -6,6 +6,25 @@ import { expect, test } from "./harness";
 import { loadLayoutPage } from "./layout-test-helpers";
 import { decodePng } from "./png";
 
+test("a trailing break adds no empty baseline to an inline block", async ({ page }) => {
+  await loadLayoutPage(
+    page,
+    '<!doctype html><div style="display:inline-block">x</div><span>x</span>',
+  );
+  expect(
+    await page.evaluate(() => {
+      const inner = document.querySelector("div")!;
+      const span = document.querySelector("span")!;
+      const initial = span.offsetTop;
+      inner.append(document.createElement("br"), document.createTextNode(""));
+      return ["normal", "pre-line", "pre"].map((mode) => {
+        inner.style.whiteSpace = mode;
+        return span.offsetTop - initial;
+      });
+    }),
+  ).toEqual([0, 0, 0]);
+});
+
 const INLINE_STRUT_HTML = `<!doctype html>
 <style>
   html, body { margin: 0 }

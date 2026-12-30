@@ -59,11 +59,10 @@ fn color(dom: &DomHandle, selector: &str) -> String {
 }
 
 fn style_ptr(dom: &DomHandle, selector: &str) -> *const () {
-    let node_id = crate::blitz_node_id(id(dom, selector));
+    let node_id = crate::wave_node_id(id(dom, selector));
     let kept = {
-        let doc = dom.doc.borrow();
-        let node = doc.get_node(node_id).expect("node exists");
-        node.primary_styles().map(|styles| (*styles).clone())
+        let doc = dom.doc_for_test().borrow();
+        doc.primary_styles(node_id)
     };
     match kept {
         Some(styles) => {

@@ -19,7 +19,7 @@ fn should_process_descendants_tolerates_missing_primary() {
 }
 
 #[test]
-fn clear_style_snapshots_resets_pending_snapshots() {
+fn panic_recovery_clears_snapshot_flags_and_restyles() {
     let html = r##"<!DOCTYPE html>
 <html><head><style>.x { color: rgb(1, 2, 3); }</style></head>
 <body><div id="a" class="x">hi</div></body></html>"##;
@@ -29,34 +29,33 @@ fn clear_style_snapshots_resets_pending_snapshots() {
     let id = dom.query_selector("#a").expect("query ok");
     assert!(id >= 0, "#a found");
     let id = id as u32;
+    let internal = crate::wave_node_id(id);
 
     assert!(dom.set_attribute(id, "class", "y"));
     {
-        let doc = dom.doc.borrow();
+        let doc = dom.doc_for_test().borrow();
         assert!(
-            doc.get_node(crate::blitz_node_id(id))
-                .expect("node")
-                .has_snapshot(),
-            "set_attribute on a styled element must mint a snapshot"
+            doc.links(internal)
+                .is_some_and(|links| links.flags() & wave_dom::NODE_STYLE_DIRTY != 0),
+            "set_attribute on a styled element must mark it style dirty"
         );
     }
 
-    {
-        let mut doc = dom.doc.borrow_mut();
-        doc.as_mut().clear_style_snapshots();
-    }
-    {
-        let doc = dom.doc.borrow();
-        assert!(
-            !doc.get_node(crate::blitz_node_id(id))
-                .expect("node")
-                .has_snapshot(),
-            "clear_style_snapshots must reset per-node has_snapshot flags"
-        );
-    }
+    let has_snapshot = || {
+        let doc = dom.doc_for_test().borrow();
+        doc.links(internal)
+            .is_some_and(|links| links.flags() & wave_dom::NODE_HAS_SNAPSHOT != 0)
+    };
+    assert!(has_snapshot(), "the class change takes a snapshot");
+    dom.doc_for_test().borrow_mut().recover_from_layout_panic();
+    assert!(!has_snapshot(), "recovery drops the snapshot and its flag");
 
     dom.layout_dirty.set(true);
     dom.resolve_layout();
+    assert_eq!(
+        dom.computed_style_value(id, "color").as_deref(),
+        Some("rgb(0, 0, 0)")
+    );
 }
 
 #[test]

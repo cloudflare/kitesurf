@@ -43,3 +43,20 @@ test("start-side overflow does not widen the scrollable area", async ({ page }) 
     maxScrollX: 0,
   });
 }, 120_000);
+
+test("scrollIntoView counts viewport-propagated body overflow only once", async ({ page }) => {
+  await page.setViewport({ width: 800, height: 600 });
+  await setContent(
+    page,
+    `<!doctype html><body style="margin:0;overflow:hidden;padding:4000px">
+      <div style="width:200px;height:200px"></div></body>`,
+    { waitUntil: "domcontentloaded" },
+  );
+
+  expect(
+    await page.evaluate(() => {
+      document.querySelector("div")!.scrollIntoView({ block: "center", inline: "center" });
+      return [scrollX, scrollY, document.body.scrollLeft, document.body.scrollTop];
+    }),
+  ).toEqual([3700, 3800, 0, 0]);
+});

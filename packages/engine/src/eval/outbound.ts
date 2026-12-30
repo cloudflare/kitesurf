@@ -27,6 +27,7 @@ import { isTextLikeMime, headersToRecord } from "../cdp/network-events.ts";
 import { classifyRequest, getRequestBlocker, parseResourceType } from "../request-blocker.ts";
 import {
   type CredentialsMode,
+  type CorsPreflightVerdict,
   corsCheck,
   corsPreflight,
   corsUnsafeRequestHeaderNames,
@@ -39,8 +40,14 @@ import {
 } from "./cors.ts";
 import { wbaHeadersFor, type WbaEnv } from "./web-bot-auth.ts";
 import { directExternalFetch, type ExternalOutbound } from "./external-outbound.ts";
+import { FetchLanes, MAX_FETCH_LANES, type FetchVia, type LaneStub } from "./fetch-lanes.ts";
 import { looksLikeSvg, sniffImageDims } from "./image-dims.ts";
-import { MAX_ENTRY_BYTES, putAuthorFont, putOpaqueImage } from "./resource-store.ts";
+import {
+  getFontBytesForPage,
+  MAX_ENTRY_BYTES,
+  putAuthorFont,
+  putOpaqueImage,
+} from "./resource-store.ts";
 import { MAX_SHAPED_FONT_BYTES, shapeFontBytes } from "./font-shaping.ts";
 import { engineIsolateId, isForeignIsolate } from "./isolate-id.ts";
 import { readCapped, readCappedBudgeted, withDeadline } from "../read-capped.ts";
@@ -49,15 +56,17 @@ import {
   KITESURF_NOSNIFF_HEADER,
 } from "@kitesurf/script-gate/gateway-headers";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
-import { hasNosniff, mimeEssence } from "@kitesurf/script-gate/mime";
+import { hasNosniff, mimeEssence, mimeMediaType } from "@kitesurf/script-gate/mime";
 import { takesFetchMetadata } from "../fetch-metadata.ts";
-import { isForbiddenRequestHeader } from "./forbidden-headers.ts";
+import { isForbiddenRequestHeader } from "@kitesurf/script-gate/forbidden-headers";
 import { privateNetworkRefusal } from "./private-network.ts";
 
 const RESOURCE_KEY_HEADER = "x-kitesurf-resource-key";
 const IMAGE_WIDTH_HEADER = "x-kitesurf-image-width";
 const IMAGE_HEIGHT_HEADER = "x-kitesurf-image-height";
 const FONT_KEY_HEADER = "x-kitesurf-font-key";
+const KEEP_FONT_KEY_HEADER = "x-kitesurf-font-store";
+const STORED_FONT_PATH_PREFIX = "/__stored/";
 
 function stripKitesurfHeaders(headers: Record<string, string>): void {
   for (const name of Object.keys(headers)) {
@@ -85,6 +94,9 @@ export interface OutboundProps {
   externalOutbound?: ExternalOutbound;
   // The host's egress transport; unlike externalOutbound, it keeps the engine's egress policy.
   egress?: ExternalOutbound;
+  // Only set in the session's own invocation; lane handles are RPC stubs and cannot enter
+  // a loaded worker's props.
+  fetchLanes?: FetchLanes;
   engineIsolateId?: string;
   localTraceParent?: import("../tracing.ts").SpanContext;
   mainFrameId?: string;
@@ -105,6 +117,8 @@ export interface OutboundProps {
   pixelFree?: boolean;
   /** Set on the page isolate's channels: page script chose the request headers. */
   pageRealm?: boolean;
+  /** Holds this request's Network events until the navigation releases the group. */
+  networkHoldKey?: string;
 }
 
 const ASSET_SENTINEL_HOST = "kitesurf-fonts";
@@ -203,14 +217,17 @@ export type SandboxOutboundEnv = WbaEnv & {
   HOST_TRACER?: Tracer;
   /** "1" lets page-chosen requests reach loopback and private addresses. */
   KITESURF_ALLOW_PRIVATE_NETWORK?: string;
+  /** "0" disables fetch lanes and keeps every request on the session's six direct slots. */
+  KITESURF_FETCH_LANES?: string;
 };
 
 export type SandboxOutboundExports = {
   SandboxOutbound(opts: { props: OutboundProps }): Fetcher;
+  FetchLane?(opts: Record<string, never>): { open(): Promise<LaneStub> };
 };
 
 /** Outbound props a caller supplies; the override seals in the connection's outbound hooks. */
-export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress">;
+export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress" | "fetchLanes">;
 
 export interface SandboxOutboundOverride {
   readonly external: boolean;
@@ -366,12 +383,19 @@ export function createSandboxOutboundOverride(
   externalOutbound?: ExternalOutbound,
   egress?: ExternalOutbound,
 ): SandboxOutboundOverride {
-  const seal = (props: CallerOutboundProps): OutboundProps => ({
+  const fetchLaneExport = exports.FetchLane;
+  const openLane = fetchLaneExport ? () => fetchLaneExport({}).open() : undefined;
+  const fetchLanes =
+    externalOutbound === undefined && egress === undefined
+      ? new FetchLanes(openLane, env.KITESURF_FETCH_LANES === "0" ? 0 : MAX_FETCH_LANES)
+      : undefined;
+  const base = (props: CallerOutboundProps): OutboundProps => ({
     ...props,
     externalOutbound,
     egress: externalOutbound ? undefined : egress,
     engineIsolateId: engineIsolateId(),
   });
+  const seal = (props: CallerOutboundProps): OutboundProps => ({ ...base(props), fetchLanes });
   return {
     external: externalOutbound !== undefined,
     parent(props) {
@@ -381,7 +405,7 @@ export function createSandboxOutboundOverride(
       } as Fetcher;
     },
     loaded(props) {
-      return exports.SandboxOutbound({ props: { ...seal(props), pageRealm: true } });
+      return exports.SandboxOutbound({ props: { ...base(props), pageRealm: true } });
     },
     session(props) {
       const sealed = { ...seal(props), pageRealm: true };
@@ -390,6 +414,7 @@ export function createSandboxOutboundOverride(
       );
     },
     final(request) {
+      if (fetchLanes) return fetchLanes.run(request.signal, (via) => via(request));
       return directExternalFetch(externalOutbound ?? egress, request);
     },
   };
@@ -501,6 +526,36 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     });
   }
 
+  private static fetchStoredFont(
+    props: OutboundProps | undefined,
+    parsedUrl: URL,
+    request: Request,
+  ): Response {
+    const notFound = (): Response => new Response(null, { status: 404 });
+    if (!props) return notFound();
+    const connectionId = props.connectionId ?? "";
+    const targetId = props.mainFrameId ?? "";
+    const headerOrigin = request.headers.get("x-kitesurf-page-origin") ?? "";
+    // Match fetchPolicy: "null" may only narrow a sealed origin to opaque.
+    const pageOrigin = headerOrigin === "null" ? "" : (props.pageOrigin ?? "");
+    if (!connectionId || !targetId || !pageOrigin || pageOrigin === "null") {
+      return notFound();
+    }
+    const keyText = parsedUrl.pathname.slice(STORED_FONT_PATH_PREFIX.length);
+    if (!/^[0-9]+$/.test(keyText)) return notFound();
+    let bytes: Uint8Array | null = null;
+    try {
+      bytes = getFontBytesForPage(BigInt(keyText), connectionId, targetId, pageOrigin);
+    } catch {
+      return notFound();
+    }
+    if (!bytes || bytes.byteLength === 0) return notFound();
+    // Slice before returning so transferring the response body cannot detach the stored buffer.
+    return new Response(bytes.slice(), {
+      headers: { "content-type": "application/octet-stream" },
+    });
+  }
+
   /**
    * Applies page-origin, cookie, CORS, interception, tracker, and egress rules to one request.
    * Policy blocks return responses; upstream fetch or interception failures can reject the call.
@@ -515,7 +570,13 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       parsedUrl = new URL(request.url);
     } catch {}
     if (parsedUrl && parsedUrl.hostname === ASSET_SENTINEL_HOST) {
+      if (parsedUrl.pathname.startsWith(STORED_FONT_PATH_PREFIX)) {
+        return SandboxOutbound.fetchStoredFont(props, parsedUrl, request);
+      }
       return SandboxOutbound.fetchAsset(env, parsedUrl);
+    }
+    if (request.signal.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
     }
 
     const sealed = !!props;
@@ -523,6 +584,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const externalOutbound = props?.externalOutbound;
     const hostEgress = externalOutbound !== undefined;
     const transport = externalOutbound ?? props?.egress;
+    const fetchLanes = props?.fetchLanes;
     const headerOrigin = request.headers.get("x-kitesurf-page-origin") ?? "";
     // "null" may narrow sealed identity to opaque; other header values cannot replace it.
     const pageOrigin =
@@ -711,6 +773,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           loaderId: networkLoaderId,
           frameId: networkFrameId,
           sessionIds: networkSessionIds,
+          deferKey: props?.networkHoldKey,
         });
         tracker.failRequest(requestId, "net::ERR_BLOCKED_BY_CLIENT", "subresource-filter");
       }
@@ -825,6 +888,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
         loaderId: networkLoaderId,
         frameId: networkFrameId,
         sessionIds: networkSessionIds,
+        deferKey: props?.networkHoldKey,
       });
     }
 
@@ -914,17 +978,14 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           rawHeaders.append(h.name, h.value);
         }
         const fulfillHeaders = scrubKitesurfNamespace(rawHeaders);
-        const bodyBytes = action.body
-          ? Uint8Array.from(atob(action.body), (c) => c.charCodeAt(0))
-          : new Uint8Array(0);
+        const bodyBytes = action.body ? Uint8Array.fromBase64(action.body) : new Uint8Array(0);
         if (requestId && tracker) {
           tracker.completeRequest(requestId, {
             url: forwardRequest.url,
             status: action.responseCode,
             statusText: action.responsePhrase ?? "",
             headers: headersToRecord(fulfillHeaders),
-            mimeType:
-              (fulfillHeaders.get("content-type")?.split(";")[0] ?? "").trim() || "text/plain",
+            mimeType: mimeMediaType(fulfillHeaders.get("content-type")) || "text/plain",
             bodyLength: bodyBytes.length,
             body: action.body ?? "",
             bodyBase64Encoded: true,
@@ -977,7 +1038,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           headers: oh,
           body:
             action.postData !== undefined
-              ? Uint8Array.from(atob(action.postData), (c) => c.charCodeAt(0))
+              ? Uint8Array.fromBase64(action.postData)
               : forwardRequest.body,
           redirect: "manual",
           signal: forwardRequest.signal,
@@ -1045,40 +1106,52 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           credentialsInclude,
         );
       if (!cached) {
-        const pfTimeout = new AbortController();
-        const pfTimer = setTimeout(
-          () => pfTimeout.abort(new Error("kitesurf: preflight headers timeout")),
-          EGRESS_HEADERS_TIMEOUT_MS,
-        );
-        const pfSignal =
-          typeof AbortSignal.any === "function" && forwardRequest.signal
-            ? AbortSignal.any([forwardRequest.signal, pfTimeout.signal])
-            : pfTimeout.signal;
-        let verdict;
-        try {
-          verdict = await corsPreflight(
-            {
-              partition: cookieKey,
-              url: forwardRequest.url,
-              method: forwardRequest.method,
-              unsafeNames: authorUnsafeHeaders,
-              requestOrigin: pageOrigin || "null",
-              credentialsInclude,
-              userAgent: forwardRequest.headers.get("user-agent") ?? BROWSER_UA,
-              referer: forwardRequest.headers.get("referer"),
-              signal: pfSignal,
-              cacheable: !hostEgress,
-            },
-            async (req) => {
-              const pfWba = hostEgress ? {} : await wbaHeadersFor(env, target.host);
-              for (const [k, v] of Object.entries(pfWba)) {
-                req.headers.set(k, v);
-              }
-              return directExternalFetch(transport, req);
-            },
+        const runPreflight = async (via: FetchVia): Promise<CorsPreflightVerdict> => {
+          const pfTimeout = new AbortController();
+          const pfTimer = setTimeout(
+            () => pfTimeout.abort(new Error("kitesurf: preflight headers timeout")),
+            EGRESS_HEADERS_TIMEOUT_MS,
           );
-        } finally {
-          clearTimeout(pfTimer);
+          const pfSignal =
+            typeof AbortSignal.any === "function" && forwardRequest.signal
+              ? AbortSignal.any([forwardRequest.signal, pfTimeout.signal])
+              : pfTimeout.signal;
+          try {
+            return await corsPreflight(
+              {
+                partition: cookieKey,
+                url: forwardRequest.url,
+                method: forwardRequest.method,
+                unsafeNames: authorUnsafeHeaders,
+                requestOrigin: pageOrigin || "null",
+                credentialsInclude,
+                userAgent: forwardRequest.headers.get("user-agent") ?? BROWSER_UA,
+                referer: forwardRequest.headers.get("referer"),
+                signal: pfSignal,
+                cacheable: !hostEgress,
+              },
+              async (req) => {
+                const pfWba = hostEgress ? {} : await wbaHeadersFor(env, target.host);
+                for (const [k, v] of Object.entries(pfWba)) {
+                  req.headers.set(k, v);
+                }
+                return via(req);
+              },
+            );
+          } finally {
+            clearTimeout(pfTimer);
+          }
+        };
+        let verdict: CorsPreflightVerdict;
+        if (fetchLanes) {
+          try {
+            verdict = await fetchLanes.run(forwardRequest.signal, runPreflight);
+          } catch (err) {
+            if (!forwardRequest.signal.aborted) throw err;
+            verdict = { reason: "cors-preflight-failed" };
+          }
+        } else {
+          verdict = await runPreflight((req) => directExternalFetch(transport, req));
         }
         if (verdict.reason) {
           clearPreflightGrants();
@@ -1095,26 +1168,27 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     }
 
     let resp: Response;
-    const __egressT0 = Date.now();
-    const egressAbortCtl = new AbortController();
     // Top-level documents get more time before PageScript exists; live-page egress keeps 10 s.
     const headersCapMs =
       resourceType === "Document" && props?.topLevelDocument === true
         ? DOCUMENT_HEADERS_TIMEOUT_MS
         : EGRESS_HEADERS_TIMEOUT_MS;
-    const egressAbortTimer = setTimeout(() => {
-      egressAbortCtl.abort(new Error(`kitesurf: egress headers timeout after ${headersCapMs}ms`));
-    }, headersCapMs);
-    const egressSignal =
-      typeof AbortSignal.any === "function" && forwardRequest.signal
-        ? AbortSignal.any([forwardRequest.signal, egressAbortCtl.signal])
-        : egressAbortCtl.signal;
-    try {
-      resp = await directExternalFetch(
-        transport,
-        new Request(forwardRequest, { signal: egressSignal }),
-      );
-      clearTimeout(egressAbortTimer);
+    let egressTimedOut = false;
+    let egressAbortTimer: ReturnType<typeof setTimeout> | undefined;
+    const fetchWithSlot = async (via: FetchVia): Promise<Response> => {
+      const __egressT0 = Date.now();
+      const egressAbortCtl = new AbortController();
+      const timer = setTimeout(() => {
+        egressTimedOut = true;
+        egressAbortCtl.abort(new Error(`kitesurf: egress headers timeout after ${headersCapMs}ms`));
+      }, headersCapMs);
+      egressAbortTimer = timer;
+      const egressSignal =
+        typeof AbortSignal.any === "function" && forwardRequest.signal
+          ? AbortSignal.any([forwardRequest.signal, egressAbortCtl.signal])
+          : egressAbortCtl.signal;
+      const response = await via(new Request(forwardRequest, { signal: egressSignal }));
+      clearTimeout(timer);
       const __egressMs = Date.now() - __egressT0;
       if (__egressMs > SLOW_EGRESS_HEADERS_THRESHOLD_MS) {
         console.warn(
@@ -1123,13 +1197,21 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
             `url=${forwardRequest.url.slice(0, MAX_SLOW_HEADER_URL_PREVIEW_CHARS)}`,
         );
       }
+      return response;
+    };
+    try {
+      if (fetchLanes) {
+        resp = await fetchLanes.run(forwardRequest.signal, fetchWithSlot);
+      } else {
+        resp = await fetchWithSlot((req) => directExternalFetch(transport, req));
+      }
     } catch (err) {
-      clearTimeout(egressAbortTimer);
+      if (egressAbortTimer !== undefined) clearTimeout(egressAbortTimer);
       clearPreflightGrants();
       if (requestId && tracker) {
         tracker.failRequest(requestId, err instanceof Error ? err.message : String(err));
       }
-      if (egressAbortCtl.signal.aborted) {
+      if (egressTimedOut) {
         const detail = `kitesurf: egress timeout after ${headersCapMs}ms`;
         logBlocked(request.url, detail);
         return blocked(detail, "egress-timeout");
@@ -1275,11 +1357,13 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       }
       const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
       const headers = new Headers(exposeHeaders(out.headers));
-      // A loopback call may reach a replacement isolate with a separate resource store.
-      // Its font keys cannot be resolved by the creating isolate's renderer, so only
-      // publish a key when this is the creating isolate.
-      if (!shapeFont && !foreignIsolate) {
-        const key = putAuthorFont(bytes, connectionId, props?.mainFrameId ?? "");
+      headers.delete(FONT_KEY_HEADER);
+      const keepFontKey = request.headers.get(KEEP_FONT_KEY_HEADER) === "1";
+      const storedOrigin = opaqueOrigin ? "" : pageOrigin;
+      // Only lazy-stripping sessions read author fonts from the host store; full mode keeps them in
+      // core, and loopback calls to another isolate cannot resolve keys in this store.
+      if (!shapeFont && !foreignIsolate && keepFontKey) {
+        const key = putAuthorFont(bytes, connectionId, props?.mainFrameId ?? "", storedOrigin);
         if (key !== null) headers.set(FONT_KEY_HEADER, key.toString());
       }
       if (!shapeFont) return rebuild(bytes, headers);
@@ -1321,10 +1405,13 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           // engine, which parses it with usvg for its intrinsic size. Failing it
           // here made every cross-origin SVG icon zero-sized and a load error.
           // https://html.spec.whatwg.org/multipage/images.html#sourcing-out-of-band-images
+          const headers = scrubKitesurfNamespace(exposeHeaders(out.headers));
+          // The page only gets the intrinsic size of this cross-origin body, so it taints a canvas.
+          headers.set(KITESURF_CORS_VERDICT_HEADER, "opaque");
           return new Response(body, {
             status: out.status,
             statusText: out.statusText,
-            headers: scrubKitesurfNamespace(exposeHeaders(out.headers)),
+            headers,
           });
         }
         console.warn(
@@ -1372,7 +1459,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     if (requestId && tracker) {
       const mimeType = resp.headers.get("content-type") ?? "";
       const contentLength = Number(resp.headers.get("content-length") ?? "0") || 0;
-      const trimmedMime = (mimeType.split(";")[0] ?? "").trim() || "application/octet-stream";
+      const trimmedMime = mimeMediaType(mimeType) || "application/octet-stream";
       const record: CapturedTextRecord = {
         url: request.url,
         status: resp.status,

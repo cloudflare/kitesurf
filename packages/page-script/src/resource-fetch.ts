@@ -10,7 +10,7 @@ import {
   KITESURF_NOSNIFF_HEADER,
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
-import { encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
+import { encodingFromContentType, stylesheetUtf8Bytes } from "@kitesurf/dom-shim/html-encoding";
 import { stringToLowerCase } from "@kitesurf/script-gate/intrinsics";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
@@ -25,47 +25,69 @@ import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
 import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
 import { noteSyncOp } from "./lag-monitor.ts";
+import { keepSheetText, sheetText } from "./sheet-texts.ts";
 import {
   responseHeaderGet,
   responseArrayBuffer,
   responseOk,
+  cancelResponseBody,
   mapDelete,
   mapGet,
   mapSet,
   nativeApply,
   NativeUint8Array,
+  base64ToBytes,
 } from "./native-http.ts";
 import { decodeBytes, responseFollowedUrl, responseStatus } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
-import { extractMimeType } from "./mime-type.ts";
+import { extractMimeType } from "@kitesurf/script-gate/mime";
 import {
   fontDeferActive,
   fontDemandFired,
   setParkedFontReleaseHook,
-  fontLoaderMode,
+  coreStripsAuthorFonts,
 } from "./font-loader.ts";
 import { nativeDateNow } from "./internals.ts";
 
-const fontCustody = new Map<string, Uint8Array>();
-let fontCustodyBytes = 0;
-const FONT_CUSTODY_BUDGET = 8 * 1024 * 1024;
-
+// The page can replace this method, and it must not decide what is same-origin.
+const nativeStartsWith = String.prototype.startsWith;
 const fontKeyUrls = new Map<string, string>();
+const fontUrlKeys = new Map<string, string>();
+const STORED_FONT_HOST = "http://kitesurf-fonts/__stored/";
+const KEEP_FONT_KEY_HEADER = "x-kitesurf-font-store";
 const NODE_ATTRIBUTE_PAIR_WIDTH = 2;
 const NODE_ATTRIBUTE_VALUE_OFFSET = 1;
 
+const imageKeyUrls = new Map<string, string>();
+const imageRefetches = new Map<string, Promise<string | null>>();
+const imageRetryAt = new Map<string, number>();
+// Every frame that shows an image without bytes asks for them, so a server that fails must not be
+// asked each time.
+const IMAGE_RETRY_MS = 10_000;
+
 export function fontUrlForKey(key: string): string {
-  return fontKeyUrls.get(key) ?? "";
+  return mapGet(fontKeyUrls, key) ?? "";
 }
 
-export async function resolveFontUrlData(url: string): Promise<Uint8Array | null> {
-  const held = fontCustody.get(url);
-  if (held) {
-    fontCustody.delete(url);
-    fontCustodyBytes -= held.length;
-    return held;
+async function fetchStoredFont(key: string): Promise<Uint8Array | null> {
+  try {
+    const response = await trustedFetch(STORED_FONT_HOST + key, undefined, {
+      resourceType: "Font",
+      initiator: "parser",
+    });
+    if (!responseOk(response)) {
+      cancelResponseBody(response);
+      return null;
+    }
+    const bytes = new NativeUint8Array(await responseArrayBuffer(response));
+    return bytes.length > 0 ? bytes : null;
+  } catch {
+    return null;
   }
+}
+
+export async function resolveFontUrlData(url: string, tryStore = true): Promise<Uint8Array | null> {
   if (url.startsWith("data:")) {
     const DATA_URL_PREFIX_LENGTH = 5;
     const DATA_URL_PERCENT_SIGN_CODE_POINT = 0x25;
@@ -79,8 +101,7 @@ export async function resolveFontUrlData(url: string): Promise<Uint8Array | null
       const meta = url.slice(DATA_URL_PREFIX_LENGTH, comma);
       const payload = url.slice(comma + 1);
       if (/;base64/i.test(meta)) {
-        const bin = atob(payload.replace(/\s+/g, ""));
-        return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+        return base64ToBytes(payload.replace(/\s+/g, ""));
       }
       const out: number[] = [];
       for (let i = 0; i < payload.length; i++) {
@@ -105,11 +126,39 @@ export async function resolveFontUrlData(url: string): Promise<Uint8Array | null
       return null;
     }
   }
+  if (tryStore) {
+    const storedKey = mapGet(fontUrlKeys, url);
+    if (storedKey) {
+      const stored = await fetchStoredFont(storedKey);
+      if (stored) return stored;
+      mapDelete(fontUrlKeys, url);
+    }
+  }
   const fetchResult = await doRealFetch(url, "Font");
   return fetchResult.ok ? fetchResult.bytes : null;
 }
 
-export const resourceCacheStyles = new Map<string, string>();
+async function refetchImageUrl(url: string): Promise<string | null> {
+  try {
+    const result = await doRealFetch(url, "Image");
+    const key = result.ok ? result.opaqueImage?.key : undefined;
+    if (key) return key;
+    mapSet(imageRetryAt, url, Date.now() + IMAGE_RETRY_MS);
+    return null;
+  } finally {
+    mapDelete(imageRefetches, url);
+  }
+}
+
+// Fetches the image that had `key` again, and gives the new key of its bytes.
+// Whoever asks for the same URL meanwhile gets the same answer.
+export async function refetchImage(key: string): Promise<string | null> {
+  const url = mapGet(imageKeyUrls, key);
+  if (!url || Date.now() < (mapGet(imageRetryAt, url) ?? 0)) return null;
+  const running = mapGet(imageRefetches, url) ?? refetchImageUrl(url);
+  mapSet(imageRefetches, url, running);
+  return await running;
+}
 
 export const stylesheetCors = new Map<string, "clean" | "opaque">();
 
@@ -129,12 +178,10 @@ export function externalSheetRulesForNode(
   const verdict = stylesheetCors.get(requested);
   if (verdict === undefined) return { state: "pending" };
   if (verdict !== "clean") return { state: "denied" };
-  const text = resourceCacheStyles.get(requested);
+  const text = sheetText(requested);
   if (text === undefined) return { state: "pending" };
   return { state: "clean", text };
 }
-
-const STYLESHEET_CACHE_MAX = 32;
 
 class InflightSet extends Set<string> {
   override delete(value: string): boolean {
@@ -283,17 +330,6 @@ export function snapshotFetchStats(): Record<string, number> {
 function recordDeliverMs(ms: number): void {
   fetchPhaseStats.deliverMs += ms;
   if (ms > fetchPhaseStats.maxDeliverMs) fetchPhaseStats.maxDeliverMs = ms;
-}
-
-function cacheStylesheet(url: string, bytes: Uint8Array): void {
-  try {
-    const css = decodeBytes(bytes);
-    if (resourceCacheStyles.size >= STYLESHEET_CACHE_MAX) {
-      const oldest = resourceCacheStyles.keys().next().value;
-      if (oldest !== undefined) resourceCacheStyles.delete(oldest);
-    }
-    resourceCacheStyles.set(url, css);
-  } catch {}
 }
 
 function warnFontDelivery(id: number, ok: boolean, url: string): void {
@@ -577,6 +613,7 @@ type FetchResult =
       ok: true;
       bytes: Uint8Array;
       opaqueImage: OpaqueImage | null;
+      opaque: boolean;
       cors: "clean" | "opaque";
       fontKey: string;
     }
@@ -611,8 +648,14 @@ const inflightFetches = new Map<string, SharedFetch>();
 // Captured before page scripts: the wasm renderer methods receive the private resource bytes.
 const nativeDeliverResource = DomHandle.prototype.deliverResource;
 const nativeDeliverFontResource = DomHandle.prototype.deliverFontResource;
+const nativeMarkImageOpaque = DomHandle.prototype.markImageOpaque;
 
-async function doRealFetch(url: string, kind: string, corsMode: string = ""): Promise<FetchResult> {
+async function doRealFetch(
+  url: string,
+  kind: string,
+  corsMode: string = "",
+  storeFont: boolean = false,
+): Promise<FetchResult> {
   const queuedAt = nativeDateNow();
   await acquireFetchSlot(url, kind);
   const slotStartedAt = nativeDateNow();
@@ -628,6 +671,9 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     };
     if (kind === "Stylesheet" && corsMode) {
       headers["x-kitesurf-stylesheet-cors"] = corsMode;
+    }
+    if (kind === "Font" && storeFont) {
+      headers[KEEP_FONT_KEY_HEADER] = "1";
     }
     if (state.connectionId) {
       headers["x-kitesurf-connection-id"] = state.connectionId;
@@ -648,15 +694,24 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     const headersMs = nativeDateNow() - slotStartedAt;
     if (!responseOk(response)) {
       fetchPhaseStats.errors++;
+      cancelResponseBody(response);
       return { ok: false };
     }
     // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
     // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
-      url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
+      nativeApply(nativeStartsWith, url, ["data:"]) ||
+      responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
-    const bytes = new NativeUint8Array(await responseArrayBuffer(response));
+    let bytes: Uint8Array = new NativeUint8Array(await responseArrayBuffer(response));
+    if (kind === "Stylesheet") {
+      bytes = stylesheetUtf8Bytes(
+        bytes,
+        extractMimeType(responseHeaderGet(response, "content-type")),
+        state.documentCharset,
+      );
+    }
     const slotMs = slotStartedAt - queuedAt;
     const fetchMs = nativeDateNow() - slotStartedAt;
     fetchPhaseStats.count++;
@@ -670,10 +725,15 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
         `[ks-fetch] slow fetch: ${fetchMs}ms (headers=${headersMs}ms slot=${slotMs}ms) kind=${kind} url=${url}`,
       );
     }
+    const opaqueImage = readOpaqueImage(response);
     return {
       ok: true,
       bytes,
-      opaqueImage: readOpaqueImage(response),
+      opaqueImage,
+      opaque:
+        opaqueImage !== null ||
+        (kind === "Image" &&
+          responseHeaderGet(response, KITESURF_CORS_VERDICT_HEADER) === "opaque"),
       cors,
       fontKey: readFontKey(response),
     };
@@ -892,7 +952,12 @@ export async function fetchResource(
       const entry: SharedFetch = { done: null, result: undefined };
       entry.done = (async () => {
         try {
-          entry.result = await doRealFetch(url, kind, corsMode);
+          entry.result = await doRealFetch(
+            url,
+            kind,
+            corsMode,
+            kind === "Font" && coreStripsAuthorFonts(),
+          );
         } finally {
           if (mapGet(inflightFetches, coalesceKey) === entry) {
             mapDelete(inflightFetches, coalesceKey);
@@ -930,37 +995,19 @@ export async function fetchResource(
       } catch {}
     }
 
-    if (
-      kind === "Font" &&
-      bytes.length > 0 &&
-      bytes.length <= FONT_CUSTODY_BUDGET &&
-      fontLoaderMode() === "lazy" &&
-      !fontCustody.has(url)
-    ) {
-      while (fontCustodyBytes + bytes.length > FONT_CUSTODY_BUDGET && fontCustody.size > 0) {
-        const oldest = fontCustody.keys().next().value;
-        if (oldest === undefined) break;
-        fontCustodyBytes -= fontCustody.get(oldest)?.length ?? 0;
-        fontCustody.delete(oldest);
-      }
-      fontCustody.set(url, bytes);
-      fontCustodyBytes += bytes.length;
-    }
-
     if (kind === "Font" && result.fontKey) {
-      fontKeyUrls.set(result.fontKey, url);
+      mapSet(fontKeyUrls, result.fontKey, url);
+      mapSet(fontUrlKeys, url, result.fontKey);
     }
+    if (result.opaqueImage) mapSet(imageKeyUrls, result.opaqueImage.key, url);
 
     if (kind === "Stylesheet") {
       stylesheetCors.set(url, result.cors);
-    }
-    if (
-      kind === "Stylesheet" &&
-      result.cors === "clean" &&
-      bytes.length > 0 &&
-      !resourceCacheStyles.has(url)
-    ) {
-      cacheStylesheet(url, bytes);
+      // The page can replace what this uses. A sheet whose text is lost still has to apply, and
+      // then only has no rules to read.
+      try {
+        if (result.cors === "clean") keepSheetText(url, bytes);
+      } catch {}
     }
 
     const dom = state.dom as {
@@ -973,6 +1020,9 @@ export async function fetchResource(
     if (dom && deliverResource) {
       const deliverBytes = (): boolean => {
         const opaque = result.opaqueImage;
+        if (kind === "Image" && result.opaque) {
+          if (!nativeApply(nativeMarkImageOpaque, dom, [id])) return false;
+        }
         if (opaque && dom.deliverResourceMeta) {
           return dom.deliverResourceMeta(id, opaque.key, opaque.w, opaque.h);
         }

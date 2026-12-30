@@ -76,6 +76,17 @@ async function applyPressure(page: Page): Promise<void> {
   });
 }
 
+// The node count once pressure has brought it down to `limit`, or after the last round. Pages have
+// no gc(), so allocating is what makes the engine collect.
+async function nodeCountUnderPressure(page: Page, limit: number): Promise<number> {
+  let remaining = await nodeCount(page);
+  for (let round = 0; round < PRESSURE_ROUNDS && remaining > limit; round++) {
+    await applyPressure(page);
+    remaining = await nodeCount(page);
+  }
+  return remaining;
+}
+
 for (const kind of ["attr", "sheet", "track"] as const) {
   test(
     `dropped ${kind} objects do not root their detached trees`,
@@ -88,18 +99,57 @@ for (const kind of ["attr", "sheet", "track"] as const) {
         if (typeof churn !== "function") throw new Error("missing churn function");
         churn(kind);
       }, kind);
-      let remaining = await nodeCount(page);
-      expect(remaining).toBeGreaterThan(before + TREE_COUNT);
-      for (let round = 0; round < PRESSURE_ROUNDS && remaining > before + NODE_SLACK; round++) {
-        await applyPressure(page);
-        remaining = await nodeCount(page);
-      }
+      expect(await nodeCount(page)).toBeGreaterThan(before + TREE_COUNT);
+      const remaining = await nodeCountUnderPressure(page, before + NODE_SLACK);
       expect(remaining, `retained nodes after dropping ${kind} objects`).toBeLessThanOrEqual(
         before + NODE_SLACK,
       );
     },
   );
 }
+
+test(
+  "a shared constructed sheet does not root the removed trees that adopted it",
+  { timeout: 90_000 },
+  async ({ page }) => {
+    await setContent(
+      page,
+      PAGE +
+        `<script>
+    (() => {
+      const main = document.querySelector("main");
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync("i { color: rgb(1, 2, 3); }");
+      const addComponent = () => {
+        const component = document.createElement("section");
+        const root = component.attachShadow({ mode: "open" });
+        root.innerHTML = "<i>x</i>";
+        root.adoptedStyleSheets = [sheet];
+        return main.appendChild(component);
+      };
+      addComponent().id = "connected";
+      globalThis.churnComponents = () => {
+        for (let i = 0; i < ${TREE_COUNT}; i++) addComponent().remove();
+        return 1;
+      };
+      globalThis.recolor = () => {
+        sheet.replaceSync("i { color: rgb(4, 5, 6); }");
+        const root = document.getElementById("connected").shadowRoot;
+        return getComputedStyle(root.querySelector("i")).color;
+      };
+    })();
+  </script>`,
+    );
+    const before = await nodeCount(page);
+    await page.evaluate("churnComponents()");
+    expect(await nodeCount(page)).toBeGreaterThan(before + TREE_COUNT);
+    const remaining = await nodeCountUnderPressure(page, before + NODE_SLACK);
+    expect(remaining, "retained nodes of removed components").toBeLessThanOrEqual(
+      before + NODE_SLACK,
+    );
+    expect(await page.evaluate("recolor()")).toBe("rgb(4, 5, 6)");
+  },
+);
 
 test("held node-owned objects preserve identity, state, and owner after a sweep", async ({
   page,

@@ -7,6 +7,7 @@ import { registerBoaCases } from "./boa-cases.mjs";
 import { registerBridgeCases } from "./bridge-cases.mjs";
 import { registerJsCases } from "./js-cases.mjs";
 import { registerLayoutCases } from "./layout-cases.mjs";
+import { registerShimCases } from "./shim-cases.mjs";
 import { registerStringCases } from "./string-cases.mjs";
 import wasm from "./core.wasm";
 import article from "./article.html";
@@ -136,7 +137,7 @@ export default {
     run(
       "dom.scan",
       () => {
-        const scanner = new core.DocScanner();
+        const scanner = new core.DocScanner(false);
         for (let start = 0; start < articleBytes.length;) {
           const end = scanChunkEnd(articleBytes, start);
           scanner.push(articleBytes.subarray(start, end));
@@ -184,6 +185,7 @@ export default {
     registerJsCases({ run, create, check, laidOut });
     registerStringCases({ run, create, check, laidOut });
     registerBridgeCases({ run, check });
+    registerShimCases({ run, create, check });
     registerBoaCases(b, core, { profile, drain: () => memory().hotpath, check });
   },
 };

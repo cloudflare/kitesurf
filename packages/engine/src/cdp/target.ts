@@ -31,7 +31,11 @@ import {
 } from "./dom-frontend.ts";
 import { detachWebMcpSession } from "./webmcp.ts";
 import { stopSceneStreams } from "./scene-stream.ts";
-import { cancelAndRemoveTargetWheelQueues, stopAndRemoveWheelQueue } from "./wheel-queue.ts";
+import {
+  cancelAndRemoveTargetWheelQueues,
+  findWheelQueues,
+  stopAndRemoveWheelQueue,
+} from "./wheel-queue.ts";
 import { unregisterIsolateLimitListenersForTarget } from "../eval/limit-registry.ts";
 import { registerCookieJar, unregisterCookieJar, cookieKeyFor } from "./cookie-jar-registry.ts";
 
@@ -68,12 +72,24 @@ export function detachSessions(ctx: DispatchCtx, sessions: Set<string>, targetId
       method: "Target.detachedFromTarget",
       params: { sessionId, targetId },
     });
-    ctx.browser.networkEvents.forgetSession(sessionId);
-    // A revived frame reuses its state, so a detached session must not keep its DOMStorage events.
-    for (const t of ctx.browser.targets.values()) t.domStorageSessions.delete(sessionId);
-    endSessionInterception(ctx.connectionId, sessionId);
+    forgetSession(ctx, sessionId);
   }
   sessions.clear();
+}
+
+// Every place that keeps a session id, whether the client detached or its tab or frame is gone.
+// One left behind stays for the connection, and events go on being sent to it.
+function forgetSession(ctx: DispatchCtx, sessionId: string): void {
+  ctx.browser.runtimeEnabledSessions?.delete(sessionId);
+  ctx.browser.networkEvents.forgetSession(sessionId);
+  endSessionInterception(ctx.connectionId, sessionId);
+  for (const t of ctx.browser.targets.values()) {
+    t.debuggerEnabledSessions.delete(sessionId);
+    t.cssEnabledSessions.delete(sessionId);
+    t.domStorageSessions.delete(sessionId);
+    detachWebMcpSession(t, sessionId);
+    forgetFrontendNodes(t, sessionId);
+  }
 }
 
 export function jarForTarget(ctx: DispatchCtx, target: TargetState | null | undefined): CookieJar {
@@ -305,26 +321,19 @@ export const targetDomain = defineDomain("Target", {
               Array.from(t.sessions),
             );
           }
-          detachWebMcpSession(t, sessionId);
-          forgetFrontendNodes(t, sessionId);
-          t.domStorageSessions.delete(sessionId);
           const stream = ctx.browser.screencasts.get(t.targetId);
           if (stream?.ownerSessionId === sessionId) {
             stream.stopped = true;
             ctx.browser.screencasts.delete(t.targetId);
-            stopAndRemoveWheelQueue(
-              ctx.browser,
-              t.targetId,
-              stream.ownerSessionId,
-              stream.wheelQueue,
-            );
+          }
+          for (const queue of [...findWheelQueues(ctx.browser, t.targetId, sessionId)]) {
+            stopAndRemoveWheelQueue(ctx.browser, t.targetId, sessionId, queue);
           }
           for (const frame of t.frames.values()) {
             updateFrameSessionAttribution(ctx, frame, sessionId);
           }
         }
-        ctx.browser.networkEvents.forgetSession(sessionId);
-        endSessionInterception(ctx.connectionId, sessionId);
+        forgetSession(ctx, sessionId);
         if (sessionId === ctx.browser.rendererSessionId) {
           ctx.browser.rendererSessionId = null;
         }
@@ -412,6 +421,7 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
     ctx.browser.screencasts.delete(id);
     void cancelAndRemoveTargetWheelQueues(ctx.browser, id);
     ctx.browser.dedicatedWorkers.terminateTarget(id, "Target.closeTarget");
+    ctx.browser.dedicatedWorkers.forgetTarget(id);
     if (target.retiringPageScript) {
       const retiring = target.retiringPageScript;
       target.retiringPageScript = null;
@@ -437,11 +447,9 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
       if (frame.frameId !== target.frameId) {
         ctx.browser.networkEvents.deleteTargetAttribution(frame.frameId);
       }
-      for (const sessionId of frame.sessions) {
-        ctx.browser.networkEvents.forgetSession(sessionId);
-        endSessionInterception(ctx.connectionId, sessionId);
-      }
+      for (const sessionId of frame.sessions) forgetSession(ctx, sessionId);
       frame.sessions.clear();
+      dropTargetImages(ctx.connectionId, frame.frameId);
       frame.detached = true;
       const prespawn = frame.oopifPrespawn;
       if (prespawn) {
@@ -474,23 +482,8 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
   }
   const existed = ctx.browser.targets.delete(id);
   stopSceneStreams(ctx.browser, id);
-  if (ctx.browser.screencasts.size === 0 && ctx.browser.rendererManager) {
-    // Each page uses a unique resource scope, so closed targets leave unreuseable images/fonts
-    // in the renderer's wasm heap. Recycle it once idle and above the wasm high-water threshold.
-    const RENDERER_IDLE_RECYCLE_WASM_BYTES = 36 * 1024 * 1024;
-    const RENDERER_BUSY_RECYCLE_WASM_BYTES = 48 * 1024 * 1024;
-    let hasLivePage = false;
-    for (const remaining of ctx.browser.targets.values()) {
-      if (remaining.pageScript) {
-        hasLivePage = true;
-        break;
-      }
-    }
-    ctx.browser.rendererManager.recycleIfIdle(
-      hasLivePage ? "wasm high-water recycle" : "idle wasm high-water recycle",
-      hasLivePage ? RENDERER_BUSY_RECYCLE_WASM_BYTES : RENDERER_IDLE_RECYCLE_WASM_BYTES,
-    );
-  }
+  const hasLivePage = [...ctx.browser.targets.values()].some((t) => t.pageScript !== null);
+  recycleRenderer(ctx, hasLivePage);
   if (existed) {
     ctx.emit({
       method: "Target.targetDestroyed",
@@ -499,10 +492,24 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
   }
   // The root session may still hold the closed page's requests; a sibling's stay paused.
   if (target) {
-    releaseParkedForFrames(ctx.connectionId, new Set([target.frameId, ...target.frames.keys()]));
+    const frameIds = new Set([target.frameId, ...target.frames.keys()]);
+    releaseParkedForFrames(ctx.connectionId, frameIds);
+    ctx.browser.networkEvents.dropFrameBodies(frameIds);
   }
   await Promise.all(retirements);
   return existed;
+}
+
+// A page that is gone leaves its images and fonts in the renderer's wasm heap, where no other page
+// can use them, and a large screenshot leaves its pixels. The heap shrinks only with its isolate.
+export function recycleRenderer(ctx: DispatchCtx, hasLivePage: boolean): void {
+  const RENDERER_IDLE_RECYCLE_WASM_BYTES = 36 * 1024 * 1024;
+  const RENDERER_BUSY_RECYCLE_WASM_BYTES = 48 * 1024 * 1024;
+  if (ctx.browser.screencasts.size > 0) return;
+  ctx.browser.rendererManager?.recycleIfIdle(
+    hasLivePage ? "wasm high-water recycle" : "idle wasm high-water recycle",
+    hasLivePage ? RENDERER_BUSY_RECYCLE_WASM_BYTES : RENDERER_IDLE_RECYCLE_WASM_BYTES,
+  );
 }
 
 export function createPageTarget(
@@ -801,12 +808,37 @@ export function findSessionOwner(
   ctx: DispatchCtx,
   sessionId: string,
 ): { target: TargetState; frame: FrameState | null } | null {
-  for (const t of ctx.browser.targets.values()) {
-    if (t.sessions.has(sessionId)) return { target: t, frame: null };
-    for (const f of t.frames.values())
+  const targets = [...ctx.browser.targets.values()];
+  const target = targets.find((t) => t.sessions.has(sessionId));
+  if (target) return { target, frame: null };
+  for (const t of targets) {
+    for (const f of t.frames.values()) {
       if (f.sessions.has(sessionId)) return { target: t, frame: f };
+    }
   }
   return null;
+}
+
+// Throws for a session that is gone: its command was for a tab that closed or was detached, and
+// must not run in another one, as it did when every domain fell back to the first page.
+export function requireSessionOwner(
+  ctx: DispatchCtx,
+  sessionId: string,
+): { target: TargetState; frame: FrameState | null } {
+  const owner = findSessionOwner(ctx, sessionId);
+  if (!owner) throw new Error("Session with given id not found.");
+  return owner;
+}
+
+// The tab a command acts on. Only a command without a session means the first page. A frame
+// session gets its own tab.
+export function pickTarget(
+  ctx: DispatchCtx,
+  sessionId: string | undefined,
+): TargetState | undefined {
+  if (sessionId) return requireSessionOwner(ctx, sessionId).target;
+  for (const t of ctx.browser.targets.values()) if (t.type === "page") return t;
+  return undefined;
 }
 
 export function findOopifFrameBySession(

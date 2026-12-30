@@ -85,6 +85,7 @@ function childPort() {
     recordScene: vi.fn(NEVER),
     getPaintResources: vi.fn(NEVER),
     getFontUrlData: vi.fn(NEVER),
+    refetchImage: vi.fn(NEVER),
     recordPdfScenes: vi.fn(NEVER),
     [Symbol.dispose]: vi.fn(),
   };

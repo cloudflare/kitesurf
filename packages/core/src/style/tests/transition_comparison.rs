@@ -12,11 +12,10 @@ use crate::style::transitions::TransitionEvent;
 use crate::DomHandle;
 
 fn computed(dom: &DomHandle, node_id: u32, longhand: LonghandId) -> String {
-    let doc = dom.doc.borrow();
-    let node = doc
-        .get_node(crate::blitz_node_id(node_id))
-        .expect("node exists");
-    let styles = node.primary_styles().expect("node has primary styles");
+    let doc = dom.doc_for_test().borrow();
+    let styles = doc
+        .primary_styles(crate::wave_node_id(node_id))
+        .expect("node has primary styles");
     let mut out = String::new();
     styles
         .computed_or_resolved_value(longhand, None, &mut out)

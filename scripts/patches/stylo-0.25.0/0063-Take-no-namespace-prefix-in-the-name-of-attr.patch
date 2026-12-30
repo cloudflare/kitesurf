@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 01:37:49 +0000
+Subject: [PATCH] Take no namespace prefix in the name of attr()
+
+---
+ substitution/attr.rs | 16 +++-------------
+ 1 file changed, 3 insertions(+), 13 deletions(-)
+
+diff --git a/substitution/attr.rs b/substitution/attr.rs
+index c72df03..761ad9b 100644
+--- a/substitution/attr.rs
++++ b/substitution/attr.rs
+@@ -126,19 +126,9 @@ impl AttrName {
+ }
+
+ impl Parse for AttrName {
+-    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+-        let mut namespace = ParsedNamespace::Known(Namespace::default());
+-        if let Ok(ns) =
+-            input.try_parse(|input| ParsedNamespace::parse(&context.namespaces.prefixes, input))
+-        {
+-            namespace = ns;
+-            let prev = input.state();
+-            let is_ident = matches!(input.next_including_whitespace(), Ok(Token::Ident(_)));
+-            input.reset(&prev);
+-            if !is_ident {
+-                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+-            }
+-        }
++    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        // The name takes no namespace prefix.
++        let namespace = ParsedNamespace::Known(Namespace::default());
+         let name = Atom::from(input.expect_ident()?.as_ref());
+         Ok(AttrName { name, namespace })
+     }

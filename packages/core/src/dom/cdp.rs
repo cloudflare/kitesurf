@@ -4,14 +4,12 @@
 
 //! CDP node descriptions and the not-rendered node scan.
 
-use blitz_dom::CopyStyleGetters as _;
-use blitz_dom::{ns, BaseDocument, Node, NodeData};
-use blitz_dom::node::{Attribute, ElementData, ShadowRootMode};
-use blitz_traits::NodeId;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
+use wave_dom::element::{ElementData, NamespaceId, ShadowRootMode};
+use wave_dom::{Document, NodeKind};
 
-use crate::{DomHandle, LayoutMode, NodeHandleMap};
+use crate::{DomHandle, LayoutMode, NodeHandleMap, NodeId};
 
 /// DFS walk collecting descendant ids (excluding `start`). Allocates
 /// the output Vec once at the call site.
@@ -26,34 +24,34 @@ pub(crate) struct NotRenderedIds {
 
 struct VisibilityCursor {
     id: NodeId,
-    next_child_index: usize,
+    next_child: Option<NodeId>,
     shadow_pending: bool,
 }
 
 impl VisibilityCursor {
-    fn new(node: &Node) -> Self {
+    fn new(doc: &Document, id: NodeId) -> Self {
         Self {
-            id: node.id(),
-            next_child_index: node.children().len(),
+            id,
+            next_child: doc.last_child(id),
             shadow_pending: true,
         }
     }
 }
 
-fn next_visibility_node(doc: &BaseDocument, stack: &mut Vec<VisibilityCursor>) -> Option<NodeId> {
+fn next_visibility_node(doc: &Document, stack: &mut Vec<VisibilityCursor>) -> Option<NodeId> {
     loop {
         let cursor = stack.last_mut()?;
-        let Some(node) = doc.get_node(cursor.id) else {
+        if doc.links(cursor.id).is_none() {
             stack.pop();
             continue;
-        };
-        if let Some(index) = cursor.next_child_index.checked_sub(1) {
-            cursor.next_child_index = index;
-            return node.children().get(index);
+        }
+        if let Some(child) = cursor.next_child {
+            cursor.next_child = doc.prev_sibling(child);
+            return Some(child);
         }
         if cursor.shadow_pending {
             cursor.shadow_pending = false;
-            if let Some(shadow) = node.attached_shadow_root_id() {
+            if let Some(shadow) = doc.attached_shadow_root_id(cursor.id) {
                 return Some(shadow);
             }
         }
@@ -109,6 +107,7 @@ export interface KsStartupScan {
     shadowTemplates: number[];
     svgUses: number[];
     preloadLinks: number[];
+    sizedSelects?: number[];
     iframes: number[];
     scripts: number[];
 }
@@ -117,19 +116,21 @@ export interface KsStartupScan {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NodeIdentity {
-    node_type: u32,
-    node_name: String,
-    local_name: String,
-    node_value: String,
+    pub(crate) node_type: u32,
+    pub(crate) node_name: String,
+    pub(crate) local_name: String,
+    pub(crate) node_value: String,
     #[serde(rename = "namespaceURI", skip_serializing_if = "Option::is_none")]
-    namespace_uri: Option<String>,
+    pub(crate) namespace_uri: Option<String>,
 }
 
 // DOM `Node.nodeType` values, which CDP reports verbatim.
 const ELEMENT_NODE: u32 = 1;
 const TEXT_NODE: u32 = 3;
+const PROCESSING_INSTRUCTION_NODE: u32 = 7;
 const COMMENT_NODE: u32 = 8;
 const DOCUMENT_NODE: u32 = 9;
+const DOCUMENT_TYPE_NODE: u32 = 10;
 const DOCUMENT_FRAGMENT_NODE: u32 = 11;
 
 impl NodeIdentity {
@@ -144,13 +145,13 @@ impl NodeIdentity {
     }
 
     /// An element's identity. CDP uppercases the name in the HTML namespace.
-    fn element(data: &ElementData, namespace_uri: Option<String>) -> Self {
-        let local = data.name.local.to_string();
+    fn element(doc: &Document, data: &ElementData, namespace_uri: Option<String>) -> Self {
+        let local = doc.tag_name(data).to_string();
         let qualified = match data.prefix() {
             Some(prefix) => format!("{prefix}:{local}"),
             None => local.clone(),
         };
-        let node_name = if *data.namespace() == ns!(html) {
+        let node_name = if data.ns() == NamespaceId::Html {
             qualified.to_ascii_uppercase()
         } else {
             qualified
@@ -165,25 +166,291 @@ impl NodeIdentity {
     }
 }
 
-/// The namespace URI CDP reports for an element, and only for one outside the HTML namespace.
-fn element_namespace_uri(data: &ElementData) -> Option<String> {
-    (*data.namespace() != ns!(html) && !data.namespace().is_empty())
-        .then(|| data.namespace().to_string())
+fn namespace_uri_for(ns: NamespaceId) -> Option<&'static str> {
+    match ns {
+        NamespaceId::None | NamespaceId::Custom => None,
+        NamespaceId::Html => Some("http://www.w3.org/1999/xhtml"),
+        NamespaceId::Svg => Some("http://www.w3.org/2000/svg"),
+        NamespaceId::MathMl => Some("http://www.w3.org/1998/Math/MathML"),
+        NamespaceId::XLink => Some("http://www.w3.org/1999/xlink"),
+        NamespaceId::Xml => Some("http://www.w3.org/XML/1998/namespace"),
+        NamespaceId::Xmlns => Some("http://www.w3.org/2000/xmlns/"),
+    }
 }
 
-pub(crate) fn describe_node_identity(node: &Node) -> NodeIdentity {
-    match &node.data {
-        NodeData::Document(_) => NodeIdentity::new(DOCUMENT_NODE, "#document", ""),
-        NodeData::ShadowRoot(_) => {
-            NodeIdentity::new(DOCUMENT_FRAGMENT_NODE, "#document-fragment", "")
-        }
-        NodeData::Comment { contents } => {
-            NodeIdentity::new(COMMENT_NODE, "#comment", contents.to_string())
-        }
-        NodeData::Text(data) => NodeIdentity::new(TEXT_NODE, "#text", data.content.to_string()),
-        NodeData::Element(data) => NodeIdentity::element(data, element_namespace_uri(data)),
-        NodeData::AnonymousBlock(data) => NodeIdentity::element(data, None),
+/// The namespace URI CDP reports for an element, and only for one outside the HTML namespace.
+fn element_namespace_uri(data: &ElementData) -> Option<String> {
+    match data.ns() {
+        NamespaceId::Html | NamespaceId::None => None,
+        NamespaceId::Custom => data
+            .custom_namespace()
+            .filter(|ns| !ns.is_empty())
+            .map(ToString::to_string),
+        other => namespace_uri_for(other).map(str::to_string),
     }
+}
+
+fn attr_namespace_uri(
+    doc: &Document,
+    node: NodeId,
+    index: usize,
+    ns: NamespaceId,
+) -> Option<String> {
+    match ns {
+        NamespaceId::None => None,
+        NamespaceId::Custom => {
+            let slot = doc
+                .element(node)?
+                .attr_start
+                .checked_add(u32::try_from(index).ok()?)?;
+            doc.attr_pool()
+                .custom_attr_ns(slot)
+                .filter(|ns| !ns.is_empty())
+                .map(ToString::to_string)
+        }
+        other => namespace_uri_for(other).map(str::to_string),
+    }
+}
+
+pub(crate) fn describe_node_identity(doc: &Document, id: NodeId) -> Option<NodeIdentity> {
+    let kind = doc.links(id)?.kind;
+    Some(match kind {
+        NodeKind::Document => NodeIdentity::new(DOCUMENT_NODE, "#document", ""),
+        NodeKind::ShadowRoot => NodeIdentity::new(DOCUMENT_FRAGMENT_NODE, "#document-fragment", ""),
+        NodeKind::Comment => NodeIdentity::new(
+            COMMENT_NODE,
+            "#comment",
+            doc.text(id).unwrap_or("").to_string(),
+        ),
+        NodeKind::Text => {
+            NodeIdentity::new(TEXT_NODE, "#text", doc.text(id).unwrap_or("").to_string())
+        }
+        NodeKind::Element => {
+            let data = doc.element(id)?;
+            NodeIdentity::element(doc, data, element_namespace_uri(data))
+        }
+        NodeKind::DocumentType => {
+            let name = doc.doctype_info(id).map_or("", |d| d.name.as_str());
+            NodeIdentity::new(DOCUMENT_TYPE_NODE, name, "")
+        }
+        NodeKind::ProcessingInstruction => {
+            let pi = doc.pi_info(id)?;
+            NodeIdentity::new(PROCESSING_INSTRUCTION_NODE, &pi.target, pi.data.clone())
+        }
+    })
+}
+
+pub(crate) const NODE_IDENTITY_FALLBACK: i32 = 0;
+pub(crate) const NODE_IDENTITY_MISSING: i32 = -1;
+pub(crate) const NODE_IDENTITY_BUSY: i32 = -2;
+pub(crate) const NODE_IDENTITY_TEXT: i32 = -3;
+pub(crate) const NODE_IDENTITY_SHADOW_ROOT: i32 = -4;
+pub(crate) const NODE_IDENTITY_DOCUMENT: i32 = -5;
+
+// Sorted HTML tags matching dom-shim resolve.ts; binary_search keeps one source of truth.
+pub(crate) const KNOWN_HTML_TAGS: &[&str] = &[
+    "a",
+    "abbr",
+    "acronym",
+    "address",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "basefont",
+    "bdi",
+    "bdo",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "ins",
+    "kbd",
+    "label",
+    "legend",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "map",
+    "mark",
+    "marquee",
+    "menu",
+    "meta",
+    "meter",
+    "nav",
+    "nobr",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "param",
+    "picture",
+    "plaintext",
+    "pre",
+    "progress",
+    "q",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "search",
+    "section",
+    "select",
+    "slot",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "title",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+    "xmp",
+];
+
+// Sorted SVG tags matching dom-shim svg.ts; codes immediately follow KNOWN_HTML_TAGS.
+pub(crate) const KNOWN_SVG_TAGS: &[&str] = &[
+    "a",
+    "circle",
+    "clipPath",
+    "defs",
+    "desc",
+    "ellipse",
+    "foreignObject",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "script",
+    "stop",
+    "style",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "textPath",
+    "title",
+    "tspan",
+    "use",
+    "view",
+];
+
+pub(crate) fn identity_tag_table() -> String {
+    format!("{}|{}", KNOWN_HTML_TAGS.join(","), KNOWN_SVG_TAGS.join(","))
+}
+
+fn element_identity_code(doc: &Document, data: &ElementData) -> i32 {
+    if data.prefix().is_some() {
+        return NODE_IDENTITY_FALLBACK;
+    }
+    let local: &str = doc.tag_name(data);
+    match data.ns() {
+        NamespaceId::Html => KNOWN_HTML_TAGS
+            .binary_search(&local)
+            .map_or(NODE_IDENTITY_FALLBACK, |idx| (idx + 1) as i32),
+        NamespaceId::Svg => KNOWN_SVG_TAGS
+            .binary_search(&local)
+            .map_or(NODE_IDENTITY_FALLBACK, |idx| {
+                (KNOWN_HTML_TAGS.len() + idx + 1) as i32
+            }),
+        _ => NODE_IDENTITY_FALLBACK,
+    }
+}
+
+pub(crate) fn describe_node_identity_code(doc: &Document, id: NodeId) -> Option<i32> {
+    let kind = doc.links(id)?.kind;
+    Some(match kind {
+        NodeKind::Document => NODE_IDENTITY_DOCUMENT,
+        NodeKind::ShadowRoot => NODE_IDENTITY_SHADOW_ROOT,
+        NodeKind::Text => NODE_IDENTITY_TEXT,
+        NodeKind::Element => element_identity_code(doc, doc.element(id)?),
+        NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {
+            NODE_IDENTITY_FALLBACK
+        }
+    })
 }
 
 #[derive(Serialize)]
@@ -231,6 +498,7 @@ pub(crate) struct CdpAttributeNamespace {
     qualified_name: String,
     #[serde(rename = "namespaceURI")]
     namespace_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
     #[serde(rename = "localName")]
     local_name: String,
@@ -331,7 +599,7 @@ struct WalkStep {
 /// One open node in the walk, with the children it has not visited yet.
 struct WalkFrame {
     step: WalkStep,
-    next_child: usize,
+    next_child: Option<NodeId>,
     include_children: bool,
     shadow_pending: bool,
 }
@@ -345,13 +613,13 @@ struct NodeScope {
 }
 
 impl NodeScope {
-    fn of(doc: &BaseDocument, node: &Node, subtree: Subtree, step: WalkStep) -> Self {
+    fn of(doc: &Document, id: NodeId, subtree: Subtree, step: WalkStep) -> Self {
         let at_limit = step.opaque_shadows > 0
             || (subtree.depth >= 0 && step.light_depth >= subtree.depth as usize);
-        let has_shadow_root = node.attached_shadow_root_id().is_some();
-        let include_children = !at_limit || has_shadow_root || lone_text_child(doc, node).is_some();
+        let has_shadow_root = doc.attached_shadow_root_id(id).is_some();
+        let include_children = !at_limit || has_shadow_root || lone_text_child(doc, id).is_some();
         let child_count = if !at_limit || has_shadow_root {
-            Some(live_child_count(doc, node))
+            Some(live_child_count(doc, id))
         } else if include_children {
             Some(1)
         } else {
@@ -360,7 +628,7 @@ impl NodeScope {
         Self {
             include_children,
             child_count,
-            has_shadow: live_shadow_root(doc, node).is_some(),
+            has_shadow: live_shadow_root(doc, id).is_some(),
         }
     }
 
@@ -377,10 +645,10 @@ impl NodeScope {
 // The stack holds one frame per depth, not per node. Child indices stay valid across
 // nested visits, independent of the shared sibling-index hint.
 fn walk_subtree(
-    doc: &BaseDocument,
+    doc: &Document,
     root: NodeId,
     subtree: Subtree,
-    mut visit: impl FnMut(&Node, NodeScope) -> bool,
+    mut visit: impl FnMut(NodeId, NodeScope) -> bool,
 ) {
     let mut stack: Vec<WalkFrame> = Vec::new();
     let mut pending = Some(WalkStep {
@@ -389,16 +657,16 @@ fn walk_subtree(
         opaque_shadows: 0,
     });
     while let Some(step) = pending.take().or_else(|| descend(doc, &mut stack, subtree)) {
-        let Some(node) = doc.get_node(step.id) else {
+        if doc.links(step.id).is_none() {
             continue;
-        };
-        let scope = NodeScope::of(doc, node, subtree, step);
-        if !visit(node, scope) {
+        }
+        let scope = NodeScope::of(doc, step.id, subtree, step);
+        if !visit(step.id, scope) {
             return;
         }
         stack.push(WalkFrame {
             step,
-            next_child: 0,
+            next_child: doc.links(step.id).and_then(|links| links.first_child()),
             include_children: scope.include_children,
             shadow_pending: true,
         });
@@ -406,25 +674,29 @@ fn walk_subtree(
 }
 
 /// The next node to visit once the stack's open nodes are exhausted, or None at the end.
-fn descend(doc: &BaseDocument, stack: &mut Vec<WalkFrame>, subtree: Subtree) -> Option<WalkStep> {
+fn descend(doc: &Document, stack: &mut Vec<WalkFrame>, subtree: Subtree) -> Option<WalkStep> {
     loop {
         let frame = stack.last_mut()?;
-        let Some(node) = doc.get_node(frame.step.id) else {
+        if doc.links(frame.step.id).is_none() {
             stack.pop();
             continue;
-        };
+        }
         if frame.include_children {
-            if let Some(child) = take_next_live_child(doc, node, frame) {
-                return Some(WalkStep {
-                    id: child,
-                    light_depth: frame.step.light_depth + 1,
-                    ..frame.step
-                });
+            let step = frame.step;
+            while let Some(child) = frame.next_child {
+                frame.next_child = doc.links(child).and_then(|links| links.next_sibling);
+                if doc.links(child).is_some() && !is_document_doctype_child(doc, step.id, child) {
+                    return Some(WalkStep {
+                        id: child,
+                        light_depth: step.light_depth + 1,
+                        ..step
+                    });
+                }
             }
         }
         if frame.shadow_pending {
             frame.shadow_pending = false;
-            if let Some(shadow) = live_shadow_root(doc, node) {
+            if let Some(shadow) = live_shadow_root(doc, frame.step.id) {
                 return Some(WalkStep {
                     id: shadow,
                     light_depth: frame.step.light_depth,
@@ -436,43 +708,44 @@ fn descend(doc: &BaseDocument, stack: &mut Vec<WalkFrame>, subtree: Subtree) -> 
     }
 }
 
-/// Advances `frame` past missing children and returns the next live one.
-fn take_next_live_child(doc: &BaseDocument, node: &Node, frame: &mut WalkFrame) -> Option<NodeId> {
-    let children = node.children();
-    while let Some(child) = children.get(frame.next_child) {
-        frame.next_child += 1;
-        if doc.get_node(child).is_some() {
-            return Some(child);
+fn is_document_doctype_child(doc: &Document, parent: NodeId, child: NodeId) -> bool {
+    doc.links(parent)
+        .is_some_and(|links| links.kind == NodeKind::Document)
+        && doc
+            .links(child)
+            .is_some_and(|links| links.kind == NodeKind::DocumentType)
+}
+
+fn live_shadow_root(doc: &Document, id: NodeId) -> Option<NodeId> {
+    doc.attached_shadow_root_id(id)
+        .filter(|&shadow| doc.links(shadow).is_some())
+}
+
+fn live_child_count(doc: &Document, id: NodeId) -> usize {
+    let mut count = 0;
+    let mut child = doc.links(id).and_then(|links| links.first_child());
+    while let Some(child_id) = child {
+        child = doc.links(child_id).and_then(|links| links.next_sibling);
+        if doc.links(child_id).is_some() && !is_document_doctype_child(doc, id, child_id) {
+            count += 1;
         }
     }
-    None
-}
-
-fn live_shadow_root(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
-    node.attached_shadow_root_id()
-        .filter(|&id| doc.get_node(id).is_some())
-}
-
-fn live_child_count(doc: &BaseDocument, node: &Node) -> usize {
-    node.children()
-        .iter()
-        .filter(|&id| doc.get_node(id).is_some())
-        .count()
+    count
 }
 
 /// The node's only child, when it is a text node.
-fn lone_text_child(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
-    let children = node.children();
-    let (1, Some(only)) = (children.len(), children.first()) else {
+fn lone_text_child(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let only = doc.links(id)?.first_child()?;
+    if doc.links(only)?.next_sibling.is_some() {
         return None;
-    };
-    doc.get_node(only)
-        .is_some_and(|child| matches!(child.data, NodeData::Text(_)))
+    }
+    doc.links(only)
+        .is_some_and(|links| links.kind == NodeKind::Text)
         .then_some(only)
 }
 
 pub(crate) fn subtree_size(
-    doc: &BaseDocument,
+    doc: &Document,
     root: NodeId,
     base_url: &str,
     subtree: Subtree,
@@ -482,7 +755,7 @@ pub(crate) fn subtree_size(
 }
 
 fn subtree_size_impl(
-    doc: &BaseDocument,
+    doc: &Document,
     root: NodeId,
     base_url: &str,
     subtree: Subtree,
@@ -505,17 +778,15 @@ fn subtree_size_impl(
         return size;
     }
     // Unassigned handles are issued while describing; bound each by the last possible ID.
-    let max_new_id = handles
-        .next_external
-        .saturating_add(u32::try_from(size.nodes).unwrap_or(u32::MAX));
+    let max_new_id = handles.max_new_external(u32::try_from(size.nodes).unwrap_or(u32::MAX));
     walk_subtree(doc, root, subtree, |node, scope| {
         let scope = if single_node {
             scope.without_children()
         } else {
             scope
         };
-        let id = handles.existing_external(node.id()).unwrap_or(max_new_id);
-        let bytes = node_bytes(node, base_url, id, scope);
+        let id = handles.existing_external(node).unwrap_or(max_new_id);
+        let bytes = node_bytes(doc, node, base_url, id, scope);
         size.at_least_bytes = size.at_least_bytes.saturating_add(bytes);
         !single_node && size.at_least_bytes <= SUBTREE_BUDGET_BYTES
     });
@@ -523,7 +794,7 @@ fn subtree_size_impl(
 }
 
 /// A lower bound on the bytes V8 serializes for one described node, without its descendants.
-fn node_bytes(node: &Node, base_url: &str, id: u32, scope: NodeScope) -> usize {
+fn node_bytes(doc: &Document, node: NodeId, base_url: &str, id: u32, scope: NodeScope) -> usize {
     let mut bytes = 3
         + property_size("nodeId")
         + integer_size(id)
@@ -535,9 +806,12 @@ fn node_bytes(node: &Node, base_url: &str, id: u32, scope: NodeScope) -> usize {
         + property_size("localName")
         + property_size("nodeValue")
         + property_size("childNodeCount")
-        + integer_size(node.children().len() as u32);
-    match &node.data {
-        NodeData::Document(_) => {
+        + integer_size(doc.child_count(node) as u32);
+    let Some(kind) = doc.links(node).map(|links| links.kind) else {
+        return bytes;
+    };
+    match kind {
+        NodeKind::Document => {
             bytes = bytes
                 .saturating_add(string_size(&["#document"]))
                 .saturating_add(string_size(&[""]) * 2)
@@ -548,33 +822,53 @@ fn node_bytes(node: &Node, base_url: &str, id: u32, scope: NodeScope) -> usize {
                 .saturating_add(property_size("xmlVersion"))
                 .saturating_add(string_size(&[""]));
         }
-        NodeData::ShadowRoot(data) => {
+        NodeKind::ShadowRoot => {
+            let mode = doc
+                .shadow_root_data(node)
+                .map_or(ShadowRootMode::Open, |data| data.mode);
             bytes = bytes
                 .saturating_add(string_size(&["#document-fragment"]))
                 .saturating_add(string_size(&[""]) * 2)
                 .saturating_add(property_size("shadowRootType"))
-                .saturating_add(string_size(&[match data.mode {
+                .saturating_add(string_size(&[match mode {
                     ShadowRootMode::Open => "open",
                     ShadowRootMode::Closed => "closed",
                 }]));
         }
-        NodeData::Text(data) => {
+        NodeKind::Text => {
+            let content = doc.text(node).unwrap_or("");
             bytes = bytes
                 .saturating_add(string_size(&["#text"]))
                 .saturating_add(string_size(&[""]))
-                .saturating_add(string_size(&[&data.content]));
+                .saturating_add(string_size(&[content]));
         }
-        NodeData::Comment { contents } => {
+        NodeKind::Comment => {
+            let content = doc.text(node).unwrap_or("");
             bytes = bytes
                 .saturating_add(string_size(&["#comment"]))
                 .saturating_add(string_size(&[""]))
-                .saturating_add(string_size(&[contents]));
+                .saturating_add(string_size(&[content]));
         }
-        NodeData::Element(data) => {
-            bytes = bytes.saturating_add(element_bytes(data, true));
+        NodeKind::Element => {
+            if let Some(data) = doc.element(node) {
+                bytes = bytes.saturating_add(element_bytes(doc, node, data, true));
+            }
         }
-        NodeData::AnonymousBlock(data) => {
-            bytes = bytes.saturating_add(element_bytes(data, false));
+        NodeKind::DocumentType => {
+            let name = doc.doctype_info(node).map_or("", |d| d.name.as_str());
+            bytes = bytes
+                .saturating_add(string_size(&[name]))
+                .saturating_add(string_size(&[""]))
+                .saturating_add(string_size(&[""]));
+        }
+        NodeKind::ProcessingInstruction => {
+            let (target, data) = doc
+                .pi_info(node)
+                .map_or(("", ""), |pi| (pi.target.as_str(), pi.data.as_str()));
+            bytes = bytes
+                .saturating_add(string_size(&[target]))
+                .saturating_add(string_size(&[""]))
+                .saturating_add(string_size(&[data]));
         }
     }
     if let Some(length) = scope.child_count {
@@ -586,39 +880,51 @@ fn node_bytes(node: &Node, base_url: &str, id: u32, scope: NodeScope) -> usize {
     bytes
 }
 
-/// A lower bound on the bytes of an element record. `report_namespace` is set for a real
-/// element: an anonymous block reports no namespace URI.
-fn element_bytes(data: &ElementData, report_namespace: bool) -> usize {
-    let local = data.name.local.as_ref();
+/// A lower bound on the bytes of an element record.
+fn element_bytes(
+    doc: &Document,
+    node: NodeId,
+    data: &ElementData,
+    report_namespace: bool,
+) -> usize {
+    let local = &**doc.tag_name(data);
     let mut bytes = string_size(&qualified_name_parts(
         data.prefix().map(|p| p.as_ref()),
         local,
     ))
     .saturating_add(string_size(&[local]))
     .saturating_add(string_size(&[""]));
-    if report_namespace && *data.namespace() != ns!(html) && !data.namespace().is_empty() {
-        bytes = bytes
-            .saturating_add(property_size("namespaceURI"))
-            .saturating_add(string_size(&[data.namespace().as_ref()]));
+    if report_namespace {
+        if let Some(uri) = element_namespace_uri(data) {
+            bytes = bytes
+                .saturating_add(property_size("namespaceURI"))
+                .saturating_add(string_size(&[&uri]));
+        }
     }
-    bytes.saturating_add(attributes_bytes(&data.attrs))
+    bytes.saturating_add(attributes_bytes(doc, node, data.attrs(doc.attr_pool())))
 }
 
 /// A lower bound on the bytes of an element's `attributes` and `attributeNamespaces` records.
-fn attributes_bytes(attrs: &[Attribute]) -> usize {
+fn attributes_bytes(doc: &Document, node: NodeId, attrs: &[wave_dom::AttrEntry]) -> usize {
     if attrs.is_empty() {
         return 0;
     }
+    let pool = doc.attr_pool();
     let mut bytes =
         property_size("attributes").saturating_add(array_size(attrs.len().saturating_mul(2)));
-    for attr in attrs {
+    for (index, attr) in attrs.iter().enumerate() {
+        let prefix = doc.attr_prefix(node, index).map(|p| p.as_ref());
         bytes = bytes
-            .saturating_add(qualified_name_size(attr))
-            .saturating_add(string_size(&[&attr.value]));
+            .saturating_add(qualified_name_size(
+                prefix,
+                pool.names.name(attr.name).as_ref(),
+            ))
+            .saturating_add(string_size(&[doc.strings().get(attr.value)]));
     }
     let namespaced = attrs
         .iter()
-        .filter(|attr| !attr.namespace().is_empty())
+        .enumerate()
+        .filter(|(index, attr)| attr_namespace_uri(doc, node, *index, attr.name.ns()).is_some())
         .count();
     if namespaced == 0 {
         return bytes;
@@ -633,23 +939,24 @@ fn attributes_bytes(attrs: &[Attribute]) -> usize {
                 + property_size("localName"))
             .saturating_mul(namespaced),
         );
-    for attr in attrs.iter().filter(|attr| !attr.namespace().is_empty()) {
-        let prefix = attr.prefix().map_or("", |p| p.as_ref());
+    for (index, attr) in attrs.iter().enumerate() {
+        let Some(namespace_uri) = attr_namespace_uri(doc, node, index, attr.name.ns()) else {
+            continue;
+        };
+        let prefix = doc.attr_prefix(node, index).map(|p| p.as_ref());
+        let local = pool.names.name(attr.name).as_ref();
         bytes = bytes
-            .saturating_add(qualified_name_size(attr))
-            .saturating_add(string_size(&[attr.namespace().as_ref()]))
-            .saturating_add(string_size(&[prefix]))
-            .saturating_add(string_size(&[attr.name.local.as_ref()]));
+            .saturating_add(qualified_name_size(prefix, local))
+            .saturating_add(string_size(&[&namespace_uri]))
+            .saturating_add(string_size(&[prefix.unwrap_or("")]))
+            .saturating_add(string_size(&[local]));
     }
     bytes
 }
 
 /// The bytes of an attribute's qualified name.
-fn qualified_name_size(attr: &Attribute) -> usize {
-    string_size(&qualified_name_parts(
-        attr.prefix().map(|p| p.as_ref()),
-        attr.name.local.as_ref(),
-    ))
+fn qualified_name_size(prefix: Option<&str>, local: &str) -> usize {
+    string_size(&qualified_name_parts(prefix, local))
 }
 
 /// The parts of a qualified name, `prefix:local`, without joining them into one string.
@@ -659,7 +966,7 @@ fn qualified_name_parts<'a>(prefix: Option<&'a str>, local: &'a str) -> [&'a str
 }
 
 pub(crate) fn check_subtree_budget(
-    doc: &BaseDocument,
+    doc: &Document,
     root: NodeId,
     base_url: &str,
     subtree: Subtree,
@@ -669,7 +976,7 @@ pub(crate) fn check_subtree_budget(
 }
 
 pub(crate) fn check_node_budget(
-    doc: &BaseDocument,
+    doc: &Document,
     root: NodeId,
     base_url: &str,
     handles: &NodeHandleMap,
@@ -712,56 +1019,76 @@ pub(crate) struct AttributeList {
     attribute_namespaces: Option<Vec<CdpAttributeNamespace>>,
 }
 
-pub(crate) fn describe_attributes(node: &Node) -> AttributeList {
-    let (NodeData::Element(data) | NodeData::AnonymousBlock(data)) = &node.data else {
-        return AttributeList {
-            attributes: None,
-            attribute_namespaces: None,
-        };
+pub(crate) fn describe_attributes(doc: &Document, id: NodeId) -> Option<AttributeList> {
+    let kind = doc.links(id)?.kind;
+    let empty = AttributeList {
+        attributes: None,
+        attribute_namespaces: None,
     };
-    let mut flat: Vec<String> = Vec::with_capacity(data.attrs.len() * 2);
+    if kind != NodeKind::Element {
+        return Some(empty);
+    }
+    let data = doc.element(id)?;
+    let pool = doc.attr_pool();
+    let attrs = data.attrs(pool);
+    let mut flat: Vec<String> = Vec::with_capacity(attrs.len() * 2);
     let mut attribute_namespaces = Vec::new();
-    for attr in data.attrs.iter() {
-        let local_name = attr.name.local.to_string();
-        let prefix = attr.prefix().map(ToString::to_string);
+    for (index, attr) in attrs.iter().enumerate() {
+        let local_name = pool.names.name(attr.name).to_string();
+        let prefix = doc.attr_prefix(id, index).map(ToString::to_string);
         // A bare xmlns carries an empty prefix, which must not become ":xmlns".
         let qualified_name = match prefix.as_deref() {
             Some(prefix) if !prefix.is_empty() => format!("{prefix}:{local_name}"),
             _ => local_name.clone(),
         };
         flat.push(qualified_name.clone());
-        flat.push(attr.value.to_string());
-        if !attr.namespace().is_empty() {
+        flat.push(doc.strings().get(attr.value).to_string());
+        if let Some(namespace_uri) = attr_namespace_uri(doc, id, index, attr.name.ns()) {
             attribute_namespaces.push(CdpAttributeNamespace {
                 qualified_name,
-                namespace_uri: attr.namespace().to_string(),
+                namespace_uri,
                 prefix,
                 local_name,
             });
         }
     }
-    AttributeList {
+    Some(AttributeList {
         attributes: (!flat.is_empty()).then_some(flat),
         attribute_namespaces: (!attribute_namespaces.is_empty()).then_some(attribute_namespaces),
-    }
+    })
 }
+
+/// The depth at which a described subtree stops descending, bounding recursion on deep trees.
+const MAX_CDP_SUBTREE_DEPTH: usize = 256;
 
 /// Describes node `id`; `subtree` None leaves out children and shadow roots.
 pub(crate) fn describe_node(
-    doc: &BaseDocument,
+    doc: &Document,
     id: NodeId,
     base_url: &str,
     subtree: Option<Subtree>,
     node_handles: &mut NodeHandleMap,
 ) -> Option<CdpNode> {
-    let node: &Node = doc.get_node(id)?;
+    describe_node_at(doc, id, base_url, subtree, node_handles, 0)
+}
 
-    let shadow_root_type: Option<String> = match &node.data {
-        NodeData::ShadowRoot(data) => Some(match data.mode {
+fn describe_node_at(
+    doc: &Document,
+    id: NodeId,
+    base_url: &str,
+    subtree: Option<Subtree>,
+    node_handles: &mut NodeHandleMap,
+    depth: usize,
+) -> Option<CdpNode> {
+    let kind = doc.links(id)?.kind;
+
+    let shadow_root_type: Option<String> = if kind == NodeKind::ShadowRoot {
+        doc.shadow_root_data(id).map(|data| match data.mode {
             ShadowRootMode::Open => "open".to_string(),
             ShadowRootMode::Closed => "closed".to_string(),
-        }),
-        _ => None,
+        })
+    } else {
+        None
     };
     let NodeIdentity {
         node_type,
@@ -769,18 +1096,26 @@ pub(crate) fn describe_node(
         local_name,
         node_value,
         namespace_uri,
-    } = describe_node_identity(node);
-    let is_doc = matches!(node.data, NodeData::Document(_));
+    } = describe_node_identity(doc, id)?;
+    let is_doc = kind == NodeKind::Document;
     let AttributeList {
         attributes,
         attribute_namespaces,
-    } = describe_attributes(node);
+    } = describe_attributes(doc, id).unwrap_or(AttributeList {
+        attributes: None,
+        attribute_namespaces: None,
+    });
 
-    let child_node_count = node.children().len() as u32;
-    let children =
-        subtree.and_then(|subtree| describe_children(doc, node, base_url, subtree, node_handles));
-    let shadow_root = subtree
-        .and_then(|subtree| describe_shadow_root(doc, node, base_url, subtree, node_handles));
+    let child_node_count = live_child_count(doc, id) as u32;
+    let descend = depth < MAX_CDP_SUBTREE_DEPTH;
+    let children = descend
+        .then(|| subtree.and_then(|s| describe_children(doc, id, base_url, s, node_handles, depth)))
+        .flatten();
+    let shadow_root = descend
+        .then(|| {
+            subtree.and_then(|s| describe_shadow_root(doc, id, base_url, s, node_handles, depth))
+        })
+        .flatten();
 
     Some(CdpNode {
         node_id: node_handles.external_for(id),
@@ -813,25 +1148,32 @@ pub(crate) fn describe_node(
 /// The children a description includes at `subtree`'s depth. A shadow host's light children are
 /// what its shadow root slots in, so they stay with the root even at the depth limit.
 fn describe_children(
-    doc: &BaseDocument,
-    node: &Node,
+    doc: &Document,
+    node_id: NodeId,
     base_url: &str,
     mut subtree: Subtree,
     node_handles: &mut NodeHandleMap,
+    depth: usize,
 ) -> Option<Vec<CdpNode>> {
     if subtree.depth == 0 {
-        if node.attached_shadow_root_id().is_none() {
+        if doc.attached_shadow_root_id(node_id).is_none() {
             // A lone text child is cheap and shows the element's content without a round trip.
-            let only = lone_text_child(doc, node)?;
-            return describe_node(doc, only, base_url, Some(subtree), node_handles)
+            let only = lone_text_child(doc, node_id)?;
+            return describe_node_at(doc, only, base_url, Some(subtree), node_handles, depth + 1)
                 .map(|c| vec![c]);
         }
         subtree.depth = 1;
     }
     let below = subtree.below();
-    let mut out = Vec::with_capacity(node.children().len());
-    for child in node.children() {
-        if let Some(described) = describe_node(doc, child, base_url, Some(below), node_handles) {
+    let children = doc.children(node_id);
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        if is_document_doctype_child(doc, node_id, child) {
+            continue;
+        }
+        if let Some(described) =
+            describe_node_at(doc, child, base_url, Some(below), node_handles, depth + 1)
+        {
             out.push(described);
         }
     }
@@ -840,24 +1182,27 @@ fn describe_children(
 
 /// The shadow root, described to `subtree`'s depth only when piercing.
 fn describe_shadow_root(
-    doc: &BaseDocument,
-    node: &Node,
+    doc: &Document,
+    node_id: NodeId,
     base_url: &str,
     subtree: Subtree,
     node_handles: &mut NodeHandleMap,
+    depth: usize,
 ) -> Option<CdpNode> {
-    let depth = if subtree.pierce { subtree.depth } else { 0 };
-    let shadow = Subtree { depth, ..subtree };
-    let root = node.attached_shadow_root_id()?;
-    describe_node(doc, root, base_url, Some(shadow), node_handles)
+    let shadow_depth = if subtree.pierce { subtree.depth } else { 0 };
+    let shadow = Subtree {
+        depth: shadow_depth,
+        ..subtree
+    };
+    let root = doc.attached_shadow_root_id(node_id)?;
+    describe_node_at(doc, root, base_url, Some(shadow), node_handles, depth + 1)
 }
 
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "notRenderedNodeIds")]
     pub fn not_rendered_node_ids(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&self.not_rendered_ids())
-            .map_err(|e| JsError::new(&e.to_string()))
+        crate::json_js::to_js(&self.not_rendered_ids())
     }
 }
 
@@ -866,20 +1211,20 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return NotRenderedIds::default();
         }
-        self.ensure_layout();
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return NotRenderedIds::default(),
+        self.ensure_style();
+        let Some(doc) = self.borrow_doc() else {
+            return NotRenderedIds::default();
         };
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut out = NotRenderedIds::default();
-            let mut stack = vec![VisibilityCursor::new(doc.root_node())];
-            while let Some(id) = next_visibility_node(doc.as_ref(), &mut stack) {
-                let Some(node) = doc.get_node(id) else {
+            let root = doc.root();
+            let mut stack = vec![VisibilityCursor::new(&doc, root)];
+            while let Some(id) = next_visibility_node(&doc, &mut stack) {
+                if doc.links(id).is_none() {
                     continue;
-                };
-                if self.record_unrendered(node, &mut out) {
-                    stack.push(VisibilityCursor::new(node));
+                }
+                if self.record_unrendered(&doc, id, &mut out) {
+                    stack.push(VisibilityCursor::new(&doc, id));
                 }
             }
             out
@@ -890,22 +1235,26 @@ impl DomHandle {
     }
 
     /// Records a node the page does not render and returns whether its children still matter.
-    fn record_unrendered(&self, node: &Node, out: &mut NotRenderedIds) -> bool {
+    fn record_unrendered(&self, doc: &Document, id: NodeId, out: &mut NotRenderedIds) -> bool {
         use ::style::properties::generated::longhands::visibility::computed_value::T as StyloVisibility;
         use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-        if !node.is_element() {
+        if !doc.is_element(id) {
             return true;
         }
-        let Some(styles) = node.primary_styles() else {
+        let Some(styles) = doc.primary_styles(id) else {
             return true;
         };
-        let display = styles.clone_display();
+        let display = *styles.get_box().get_display();
         if display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None {
-            out.display_none.push(self.external_node_id(node.id()));
+            out.display_none.push(self.external_node_id(id));
+            return false;
+        }
+        if crate::dom::content_skip::is_skipped_by_parent(doc, id) {
+            out.display_none.push(self.external_node_id(id));
             return false;
         }
         if styles.get_inherited_box().visibility != StyloVisibility::Visible {
-            out.invisible.push(self.external_node_id(node.id()));
+            out.invisible.push(self.external_node_id(id));
         }
         true
     }

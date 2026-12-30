@@ -10,7 +10,7 @@
 
 use crate::DomHandle;
 use crate::layout::geometry::OffsetMetrics;
-use crate::test_support::query_selector_id;
+use crate::test_support::{intersection, query_selector_id};
 
 fn laid_out(html: &str) -> DomHandle {
     let dom = DomHandle::new(html, "https://example.com/");
@@ -53,17 +53,14 @@ fn geometry_json(
     dom: &DomHandle,
     target: &str,
     root: Option<&str>,
-    root_margin: Vec<f32>,
-    scroll_margin: Vec<f32>,
+    root_margin: [f32; 8],
+    scroll_margin: [f32; 8],
 ) -> serde_json::Value {
     let target = query_selector_id(dom, target);
     let root = root
         .map(|selector| query_selector_id(dom, selector) as i32)
         .unwrap_or(-1);
-    let json = dom
-        .intersection_geometry(target, root, root_margin, scroll_margin, 0.0, 0.0, true)
-        .unwrap_or_else(|_| panic!("intersection geometry failed"));
-    serde_json::from_str(&json).expect("geometry is JSON")
+    intersection(dom, target, root, [root_margin, scroll_margin])
 }
 
 const CLIP_TARGET: &str = r#"<!DOCTYPE html><style>
@@ -75,13 +72,7 @@ const CLIP_TARGET: &str = r#"<!DOCTYPE html><style>
 #[test]
 fn a_targets_own_clip_path_clips_its_intersection() {
     let dom = laid_out(CLIP_TARGET);
-    let before = geometry_json(
-        &dom,
-        "#target",
-        Some("#container"),
-        vec![0.0; 8],
-        vec![0.0; 8],
-    );
+    let before = geometry_json(&dom, "#target", Some("#container"), [0.0; 8], [0.0; 8]);
     assert_eq!(before["isIntersecting"], true, "{before}");
 
     let target = query_selector_id(&dom, "#target");
@@ -91,13 +82,7 @@ fn a_targets_own_clip_path_clips_its_intersection() {
         "position:absolute;top:0;left:0;width:100px;height:100px;clip-path:inset(30%)"
     ));
     dom.resolve_layout();
-    let clipped = geometry_json(
-        &dom,
-        "#target",
-        Some("#container"),
-        vec![0.0; 8],
-        vec![0.0; 8],
-    );
+    let clipped = geometry_json(&dom, "#target", Some("#container"), [0.0; 8], [0.0; 8]);
     assert_eq!(clipped["isIntersecting"], false, "{clipped}");
 }
 
@@ -112,7 +97,7 @@ fn an_overflow_scroll_table_root_uses_its_border_box() {
           <span id="target" style="display:inline-block;width:20px;height:20px"></span>
         </td></tr></table></body>"#,
     );
-    let geometry = geometry_json(&dom, "#target", Some("#root"), vec![0.0; 8], vec![0.0; 8]);
+    let geometry = geometry_json(&dom, "#target", Some("#root"), [0.0; 8], [0.0; 8]);
     let bounds = &geometry["rootBounds"];
     assert_eq!(bounds["left"], 0.0, "{geometry}");
     assert_eq!(bounds["top"], 0.0, "{geometry}");
@@ -132,8 +117,8 @@ fn scroll_margin_grows_the_document_scroller_with_the_root_margin() {
         &dom,
         "#target",
         None,
-        vec![10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0],
-        vec![10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0],
+        [10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0],
+        [10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0],
     );
     assert_eq!(geometry["isIntersecting"], true, "{geometry}");
     let ratio = geometry["intersectionRatio"].as_f64().unwrap_or(0.0);
@@ -176,7 +161,7 @@ svg { display: block }
 #[test]
 fn an_svg_target_inside_a_transformed_ancestor_keeps_its_intersection() {
     let dom = laid_out(TRANSFORMED_CLIPPED_SVG);
-    let geometry = geometry_json(&dom, "#t", None, vec![0.0; 8], vec![0.0; 8]);
+    let geometry = geometry_json(&dom, "#t", None, [0.0; 8], [0.0; 8]);
     let intersection = &geometry["intersectionRect"];
     assert_eq!(intersection["left"], 70.0, "{geometry}");
     assert_eq!(intersection["top"], 20.0, "{geometry}");
@@ -192,7 +177,7 @@ fn an_svg_target_is_clipped_by_its_ancestors_clip_path() {
     // moves. Only the intersection rect narrows to the clip.
     let rect = dom.test_get_inline_aware_rect(query_selector_id(&dom, "#t"));
     assert_eq!(rect, (100.0, 50.0, 200.0, 100.0));
-    let geometry = geometry_json(&dom, "#t", None, vec![0.0; 8], vec![0.0; 8]);
+    let geometry = geometry_json(&dom, "#t", None, [0.0; 8], [0.0; 8]);
     let intersection = &geometry["intersectionRect"];
     assert_eq!(intersection["left"], 110.0, "{geometry}");
     assert_eq!(intersection["top"], 60.0, "{geometry}");

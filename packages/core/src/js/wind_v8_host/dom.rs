@@ -2,22 +2,21 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! DOM fast-path source binding Blitz node data to the V8 shim callbacks.
+//! DOM fast-path source binding Wave node data to the V8 shim callbacks.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use blitz_dom::{NodeData, ns};
-use blitz_html::HtmlDocument;
-use blitz_traits::NodeId;
 use js_sys::Function;
 use wasm_bindgen::{JsCast, JsValue};
+use wave_dom::{Document, NodeId};
 use wind::host::HostHandle;
 use wind::vm::Vm;
 
 use super::convert::v8_to_wind;
 use super::handles::{SharedRef, VmSwap};
 use crate::js::wind_dom_fastpath::WrappedNode;
+use crate::wave_doc::WaveDoc;
 use crate::NodeHandleMap;
 
 thread_local! {
@@ -57,7 +56,7 @@ fn current_shared() -> Option<SharedRef> {
 
 #[allow(clippy::too_many_arguments)] // one per hook of the DOM shim's binding
 pub(crate) fn bind(
-    doc: Weak<RefCell<HtmlDocument>>,
+    doc: Weak<RefCell<WaveDoc>>,
     node_handles: Weak<RefCell<NodeHandleMap>>,
     brand: Function,
     revalidate: Function,
@@ -91,7 +90,7 @@ pub(crate) fn stats_json() -> String {
 }
 
 struct DomSource {
-    doc: Weak<RefCell<HtmlDocument>>,
+    doc: Weak<RefCell<WaveDoc>>,
     node_handles: Weak<RefCell<NodeHandleMap>>,
     brand: Function,
     revalidate: Function,
@@ -100,7 +99,7 @@ struct DomSource {
 }
 
 impl DomSource {
-    fn with_doc<R>(&self, run: impl FnOnce(&HtmlDocument) -> Option<R>) -> Option<R> {
+    fn with_doc<R>(&self, run: impl FnOnce(&Document) -> Option<R>) -> Option<R> {
         let doc = self.doc.upgrade()?;
         let doc = doc.try_borrow().ok()?;
         run(&doc)
@@ -121,7 +120,7 @@ impl DomSource {
     fn with_node<R>(
         &self,
         external: u32,
-        run: impl FnOnce(&HtmlDocument, NodeId) -> Option<R>,
+        run: impl FnOnce(&Document, NodeId) -> Option<R>,
     ) -> Option<R> {
         let internal = self.resolve(external)?;
         self.with_doc(|doc| run(doc, internal))
@@ -174,33 +173,30 @@ fn qualified_matches(name: &str, prefix: &str, local: &str, html: bool) -> bool 
         && name_matches(rest, local, html)
 }
 
-fn attr_lookup(doc: &HtmlDocument, nid: NodeId, name: &str) -> Option<Option<String>> {
-    let node = doc.get_node(nid)?;
-    let NodeData::Element(data) = &node.data else {
-        return None;
-    };
-    let html = *data.namespace() == ns!(html);
-    for attr in data.attrs.iter() {
-        let local = &*attr.name.local;
-        let matches = match attr.prefix() {
+fn attr_lookup(doc: &Document, nid: NodeId, name: &str) -> Option<Option<String>> {
+    let data = doc.element(nid)?;
+    let html = data.ns().is_html();
+    let pool = doc.attr_pool();
+    let attrs = pool.attrs(data);
+    for (index, attr) in attrs.iter().enumerate() {
+        let local = &**pool.names.name(attr.name);
+        let prefix = doc.attr_prefix(nid, index).map(|prefix| &**prefix);
+        let matches = match prefix {
             Some(prefix) => qualified_matches(name, prefix, local, html),
             None => name_matches(name, local, html),
         };
         if matches {
-            return Some(Some(attr.value.to_string()));
+            return Some(Some(doc.strings().get(attr.value).to_string()));
         }
     }
     Some(None)
 }
 
-fn node_name(doc: &HtmlDocument, nid: NodeId) -> Option<String> {
-    let node = doc.get_node(nid)?;
-    let NodeData::Element(data) = &node.data else {
-        return None;
-    };
-    let local = &*data.name.local;
-    let prefix = data.prefix().map(|p| &**p);
-    let html = *data.namespace() == ns!(html);
+fn node_name(doc: &Document, nid: NodeId) -> Option<String> {
+    let data = doc.element(nid)?;
+    let local: &str = doc.tag_name(data);
+    let prefix = data.prefix().map(|prefix| &**prefix);
+    let html = data.ns().is_html();
     let qname = match prefix {
         Some(prefix) => format!("{prefix}:{local}"),
         None => local.to_owned(),
@@ -212,59 +208,36 @@ fn node_name(doc: &HtmlDocument, nid: NodeId) -> Option<String> {
     })
 }
 
-fn node_type(doc: &HtmlDocument, nid: NodeId) -> Option<u8> {
-    Some(match &doc.get_node(nid)?.data {
-        NodeData::Document(_) => 9,
-        NodeData::ShadowRoot(_) => 11,
-        NodeData::Comment { .. } => 8,
-        NodeData::Text(_) => 3,
-        NodeData::Element(_) | NodeData::AnonymousBlock(_) => 1,
+fn node_type(doc: &Document, nid: NodeId) -> Option<u8> {
+    Some(match doc.links(nid)?.kind {
+        wave_dom::NodeKind::Document => 9,
+        wave_dom::NodeKind::ShadowRoot => 11,
+        wave_dom::NodeKind::Comment => 8,
+        wave_dom::NodeKind::Text => 3,
+        wave_dom::NodeKind::Element => 1,
+        wave_dom::NodeKind::DocumentType => 10,
+        wave_dom::NodeKind::ProcessingInstruction => 7,
     })
 }
 
-fn collect_text(doc: &HtmlDocument, root: NodeId) -> Option<String> {
-    let mut out = String::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let node = doc.get_node(id)?;
-        match &node.data {
-            NodeData::Text(text) => out.push_str(&text.content),
-            NodeData::Comment { .. } => {}
-            _ => {
-                let children = node.children();
-                for child in children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
-fn child_of(doc: &HtmlDocument, nid: NodeId, last: bool) -> Option<Option<NodeId>> {
-    let node = doc.get_node(nid)?;
-    let children = node.children();
+fn child_of(doc: &Document, nid: NodeId, last: bool) -> Option<Option<NodeId>> {
+    let links = doc.links(nid)?;
     Some(if last {
-        children.last()
+        doc.last_child(nid)
     } else {
-        children.first()
+        links.first_child()
     })
 }
 
-fn sibling_of(doc: &HtmlDocument, nid: NodeId, next: bool) -> Option<Option<NodeId>> {
-    let node = doc.get_node(nid)?;
-    let parent = node.parent_id()?;
-    let parent = doc.get_node(parent)?;
-    let children = parent.children();
-    // `child_index` remembers positions, so walking all siblings does not search the list again
-    // for each one.
-    let index = node.child_index()?;
-    let sibling = if next {
-        index.checked_add(1)
-    } else {
-        index.checked_sub(1)
-    };
-    Some(sibling.and_then(|sibling| children.get(sibling)))
+fn sibling_of(doc: &Document, nid: NodeId, next: bool) -> Option<Option<NodeId>> {
+    let links = doc.links(nid)?;
+    if links.kind == wave_dom::NodeKind::ShadowRoot {
+        return None;
+    }
+    if links.parent.is_none() {
+        return Some(None);
+    }
+    Some(crate::dom::tree::adjacent_sibling(doc, nid, next, false))
 }
 
 fn peek_triple(value: &JsValue, brand: &mut Option<i32>, mask: &mut u32) -> Option<JsValue> {
@@ -317,11 +290,14 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
     }
 
     fn text(&self, node: u32) -> Option<Option<String>> {
-        self.with_node(node, |doc, nid| collect_text(doc, nid).map(Some))
+        self.with_node(node, |doc, nid| {
+            doc.links(nid)?;
+            Some(Some(doc.text_content(nid)))
+        })
     }
 
     fn parent(&self, node: u32) -> Option<Option<u32>> {
-        let parent = self.with_node(node, |doc, nid| Some(doc.get_node(nid)?.parent_id()))?;
+        let parent = self.with_node(node, |doc, nid| Some(doc.links(nid)?.parent))?;
         match parent {
             Some(id) => Some(self.external(id)),
             None => Some(None),

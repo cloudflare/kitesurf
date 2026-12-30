@@ -100,3 +100,48 @@ fn nan_producing_math_functions_censor_to_zero() {
         Some("30px")
     );
 }
+
+fn fragment_rect(dom: &crate::DomHandle, selector: &str) -> [f32; 4] {
+    let handle = dom.query_selector(selector).expect("query ok") as u32;
+    let node = dom.resolve_node_id(handle).expect("live node");
+    let doc = dom.doc_for_test().borrow();
+    let rect = crate::layout::geometry::bounding_rect_for_node(&doc, node);
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+#[test]
+fn infinite_calc_values_clamp_to_finite_layout_bounds() {
+    let html = r#"<!DOCTYPE html><style>body{margin:0}div{height:10px;background:red}</style>
+    <div id=a style="width:calc(infinity * 1px)"></div>
+    <div id=b style="width:calc(infinity * 1px + infinity * 1%)"></div>
+    <div id=c style="width:calc(infinity * 1%)"></div>
+    <div id=d style="width:calc(-infinity * 1px)"></div>
+    <div id=e style="margin-left:calc(-infinity * 1%)"></div>
+    <div id=f style="margin-left:calc(min(1px, -infinity * 1%))"></div>
+    <div id=g style="margin-left:calc(-infinity * 1px)"></div>
+    <div id=h style="width:calc(min(1px, -infinity * 1%))"></div>"#;
+    let dom = crate::DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let max = 33_554_432.0_f32;
+    for (id, field, expected) in [
+        ("#a", 2usize, max),
+        ("#b", 2, max),
+        ("#c", 2, max),
+        ("#d", 2, 0.0),
+        ("#e", 0, -max),
+        ("#f", 0, -max),
+        ("#g", 0, -max),
+        ("#h", 2, 0.0),
+    ] {
+        let rect = fragment_rect(&dom, id);
+        assert!(
+            rect.iter().all(|value| value.is_finite()),
+            "{id} has a non-finite fragment: {rect:?}"
+        );
+        assert!(
+            (rect[field] - expected).abs() <= 1.0,
+            "{id} field {field}: expected {expected}, got {rect:?}"
+        );
+    }
+}

@@ -7,7 +7,29 @@
 
 #![cfg(test)]
 
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
+use wave_dom::NodeId;
+use wave_layout::fragment::LineItem;
+
+fn decoration_count(doc: &WaveDoc, target: NodeId) -> usize {
+    let tree = doc.layout.fragments();
+    let fragments = doc
+        .iter_nodes()
+        .flat_map(|(node, _)| tree.fragments_for_node(node).iter().copied());
+    let lines = fragments
+        .filter_map(|frag_id| tree.get(frag_id))
+        .flat_map(|fragment| tree.lines_for(fragment));
+    lines
+        .flat_map(|line| tree.line_items(line))
+        .filter_map(|item| match item {
+            LineItem::InlineBoxDecoration {
+                node_id: Some(id), ..
+            } if *id == target => Some(()),
+            _ => None,
+        })
+        .count()
+}
 
 #[test]
 fn inline_block_anchor_emits_no_fragment_for_its_own_box() {
@@ -31,30 +53,19 @@ nav a.btn {
 
     let dom = DomHandle::new(html, "https://test.example/");
     dom.resolve_layout();
-    let report = dom.debug_dump_inline_layouts();
-    eprintln!("=== inline-block anchor report ===\n{}", report);
-
-    let bad_lines: Vec<&str> = report
-        .lines()
-        .filter(|l| l.contains("<a>") && !l.contains("0 fragment(s)"))
-        .collect();
-
-    assert!(
-        bad_lines.is_empty(),
-        "display:inline-block <a> should not emit a span fragment for itself; \
-         got these <a>-with-fragment lines:\n{}\n\
-         Full report:\n{}\n\
-         If a fragment is emitted, the inline-span box-decoration painter \
-         (target/vendor-patched/blitz-paint-0.3.0-alpha.2/src/text_box_decorations.rs) will draw a SECOND \
-         border around the inner text rect, on top of the block-level \
-         border at the border-box edge — the visible 'double border' bug. \
-         Fix: ensure \
-         target/vendor-patched/blitz-dom-0.3.0-alpha.2/src/stylo_to_parley.rs::extract_box_decorations \
-         gates on `display.inside() == Flow` so inline-block / inline-flex / \
-         inline-grid / inline-table all return empty decorations.",
-        bad_lines.join("\n"),
-        report,
-    );
+    let doc = dom.doc_for_test().borrow();
+    let anchors = doc
+        .query_selector_all(doc.root(), "a.btn")
+        .expect("selector parses");
+    assert!(!anchors.is_empty(), "the fixture has inline-block anchors");
+    for anchor in anchors {
+        let count = decoration_count(&doc, anchor);
+        assert_eq!(
+            count, 0,
+            "display:inline-block <a> should not emit an inline box decoration for itself; \
+             a second decoration draws a second border over the block border"
+        );
+    }
 }
 
 #[test]
@@ -77,23 +88,15 @@ a.pill {
 
     let dom = DomHandle::new(html, "https://test.example/");
     dom.resolve_layout();
-    let report = dom.debug_dump_inline_layouts();
-    eprintln!("=== true inline anchor report ===\n{}", report);
-
-    let p_line = report
-        .lines()
-        .find(|l| l.contains("<p>") && l.contains("fragment(s)"))
-        .expect("<p> should host an inline layout");
-    eprintln!("p line: {}", p_line);
-    assert!(
-        !p_line.contains("0 fragment(s)"),
-        "<p> containing an inline <a class=pill> with border should emit \
-         exactly 1 fragment (for the <a>). Got: {}. \
-         If this line says 0 fragment(s), the gate in \
-         target/vendor-patched/blitz-dom-0.3.0-alpha.2/src/stylo_to_parley.rs::extract_box_decorations \
-         was tightened too far — it should let `display: inline` (outside=Inline, \
-         inside=Flow) through.",
-        p_line,
+    let doc = dom.doc_for_test().borrow();
+    let anchor = doc
+        .query_selector(doc.root(), "a.pill")
+        .expect("selector parses")
+        .expect("the inline anchor exists");
+    assert_eq!(
+        decoration_count(&doc, anchor),
+        1,
+        "a true inline <a class=pill> with border should emit exactly one decoration"
     );
 }
 
@@ -117,18 +120,16 @@ nav a.btn {
 
     let dom = DomHandle::new(html, "https://test.example/");
     dom.resolve_layout();
-    let report = dom.debug_dump_inline_layouts();
-    eprintln!("=== inline-flex anchor report ===\n{}", report);
-
-    let bad_lines: Vec<&str> = report
-        .lines()
-        .filter(|l| l.contains("<a>") && !l.contains("0 fragment(s)"))
-        .collect();
-    assert!(
-        bad_lines.is_empty(),
-        "display:inline-flex <a> should not emit a span fragment for itself; \
-         got:\n{}\nFull report:\n{}",
-        bad_lines.join("\n"),
-        report,
-    );
+    let doc = dom.doc_for_test().borrow();
+    let anchors = doc
+        .query_selector_all(doc.root(), "a.btn")
+        .expect("selector parses");
+    assert!(!anchors.is_empty(), "the fixture has inline-flex anchors");
+    for anchor in anchors {
+        let count = decoration_count(&doc, anchor);
+        assert_eq!(
+            count, 0,
+            "display:inline-flex <a> should not emit an inline box decoration for itself"
+        );
+    }
 }

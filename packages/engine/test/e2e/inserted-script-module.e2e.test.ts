@@ -135,7 +135,7 @@ test("a module that fails to parse fires load and does not run", async ({ page }
   expect(await settled(page, 1)).toEqual({ events: ["load:syntax.js"], ran: [] });
 }, 60_000);
 
-test("an inserted module past the source byte budget fires error", async ({ page }) => {
+test("a large inserted module runs", async ({ page }) => {
   await page.goto(docUrl(inserter(["big.js"])), { waitUntil: "load" });
-  expect(await settled(page, 1)).toEqual({ events: ["error:big.js"], ran: [] });
+  expect(await settled(page, 1)).toEqual({ events: ["load:big.js"], ran: ["big"] });
 }, 60_000);

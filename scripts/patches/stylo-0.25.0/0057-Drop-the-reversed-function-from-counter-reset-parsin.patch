@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 11:09:43 +0000
+Subject: [PATCH] Drop the reversed() function from counter-reset parsing
+
+counter-reset: reversed(name) is not a supported value, so the declaration must not parse.
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ values/specified/counters.rs | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/values/specified/counters.rs b/values/specified/counters.rs
+index 4cc8f30..eb10a11 100644
+--- a/values/specified/counters.rs
++++ b/values/specified/counters.rs
+@@ -82,12 +82,6 @@ fn parse_counters(
+     loop {
+         let (name, is_reversed) = match input.next() {
+             Ok(Token::Ident(ident)) => (CustomIdent::from_ident(ident, &["none"])?, false),
+-            Ok(Token::Function(name))
+-                if counter_type == CounterType::Reset && name.eq_ignore_ascii_case("reversed") =>
+-            {
+-                input
+-                    .parse_nested_block(|input| Ok((CustomIdent::parse(input, &["none"])?, true)))?
+-            },
+             Ok(..) => {
+                 return Err(ParseError::unexpected_token());
+             },

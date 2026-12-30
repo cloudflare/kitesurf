@@ -3,8 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // An XHR response parses into a document: responseXML for XML, and response for
-// responseType "document", which also takes HTML. XML goes through DOMParser's parser, so these
-// checks avoid documentElement, which that parser wraps in html.
+// responseType "document", which also takes HTML.
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 

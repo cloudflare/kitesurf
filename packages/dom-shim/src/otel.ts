@@ -274,6 +274,10 @@ export function armKsOtel(on: boolean): void {
   armed = !!on;
 }
 
+export function isKsOtelArmed(): boolean {
+  return armed;
+}
+
 export function ksSpan<T>(name: string, attrs: Attributes | null, fn: () => T): T {
   if (!armed) return fn();
   return ksTracer.startActiveSpan(name, attrs ? { attributes: attrs } : {}, (span: Span) => {

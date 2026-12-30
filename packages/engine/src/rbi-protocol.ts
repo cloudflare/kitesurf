@@ -64,6 +64,24 @@ export function engineOwnedBytes(value: unknown, maxBytes: number): Uint8Array |
   return copy;
 }
 
+/** Like `engineOwnedBytes` for internal RPC replies: a full, unshared Uint8Array is returned
+ * without copying; shared buffers and subarrays are copied, empty views become empty. */
+export function engineOwnedBytesFromInternal(value: unknown, maxBytes: number): Uint8Array | null {
+  if (!ArrayBuffer.isView(value) || !(value instanceof Uint8Array)) return null;
+  const length = typedArrayLength(value);
+  if (length === null || length > maxBytes) return null;
+  if (length === 0) return new Uint8Array(0);
+  const buffer = value.buffer;
+  if (
+    buffer instanceof ArrayBuffer &&
+    value.byteOffset === 0 &&
+    value.byteLength === buffer.byteLength
+  ) {
+    return value;
+  }
+  return engineOwnedBytes(value, maxBytes);
+}
+
 // A missing-resource request is [count u32 LE] then [kind u8][hash u64 LE] per item.
 export const MISSING_RESOURCE_LIST_HEADER_BYTES = 4;
 export const MISSING_RESOURCE_LIST_KIND_BYTES = 1;

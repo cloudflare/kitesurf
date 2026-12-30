@@ -25,7 +25,7 @@ import { getWheelQueue, stopAndRemoveWheelQueue, type WheelQueue } from "./wheel
 import {
   DeliveredKeys,
   dropAlreadySent,
-  engineOwnedBytes,
+  engineOwnedBytesFromInternal,
   MAX_MISSING_RESOURCE_LIST_B64_CHARS,
   MISSING_RESOURCE_LIST_ENTRY_BYTES,
   MISSING_RESOURCE_LIST_HEADER_BYTES,
@@ -108,21 +108,21 @@ function ledgerFor(stream: Stream, generation: number): DeliveredKeys {
   return stream.resources;
 }
 
-// Both fields cross an untrusted RPC boundary: validate and copy before reading or calling
-// anything on them. No producer caps a scene or a getPaintResources batch.
+// Both fields arrive from the internal renderer RPC: validate them, copying only shared,
+// subarray or detached views. No producer caps a scene or a getPaintResources batch.
 function ownSceneReply(
   ctx: DispatchCtx,
   stream: Stream,
   reply: RecordSceneReply,
   resources: DeliveredKeys,
 ): RecordSceneReply {
-  const scene = engineOwnedBytes(reply.scene, MAX_CONCURRENT_READ_BYTES);
+  const scene = engineOwnedBytesFromInternal(reply.scene, MAX_CONCURRENT_READ_BYTES);
   if (!scene) {
     const oversized = oversizedSceneBytes(reply.scene);
     if (oversized !== null) warnSceneBudget(stream, oversized);
     return { ...reply, scene: new Uint8Array(0), resourceBatch: null };
   }
-  const batch = engineOwnedBytes(reply.resourceBatch, MAX_CONCURRENT_READ_BYTES);
+  const batch = engineOwnedBytesFromInternal(reply.resourceBatch, MAX_CONCURRENT_READ_BYTES);
   if (!batch || batch.length === 0) return { ...reply, scene, resourceBatch: null };
   const fresh = dropAlreadySent(batch, resources);
   if (fresh.length === 0) return { ...reply, scene, resourceBatch: null };

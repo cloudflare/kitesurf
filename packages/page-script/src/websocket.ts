@@ -6,6 +6,8 @@
 
 import { ksGlobal, ksGlobalByKey, shimEventCtor, state } from "./state.ts";
 import { markTrustedWebSocketUpgrade } from "./fetch-shim.ts";
+import { cancelResponseBody } from "./native-http.ts";
+import { trustedFetch } from "./trusted-fetch.ts";
 
 type AnyFn = (...args: unknown[]) => unknown;
 
@@ -60,8 +62,10 @@ export function installWebSocketFacade(): void {
       const raw = String(url ?? "");
       let base: string | undefined;
       try {
-        base = ksGlobal.document?.baseURI;
-      } catch {}
+        base = ksGlobal.document?.baseURI || state.pageUrl || undefined;
+      } catch {
+        base = state.pageUrl || undefined;
+      }
       let parsed: URL;
       try {
         parsed = new URL(raw, base);
@@ -96,13 +100,11 @@ export function installWebSocketFacade(): void {
         if (protoList) headers["Sec-WebSocket-Protocol"] = protoList;
         // The facade's handshake needs the two headers the fetch shim strips from page requests.
         const init = markTrustedWebSocketUpgrade({ headers });
-        const resp: Response | null | undefined = await (ksGlobal.fetch as typeof globalThis.fetch)(
-          fetchUrl,
-          init,
-        );
-        const socket = resp?.webSocket ?? null;
+        const resp: Response = await trustedFetch(fetchUrl, init);
+        const socket = resp.webSocket ?? null;
         if (!socket) {
-          this._fail("WebSocket upgrade failed: HTTP " + (resp?.status ?? "?"));
+          cancelResponseBody(resp);
+          this._fail("WebSocket upgrade failed: HTTP " + resp.status);
           return;
         }
         if (this._closeRequested) {

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 15:23:00 +0000
+Subject: [PATCH] Parse column-height in the columns shorthand
+
+---
+ properties/shorthands.rs   | 24 ++++++++++++++++++------
+ properties/shorthands.toml |  2 +-
+ 2 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/properties/shorthands.rs b/properties/shorthands.rs
+index 188e535..d98c0ef 100644
+--- a/properties/shorthands.rs
++++ b/properties/shorthands.rs
+@@ -835,7 +835,7 @@ pub mod columns {
+     pub use crate::properties::generated::shorthands::columns::*;
+
+     use super::*;
+-    use crate::properties::longhands::{column_count, column_width};
++    use crate::properties::longhands::{column_count, column_height, column_width, column_wrap};
+
+     pub fn parse_value(
+         context: &ParserContext,
+@@ -876,9 +876,16 @@ pub mod columns {
+         if values == 0 || values > 2 {
+             Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+         } else {
++            let column_height = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
++                Some(column_height::parse(context, input)?)
++            } else {
++                None
++            };
+             Ok(expanded! {
+                 column_count: unwrap_or_initial!(column_count),
+                 column_width: unwrap_or_initial!(column_width),
++                column_height: unwrap_or_initial!(column_height),
++                column_wrap: column_wrap::get_initial_specified_value(),
+             })
+         }
+     }
+@@ -889,12 +896,17 @@ pub mod columns {
+             W: fmt::Write,
+         {
+             if self.column_width.is_auto() {
+-                return self.column_count.to_css(dest);
+-            }
+-            self.column_width.to_css(dest)?;
+-            if !self.column_count.is_auto() {
+-                dest.write_char(' ')?;
+                 self.column_count.to_css(dest)?;
++            } else {
++                self.column_width.to_css(dest)?;
++                if !self.column_count.is_auto() {
++                    dest.write_char(' ')?;
++                    self.column_count.to_css(dest)?;
++                }
++            }
++            if !self.column_height.is_auto() {
++                dest.write_str(" / ")?;
++                self.column_height.to_css(dest)?;
+             }
+             Ok(())
+         }
+diff --git a/properties/shorthands.toml b/properties/shorthands.toml
+index e73a862..57a2952 100644
+--- a/properties/shorthands.toml
++++ b/properties/shorthands.toml
+@@ -502,6 +502,6 @@ sub_properties = ["outline-color", "outline-style", "outline-width"]
+ spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
+
+ [columns]
+-sub_properties = ["column-width", "column-count"]
++sub_properties = ["column-width", "column-count", "column-height", "column-wrap"]
+ spec = "https://drafts.csswg.org/css-multicol/#propdef-columns"
+ servo_pref = "layout.css.columns.enabled"

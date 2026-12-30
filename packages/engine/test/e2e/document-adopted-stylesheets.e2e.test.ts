@@ -79,6 +79,21 @@ test("document adopted sheets survive a body rewrite", async ({ page }) => {
   });
 });
 
+test("an adopted sheet applies nested rules and what follows an open bracket", async ({ page }) => {
+  await setContent(page, `<div class=a><p id=p>x</p></div><i id=i>x</i>`);
+  const result = await page.evaluate(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(
+      ".a { color: red; & #p { color: rgb(0, 128, 0); } }" +
+        "#i { width: [1px }" +
+        "#i { color: rgb(0, 0, 255); }",
+    );
+    document.adoptedStyleSheets = [sheet];
+    return ["p", "i"].map((id) => getComputedStyle(document.getElementById(id)!).color);
+  });
+  expect(result).toEqual(["rgb(0, 128, 0)", "rgb(0, 0, 255)"]);
+});
+
 // A data: stylesheet is CORS-same-origin, so its sheet is readable and editable like a normal
 // same-origin sheet.
 test("a data: stylesheet is not treated as cross-origin", async ({ page }) => {

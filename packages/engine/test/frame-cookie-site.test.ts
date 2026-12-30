@@ -44,7 +44,7 @@ afterEach(() => {
   spawned.length = 0;
 });
 
-async function frameDocumentCookies(cookieSiteOrigin: string) {
+async function frameDocumentCookies(cookieSiteOrigin: string, startedBy?: string) {
   const seen: Request[] = [];
   const jar = createCookieJar();
   for (const [name, attrs] of [
@@ -82,6 +82,7 @@ async function frameDocumentCookies(cookieSiteOrigin: string) {
       ancestorOrigins: [{ kind: "tuple", origin: "https://parent.test" }],
       parentOrigin: "https://parent.test",
       cookieSiteOrigin,
+      startedBy,
       fontProfile: "noto",
     },
   );
@@ -93,6 +94,19 @@ async function frameDocumentCookies(cookieSiteOrigin: string) {
     .sort();
   return { names, spawnedSite: spawned[0]?.cookieSiteOrigin };
 }
+
+// The document a frame's script goes to is requested by that script, and only then belongs to
+// the embedder's site again.
+describe("a frame that navigates itself under a same-site top level", () => {
+  const TOP = "https://www.frame.test";
+  it.each([
+    ["https://ads.test", ["none"]],
+    ["null", ["none"]],
+    ["https://other.frame.test", ["dflt", "lax", "none", "strict"]],
+  ])("sends the cookies that a request from %s may carry", async (startedBy, names) => {
+    expect(await frameDocumentCookies(TOP, startedBy)).toEqual({ names, spawnedSite: TOP });
+  });
+});
 
 describe("an out-of-process frame's SameSite context", () => {
   it("sends only SameSite=None cookies under a cross-site top level", async () => {

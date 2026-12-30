@@ -23,6 +23,11 @@ import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
 import { OWN_COLLECTIONS } from "./own-collections.mjs";
 import { addRunU32BranchHints } from "./wasm-branch-hints.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
+import {
+  rewriteArrayGlue,
+  rewriteGetStringFromWasm,
+  rewritePassStringToWasm,
+} from "./wasm-str-glue.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_DIR = resolve(ROOT, "packages/core");
@@ -52,6 +57,8 @@ const reuseWasm = Boolean(process.env.KITESURF_REUSE_WASM);
 // Bazel compiles the wasm itself (rules_rust) and hands this script the raw wasm:
 // only the post-passes run, with the tools named by WASM_BINDGEN_BIN/WASM_OPT_BIN.
 const memprof = process.argv.includes("--memprof");
+const keepNames =
+  process.argv.includes("--keep-names") || process.env.KITESURF_KEEP_WASM_NAMES === "1";
 if (process.env.KITESURF_MEMPROF && !memprof) {
   console.error("[build-wasm] use `pnpm run build:wasm:memprof` for the Bazel memprof build");
   process.exit(2);
@@ -85,6 +92,7 @@ function shouldRebuild() {
     SELF,
     resolve(dirname(SELF), "get-patched-vendor-crates.mjs"),
     resolve(dirname(SELF), "get-wasm-bindgen.mjs"),
+    resolve(dirname(SELF), "wasm-str-glue.mjs"),
     resolve(ROOT, "scripts/wasm-bindgen/Cargo.toml"),
     resolve(ROOT, "scripts/wasm-bindgen/src/main.rs"),
     resolve(dirname(SELF), "wasm-opt.mjs"),
@@ -228,7 +236,9 @@ if (memprof) {
       WASM_OPT,
       [
         "-O3",
-        "-g",
+        ...(keepNames ? ["-g"] : []),
+        // Pack the data segments: drops alignment padding and dead gaps in `.rodata`.
+        "--memory-packing",
         // Unlimited single-caller inlining merged cold helpers (`Realm::create`, `host_trap_get`,
         // `next_no_skip`) into hot Boa functions; 150 cut cold/parse CPU for +1.9 KB gzip-9.
         "--one-caller-inline-max-function-size=150",
@@ -236,6 +246,10 @@ if (memprof) {
         "--enable-bulk-memory",
         "--enable-nontrapping-float-to-int",
         "--enable-sign-ext",
+        "--enable-multivalue",
+        "--enable-tail-call",
+        "--enable-extended-const",
+        "--enable-reference-types",
         "--enable-exception-handling",
         WASM_OUT,
         "-o",
@@ -458,6 +472,44 @@ console.log("[build-wasm] post-pass: capture queueMicrotask for the futures exec
   }
 }
 
+console.log("[build-wasm] post-pass: fast-path short ascii getStringFromWasm0");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const rewritten = rewriteGetStringFromWasm(original);
+  if (rewritten === original) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    writeFileSync(gluePath, rewritten);
+    console.log("[build-wasm]   rewrote getStringFromWasm0 short ascii decode");
+  }
+}
+
+console.log("[build-wasm] post-pass: fast-path passStringToWasm0");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const rewritten = rewritePassStringToWasm(original);
+  if (rewritten === original) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    writeFileSync(gluePath, rewritten);
+    console.log("[build-wasm]   rewrote passStringToWasm0 string encoding");
+  }
+}
+
+console.log("[build-wasm] post-pass: capture array, DataView, and import helpers");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const rewritten = rewriteArrayGlue(original);
+  if (rewritten !== original) writeFileSync(gluePath, rewritten);
+  console.log(
+    rewritten === original
+      ? "[build-wasm]   marker present; skipping"
+      : "[build-wasm]   rewrote array views, copies, DataView, and imports",
+  );
+}
 // REFLECT-INTRINSICS-PASS-BEGIN
 console.log("[build-wasm] post-pass: capture Reflect intrinsics in imports");
 {

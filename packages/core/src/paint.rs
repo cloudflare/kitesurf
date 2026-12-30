@@ -12,15 +12,18 @@ pub(crate) mod font_container;
 pub(crate) mod png_fast;
 pub(crate) mod screenshot;
 pub(crate) mod canvas2d;
+pub(crate) mod canvas_svg;
 pub(crate) mod pdf;
 #[cfg(all(
     feature = "pdf",
     any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
 ))]
 pub(crate) mod pdf_paint;
+pub(crate) mod damage;
 pub(crate) mod render;
 pub(crate) mod canvas;
 pub(crate) mod print;
+pub(crate) mod wave_sink;
 
 #[cfg(test)]
 mod tests;

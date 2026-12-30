@@ -119,6 +119,23 @@ class FakeDom {
   childIdAt(id: number, index: number): number {
     return this.nodes[id]?.childIds[index] ?? -1;
   }
+  lastChildId(id: number): number {
+    return this.nodes[id]?.childIds.at(-1) ?? -1;
+  }
+  elementChildIdAt(id: number, index: number): number {
+    return this.elementChildIds(id)[index] ?? -1;
+  }
+  childElementCount(id: number): number {
+    return this.elementChildIds(id).length;
+  }
+  adjacentSiblingId(id: number, forward: boolean): number {
+    const siblings = this.nodes[this.parentId(id)]?.childIds ?? [];
+    const index = siblings.indexOf(id);
+    return index < 0 ? -1 : (siblings[index + (forward ? 1 : -1)] ?? -1);
+  }
+  subtreeContent(): number {
+    return 0;
+  }
   parentId(id: number): number {
     return this.nodes[id]?.parent ?? -1;
   }
@@ -175,6 +192,9 @@ class FakeDom {
       iframes: [],
       scripts: [],
     };
+  }
+  querySelectorInSubtree(): number {
+    return -1;
   }
   querySelectorAllInSubtree(): number[] {
     return [];

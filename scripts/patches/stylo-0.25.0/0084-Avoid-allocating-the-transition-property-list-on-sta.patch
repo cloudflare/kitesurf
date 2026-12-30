@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sun, 27 Dec 2026 04:03:15 +0000
+Subject: [PATCH] Avoid allocating the transition property list on static pages
+
+With no running transitions and no transition specified, start_transitions_if_applicable
+returned an empty set after collecting and reversing every transitionable longhand.
+Return early in that case and iterate the transition-property indices in reverse directly,
+so later entries still win without a heap allocation.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/mod.rs             | 21 +++++++++++++++++++--
+ properties/properties.mako.rs |  5 +++++
+ servo/animation.rs            | 17 +++++++----------
+ 3 files changed, 31 insertions(+), 12 deletions(-)
+
+diff --git a/properties/mod.rs b/properties/mod.rs
+index ddd80b8..954a197 100644
+--- a/properties/mod.rs
++++ b/properties/mod.rs
+@@ -1831,6 +1831,8 @@ pub struct TransitionPropertyIterator<'a> {
+     style: &'a ComputedValues,
+     index_range: core::ops::Range<usize>,
+     longhand_iterator: Option<NonCustomPropertyIterator<LonghandId>>,
++    longhand_index: usize,
++    reverse: bool,
+ }
+
+ impl<'a> TransitionPropertyIterator<'a> {
+@@ -1840,6 +1842,16 @@ impl<'a> TransitionPropertyIterator<'a> {
+             style,
+             index_range: 0..style.get_ui().transition_property_count(),
+             longhand_iterator: None,
++            longhand_index: 0,
++            reverse: false,
++        }
++    }
++
++    /// Create a `TransitionPropertyIterator` that yields later entries first.
++    pub fn from_style_reversed(style: &'a ComputedValues) -> Self {
++        Self {
++            reverse: true,
++            ..Self::from_style(style)
+         }
+     }
+ }
+@@ -1863,13 +1875,17 @@ impl<'a> Iterator for TransitionPropertyIterator<'a> {
+                 if let Some(longhand_id) = longhand_iterator.next() {
+                     return Some(TransitionPropertyIteration {
+                         property: OwnedPropertyDeclarationId::Longhand(longhand_id),
+-                        index: self.index_range.start - 1,
++                        index: self.longhand_index,
+                     });
+                 }
+                 self.longhand_iterator = None;
+             }
+
+-            let index = self.index_range.next()?;
++            let index = if self.reverse {
++                self.index_range.next_back()?
++            } else {
++                self.index_range.next()?
++            };
+             match self.style.get_ui().transition_property_at(index) {
+                 TransitionProperty::NonCustom(id) => {
+                     match id.longhand_or_shorthand() {
+@@ -1883,6 +1899,7 @@ impl<'a> Iterator for TransitionPropertyIterator<'a> {
+                             // In the other cases, we set up our state so that we are ready to
+                             // compute the next value of the iterator and then loop (equivalent
+                             // to calling self.next()).
++                            self.longhand_index = index;
+                             self.longhand_iterator = Some(shorthand_id.longhands());
+                         },
+                     }
+diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
+index e3c6e35..5d4e2fb 100644
+--- a/properties/properties.mako.rs
++++ b/properties/properties.mako.rs
+@@ -1891,6 +1891,11 @@ impl ComputedValues {
+     pub fn transition_properties<'a>(&'a self) -> TransitionPropertyIterator<'a> {
+         TransitionPropertyIterator::from_style(self)
+     }
++
++    /// Create a reversed `TransitionPropertyIterator` for this style's transition properties.
++    pub fn transition_properties_reversed<'a>(&'a self) -> TransitionPropertyIterator<'a> {
++        TransitionPropertyIterator::from_style_reversed(self)
++    }
+ }
+
+ #[cfg(feature = "servo")]
+diff --git a/servo/animation.rs b/servo/animation.rs
+index 6271648..55c3bc6 100644
+--- a/servo/animation.rs
++++ b/servo/animation.rs
+@@ -1947,6 +1947,11 @@ pub fn start_transitions_if_applicable(
+     new_style: &Arc<ComputedValues>,
+     animation_state: &mut ElementAnimationSet,
+ ) -> PropertyDeclarationIdSet {
++    // With no existing transitions and no transition specified, nothing can start or cancel.
++    if animation_state.transitions.is_empty() && !new_style.get_ui().specifies_transitions() {
++        return PropertyDeclarationIdSet::default();
++    }
++
+     // See <https://www.w3.org/TR/css-transitions-1/#transitions>
+     // "If a property is specified multiple times in the value of transition-property
+     // (either on its own, via a shorthand that contains it, or via the all value),
+@@ -1955,17 +1960,9 @@ pub fn start_transitions_if_applicable(
+     // that calls for animating that property."
+     // See Example 3 of <https://www.w3.org/TR/css-transitions-1/#transitions>
+     //
+-    // Reversing the transition order here means that transitions defined later in the list
+-    // have preference, in accordance with the specification.
+-    //
+-    // TODO: It would be better to be able to do this without having to allocate an array.
+-    // We should restructure the code or make `transition_properties()` return a reversible
+-    // iterator in order to avoid the allocation.
+-    let mut transition_properties = new_style.transition_properties().collect::<Vec<_>>();
+-    transition_properties.reverse();
+-
++    // Iterating in reverse gives transitions defined later in the list preference.
+     let mut properties_that_transition = PropertyDeclarationIdSet::default();
+-    for transition in transition_properties {
++    for transition in new_style.transition_properties_reversed() {
+         let physical_property = transition
+             .property
+             .as_borrowed()

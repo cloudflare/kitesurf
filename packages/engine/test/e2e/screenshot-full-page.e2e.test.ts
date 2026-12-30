@@ -10,9 +10,9 @@ import { setContent } from "./set-content";
 
 // SHA-256 values captured from the unbanded renderer (PNG hashes reflect the fast PNG encoder).
 const UNBANDED_RENDERER_HASHES = {
-  viewportPng: "2005c367638d5082fc41c29f304bd24ce68c7538377941e110907b6477d8fa4a",
-  viewportJpeg: "645a57555b8d76990b63e8fc3f4ae28c71d8d07f23e6499e329e3a553f7f3188",
-  tallClipPng: "7366af85fb105926893a6fcf8aaad50c548a2d99a8eadf181a9af23522aa2d5d",
+  viewportPng: "499821361b21e10aec05665d4db4fad50cb63587a18e84fee99b638869938676",
+  viewportJpeg: "a4ace3c850737d3dc488c26d8de2d356fb1414f6ba8d313a55582a9033d4f663",
+  tallClipPng: "3bb506b989a16d35964bfc0d4aeab4ed183b25fff033ab33f50bdd652bad5e4e",
 } as const;
 
 const VIEWPORT = { width: 1280, height: 720 };
@@ -28,6 +28,36 @@ function pngDimensions(data: string): number[] {
 const tallPage = (height: number) =>
   `<body style="margin:0"><div style="width:1280px;height:${height}px;` +
   `background:linear-gradient(red,blue)"></div></body>`;
+
+const GRADIENT_POINTS: [number, number, [number, number, number]][] = [
+  [0, 0, [11, 16, 38]],
+  [1200, 100, [27, 44, 107]],
+  [100, 700, [21, 33, 80]],
+  [640, 690, [28, 44, 108]],
+];
+const IMAGE_POINTS: [number, number, [number, number, number]][] = [
+  [140, 550, [41, 67, 163]],
+  [85, 515, [254, 251, 247]],
+];
+const near = (got: number[], want: number[], tolerance = 8) =>
+  got.slice(0, 3).every((v, i) => Math.abs(v - (want[i] ?? 0)) <= tolerance);
+
+function jpegSize(bytes: Uint8Array): [number, number] {
+  for (let i = 2; i + 9 < bytes.length;) {
+    if (bytes[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const marker = bytes[i + 1] ?? 0;
+    if (marker >= 0xc0 && marker <= 0xc3)
+      return [
+        ((bytes[i + 7] ?? 0) << 8) | (bytes[i + 8] ?? 0),
+        ((bytes[i + 5] ?? 0) << 8) | (bytes[i + 6] ?? 0),
+      ];
+    i += 2 + (((bytes[i + 2] ?? 0) << 8) | (bytes[i + 3] ?? 0));
+  }
+  throw new Error("no JPEG SOF marker");
+}
 
 test("screenshot encodings match the unbanded renderer", async ({ page, cdpSession }) => {
   await page.setViewport(VIEWPORT);
@@ -51,16 +81,40 @@ test("screenshot encodings match the unbanded renderer", async ({ page, cdpSessi
     timeout: 30_000,
   });
 
-  const encodings = [
-    ["viewportPng", { format: "png" }],
-    ["viewportJpeg", { format: "jpeg", quality: 80 }],
-    ["tallClipPng", { format: "png", clip: { x: 0, y: 0, width: 1280, height: 2560, scale: 1 } }],
-  ] as const;
-  for (const [name, params] of encodings) {
-    const screenshot = await cdpSession.send("Page.captureScreenshot", params);
-    const hash = createHash("sha256").update(Buffer.from(screenshot.data, "base64")).digest("hex");
-    expect(hash, `${name} SHA-256`).toBe(UNBANDED_RENDERER_HASHES[name]);
-  }
+  const png = await cdpSession.send("Page.captureScreenshot", { format: "png" });
+  const pngBytes = Buffer.from(png.data, "base64");
+  expect(createHash("sha256").update(pngBytes).digest("hex"), "viewportPng SHA-256").toBe(
+    UNBANDED_RENDERER_HASHES.viewportPng,
+  );
+  const decoded = await decodePng(Uint8Array.from(pngBytes));
+  expect([decoded.width, decoded.height]).toEqual([1280, 720]);
+  for (const [x, y, want] of GRADIENT_POINTS)
+    expect(near(pixel(decoded, x, y), want), `gradient at ${x},${y}`).toBe(true);
+  for (const [x, y, want] of IMAGE_POINTS)
+    expect(near(pixel(decoded, x, y), want), `image at ${x},${y}`).toBe(true);
+  // The card is painted: its interior differs from the gradient behind it.
+  expect(near(pixel(decoded, 900, 300), [21, 30, 64], 12)).toBe(true);
+
+  const jpeg = await cdpSession.send("Page.captureScreenshot", { format: "jpeg", quality: 80 });
+  const jpegBytes = Buffer.from(jpeg.data, "base64");
+  expect(createHash("sha256").update(jpegBytes).digest("hex"), "viewportJpeg SHA-256").toBe(
+    UNBANDED_RENDERER_HASHES.viewportJpeg,
+  );
+  expect(jpegSize(Uint8Array.from(jpegBytes))).toEqual([1280, 720]);
+
+  const clip = await cdpSession.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { x: 0, y: 0, width: 1280, height: 2560, scale: 1 },
+  });
+  const clipBytes = Buffer.from(clip.data, "base64");
+  expect(createHash("sha256").update(clipBytes).digest("hex"), "tallClipPng SHA-256").toBe(
+    UNBANDED_RENDERER_HASHES.tallClipPng,
+  );
+  const tall = await decodePng(Uint8Array.from(clipBytes));
+  expect([tall.width, tall.height]).toEqual([1280, 2560]);
+  // The clip is the same render as the viewport, extended downward.
+  expect(near(pixel(tall, 1200, 100), [27, 44, 107])).toBe(true);
+  expect(near(pixel(tall, 1200, 2500), [180, 132, 111], 12)).toBe(true);
 }, 120_000);
 
 test("captures full content and tall clips without changing the viewport", async ({

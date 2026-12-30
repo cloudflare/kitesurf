@@ -21,7 +21,8 @@ fn text_of(inner: &str) -> String {
     };
     assert!(id > 0, "target element must exist for {inner:?}");
     let doc = dom.doc.borrow();
-    crate::dom::inner_text::inner_text(&doc, crate::blitz_node_id(id as u32)).expect("rendered")
+    let node = dom.resolve_node_id(id as u32).expect("mapped node");
+    crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout)).expect("rendered")
 }
 
 #[test]
@@ -154,7 +155,8 @@ fn closed_details_matches_only_html_elements_and_the_unnamespaced_open() {
         dom.set_viewport(800, 600);
         dom.resolve_layout();
         let doc = dom.doc.borrow();
-        crate::dom::inner_text::inner_text(&doc, crate::blitz_node_id(t)).expect("rendered")
+        let node = dom.resolve_node_id(t).expect("mapped node");
+        crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout)).expect("rendered")
     };
     let html = "http://www.w3.org/1999/xhtml";
     let summary = |dom: &DomHandle, parent: u32, ns: &str, label: &str| {
@@ -263,5 +265,31 @@ fn display_none_root_is_not_rendered() {
     let id = dom.query_selector("#t").unwrap_or(-1);
     assert!(id > 0);
     let doc = dom.doc.borrow();
-    assert!(crate::dom::inner_text::inner_text(&doc, crate::blitz_node_id(id as u32)).is_none());
+    let node = dom.resolve_node_id(id as u32).expect("mapped node");
+    assert!(crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout)).is_none());
+}
+
+#[test]
+fn skipped_contents_have_no_inner_text() {
+    let dom = DomHandle::new(
+        "<!DOCTYPE html><details id=a><p id=p>hid<b id=b>den</b></p></details>\
+         <details id=s><summary>S</summary><input id=i></details>\
+         <div id=cv style='content-visibility:hidden'><span id=cs>cv</span></div>\
+         <div id=outer>tail<div id=inner-cv style='content-visibility:hidden'>gone</div></div>",
+        "https://example.com/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let text = |selector: &str| {
+        let id = dom.query_selector(selector).expect("selector parses");
+        let doc = dom.doc.borrow();
+        let node = dom.resolve_node_id(id as u32).expect("mapped node");
+        crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout)).expect("rendered")
+    };
+    assert_eq!(text("#a"), "");
+    assert_eq!(text("#p"), "");
+    assert_eq!(text("#cv"), "");
+    assert_eq!(text("#cs"), "");
+    assert_eq!(text("#s"), "S");
+    assert_eq!(text("#outer"), "tail");
 }

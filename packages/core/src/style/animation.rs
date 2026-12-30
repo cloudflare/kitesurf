@@ -7,8 +7,17 @@
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
-use crate::style::transitions::{AnimationEvent, TransitionEvent};
 use crate::style::waapi::parse_timing;
+
+fn take_events<T: serde::Serialize>(
+    events: &std::cell::RefCell<Vec<T>>,
+) -> Result<JsValue, JsError> {
+    let drained: Vec<T> = match events.try_borrow_mut() {
+        Ok(mut events) => std::mem::take(&mut *events),
+        Err(_) => Vec::new(),
+    };
+    serde_wasm_bindgen::to_value(&drained).map_err(|error| JsError::new(&error.to_string()))
+}
 
 #[wasm_bindgen]
 impl DomHandle {
@@ -43,7 +52,7 @@ impl DomHandle {
             .map_err(|_| JsError::new("document is busy"))?;
         self.waapi
             .borrow_mut()
-            .set_effect(doc.as_ref(), id, target, keyframes_json, timing)
+            .set_effect(&doc, id, target, keyframes_json, timing)
             .map_err(|e| JsError::new(&e))?;
         drop(doc);
         self.layout_dirty.set(true);
@@ -114,14 +123,13 @@ impl DomHandle {
     /// `armTransitionDrain(true/false)` in page-script.
     #[wasm_bindgen(js_name = "setAnimationEventsRequested")]
     pub fn set_animation_events_requested(&self, requested: bool) {
-        let was = self.animation_events_requested.get();
-        self.animation_events_requested.set(requested);
+        let was = self.animation_events_requested.replace(requested);
         if requested && !was {
             if let (Ok(doc), Ok(mut states)) = (
                 self.doc.try_borrow(),
                 self.animation_states.try_borrow_mut(),
             ) {
-                crate::style::transitions::refresh_tracked_ranks(doc.as_ref(), &mut states);
+                crate::style::transitions::refresh_tracked_ranks(&doc, &mut states);
             }
         } else if !requested {
             self.animation_events.borrow_mut().clear();
@@ -132,20 +140,12 @@ impl DomHandle {
     /// `resolveLayout`; a resolve here would re-cascade every running animation on each tick.
     #[wasm_bindgen(js_name = "takeTransitionEvents")]
     pub fn take_transition_events(&self) -> Result<JsValue, JsError> {
-        let drained: Vec<TransitionEvent> = match self.transition_events.try_borrow_mut() {
-            Ok(mut e) => std::mem::take(&mut *e),
-            Err(_) => Vec::new(),
-        };
-        serde_wasm_bindgen::to_value(&drained).map_err(|e| JsError::new(&e.to_string()))
+        take_events(&self.transition_events)
     }
 
     /// Does not resolve, like `takeTransitionEvents`.
     #[wasm_bindgen(js_name = "takeAnimationEvents")]
     pub fn take_animation_events(&self) -> Result<JsValue, JsError> {
-        let drained: Vec<AnimationEvent> = match self.animation_events.try_borrow_mut() {
-            Ok(mut e) => std::mem::take(&mut *e),
-            Err(_) => Vec::new(),
-        };
-        serde_wasm_bindgen::to_value(&drained).map_err(|e| JsError::new(&e.to_string()))
+        take_events(&self.animation_events)
     }
 }

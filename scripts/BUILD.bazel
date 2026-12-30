@@ -128,6 +128,7 @@ js_library(
         "own-collections.mjs",
         "wasm-branch-hints.mjs",
         "wasm-opt.mjs",
+        "wasm-str-glue.mjs",
     ],
     visibility = [
         "//packages/core/pkg:__pkg__",
@@ -515,6 +516,7 @@ node_test(
             "page-script-startup-input.test.mjs",
             "page-script-frame-bitmap-gate.test.mjs",
             "realm-image.test.mjs",
+            "page-script-document-url.test.mjs",
             "wpt-compare.test.mjs",
         ],
     ),
@@ -552,6 +554,7 @@ node_test(
         "//packages/engine:startup_input_generator_source",
         "//packages/page-script:font_loader_source",
         "//packages/page-script:startup_probe_source",
+        "//packages/script-gate:pkg",
     ],
 )
 
@@ -562,6 +565,17 @@ node_test(
         "page-script-font-loader.test.mjs",
         "//:node_modules/typescript",
         "//packages/page-script:font_loader_source",
+        "//packages/script-gate:pkg",
+    ],
+)
+
+node_test(
+    name = "page_script_document_url_test",
+    args = ["page-script-document-url.test.mjs"],
+    data = [
+        "page-script-document-url.test.mjs",
+        "//:node_modules/typescript",
+        "//packages/page-script:document_url_source",
     ],
 )
 

@@ -4,9 +4,8 @@
 
 #![cfg(test)]
 
-use blitz_dom::CopyStyleGetters as _;
 use crate::DomHandle;
-use blitz_dom::NodeId;
+use wave_dom::NodeId;
 
 const HTML: &str = r##"<!DOCTYPE html>
 <html><body><div id="host"></div><p id="sibling">light</p></body></html>"##;
@@ -19,6 +18,14 @@ fn host_id(dom: &DomHandle) -> u32 {
 
 fn internal_id(dom: &DomHandle, external: u32) -> NodeId {
     dom.resolve_node_id(external).expect("node handle is live")
+}
+
+fn box_size(dom: &DomHandle, node_id: u32) -> (f32, f32) {
+    let internal = internal_id(dom, node_id);
+    let doc = dom.doc_for_test().borrow();
+    doc.layout
+        .bounding_client_rect(internal)
+        .map_or((0.0, 0.0), |rect| (rect.width, rect.height))
 }
 
 #[test]
@@ -111,11 +118,7 @@ fn dropping_a_host_frees_its_shadow_subtree() {
     assert!(dom.append_child_node(root, span));
     assert_eq!(dom.node_count(), baseline + 2, "root + span added");
 
-    {
-        let mut doc = dom.doc.borrow_mut();
-        let mut mutr = doc.mutate();
-        mutr.remove_and_drop_node(internal_id(&dom, host));
-    }
+    assert!(dom.drop_node(host));
     assert_eq!(
         dom.node_count(),
         baseline - 1,
@@ -137,26 +140,9 @@ fn shadow_content_is_styled_and_inherits_through_the_flat_tree() {
     assert!(dom.append_child_node(root, span));
     dom.resolve_layout();
 
-    let doc = dom.doc.borrow();
-    let span_styles = doc
-        .get_node(internal_id(&dom, span))
-        .expect("span alive")
-        .primary_styles()
-        .expect("the style traversal must reach shadow content via the flat tree");
-    let host_styles = doc
-        .get_node(internal_id(&dom, host))
-        .expect("host alive")
-        .primary_styles()
-        .expect("host styled");
-    let sibling_styles = doc
-        .get_node(internal_id(&dom, sibling))
-        .expect("sibling alive")
-        .primary_styles()
-        .expect("sibling styled");
-
-    let span_color = format!("{:?}", span_styles.clone_color());
-    let host_color = format!("{:?}", host_styles.clone_color());
-    let sibling_color = format!("{:?}", sibling_styles.clone_color());
+    let span_color = color_of(&dom, span);
+    let host_color = color_of(&dom, host);
+    let sibling_color = color_of(&dom, sibling);
     assert_eq!(span_color, host_color, "shadow span inherits host color");
     assert_ne!(
         span_color, sibling_color,
@@ -178,33 +164,20 @@ fn shadow_content_lays_out_and_light_children_do_not() {
     assert!(dom.append_child_node(root, sdiv));
     dom.resolve_layout();
 
-    let doc = dom.doc.borrow();
-    let sdiv_layout = doc
-        .get_node(internal_id(&dom, sdiv))
-        .expect("sdiv alive")
-        .final_layout();
     assert_eq!(
-        (sdiv_layout.size.width, sdiv_layout.size.height),
+        box_size(&dom, sdiv),
         (120.0, 40.0),
         "shadow content gets real boxes via the flat tree"
     );
 
-    let host_layout = doc
-        .get_node(internal_id(&dom, host))
-        .expect("host alive")
-        .final_layout();
+    let host_size = box_size(&dom, host);
     assert!(
-        host_layout.size.height >= 40.0,
-        "host box contains its shadow content (got {:?})",
-        host_layout.size
+        host_size.1 >= 40.0,
+        "host box contains its shadow content (got {host_size:?})"
     );
 
-    let light_layout = doc
-        .get_node(internal_id(&dom, light))
-        .expect("light alive")
-        .final_layout();
     assert_eq!(
-        (light_layout.size.width, light_layout.size.height),
+        box_size(&dom, light),
         (0.0, 0.0),
         "unslotted light children don't render"
     );
@@ -271,13 +244,8 @@ fn build_shadow_tree(dom: &DomHandle, root: u32, css: &str) -> u32 {
 }
 
 fn color_of(dom: &DomHandle, node_id: u32) -> String {
-    let doc = dom.doc.borrow();
-    let styles = doc
-        .get_node(internal_id(dom, node_id))
-        .expect("node alive")
-        .primary_styles()
-        .expect("node styled");
-    format!("{:?}", styles.clone_color())
+    dom.computed_style_value(node_id, "color")
+        .expect("node styled")
 }
 
 #[test]
@@ -295,13 +263,13 @@ fn shadow_styles_are_scoped_in_both_directions() {
 
     let shadow_color = color_of(&dom, shadow_span);
     let light_color = color_of(&dom, light_span);
-    assert!(
-        shadow_color.contains("0.015686275"),
-        "shadow rule styles shadow content (rgb(4,5,6) has g=5/255): {shadow_color}"
+    assert_eq!(
+        shadow_color, "rgb(4, 5, 6)",
+        "shadow rule styles shadow content"
     );
-    assert!(
-        light_color.contains("0.02745098"),
-        "document rule keeps styling light content (rgb(7,8,9) has b=9/255): {light_color}"
+    assert_eq!(
+        light_color, "rgb(7, 8, 9)",
+        "document rule keeps styling light content"
     );
     assert_ne!(
         shadow_color, light_color,
@@ -318,9 +286,9 @@ fn nth_child_matches_direct_children_of_a_shadow_root() {
     dom.resolve_layout();
 
     let color = color_of(&dom, span);
-    assert!(
-        color.contains("0.015686275"),
-        "nth-child counts shadow-root children: {color}"
+    assert_eq!(
+        color, "rgb(4, 5, 6)",
+        "nth-child counts shadow-root children"
     );
 }
 
@@ -335,9 +303,9 @@ fn host_pseudo_class_styles_the_host_from_inside() {
     dom.resolve_layout();
 
     let host_color = color_of(&dom, host);
-    assert!(
-        host_color.contains("0.047058824"),
-        ":host styles the host element (rgb(11,12,13) has g=12/255): {host_color}"
+    assert_eq!(
+        host_color, "rgb(11, 12, 13)",
+        ":host styles the host element"
     );
     assert_eq!(
         color_of(&dom, shadow_span),
@@ -358,13 +326,14 @@ fn removing_a_shadow_style_unregisters_its_rules() {
     let root = dom.attach_shadow(host, "open") as u32;
     let shadow_span = build_shadow_tree(&dom, root, "span { color: rgb(4, 5, 6); }");
     dom.resolve_layout();
-    assert!(color_of(&dom, shadow_span).contains("0.015686275"));
+    assert_eq!(color_of(&dom, shadow_span), "rgb(4, 5, 6)");
 
     let style_id = dom.child_ids(root)[0];
     assert!(dom.remove_node(style_id));
     dom.resolve_layout();
-    assert!(
-        !color_of(&dom, shadow_span).contains("0.015686275"),
+    assert_ne!(
+        color_of(&dom, shadow_span),
+        "rgb(4, 5, 6)",
         "rules from a removed shadow <style> must stop applying"
     );
 }
@@ -384,8 +353,9 @@ fn shadow_root_inner_html_parses_with_host_context() {
     let kids = dom.child_ids(root);
     assert_eq!(kids.len(), 2, "style + span parsed into the root");
     assert!(dom.outer_html(root).contains("shadowed"));
-    assert!(
-        color_of(&dom, kids[1]).contains("0.015686275"),
+    assert_eq!(
+        color_of(&dom, kids[1]),
+        "rgb(4, 5, 6)",
         "the scoped style applies to the parsed shadow content"
     );
 }
@@ -436,15 +406,13 @@ fn named_and_default_slots_assign_and_render() {
     let default_slot = find_in_subtree(&dom, root, "slot:not([name])");
 
     let doc = dom.doc.borrow();
-    let named = doc.get_node(internal_id(&dom, named_slot)).unwrap();
     assert_eq!(
-        named.assigned_nodes().map(|nodes| &nodes[..]),
+        doc.assigned_nodes(internal_id(&dom, named_slot)),
         Some(&[internal_id(&dom, span)][..]),
         "named slot gets the slot=a child"
     );
-    let default = doc.get_node(internal_id(&dom, default_slot)).unwrap();
     assert_eq!(
-        default.assigned_nodes().map(|nodes| &nodes[..]),
+        doc.assigned_nodes(internal_id(&dom, default_slot)),
         Some(
             &[
                 internal_id(&dom, text),
@@ -455,31 +423,27 @@ fn named_and_default_slots_assign_and_render() {
         "default slot gets text + un-attributed elements, in host order"
     );
     assert_eq!(
-        doc.get_node(internal_id(&dom, span))
-            .unwrap()
-            .assigned_slot(),
+        doc.assigned_slot(internal_id(&dom, span)),
         Some(internal_id(&dom, named_slot)),
         "slottable back-pointer"
     );
+    drop(doc);
 
+    let doc = dom.doc.borrow();
     let fallback_p = doc
-        .get_node(internal_id(&dom, default_slot))
-        .unwrap()
-        .children()
+        .children(internal_id(&dom, default_slot))
         .first()
+        .copied()
         .unwrap();
+    let fallback_ext = dom.external_node_id(fallback_p);
+    drop(doc);
     assert_eq!(
-        (doc.get_node(fallback_p).unwrap().final_layout().size.height),
+        box_size(&dom, fallback_ext).1,
         0.0,
         "fallback content must not render while nodes are assigned"
     );
-    let block_size = doc
-        .get_node(internal_id(&dom, block))
-        .unwrap()
-        .final_layout()
-        .size;
     assert_eq!(
-        (block_size.width, block_size.height),
+        box_size(&dom, block),
         (60.0, 25.0),
         "slotted light content renders through the slot"
     );
@@ -497,38 +461,27 @@ fn empty_slots_render_fallback_until_content_arrives() {
     dom.resolve_layout();
 
     let slot = find_in_subtree(&dom, root, "slot");
-    {
+    let fb = {
         let doc = dom.doc.borrow();
         let fb = doc
-            .get_node(internal_id(&dom, slot))
-            .unwrap()
-            .children()
+            .children(internal_id(&dom, slot))
             .first()
+            .copied()
             .unwrap();
-        let size = doc.get_node(fb).unwrap().final_layout().size;
-        assert_eq!((size.width, size.height), (80.0, 30.0), "fallback renders");
-    }
+        dom.external_node_id(fb)
+    };
+    assert_eq!(box_size(&dom, fb), (80.0, 30.0), "fallback renders");
 
     let div = dom.create_element("div");
     assert!(dom.set_attribute(div, "style", "width: 50px; height: 20px;"));
     assert!(dom.append_child_node(host, div));
     dom.resolve_layout();
-    let doc = dom.doc.borrow();
-    let host_size = doc
-        .get_node(internal_id(&dom, host))
-        .unwrap()
-        .final_layout()
-        .size;
+    let host_size = box_size(&dom, host);
     assert_eq!(
-        host_size.height, 20.0,
+        host_size.1, 20.0,
         "host box holds exactly the assigned div; the 30px fallback is gone"
     );
-    let size = doc
-        .get_node(internal_id(&dom, div))
-        .unwrap()
-        .final_layout()
-        .size;
-    assert_eq!((size.width, size.height), (50.0, 20.0), "assigned renders");
+    assert_eq!(box_size(&dom, div), (50.0, 20.0), "assigned renders");
 }
 
 #[test]
@@ -547,37 +500,41 @@ fn nested_slot_rebuilds_when_light_children_change_after_layout() {
     assert!(dom.append_child_node(host, div));
     dom.resolve_layout();
     let content = find_in_subtree(&dom, root, "#content");
-    {
-        let doc = dom.doc.borrow();
-        let size = doc
-            .get_node(internal_id(&dom, div))
-            .unwrap()
-            .final_layout()
-            .size;
-        assert_eq!(
-            (size.width, size.height),
-            (50.0, 20.0),
-            "late slottable renders"
-        );
-        let content_h = doc
-            .get_node(internal_id(&dom, content))
-            .unwrap()
-            .final_layout()
-            .size
-            .height;
-        assert_eq!(content_h, 20.0, "slot container holds the late slottable");
-    }
+    assert_eq!(box_size(&dom, div), (50.0, 20.0), "late slottable renders");
+    assert_eq!(
+        box_size(&dom, content).1,
+        20.0,
+        "slot container holds the late slottable"
+    );
 
     assert!(dom.remove_node(div));
     dom.resolve_layout();
-    let doc = dom.doc.borrow();
-    let content_h = doc
-        .get_node(internal_id(&dom, content))
-        .unwrap()
-        .final_layout()
-        .size
-        .height;
-    assert_eq!(content_h, 0.0, "slot container drops the removed slottable");
+    assert_eq!(
+        box_size(&dom, content).1,
+        0.0,
+        "slot container drops the removed slottable"
+    );
+}
+
+#[test]
+fn slotted_text_changes_resize_the_shadow_element_around_the_slot() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let text = dom.create_text_node("Buy");
+    assert!(dom.append_child_node(host, text));
+    let root = build_slotted_tree(
+        &dom,
+        host,
+        r#"<div id="wrap" style="width: max-content"><slot></slot></div>"#,
+    );
+    dom.resolve_layout();
+    let wrap = find_in_subtree(&dom, root, "#wrap");
+    let before = box_size(&dom, wrap).0;
+
+    assert!(dom.set_node_text(text, "Buy everything"));
+    dom.resolve_layout();
+    let after = box_size(&dom, wrap).0;
+    assert!(after > before, "{before} -> {after}");
 }
 
 #[test]
@@ -596,26 +553,15 @@ fn slotted_selector_and_inheritance_come_from_the_slot() {
     dom.resolve_layout();
 
     let slot = find_in_subtree(&dom, root, "slot");
-    let doc = dom.doc.borrow();
-    let span_styles = doc
-        .get_node(internal_id(&dom, span))
-        .unwrap()
-        .primary_styles()
-        .expect("slotted content styled");
-    let slot_color = format!(
-        "{:?}",
-        doc.get_node(internal_id(&dom, slot))
-            .unwrap()
-            .primary_styles()
-            .expect("slot styled")
-            .clone_color()
-    );
+    let span_color = color_of(&dom, span);
+    let slot_color = color_of(&dom, slot);
     assert_eq!(
-        format!("{:?}", span_styles.clone_color()),
-        slot_color,
+        span_color, slot_color,
         "slotted content inherits from its slot, not the host"
     );
-    let bg = format!("{:?}", span_styles.get_background().background_color);
+    let bg = dom
+        .computed_style_value(span, "background-color")
+        .expect("background color");
     assert!(
         bg.contains("31") || bg.contains("0.12156863"),
         "::slotted() rule from the shadow sheet applies: {bg}"
@@ -638,9 +584,7 @@ fn slot_attribute_change_reassigns() {
     {
         let doc = dom.doc.borrow();
         assert_eq!(
-            doc.get_node(internal_id(&dom, span))
-                .unwrap()
-                .assigned_slot(),
+            doc.assigned_slot(internal_id(&dom, span)),
             Some(internal_id(&dom, default_slot)),
             "no slot attr -> default slot"
         );
@@ -650,17 +594,12 @@ fn slot_attribute_change_reassigns() {
     dom.resolve_layout();
     let doc = dom.doc.borrow();
     assert_eq!(
-        doc.get_node(internal_id(&dom, span))
-            .unwrap()
-            .assigned_slot(),
+        doc.assigned_slot(internal_id(&dom, span)),
         Some(internal_id(&dom, named_slot)),
         "slot attr flip moves the assignment"
     );
     assert_eq!(
-        doc.get_node(internal_id(&dom, default_slot))
-            .unwrap()
-            .assigned_nodes()
-            .map(|nodes| &nodes[..]),
+        doc.assigned_nodes(internal_id(&dom, default_slot)),
         Some(&[][..]),
         "old slot loses it"
     );
@@ -802,14 +741,10 @@ fn restyle_inside_a_slotted_subtree_reaches_the_style_traversal() {
 
     assert!(dom.set_attribute(child, "style", "display: block; width: 50px; height: 20px"));
     dom.resolve_layout();
-    let doc = dom.doc.borrow();
-    let node = doc.get_node(internal_id(&dom, child)).unwrap();
-    let display = node
-        .primary_styles()
-        .map(|s| format!("{:?}", s.clone_display()));
-    let size = node.final_layout().size;
+    let display = dom.computed_style_value(child, "display");
+    let size = box_size(&dom, child);
     assert_eq!(
-        (size.width, size.height),
+        size,
         (50.0, 20.0),
         "revealed child gets its box (display {display:?})"
     );
@@ -832,12 +767,7 @@ fn freeing_a_slot_clears_its_slottables_assigned_slot() {
     assert!(dom.set_node_text(text, "changed"));
     dom.resolve_layout();
     let doc = dom.doc.borrow();
-    assert_eq!(
-        doc.get_node(internal_id(&dom, span))
-            .unwrap()
-            .assigned_slot(),
-        None
-    );
+    assert_eq!(doc.assigned_slot(internal_id(&dom, span)), None);
 }
 
 #[test]
@@ -938,4 +868,140 @@ fn shadow_roots_in_follows_materialized_template_contents() {
     assert!(dom.set_template_contents(template, contents));
 
     assert_eq!(dom.shadow_roots_in(host), vec![root]);
+}
+
+fn descendants_preorder(dom: &DomHandle, root: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack: Vec<u32> = dom.child_ids(root).into_iter().rev().collect();
+    while let Some(id) = stack.pop() {
+        out.push(id);
+        let children = dom.child_ids(id);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+fn rect_option(dom: &DomHandle, node_id: u32) -> Option<(f32, f32, f32, f32)> {
+    let internal = internal_id(dom, node_id);
+    let doc = dom.doc_for_test().borrow();
+    doc.layout
+        .bounding_client_rect(internal)
+        .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+}
+
+fn assert_matching_tree_layout(
+    dom: &DomHandle,
+    parsed_root: u32,
+    cloned_root: u32,
+    parsed_box_origin: u32,
+    cloned_box_origin: u32,
+    label: &str,
+) {
+    let parsed_nodes = descendants_preorder(dom, parsed_root);
+    let cloned_nodes = descendants_preorder(dom, cloned_root);
+    assert_eq!(parsed_nodes.len(), cloned_nodes.len());
+    let parsed_origin = rect_option(dom, parsed_box_origin).expect("parsed origin box");
+    let cloned_origin = rect_option(dom, cloned_box_origin).expect("cloned origin box");
+    let mut boxes_checked = 0usize;
+    for (&parsed, &cloned) in parsed_nodes.iter().zip(cloned_nodes.iter()) {
+        assert_same_computed_values(dom, parsed, cloned);
+        let parsed_rect = rect_option(dom, parsed);
+        let cloned_rect = rect_option(dom, cloned);
+        assert_eq!(
+            parsed_rect.is_some(),
+            cloned_rect.is_some(),
+            "{label} box presence differs for {parsed} and {cloned}"
+        );
+        if let (Some(pr), Some(cr)) = (parsed_rect, cloned_rect) {
+            boxes_checked += 1;
+            assert_eq!(
+                (pr.2, pr.3),
+                (cr.2, cr.3),
+                "{label} box size differs for {parsed} and {cloned}"
+            );
+            assert_eq!(
+                (pr.0 - parsed_origin.0, pr.1 - parsed_origin.1),
+                (cr.0 - cloned_origin.0, cr.1 - cloned_origin.1),
+                "{label} box offset differs for {parsed} and {cloned}"
+            );
+        }
+    }
+    assert!(
+        boxes_checked >= 4,
+        "{label} expected layout boxes for .card and three .item nodes, got {boxes_checked}"
+    );
+}
+
+fn assert_same_computed_values(dom: &DomHandle, parsed: u32, cloned: u32) {
+    for prop in ["color", "background-color", "width", "height", "margin-top"] {
+        assert_eq!(
+            dom.computed_style_value(parsed, prop),
+            dom.computed_style_value(cloned, prop),
+            "property {prop} differs for {parsed} and {cloned}"
+        );
+    }
+}
+
+#[test]
+fn cloned_subtree_matches_parsed_copy_in_style_and_layout_boxes() {
+    let doc_css = r#"
+.card { width: 210px; height: 90px; margin-top: 5px; color: rgb(10, 20, 30); background-color: rgb(40, 50, 60); }
+#only { width: 220px; height: 80px; margin-top: 7px; color: rgb(70, 80, 90); background-color: rgb(100, 110, 120); }
+[style] { width: 230px; height: 70px; margin-top: 9px; color: rgb(130, 140, 150); background-color: rgb(160, 170, 180); }
+.item:nth-child(2) { width: 50px; height: 20px; margin-top: 3px; color: rgb(1, 2, 3); background-color: rgb(4, 5, 6); }
+"#;
+    let card = r#"<div class="card" id="only" style="padding-top: 7px; color: rgb(1, 2, 3)"><div class="item">one</div><div class="item">two</div><div class="item">three</div></div>"#;
+    let html = format!(
+        r##"<!DOCTYPE html><html><head><style>{doc_css}</style></head><body><div id="parsed-wrap">{card}</div><div id="clone-wrap"></div><div id="shadow-parsed"></div><div id="shadow-cloned"></div></body></html>"##
+    );
+    let dom = DomHandle::new(&html, "https://test.example/");
+    let parsed_wrap = dom.query_selector("#parsed-wrap").expect("query") as u32;
+    let clone_wrap = dom.query_selector("#clone-wrap").expect("query") as u32;
+    let shadow_parsed_host = dom.query_selector("#shadow-parsed").expect("query") as u32;
+    let shadow_cloned_host = dom.query_selector("#shadow-cloned").expect("query") as u32;
+    let light_template = dom.child_ids(parsed_wrap)[0];
+
+    let shadow_css = concat!(
+        ".card { width: 190px; height: 60px; margin-top: 4px; color: rgb(20, 30, 40); background-color: rgb(50, 60, 70); } ",
+        "#only { width: 200px; height: 50px; margin-top: 6px; color: rgb(80, 90, 100); background-color: rgb(110, 120, 130); } ",
+        ".item:nth-child(2) { width: 40px; height: 18px; margin-top: 2px; color: rgb(7, 8, 9); background-color: rgb(10, 11, 12); }",
+    );
+    let shadow_parsed_root = build_slotted_tree(
+        &dom,
+        shadow_parsed_host,
+        &format!("<style>{shadow_css}</style>{card}"),
+    );
+    let shadow_cloned_root = dom.attach_shadow(shadow_cloned_host, "open") as u32;
+    let shadow_style = dom.create_element("style");
+    assert!(dom.append_child_node(shadow_style, dom.create_text_node(shadow_css)));
+    assert!(dom.append_child_node(shadow_cloned_root, shadow_style));
+    let shadow_template = find_in_subtree(&dom, shadow_parsed_root, ".card");
+
+    let light_clone = dom.deep_clone_node(light_template);
+    assert!(light_clone != 0);
+    assert!(dom.append_child_node(clone_wrap, light_clone));
+    let shadow_clone = dom.deep_clone_node(shadow_template);
+    assert!(shadow_clone != 0);
+    assert!(dom.append_child_node(shadow_cloned_root, shadow_clone));
+
+    dom.resolve_layout();
+
+    assert_matching_tree_layout(
+        &dom,
+        parsed_wrap,
+        clone_wrap,
+        parsed_wrap,
+        clone_wrap,
+        "light",
+    );
+    assert_matching_tree_layout(
+        &dom,
+        shadow_parsed_root,
+        shadow_cloned_root,
+        shadow_parsed_host,
+        shadow_cloned_host,
+        "shadow",
+    );
 }

@@ -123,24 +123,9 @@ function failingPageStream(failure, state) {
   );
 }
 
-/** A stream whose first frame claims a 33 MiB scene, past the renderer's limit. */
-function oversizedPageStream(state) {
-  return new ReadableStream({
-    start(controller) {
-      const header = new Uint8Array(4);
-      new DataView(header.buffer).setUint32(0, 33 * 1024 * 1024, true);
-      controller.enqueue(header);
-    },
-    cancel() {
-      state.sourceFreed++;
-    },
-  });
-}
-
 function harness(failure) {
   const state = { pages: 0, sourceFreed: 0, pdfFreed: 0 };
-  const pages =
-    failure === "oversized" ? oversizedPageStream(state) : failingPageStream(failure, state);
+  const pages = failingPageStream(failure, state);
   const renderer = loadRenderer(failingRasterizer(failure, state));
   const port = {
     recordPdfScenes: async () => ({ pages, pageCount: 3 }),
@@ -173,17 +158,6 @@ for (const { failure, stage, recordedPages, pdfFreed } of FAILURE_CASES) {
     assert.equal(state.resumed, 1);
   });
 }
-
-test("renderer rejects an oversized scene as a record-stage PDF error", async () => {
-  const { renderer, port, state } = harness("oversized");
-  const result = await renderer.renderPdf(port, {}, async () => null);
-
-  assert.equal(result.stage, "record");
-  assert.match(result.error, /PDF scene exceeds 32 MiB limit/);
-  assert.equal(state.sourceFreed, 1);
-  assert.equal(state.pages, 0);
-  assert.equal(state.pdfFreed, 1);
-});
 
 test("renderer cancellation releases the page gate and a subsequent PDF render succeeds", async () => {
   const state = {

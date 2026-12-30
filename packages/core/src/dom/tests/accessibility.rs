@@ -77,6 +77,31 @@ fn accessibility_visibility_scan_prunes_display_none_but_visits_hidden_descendan
 }
 
 #[test]
+fn skipped_contents_are_recorded_as_display_none() {
+    let dom = DomHandle::new(
+        "<details id='closed'><p id='inside'>hid</p></details>\
+         <div id='hidden' style='content-visibility:hidden'><span id='child'>cv</span></div>",
+        "https://example.test/",
+    );
+    let inside = node_id(&dom, "#inside");
+    let closed = node_id(&dom, "#closed");
+    let child = node_id(&dom, "#child");
+    let hidden = node_id(&dom, "#hidden");
+    let result = dom.not_rendered_ids();
+    assert!(result.display_none.contains(&inside));
+    assert!(!result.display_none.contains(&closed));
+    assert!(result.display_none.contains(&child));
+    assert!(!result.display_none.contains(&hidden));
+}
+
+#[test]
+fn an_area_outside_a_map_has_no_rendered_link() {
+    let dom = DomHandle::new("<area href='/a' alt='a'>", "https://example.test/");
+    let area = node_id(&dom, "area");
+    assert!(dom.not_rendered_ids().display_none.contains(&area));
+}
+
+#[test]
 fn accessibility_visibility_scan_preserves_reverse_sibling_order() {
     let dom = DomHandle::new(
         "<div id='first' style='display:none'></div>\
@@ -262,7 +287,7 @@ fn accessibility_full_handles_5000_nested_elements_without_layout() {
 }
 
 #[test]
-fn blitz_parent_links_cover_children_and_shadow_roots() {
+fn parent_links_cover_children_and_shadow_roots() {
     let dom = DomHandle::new("<div id='host'><i>light</i></div>", "https://example.test/");
     let host = node_id(&dom, "#host");
     let shadow_root = u32::try_from(dom.attach_shadow(host, "open")).unwrap();
@@ -270,25 +295,28 @@ fn blitz_parent_links_cover_children_and_shadow_roots() {
     assert!(dom.append_child_node(shadow_root, shadow_child));
 
     let doc = dom.doc.borrow();
-    let mut pending = vec![doc.root_node().id()];
+    let mut pending = vec![doc.root()];
     while let Some(parent_id) = pending.pop() {
-        let parent = doc.get_node(parent_id).unwrap();
-        for child_id in parent.children() {
-            let child = doc.get_node(child_id).unwrap();
-            assert_eq!(child.parent_id(), Some(parent_id), "child {child_id:?}");
+        for child_id in doc.children(parent_id) {
+            assert_eq!(
+                doc.links(child_id).and_then(|links| links.parent),
+                Some(parent_id),
+                "child {child_id:?}"
+            );
             pending.push(child_id);
         }
-        if let Some(shadow_id) = parent.attached_shadow_root_id() {
-            let shadow = doc.get_node(shadow_id).unwrap();
-            assert_eq!(shadow.parent_id(), Some(parent_id));
-            let blitz_dom::NodeData::ShadowRoot(data) = &shadow.data else {
-                panic!("attached shadow root has ShadowRoot data");
-            };
+        if let Some(shadow_id) = doc.attached_shadow_root_id(parent_id) {
+            assert_eq!(
+                doc.links(shadow_id).and_then(|links| links.parent),
+                Some(parent_id)
+            );
+            let data = doc
+                .shadow_root_data(shadow_id)
+                .expect("attached shadow root has ShadowRoot data");
             assert_eq!(data.host, parent_id);
-            for child_id in shadow.children() {
-                let child = doc.get_node(child_id).unwrap();
+            for child_id in doc.children(shadow_id) {
                 assert_eq!(
-                    child.parent_id(),
+                    doc.links(child_id).and_then(|links| links.parent),
                     Some(shadow_id),
                     "shadow child {child_id:?}"
                 );
@@ -296,6 +324,7 @@ fn blitz_parent_links_cover_children_and_shadow_roots() {
             }
         }
     }
+    drop(doc);
     assert!(dom.resolve_node_id(shadow_child).is_some());
 }
 
@@ -540,6 +569,45 @@ fn accessibility_scoped_partial_and_children() {
         request(serde_json::json!({"method":"ancestors","frameId":"F","nodeId":a})),
         ancestors
     );
+}
+
+#[test]
+fn button_input_labels_are_ax_children_only() {
+    let dom = DomHandle::new(
+        r#"<input id=b type=button value="Go" aria-label="Next"><input type=SUBMIT>
+           <input type=reset><input type=submit value=""><input type=image alt="Image">"#,
+        "https://example.test/",
+    );
+    let button = node_id(&dom, "#b");
+    let read = |request: serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(&build_json(&dom, &request.to_string()).unwrap()).unwrap()
+    };
+    let children = || read(serde_json::json!({"method":"children","axId":button.to_string()}));
+    let first = children();
+    let label = &first["nodes"][0];
+    assert_eq!(label["role"]["value"], "StaticText");
+    assert_eq!(label["name"]["value"], "Go");
+    assert_eq!(label["parentId"], button.to_string());
+    assert!(label.get("backendDOMNodeId").is_none());
+    let query = read(serde_json::json!({"method":"query","role":"StaticText"}));
+    let names: Vec<_> = query["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["name"]["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Go", "Submit", "Reset"]);
+    let full = ax_request("full");
+    let stream = start_accessibility_with_budget(&dom, &full, 1 << 20).unwrap();
+    assert_eq!(
+        drain_start(stream, &dom, 7),
+        build_json(&dom, &full).unwrap().as_bytes()
+    );
+    assert!(dom.set_attribute(button, "value", "New"));
+    let updated = children();
+    assert_eq!(updated["nodes"][0]["nodeId"], label["nodeId"]);
+    assert_eq!(updated["nodes"][0]["name"]["value"], "New");
+    assert_eq!(dom.child_count(button), 0);
 }
 
 #[test]
@@ -1061,4 +1129,38 @@ fn accessibility_marks_the_controls_a_container_disables() {
     assert_eq!(state("#option-disabled"), (true, false));
     assert_eq!(state("#option-in-group"), (true, false));
     assert_eq!(state("#option-in-select"), (true, true));
+}
+
+fn partial_name(dom: &DomHandle, selector: &str) -> String {
+    let id = node_id(dom, selector);
+    let request = serde_json::json!({"method": "partial", "frameId": "F", "nodeId": id});
+    let reply: serde_json::Value =
+        serde_json::from_str(&build_json(dom, &request.to_string()).unwrap()).unwrap();
+    reply["nodes"][0]["name"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn labelledby_text_is_cut_at_the_name_budget() {
+    let text = "x".repeat(1024 * 1024);
+    let source = format!("<div id='t'>{text}</div><button id='b' aria-labelledby='t'></button>");
+    let dom = DomHandle::new(&source, "https://example.test/");
+    assert_eq!(partial_name(&dom, "#b"), "x".repeat(64 * 1024));
+}
+
+#[test]
+fn a_short_name_ignores_whitespace_beyond_the_budget() {
+    let spaces = " ".repeat(1024 * 1024);
+    let source = format!(
+        "<div id='t'>  Hello{spaces}World  </div>\
+         <button id='b' aria-labelledby='t'></button>\
+         <label for='i'>  Field{spaces}One  </label><input id='i'>\
+         <label>  Wrapped{spaces}Two  <input id='w'></label>"
+    );
+    let dom = DomHandle::new(&source, "https://example.test/");
+    assert_eq!(partial_name(&dom, "#b"), "Hello World");
+    assert_eq!(partial_name(&dom, "#i"), "Field One");
+    assert_eq!(partial_name(&dom, "#w"), "Wrapped Two");
 }

@@ -49,6 +49,44 @@ fn fixed_in_ancestor(declaration: &str) -> String {
 }
 
 #[test]
+fn a_block_keeps_its_positioned_inline_offset_parent() {
+    let dom = DomHandle::new(
+        r#"<!doctype html><section style="padding:20px 35px;border:4px solid">
+           <span id="parent" style="position:relative"><div id="target"
+           style="width:110px;height:26px;margin:10px 0 0 12px"></div></span></section>"#,
+        "https://example.test/",
+    );
+    dom.resolve_layout();
+    let parent = query_selector_id(&dom, "#parent");
+    let target = query_selector_id(&dom, "#target");
+    let metrics = dom.offset_metrics_for(target).unwrap();
+    assert_eq!(metrics.parent, f64::from(parent));
+    assert_eq!((metrics.left, metrics.top), (12.0, 10.0));
+    assert_eq!((metrics.width, metrics.height), (110.0, 26.0));
+}
+
+#[test]
+fn vertical_inline_offsets_use_the_physical_run_dimensions() {
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let html = format!(
+            r#"<!doctype html><div style="writing-mode:{mode};height:180px;line-height:24px">
+            <br><span id="text">Test</span></div>"#
+        );
+        let dom = DomHandle::new(&html, "https://example.test/");
+        dom.resolve_layout();
+        let id = query_selector_id(&dom, "#text");
+        let (_, _, width, height) = dom.test_bounding_rect(id);
+        let metrics = dom.offset_metrics_for(id).unwrap();
+        assert!(width > 0.0 && height > 0.0);
+        assert_eq!(
+            (metrics.width, metrics.height),
+            (f64::from(width), f64::from(height)),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
 fn a_fixed_box_returns_the_ancestor_that_establishes_its_containing_block() {
     for (label, declaration) in CONTAINING_BLOCKS {
         let html = fixed_in_ancestor(declaration);
@@ -65,6 +103,27 @@ fn a_fixed_box_returns_the_ancestor_that_establishes_its_containing_block() {
             (12.0, 8.0),
             "{label}: offsets are measured from the containing block's padding edge"
         );
+    }
+}
+
+#[test]
+fn inline_filters_capture_fixed_and_absolute_descendants() {
+    for filter in ["brightness(100%)", "blur(0px)"] {
+        let html = format!(
+            r#"<!doctype html><div style="margin:40px;padding:12px">
+            <span id="f" style="filter:{filter}">ABC<span id="a"
+            style="position:absolute;left:1px;top:3px;width:10px;height:10px"></span><span id="b"
+            style="position:fixed;left:5px;top:7px;width:10px;height:10px"></span></span></div>"#
+        );
+        let dom = DomHandle::new(&html, "https://example.test/");
+        dom.resolve_layout();
+        let rect = |selector| dom.test_bounding_rect(query_selector_id(&dom, selector));
+        let (x, y, _, _) = rect("#f");
+        for (child, dx, dy) in [("#a", 1.0, 3.0), ("#b", 5.0, 7.0)] {
+            let (left, top, _, _) = rect(child);
+            assert!((left - x - dx).abs() < 1.0, "{filter} {child}: {left} {x}");
+            assert!((top - y - dy).abs() < 1.0, "{filter} {child}: {top} {y}");
+        }
     }
 }
 

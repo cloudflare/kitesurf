@@ -1,0 +1,289 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Per-parent child subtree bounds for cutting the stacking walk by viewport.
+use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
+use wave_layout::child_index::branchless_partition_point;
+use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
+use wave_layout::FragmentId;
+use crate::box_styles::BoxStyles;
+use super::{
+    compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
+    PLAN_STYLE_CACHE_ENTRIES,
+};
+
+const INDEX_CHILD_THRESHOLD: usize = 4;
+
+pub(super) struct ParentIndex {
+    /// (child, suffix min top, prefix max bottom); unbounded slots carry the running values.
+    spans: Box<[(Piece, f32, f32)]>,
+    /// Slots whose subtree moves or reaches on its own, visited whatever the band is.
+    unbounded: Box<[u32]>,
+}
+
+impl ParentIndex {
+    fn new(mut spans: Vec<(Piece, f32, f32)>) -> Self {
+        let mut unbounded = Vec::new();
+        let mut max_bottom = f32::NEG_INFINITY;
+        for (slot, span) in spans.iter_mut().enumerate() {
+            if span.1.is_finite() && span.2.is_finite() {
+                max_bottom = max_bottom.max(span.2);
+            } else {
+                unbounded.push(slot as u32);
+            }
+            span.2 = max_bottom;
+        }
+        let mut min_top = f32::INFINITY;
+        for span in spans.iter_mut().rev() {
+            if span.1.is_finite() {
+                min_top = min_top.min(span.1);
+            }
+            span.1 = min_top;
+        }
+        Self {
+            spans: spans.into_boxed_slice(),
+            unbounded: unbounded.into_boxed_slice(),
+        }
+    }
+
+    /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
+    /// unbounded ones always included.
+    pub(super) fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(Piece)) {
+        let lo = branchless_partition_point(&self.spans, |span| span.2 < top);
+        let hi = branchless_partition_point(&self.spans, |span| span.1 <= bottom);
+        let mut bounded = hi;
+        let mut moving = self.unbounded.len();
+        loop {
+            let next_bounded = (bounded > lo).then(|| bounded - 1);
+            let next_moving = moving.checked_sub(1).map(|i| self.unbounded[i] as usize);
+            let slot = match (next_bounded, next_moving) {
+                (None, None) => break,
+                (Some(slot), None) => {
+                    bounded -= 1;
+                    slot
+                }
+                (None, Some(slot)) => {
+                    moving -= 1;
+                    slot
+                }
+                (Some(slot), Some(moving_slot)) => match moving_slot.cmp(&slot) {
+                    std::cmp::Ordering::Greater => {
+                        moving -= 1;
+                        moving_slot
+                    }
+                    std::cmp::Ordering::Less => {
+                        bounded -= 1;
+                        slot
+                    }
+                    std::cmp::Ordering::Equal => {
+                        moving -= 1;
+                        bounded -= 1;
+                        slot
+                    }
+                },
+            };
+            visit(self.spans[slot].0);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ChildIndex {
+    pub(super) parents: FxHashMap<Piece, ParentIndex>,
+}
+
+struct Walk<'a> {
+    view: LayoutView<'a>,
+    styles: Option<BoxStyles<'a>>,
+    cache: &'a mut PlanStyleCache,
+}
+
+impl ChildIndex {
+    pub(super) fn build(
+        view: LayoutView,
+        styles: Option<BoxStyles<'_>>,
+        cache: &mut PlanStyleCache,
+    ) -> Self {
+        cache.index_builds += 1;
+        let mut index = Self::default();
+        let Some(root) = view.root_piece() else {
+            return index;
+        };
+        let mut walk = Walk {
+            view,
+            styles,
+            cache,
+        };
+        let root_y = view.border_box(root).map_or(0.0, |Rounded(b)| b.y);
+        let Some(first) = Frame::new(&mut walk, root, root_y, false) else {
+            return index;
+        };
+        index.add_subtree(&mut walk, first);
+        index
+    }
+
+    /// Index `root` and everything below it, and return the band that they reach together.
+    fn add_subtree(&mut self, walk: &mut Walk, root: Frame) -> (f32, f32) {
+        let mut band = (root.top, root.bottom);
+        let mut stack = vec![root];
+        // Collected first so the map is built with one exact reservation, not a rehash chain.
+        let mut indexed: Vec<(Piece, ParentIndex)> = Vec::new();
+        loop {
+            let next = stack.last_mut().and_then(|top| {
+                let child = top.next?;
+                top.next = walk.view.next_sibling(child);
+                let y = top.y + walk.view.border_box(child).map_or(0.0, |Rounded(b)| b.y);
+                Some((child, y, top.transformed))
+            });
+            if let Some((child, y, transformed)) = next {
+                if let Some(frame) = Frame::new(walk, child, y, transformed) {
+                    stack.push(frame);
+                }
+                continue;
+            }
+            let Some(frame) = stack.pop() else { break };
+            band = (frame.top, frame.bottom);
+            if let Some(parent) = stack.last_mut() {
+                parent
+                    .spans
+                    .push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
+                parent.top = parent.top.min(frame.top);
+                parent.bottom = parent.bottom.max(frame.bottom);
+            }
+            if frame.spans.len() >= INDEX_CHILD_THRESHOLD {
+                indexed.push((frame.id, ParentIndex::new(frame.spans)));
+            }
+        }
+        self.parents.extend(indexed);
+        band
+    }
+}
+
+impl PlanStyleCache {
+    /// Index the subtrees in `stale` again and keep the rest. The index goes when `stale` is `None`
+    /// or a subtree now reaches past its own box, since the bands above it are then too small.
+    pub fn repair(
+        &mut self,
+        view: LayoutView,
+        styles: Option<BoxStyles<'_>>,
+        stale: Option<Vec<FragmentId>>,
+    ) {
+        let (Some(mut index), Some(stale)) = (self.index.take(), stale) else {
+            return;
+        };
+        let mut walk = Walk {
+            view,
+            styles,
+            cache: self,
+        };
+        for piece in stale.into_iter().map(|id| view.piece(id)) {
+            index.parents.remove(&piece);
+            let is_transformed = std::iter::successors(view.parent(piece), |&id| view.parent(id))
+                .any(|id| {
+                    view.facts(id)
+                        .is_some_and(|facts| facts.transform.is_some())
+                });
+            let Some(root) = Frame::new(&mut walk, piece, 0.0, is_transformed) else {
+                continue;
+            };
+            let own_band = (root.top, root.bottom);
+            if index.add_subtree(&mut walk, root) != own_band {
+                return;
+            }
+        }
+        self.index = Some(index);
+    }
+}
+
+struct Frame {
+    id: Piece,
+    y: f32,
+    transformed: bool,
+    top: f32,
+    bottom: f32,
+    spans: Vec<(Piece, f32, f32)>,
+    next: Option<Piece>,
+}
+
+impl Frame {
+    fn new(walk: &mut Walk, id: Piece, y: f32, ancestor_transformed: bool) -> Option<Self> {
+        let facts = walk.view.facts(id)?;
+        let transformed = ancestor_transformed || facts.transform.is_some();
+        let moving = transformed || facts.is_fixed_position || facts.is_sticky || facts.is_anchored;
+        let reach = style_facts(walk, id).is_some_and(|f| f & FACT_REACHES_OUT != 0);
+        let Rounded(border) = walk.view.border_box(id)?;
+        let ink = walk.view.ink_overflow(id)?;
+        let (dy, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
+            (0.0, border.height)
+        } else if ink == border {
+            (0.0, ink.height)
+        } else {
+            (ink.y, ink.height)
+        };
+        let unbounded = moving || reach || !dy.is_finite() || !height.is_finite();
+        let (top, bottom) = if unbounded {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (y + dy, y + dy + height)
+        };
+        Some(Self {
+            id,
+            y,
+            transformed,
+            top,
+            bottom,
+            spans: Vec::new(),
+            next: facts.first_child,
+        })
+    }
+}
+
+fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {
+    let styles = walk.styles?;
+    let (positioned, clips_overflow) = (walk.view.is_positioned(id), walk.view.clips_overflow(id));
+    match walk.view.style_owner(id)? {
+        StyleOwner::Node(node) => styles.doc.with_computed_style(node, |cv| {
+            let key = StyleKey::element(cv, positioned, clips_overflow);
+            cached(walk.cache, id, key, || {
+                compute_style_facts(cv, positioned, clips_overflow)
+            })
+        }),
+        StyleOwner::Pseudo(box_id) => styles.pseudo(walk.view, id).map(|pseudo| {
+            let key = StyleKey::pseudo(box_id, pseudo.origin, positioned, clips_overflow);
+            cached(walk.cache, id, key, || {
+                compute_style_facts(&pseudo.style, positioned, clips_overflow)
+            })
+        }),
+    }
+}
+
+/// The style facts of a fragment from the cache, computed again if its style changed.
+pub(super) fn cached(
+    cache: &mut PlanStyleCache,
+    id: Piece,
+    key: StyleKey,
+    compute: impl FnOnce() -> u16,
+) -> u16 {
+    let has_room = cache.entries.len() < PLAN_STYLE_CACHE_ENTRIES;
+    match cache.entries.entry(id) {
+        Entry::Occupied(mut slot) => {
+            let cached = *slot.get();
+            if key != StyleKey::default() && cached.key == key {
+                cached.facts
+            } else {
+                let facts = compute();
+                slot.insert(StyleCacheEntry { key, facts });
+                facts
+            }
+        }
+        Entry::Vacant(slot) => {
+            let facts = compute();
+            if has_room {
+                slot.insert(StyleCacheEntry { key, facts });
+            }
+            facts
+        }
+    }
+}

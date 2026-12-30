@@ -4,6 +4,7 @@
 
 //! Tests for the style stage; they use crate internals.
 
+mod anchor_position_computed;
 mod animated_iframe;
 mod animation_clock;
 mod animation_fill_mode;
@@ -18,11 +19,18 @@ mod display_none_computed;
 mod flat_tree_style;
 mod font_family_parse;
 mod focus_pseudoclass;
+mod form_validity;
 mod has_invalidation;
+mod inline_style_writes;
 mod insertion_invalidation;
 mod lazy_css_parse;
 mod link_style_sharing;
+mod linked_sheet_edits;
+mod linked_sheet_media;
+mod pending_style_sheets;
 mod resolved_transform;
+mod restyle_early_exits;
+mod sheet_sets;
 mod single_value_used;
 mod style_only_flush;
 mod stylesheet_anchor;

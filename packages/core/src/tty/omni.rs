@@ -3,20 +3,14 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Draws and manages the terminal browser's URL bar, navigation controls, and loading state.
+#![cfg(any(test, feature = "native-host"))]
 
-use wasm_bindgen::prelude::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Paragraph, Widget};
-use tui_input::{Input, InputRequest};
-use unicode_width::UnicodeWidthChar;
-
-use crate::tty::ansi::row_to_ansi;
+use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
 const DONE_LINGER_TICKS: u8 = 5;
-const MAX_OMNIBOX_INPUT_CHARS: usize = 2000;
 
 const FIELD: Color = Color::DarkGray;
 
@@ -29,15 +23,19 @@ struct Chrome {
 
 impl Chrome {
     fn of(area: Rect) -> Self {
-        let [_gap, back, fwd, reload, _gap2, url] = Layout::horizontal([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(2),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(area);
+        let mut x = area.left();
+        let mut take = |width: u16| {
+            let width = width.min(area.right().saturating_sub(x));
+            let rect = Rect::new(x, area.y, width, area.height);
+            x += width;
+            rect
+        };
+        let _gap = take(1);
+        let back = take(2);
+        let fwd = take(2);
+        let reload = take(2);
+        let _gap2 = take(1);
+        let url = Rect::new(x, area.y, area.right().saturating_sub(x), area.height);
         Chrome {
             back,
             fwd,
@@ -64,7 +62,6 @@ pub enum Hit {
     Url,
 }
 
-#[wasm_bindgen]
 pub struct Omni {
     url: String,
     can_back: bool,
@@ -77,9 +74,7 @@ pub struct Omni {
     painted_while_loading: bool,
 }
 
-#[wasm_bindgen]
 impl Omni {
-    #[wasm_bindgen(constructor)]
     pub fn new(url: &str) -> Self {
         Omni {
             url: url.to_string(),
@@ -94,7 +89,6 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "notePainted")]
     pub fn note_painted(&mut self) {
         if self.loading {
             self.painted_while_loading = true;
@@ -123,7 +117,6 @@ impl Omni {
         true
     }
 
-    #[wasm_bindgen(js_name = "renderRule")]
     pub fn render_rule(&self, cols: usize) -> String {
         let area = Rect::new(0, 0, cols.min(u16::MAX as usize) as u16, 1);
         let mut buf = Buffer::empty(area);
@@ -141,48 +134,18 @@ impl Omni {
         changed
     }
 
-    pub fn clear_hover(&mut self) -> bool {
-        let had = self.hover.is_some();
-        self.hover = None;
-        had
-    }
-
-    #[wasm_bindgen(js_name = "hitName")]
     pub fn hit_name(&self, col: usize, cols: usize) -> String {
         name_of(self.hit(col, cols))
     }
 
-    #[wasm_bindgen(js_name = "isEditing")]
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
     }
 
-    #[wasm_bindgen(js_name = "currentUrl")]
-    pub fn current_url(&self) -> &str {
-        &self.url
-    }
-
-    #[wasm_bindgen(js_name = "canBack")]
-    pub fn can_back(&self) -> bool {
-        self.can_back
-    }
-
-    #[wasm_bindgen(js_name = "canForward")]
-    pub fn can_forward(&self) -> bool {
-        self.can_fwd
-    }
-
-    #[wasm_bindgen(js_name = "isLoading")]
-    pub fn is_loading(&self) -> bool {
-        self.loading
-    }
-
-    #[wasm_bindgen(js_name = "setLoading")]
     pub fn set_loading(&mut self, v: bool) {
         self.apply_loading(v);
     }
 
-    #[wasm_bindgen(js_name = "setNav")]
     pub fn set_nav(&mut self, url: &str, can_back: bool, can_fwd: bool, loading: bool) -> bool {
         let changed = url != self.url
             || can_back != self.can_back
@@ -230,17 +193,14 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "beginEdit")]
     pub fn begin_edit(&mut self) {
         self.editing = Some(Input::new(self.url.clone()));
     }
 
-    #[wasm_bindgen(js_name = "cancelEdit")]
     pub fn cancel_edit(&mut self) {
         self.editing = None;
     }
 
-    #[wasm_bindgen(js_name = "commitEdit")]
     pub fn commit_edit(&mut self) -> Option<String> {
         let buf = self.editing.take()?;
         let buf = buf.value().to_string();
@@ -255,7 +215,6 @@ impl Omni {
         })
     }
 
-    #[wasm_bindgen(js_name = "pushText")]
     pub fn push_text(&mut self, s: &str) {
         for c in s.chars() {
             self.push_char(c);
@@ -264,13 +223,12 @@ impl Omni {
 
     pub fn push_char(&mut self, c: char) {
         if let Some(b) = self.editing.as_mut() {
-            if !c.is_control() && b.value().chars().count() < MAX_OMNIBOX_INPUT_CHARS {
-                b.handle(InputRequest::InsertChar(c));
+            if !c.is_control() {
+                let _ = b.handle(InputRequest::InsertChar(c));
             }
         }
     }
 
-    #[wasm_bindgen(js_name = "pressAt")]
     pub fn press_at(&mut self, col: usize, cols: usize, on_chrome: bool) -> PressOutcome {
         let hit = if on_chrome { self.hit(col, cols) } else { None };
         if hit != Some(Hit::Url) {
@@ -288,7 +246,7 @@ impl Omni {
             let scroll = input.visual_scroll(url.width.saturating_sub(1) as usize);
             let want = scroll + (col.saturating_sub(url.x as usize));
             let idx = char_index_at_col(input.value(), want);
-            input.handle(InputRequest::SetCursor(idx));
+            let _ = input.handle(InputRequest::SetCursor(idx));
         }
         PressOutcome {
             hit: "url".into(),
@@ -296,7 +254,6 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "handleKey")]
     pub fn handle_key(&mut self, key: &str, text: &str, alt: bool, ctrl: bool) -> KeyOutcome {
         if self.editing.is_none() {
             return KeyOutcome {
@@ -364,20 +321,6 @@ impl Omni {
         done(true)
     }
 
-    #[wasm_bindgen(js_name = "editText")]
-    pub fn edit_text(&self) -> &str {
-        self.editing.as_ref().map_or("", |i| i.value())
-    }
-
-    #[wasm_bindgen(js_name = "editCursor")]
-    pub fn edit_cursor(&self) -> u32 {
-        self.editing
-            .as_ref()
-            .map(|i| i.visual_cursor() as u32)
-            .unwrap_or(0)
-    }
-
-    #[wasm_bindgen(js_name = "cursorCol")]
     pub fn cursor_col(&self, cols: usize) -> Option<u32> {
         let input = self.editing.as_ref()?;
         let url = Chrome::of(row_area(cols)).url;
@@ -405,7 +348,7 @@ impl Omni {
             }
             st = st.add_modifier(if on { Modifier::BOLD } else { Modifier::DIM });
             buf.set_style(r, st);
-            buf.set_string(r.x, r.y, ch.to_string(), st);
+            buf.set_string(r.x, r.y, &ch.to_string(), st);
         };
         button(&mut buf, c.back, Hit::Back, self.can_back, '←');
         button(&mut buf, c.fwd, Hit::Forward, self.can_fwd, '→');
@@ -416,18 +359,223 @@ impl Omni {
         match &self.editing {
             Some(input) => {
                 let scroll = field_scroll(input, c.url.width);
-                Paragraph::new(input.value())
-                    .style(field)
-                    .scroll((0, scroll as u16))
-                    .render(c.url, &mut buf);
+                write_scrolled_row(&mut buf, c.url, input.value(), scroll);
             }
-            None => {
-                Paragraph::new(self.url.as_str())
-                    .style(field)
-                    .render(c.url, &mut buf);
-            }
+            None => write_scrolled_row(&mut buf, c.url, &self.url, 0),
         }
         row_to_ansi(&buf, 0)
+    }
+}
+
+fn write_scrolled_row(buf: &mut Buffer, area: Rect, text: &str, scroll: usize) {
+    if area.width == 0 {
+        return;
+    }
+    let mut x = 0u16;
+    let mut skip = scroll;
+    for symbol in UnicodeSegmentation::graphemes(text, true)
+        .filter(|symbol| !symbol.contains(|c: char| c.is_control()))
+    {
+        let width = UnicodeWidthStr::width(symbol) as u16;
+        if width == 0 || width > area.width {
+            continue;
+        }
+        if x + width > area.width {
+            break;
+        }
+        if skip > 0 {
+            if width as usize > skip {
+                skip = 0;
+            } else {
+                skip -= width as usize;
+                continue;
+            }
+        }
+        buf[(area.x + x, area.y)].set_symbol(symbol);
+        x += width;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InputRequest {
+    SetCursor(usize),
+    InsertChar(char),
+    GoToPrevChar,
+    GoToNextChar,
+    GoToPrevWord,
+    GoToNextWord,
+    GoToStart,
+    GoToEnd,
+    DeletePrevChar,
+    DeleteNextChar,
+    DeletePrevWord,
+    DeleteNextWord,
+    DeleteLine,
+    DeleteTillEnd,
+}
+
+struct Input {
+    value: String,
+    cursor: usize,
+}
+
+impl Input {
+    fn new(value: String) -> Self {
+        let cursor = value.chars().count();
+        Self { value, cursor }
+    }
+
+    fn value(&self) -> &str {
+        &self.value
+    }
+
+    fn visual_cursor(&self) -> usize {
+        let end = self
+            .value
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.value.len(), |(index, _)| index);
+        UnicodeWidthStr::width(&self.value[..end])
+    }
+
+    fn visual_scroll(&self, width: usize) -> usize {
+        let scroll = self.visual_cursor().max(width) - width;
+        let mut uscroll = 0;
+        for c in self.value.chars() {
+            if uscroll >= scroll {
+                break;
+            }
+            uscroll += UnicodeWidthChar::width(c).unwrap_or(0);
+        }
+        uscroll
+    }
+
+    fn set(&mut self, chars: Vec<char>, cursor: usize) {
+        self.value = chars.into_iter().collect();
+        self.cursor = cursor;
+    }
+
+    fn handle(&mut self, req: InputRequest) -> Option<()> {
+        let mut chars: Vec<char> = self.value.chars().collect();
+        let count = chars.len();
+        match req {
+            InputRequest::SetCursor(pos) => {
+                let pos = pos.min(count);
+                if self.cursor == pos {
+                    return None;
+                }
+                self.cursor = pos;
+            }
+            InputRequest::InsertChar(c) => {
+                let at = self.cursor.min(count);
+                chars.insert(at, c);
+                self.set(chars, at + 1);
+            }
+            InputRequest::DeletePrevChar => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                chars.remove(self.cursor - 1);
+                self.set(chars, self.cursor - 1);
+            }
+            InputRequest::DeleteNextChar => {
+                if self.cursor >= count {
+                    return None;
+                }
+                chars.remove(self.cursor);
+                self.set(chars, self.cursor);
+            }
+            InputRequest::GoToPrevChar => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                self.cursor -= 1;
+            }
+            InputRequest::GoToNextChar => {
+                if self.cursor >= count {
+                    return None;
+                }
+                self.cursor += 1;
+            }
+            InputRequest::GoToPrevWord => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at > 0 && !chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                while at > 0 && chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                self.cursor = at;
+            }
+            InputRequest::GoToNextWord => {
+                if self.cursor >= count {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at < count && chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                while at < count && !chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                self.cursor = at;
+            }
+            InputRequest::DeletePrevWord => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at > 0 && !chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                while at > 0 && chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                chars.drain(at..self.cursor);
+                self.set(chars, at);
+            }
+            InputRequest::DeleteNextWord => {
+                if self.cursor >= count {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at < count && chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                while at < count && !chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                chars.drain(self.cursor..at);
+                self.set(chars, self.cursor);
+            }
+            InputRequest::GoToStart => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                self.cursor = 0;
+            }
+            InputRequest::GoToEnd => {
+                if self.cursor >= count {
+                    return None;
+                }
+                self.cursor = count;
+            }
+            InputRequest::DeleteLine => {
+                if self.value.is_empty() {
+                    return None;
+                }
+                self.value.clear();
+                self.cursor = 0;
+            }
+            InputRequest::DeleteTillEnd => {
+                chars.truncate(self.cursor);
+                self.set(chars, self.cursor);
+            }
+        }
+        Some(())
     }
 }
 
@@ -458,45 +606,36 @@ fn name_of(h: Option<Hit>) -> String {
     .to_string()
 }
 
-#[wasm_bindgen]
 pub struct PressOutcome {
     hit: String,
     redraw: bool,
 }
 
-#[wasm_bindgen]
 impl PressOutcome {
-    #[wasm_bindgen(getter)]
     pub fn hit(&self) -> &str {
         &self.hit
     }
 
-    #[wasm_bindgen(getter)]
     pub fn redraw(&self) -> bool {
         self.redraw
     }
 }
 
-#[wasm_bindgen]
 pub struct KeyOutcome {
     handled: bool,
     redraw: bool,
     navigate: Option<String>,
 }
 
-#[wasm_bindgen]
 impl KeyOutcome {
-    #[wasm_bindgen(getter)]
     pub fn handled(&self) -> bool {
         self.handled
     }
 
-    #[wasm_bindgen(getter)]
     pub fn redraw(&self) -> bool {
         self.redraw
     }
 
-    #[wasm_bindgen(getter)]
     pub fn navigate(&self) -> Option<String> {
         self.navigate.clone()
     }
@@ -506,7 +645,7 @@ struct ProgressRule {
     ratio: f32,
 }
 
-impl Widget for ProgressRule {
+impl ProgressRule {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let fill = if self.ratio <= 0.0 {
             0
@@ -638,6 +777,13 @@ mod tests {
     fn an_emoji_url_still_fits_the_row() {
         let o = Omni::new(&format!("https://example.com/{}", "🎉".repeat(60)));
         assert_eq!(width(&o.render(COLS)), COLS - 1);
+    }
+
+    #[test]
+    fn a_control_character_in_the_url_is_not_drawn() {
+        let dirty = Omni::new("https://example.com/a\x1bZb");
+        let clean = Omni::new("https://example.com/aZb");
+        assert_eq!(dirty.render(COLS), clean.render(COLS));
     }
 
     #[test]

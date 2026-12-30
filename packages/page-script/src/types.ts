@@ -38,10 +38,11 @@ export interface ShimElement extends ShimNode {
   getAttribute?: (name: string) => string | null;
   getBoundingClientRect?: () => DomRect | null;
   getClientRects?: () => ArrayLike<DomRect | null>;
+  checkVisibility?: () => boolean;
   querySelectorAll?: (sel: string) => ArrayLike<ShimElement>;
   querySelector?: (sel: string) => ShimElement | null;
   closest?: (sel: string) => ShimElement | null;
-  focus?: () => void;
+  focus?: (options?: { preventScroll?: boolean }) => void;
   scrollIntoView?: (options: ScrollIntoViewOptions) => void;
   blur?: () => void;
   click?: () => void;
@@ -49,7 +50,8 @@ export interface ShimElement extends ShimNode {
   selectionEnd?: number | null;
   selectionDirection?: string | null;
   setSelectionRange?: (start: number, end: number, direction?: string) => void;
-  __ksCollapseSelectionTo?: (offset: number) => void;
+  __ksSelectionEnds?: () => [number, number];
+  __ksSelect?: (anchor: number, caret: number) => void;
   __ksMarkUserEdited?: () => void;
   form?: {
     elements: ArrayLike<ShimElement>;
@@ -138,6 +140,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   Headers: typeof Headers;
   URL: typeof URL;
   AbortController: typeof AbortController;
+  AbortSignal: typeof AbortSignal;
   origin: string;
   // workerd's until globals.ts swaps in its writable shim; both have these.
   performance: Pick<Performance, "now" | "timeOrigin">;
@@ -193,7 +196,6 @@ export interface PageScriptGlobals extends DomShimGlobals {
   XMLHttpRequestUpload?: Function;
   HTMLImageElement?: Function;
   HTMLAudioElement?: Function;
-  DOMPoint?: Function;
   FontFace?: Function;
   CSS?: KsCssNamespace;
 

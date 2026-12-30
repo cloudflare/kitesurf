@@ -14,6 +14,7 @@ import {
   register_cjk_font,
   register_cjk_region_font,
   register_script_font,
+  register_line_dictionary,
   setFontShapingLazy,
   pendingLazyFontPaths,
   upgradeFontFace,
@@ -37,6 +38,7 @@ import {
   EMOJI_BMP_SCAN,
   EMOJI_FONT_PATH,
   EMOJI_SHAPING_PATH,
+  lineBreakDictionaryPath,
   MATH_EXCLUSIVE,
   MATH_FONT_PATH,
   MONO_FONT_PATH,
@@ -155,7 +157,7 @@ let symbols2Demanded = false;
 
 // The deferred stash fetches and registers the faces the scan wanted without the pending
 // promises, so the script-text probe leaves those to it instead of fetching them twice.
-function stashOwns(face: "symbols" | "symbols2" | "math"): boolean {
+function stashOwns(face: "symbols" | "symbols2" | "math" | "emoji" | "cjk"): boolean {
   return deferWants?.[face] === true;
 }
 
@@ -286,10 +288,27 @@ function scriptFontActive(scriptFont: ScriptFont): boolean {
   return scriptFont.tag !== "Latn" || activeUaFontProfile().latinFallback;
 }
 
+// Fetches and registers a script's line-break dictionary, warning and resolving on failure so a
+// missing dictionary never blocks the script font or layout.
+function registerLineDictionary(tag: string): Promise<void> {
+  const path = lineBreakDictionaryPath(tag);
+  if (!path) return Promise.resolve();
+  return (async () => {
+    try {
+      const bytes = await fetchBytes(path);
+      await uaFacesRegistered();
+      register_line_dictionary(bytes, tag);
+    } catch (e) {
+      console.warn(`[kitesurf-fonts] ${tag} line dictionary failed:`, String(e));
+    }
+  })();
+}
+
 function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
   const existing = scriptPending.get(scriptFont.tag);
   if (existing) return existing;
   const registrationPromise = (async () => {
+    const dictionary = registerLineDictionary(scriptFont.tag);
     try {
       const byteLength = await loadShapingFace(
         scriptFont.path,
@@ -299,6 +318,7 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
           return bytes.byteLength;
         },
         forceFullFor({ script: scriptFont.tag }),
+        dictionary,
       );
       console.log(`[kitesurf-fonts] registered ${scriptFont.tag} (${byteLength} bytes)`);
     } catch (e) {
@@ -312,10 +332,10 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
 }
 
 async function fetchBytes(path: string): Promise<Uint8Array> {
+  // Moved out of its module, which lives as long as the page: core copies the bytes into wasm, so
+  // the module would hold a second copy of every face. A later call fetches the file.
   const inlined = startupInlinedFonts?.[path];
-  if (inlined) {
-    return new Uint8Array(inlined);
-  }
+  if (inlined && inlined.byteLength > 0) return new Uint8Array(inlined.transfer());
   const response = await fetch(ASSET_HOST + path);
   if (!responseOk(response)) {
     throw new Error(
@@ -412,10 +432,12 @@ async function loadShapingFace<T>(
   shapingPath: string,
   register: (bytes: Uint8Array) => T,
   forceFull = false,
+  beforeRegister?: Promise<unknown>,
 ): Promise<T> {
   if (upgradePending) await upgradePending.catch(() => {});
   const ready = await fetchShapingOrFull(path, shapingPath, forceFull);
   await uaFacesRegistered();
+  if (beforeRegister) await beforeRegister;
   return registerAfterSettle(ready, path, register, forceFull);
 }
 
@@ -428,6 +450,10 @@ let lazyFacesRecorded = false;
 
 export function fontLoaderMode(): "full" | "pixelFree" | "lazy" {
   return fontMode ?? "full";
+}
+
+export function coreStripsAuthorFonts(): boolean {
+  return fontMode === "lazy" && coreFlippedToLazy;
 }
 
 function withCoreLazyCall<T>(run: () => T): T {
@@ -711,6 +737,7 @@ interface ScriptTextProbe {
   nonLatinTextWrites?(): number;
   svgNonLatinTextWrites?(): number;
   textUsesCodepoints?(ranges: Uint32Array): boolean;
+  textUsesCodepointGroups?(encoded: Uint32Array): Uint8Array;
 }
 
 let nonLatinWritesSeen = 0;
@@ -744,6 +771,45 @@ const SCRIPT_FACE_RANGES = SCRIPT_FONTS.map((scriptFont) => ({
   ranges: classRanges(scriptFont.range),
 }));
 
+const PROBE_GROUPS: Uint32Array[] = [];
+const probeGroup = (ranges: Uint32Array): number => {
+  PROBE_GROUPS.push(ranges);
+  return PROBE_GROUPS.length - 1;
+};
+const CJK_PROBE = probeGroup(CJK_RANGES);
+const CJK_REGION_PROBES = CJK_REGION_RANGES.map(({ ranges }) => probeGroup(ranges));
+const EMOJI_PROBE = probeGroup(EMOJI_RANGES);
+const SCRIPT_PROBES = SCRIPT_FACE_RANGES.map(({ ranges }) => probeGroup(ranges));
+const SYMBOL_PROBE = probeGroup(SYMBOL_RANGES);
+const SYMBOLS2_PROBE = probeGroup(SYMBOLS2_RANGES);
+const MATH_PROBE = probeGroup(MATH_RANGES);
+
+function encodeProbeGroups(groups: Uint32Array[]): Uint32Array {
+  let total = 0;
+  for (const group of groups) total += group.length;
+  const encoded = new Uint32Array(1 + groups.length + total);
+  encoded[0] = groups.length;
+  let at = 1 + groups.length;
+  for (const [index, group] of groups.entries()) {
+    encoded[1 + index] = group.length / 2;
+    encoded.set(group, at);
+    at += group.length;
+  }
+  return encoded;
+}
+
+const PROBE_ENCODED = encodeProbeGroups(PROBE_GROUPS);
+
+function probeCodepointGroups(dom: ScriptTextProbe): boolean[] {
+  if (dom.textUsesCodepointGroups) {
+    const result = dom.textUsesCodepointGroups(PROBE_ENCODED);
+    return Array.from(result, (value) => value !== 0);
+  }
+  if (!dom.textUsesCodepoints) return [];
+  const probe = dom.textUsesCodepoints.bind(dom);
+  return PROBE_GROUPS.map((ranges) => probe(ranges));
+}
+
 // Parsed text normally counts as seen, since the source scan already chose its faces. Text
 // written as named references is the exception: the next paint probes it.
 export function noteNavigateText(dom: ScriptTextProbe): void {
@@ -753,7 +819,7 @@ export function noteNavigateText(dom: ScriptTextProbe): void {
 }
 
 export function demandFacesForScriptText(dom: ScriptTextProbe): void {
-  if (!dom.nonLatinTextWrites || !dom.textUsesCodepoints) return;
+  if (!dom.nonLatinTextWrites || (!dom.textUsesCodepoints && !dom.textUsesCodepointGroups)) return;
   const writes = dom.nonLatinTextWrites();
   const svgWrites = dom.svgNonLatinTextWrites?.() ?? 0;
   const needsSvgUpgrade =
@@ -761,6 +827,7 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
   if (writes === nonLatinWritesSeen && !needsSvgUpgrade) return;
   nonLatinWritesSeen = writes;
   const tasks: Promise<void>[] = [];
+  const uses = probeCodepointGroups(dom);
   // A page with static Latin `<svg><text>` stayed in Lazy mode for non-Latin faces; promote to
   // Full once if scripts write non-Latin text inside an `<svg>` subtree so usvg gets outlines.
   if (needsSvgUpgrade) {
@@ -768,39 +835,44 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
     const upgrade = upgradeToFullFonts();
     if (upgrade) tasks.push(upgrade);
   }
-  if (!cjkPending && dom.textUsesCodepoints(CJK_RANGES)) {
+  if (!cjkPending && !stashOwns("cjk") && uses[CJK_PROBE] === true) {
     tasks.push(registerCjkIfNeeded());
   }
-  for (const { font, ranges } of CJK_REGION_RANGES) {
-    if (!cjkRegionPending.has(font.region) && dom.textUsesCodepoints(ranges)) {
+  for (const [index, { font }] of CJK_REGION_RANGES.entries()) {
+    if (
+      !cjkRegionPending.has(font.region) &&
+      !deferWants?.cjkRegions.includes(font) &&
+      uses[CJK_REGION_PROBES[index] ?? -1] === true
+    ) {
       tasks.push(registerCjkRegionIfNeeded(font));
     }
   }
-  if (!emojiPending && dom.textUsesCodepoints(EMOJI_RANGES)) {
+  if (!emojiPending && !stashOwns("emoji") && uses[EMOJI_PROBE] === true) {
     tasks.push(registerEmojiIfNeeded());
   }
-  for (const { scriptFont, ranges } of SCRIPT_FACE_RANGES) {
+  for (const [index, { scriptFont }] of SCRIPT_FACE_RANGES.entries()) {
     if (
       !scriptPending.has(scriptFont.tag) &&
+      !deferWants?.scripts.includes(scriptFont) &&
       scriptFontActive(scriptFont) &&
-      dom.textUsesCodepoints(ranges)
+      uses[SCRIPT_PROBES[index] ?? -1] === true
     ) {
       tasks.push(registerScriptIfNeeded(scriptFont));
     }
   }
   // The symbol tier: the source scan misses text written as named references or built by
   // scripts, so the probe demands the faces from the document's own codepoints.
-  if (!symbolPending && !stashOwns("symbols") && dom.textUsesCodepoints(SYMBOL_RANGES)) {
-    tasks.push(registerSymbolsIfNeeded(dom.textUsesCodepoints(SYMBOLS2_RANGES)));
+  if (!symbolPending && !stashOwns("symbols") && uses[SYMBOL_PROBE] === true) {
+    tasks.push(registerSymbolsIfNeeded(uses[SYMBOLS2_PROBE] === true));
   } else if (
     !symbols2Demanded &&
     !symbols2Pending &&
     !stashOwns("symbols2") &&
-    dom.textUsesCodepoints(SYMBOLS2_RANGES)
+    uses[SYMBOLS2_PROBE] === true
   ) {
     tasks.push(registerSymbols2IfNeeded());
   }
-  if (!mathPending && !stashOwns("math") && dom.textUsesCodepoints(MATH_RANGES)) {
+  if (!mathPending && !stashOwns("math") && uses[MATH_PROBE] === true) {
     tasks.push(registerMathIfNeeded());
   }
   if (tasks.length === 0) return;
@@ -942,6 +1014,7 @@ const deferStash: {
   emoji: Uint8Array | null;
   cjk: Uint8Array | null;
   cjkRegions: Map<CjkRegionFont["region"], Uint8Array>;
+  dictionaries: Map<string, Uint8Array>;
   scripts: Map<string, Uint8Array>;
 } = {
   core: [],
@@ -952,6 +1025,7 @@ const deferStash: {
   emoji: null,
   cjk: null,
   cjkRegions: new Map(),
+  dictionaries: new Map(),
   scripts: new Map(),
 };
 
@@ -1034,6 +1108,11 @@ function tryRegisterDeferred(): boolean {
   for (const [region, bytes] of deferStash.cjkRegions) {
     group(`cjk:${region}`, () => {
       if (register_cjk_region_font(bytes, region)) deferStash.cjkRegions.delete(region);
+    });
+  }
+  for (const [tag, bytes] of deferStash.dictionaries) {
+    group(`dictionary:${tag}`, () => {
+      if (register_line_dictionary(bytes, tag)) deferStash.dictionaries.delete(tag);
     });
   }
   for (const [tag, bytes] of deferStash.scripts) {
@@ -1132,6 +1211,15 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
     );
   }
   for (const scriptFont of wants.scripts) {
+    const dictionaryPath = lineBreakDictionaryPath(scriptFont.tag);
+    if (dictionaryPath) {
+      kick(
+        fetchBytes(dictionaryPath),
+        (bytes) => deferStash.dictionaries.set(scriptFont.tag, bytes),
+        "extra",
+        `dictionary:${scriptFont.tag}`,
+      );
+    }
     kick(
       fetchFaceBytes(scriptFont.path),
       (bytes) => deferStash.scripts.set(scriptFont.tag, bytes),

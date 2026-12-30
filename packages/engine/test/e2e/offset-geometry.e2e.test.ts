@@ -6,6 +6,34 @@ import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 import pageHtml from "./html/offset-geometry.html?raw";
 
+test("inline replaced elements expose their padding box even before a bitmap arrives", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+      .box { display:inline; box-sizing:content-box; width:120px; height:70px;
+             padding:4px; border:3px solid }
+    </style><iframe></iframe><iframe class=box></iframe><canvas class=box></canvas>
+    <video class=box></video><span class=box>text</span>`,
+  );
+  const sizes = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("iframe, .box"), (el) => [
+      el.clientWidth,
+      el.clientHeight,
+      el.clientLeft,
+      el.clientTop,
+    ]),
+  );
+  expect(sizes).toEqual([
+    [300, 150, 2, 2],
+    [128, 78, 3, 3],
+    [128, 78, 3, 3],
+    [128, 78, 3, 3],
+    [0, 0, 0, 0],
+  ]);
+});
+
 test("offsetParent/offsetTop/offsetLeft follow CSSOM-View", async ({ page }) => {
   await page.setViewport({ width: 800, height: 600 });
   await setContent(page, pageHtml, { waitUntil: "domcontentloaded" });
@@ -90,3 +118,28 @@ test("offsetParent/offsetTop/offsetLeft follow CSSOM-View", async ({ page }) => 
     }),
   ).toEqual({ offsetTop: 200, rectMoved: true });
 }, 120_000);
+
+test("offsets keep inline origins and physical vertical dimensions", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><section style="padding:20px">
+      <span id="parent" style="position:relative"><div id="block" style="margin-left:12px"></div></span>
+    </section>
+    <div style="writing-mode:vertical-rl;height:180px;line-height:34px"><br><span id="run">Test</span></div>`,
+    { waitUntil: "domcontentloaded" },
+  );
+
+  expect(
+    await page.evaluate(() => {
+      const block = document.getElementById("block")!;
+      const run = document.getElementById("run")!;
+      const rect = run.getBoundingClientRect();
+      return [
+        block.offsetParent?.id,
+        block.offsetLeft,
+        run.offsetWidth === Math.round(rect.width),
+        run.offsetHeight === Math.round(rect.height),
+      ];
+    }),
+  ).toEqual(["parent", 12, true, true]);
+});

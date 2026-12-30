@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 24 Dec 2026 01:01:13 +0000
+Subject: [PATCH] Outline complex selector debug logging
+
+Keep the fmt::Arguments shadow-stack frame out of matches_complex_selector_internal and let the small wrapper inline into its callers.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ matching.rs | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/matching.rs b/matching.rs
+index d07d141..ae15125 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -900,6 +900,19 @@ where
+     }
+ }
+ 
++#[cold]
++#[inline(never)]
++fn log_complex_selector_match<E: Element>(
++    selector_iter: &SelectorIter<E::Impl>,
++    element: &E,
++) {
++    debug!(
++        "Matching complex selector {:?} for {:?}",
++        selector_iter, element
++    );
++}
++
++#[inline]
+ fn matches_complex_selector_internal<E>(
+     mut selector_iter: SelectorIter<E::Impl>,
+     element: E,
+@@ -909,10 +922,9 @@ fn matches_complex_selector_internal<E>(
+ where
+     E: Element,
+ {
+-    debug!(
+-        "Matching complex selector {:?} for {:?}",
+-        selector_iter, element
+-    );
++    if log::log_enabled!(log::Level::Debug) {
++        log_complex_selector_match(&selector_iter, &element);
++    }
+ 
+     let matches_compound_selector =
+         matches_compound_selector(&mut selector_iter, element, context, rightmost);

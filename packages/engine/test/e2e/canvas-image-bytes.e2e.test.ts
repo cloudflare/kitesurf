@@ -116,7 +116,7 @@ test.for(["srcset", "picture"] as const)(
     const out = await page.evaluate(async (kind) => {
       const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
       const img = document.createElement("img");
-      // Same-origin src (7x4); the cross-origin candidate is 8x8, so naturalWidth
+      // Same-origin src (7x4); the cross-origin candidate is 8x8 at 2x, so naturalWidth
       // proves which URL the loader actually fetched.
       img.setAttribute("src", "/__fixtures/tiny.png");
       const cross = "https://ks-other.invalid/__fixtures/solid-red.png 2x";
@@ -148,7 +148,7 @@ test.for(["srcset", "picture"] as const)(
         return `${typeof name === "string" ? name : String(error)}:${natural}`;
       }
     }, kind);
-    expect(out).toBe("SecurityError:8x8");
+    expect(out).toBe("SecurityError:4x4");
   },
 );
 

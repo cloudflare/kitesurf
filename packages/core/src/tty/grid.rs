@@ -4,19 +4,16 @@
 
 //! Maps decoded paint scenes, text, and image resources onto terminal cells.
 //! Supplies the cell data used by the ANSI and Kitty rendering paths.
+#![cfg(any(test, feature = "native-host"))]
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
-
-#[cfg(not(feature = "native-host"))]
-use wasm_bindgen::prelude::*;
 
 use crate::paint::scene_decode::{
     ScenePart, DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint,
     DecodedPathEl, DecodedTransform, SceneVisitor,
 };
-use crate::paint::scene_record::{MAX_PATTERN_DEPTH, Q3_UNITS_PER_PIXEL};
+use crate::paint::scene_record::Q3_UNITS_PER_PIXEL;
 use crate::paint::scene_replay::{MISSING_RESOURCE_ENTRY_BYTES, RESOURCE_COUNT_BYTES};
 use crate::tty::modes::ImageMode;
 
@@ -85,11 +82,6 @@ pub struct TtyGrid {
     cell_w: f32,
     cell_h: f32,
     cells: Vec<Cell>,
-    pub text_runs: u32,
-    pub glyph_runs: u32,
-    pub glyphs_dropped: u64,
-    pub chars_placed: u64,
-    pub chars_clipped: u64,
     pub page_bg: Option<[u8; 3]>,
     bg_coverage: f32,
     part: Vec<(u64, ScenePart)>,
@@ -99,16 +91,12 @@ pub struct TtyGrid {
     mask_depth: u32,
     pending_rules: Vec<(isize, isize, isize, [u8; 3])>,
     pending_table_bg: Option<(f32, f32, f32, f32, [u8; 3])>,
-    pub cell_collisions: u64,
     images: HashMap<u64, Rc<GridImage>>,
     pub images_placed: u32,
     pub images_missing: u32,
     image_mode: ImageMode,
     pub placements: Vec<KittyPlacement>,
-    pattern_rep_cache: Option<PatternRepCacheEntry>,
 }
-
-type PatternRepCacheEntry = (Arc<[u8]>, [u32; 4], Option<RepresentativePaint>);
 
 impl TtyGrid {
     pub fn new(cols: usize, rows: usize, cell_w: f32, cell_h: f32) -> Self {
@@ -121,40 +109,26 @@ impl TtyGrid {
             cell_w,
             cell_h,
             cells: vec![Cell::default(); cols * rows],
-            text_runs: 0,
-            glyph_runs: 0,
-            glyphs_dropped: 0,
-            chars_placed: 0,
-            chars_clipped: 0,
             page_bg: None,
             bg_coverage: 0.0,
             part: Vec::new(),
             pending_rules: Vec::new(),
             pending_table_bg: None,
-            cell_collisions: 0,
             images: HashMap::new(),
             images_placed: 0,
             images_missing: 0,
             image_mode: ImageMode::Halfblocks,
             placements: Vec::new(),
-            pattern_rep_cache: None,
         }
-    }
-
-    fn pattern_rep(&mut self, ops: &Arc<[u8]>, tile: [f32; 4]) -> Option<RepresentativePaint> {
-        let tile_bits = tile_bits(tile);
-        if let Some((cached, cached_tile, rep)) = &self.pattern_rep_cache {
-            if Arc::ptr_eq(cached, ops) && *cached_tile == tile_bits {
-                return *rep;
-            }
-        }
-        let rep = pattern_representative(ops.as_ref(), tile);
-        self.pattern_rep_cache = Some((Arc::clone(ops), tile_bits, rep));
-        rep
     }
 
     pub fn set_image_mode(&mut self, m: ImageMode) {
         self.image_mode = m;
+    }
+
+    fn mark_missing(&mut self, c0: usize, r0: usize, c1: usize, r1: usize) {
+        self.images_missing += 1;
+        self.mark_image(c0, r0, c1, r1);
     }
 
     fn mark_image(&mut self, c0: usize, r0: usize, c1: usize, r1: usize) {
@@ -174,16 +148,6 @@ impl TtyGrid {
     }
 
     fn draw_image(&mut self, content_hash: u64, t: &DecodedTransform, path: &[DecodedPathEl]) {
-        #[cfg(not(feature = "native-host"))]
-        use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget};
-        #[cfg(not(feature = "native-host"))]
-        use ratatui_image::Image;
-        #[cfg(not(feature = "native-host"))]
-        use ratatui_image::{
-            Resize,
-            picker::{Picker, ProtocolType},
-        };
-
         let Some((x0, y0, x1, y1)) = path_bbox(t, path) else {
             return;
         };
@@ -202,8 +166,7 @@ impl TtyGrid {
             .filter(|img| img.width > 0 && img.height > 0)
             .cloned()
         else {
-            self.images_missing += 1;
-            self.mark_image(c0, r0, c1, r1);
+            self.mark_missing(c0, r0, c1, r1);
             return;
         };
         let (sx, sw) = visible_span(img.width, bc0, bc1, c0 as f32, c1 as f32);
@@ -213,8 +176,7 @@ impl TtyGrid {
             let pw = ((c1 - c0) as f32 * self.cell_w).round().max(1.0) as u32;
             let ph = ((r1 - r0) as f32 * self.cell_h).round().max(1.0) as u32;
             if u64::from(pw) * u64::from(ph) > MAX_PLACEMENT_PX {
-                self.images_missing += 1;
-                self.mark_image(c0, r0, c1, r1);
+                self.mark_missing(c0, r0, c1, r1);
                 return;
             }
             for row in r0..r1 {
@@ -222,9 +184,8 @@ impl TtyGrid {
                     self.cells[row * self.cols + col].ch = ' ';
                 }
             }
-            if image_view(&img).is_none() {
-                self.images_missing += 1;
-                self.mark_image(c0, r0, c1, r1);
+            if !image_size_ok(&img) {
+                self.mark_missing(c0, r0, c1, r1);
                 return;
             }
             self.placements.push(KittyPlacement {
@@ -241,89 +202,73 @@ impl TtyGrid {
             self.images_placed += 1;
             return;
         }
-        let Some(buf_img) = image_view(&img).and_then(|v| {
-            use image::GenericImage as _;
-            let mut owned = image::RgbaImage::new(crop.2, crop.3);
-            owned.copy_from(&*crop_view(&v, crop), 0, 0).ok()?;
-            Some(owned)
-        }) else {
-            self.images_missing += 1;
-            self.mark_image(c0, r0, c1, r1);
+        let Some(buf_img) = crop_rgba(&img, crop) else {
+            self.mark_missing(c0, r0, c1, r1);
             return;
         };
-        #[cfg(feature = "native-host")]
         {
-            use image::imageops::{resize, FilterType};
-            let cols = (c1 - c0) as u32;
-            let rows = (r1 - r0) as u32;
-            let pixels = resize(&buf_img, cols, rows * 2, FilterType::Triangle);
+            let cell = (self.cell_w.max(1.0) as u16, self.cell_h.max(1.0) as u16);
+            let (cols, rows, resize) = halfblock_area(
+                buf_img.width(),
+                buf_img.height(),
+                ((c1 - c0) as u16, (r1 - r0) as u16),
+                cell,
+            );
+            let mut image = image::DynamicImage::ImageRgba8(buf_img);
+            if resize {
+                let width = u32::from(cols) * u32::from(cell.0);
+                let height = u32::from(rows) * u32::from(cell.1);
+                let fitted = image
+                    .resize(width, height, image::imageops::FilterType::Nearest)
+                    .into_rgba8();
+                let dst_stride = width as usize * 4;
+                let (src_w, src_h) = (fitted.width() as usize, fitted.height() as usize);
+                let src = fitted.as_raw();
+                let mut pixels = vec![0u8; dst_stride * height as usize];
+                for y in 0..src_h {
+                    let s = y * src_w * 4;
+                    let d = y * dst_stride;
+                    pixels[d..d + src_w * 4].copy_from_slice(&src[s..s + src_w * 4]);
+                }
+                let Some(canvas) = image::RgbaImage::from_raw(width, height, pixels) else {
+                    self.mark_missing(c0, r0, c1, r1);
+                    return;
+                };
+                image = image::DynamicImage::ImageRgba8(canvas);
+            }
+            let rgba = image
+                .resize_exact(
+                    u32::from(cols),
+                    u32::from(rows) * 2,
+                    image::imageops::FilterType::Triangle,
+                )
+                .into_rgba8();
+            let stride = cols as usize * 4;
+            let data = rgba.as_raw();
             for ry in 0..rows as usize {
                 for rx in 0..cols as usize {
-                    let upper = pixels.get_pixel(rx as u32, (ry * 2) as u32).0;
-                    let lower = pixels.get_pixel(rx as u32, (ry * 2 + 1) as u32).0;
-                    let dst = &mut self.cells[(r0 + ry) * self.cols + c0 + rx];
-                    dst.ch = if upper[..3] == lower[..3] {
+                    let top = (ry * 2) * stride + rx * 4;
+                    let Some(up) = data.get(top..top + 3) else {
+                        continue;
+                    };
+                    let Some(lo) = data.get(top + stride..top + stride + 3) else {
+                        continue;
+                    };
+                    let (mut upper, mut lower) = ([up[0], up[1], up[2]], [lo[0], lo[1], lo[2]]);
+                    let ch = if upper == lower {
                         ' '
+                    } else if luminance(lower) > luminance(upper) {
+                        std::mem::swap(&mut upper, &mut lower);
+                        '\u{2584}'
                     } else {
                         '\u{2580}'
                     };
-                    dst.fg = [upper[0], upper[1], upper[2]];
-                    dst.bg = Some([lower[0], lower[1], lower[2]]);
+                    let dst = &mut self.cells[(r0 + ry) * self.cols + c0 + rx];
+                    dst.ch = ch;
+                    dst.fg = upper;
+                    dst.bg = Some(lower);
                 }
             }
-            self.images_placed += 1;
-            #[cfg(not(feature = "native-host"))]
-            return;
-        }
-        #[cfg(not(feature = "native-host"))]
-        let area = Rect::new(0, 0, (c1 - c0) as u16, (r1 - r0) as u16);
-        #[cfg(not(feature = "native-host"))]
-        let mut picker =
-            Picker::from_fontsize((self.cell_w.max(1.0) as u16, self.cell_h.max(1.0) as u16));
-        #[cfg(not(feature = "native-host"))]
-        picker.set_protocol_type(ProtocolType::Halfblocks);
-        #[cfg(not(feature = "native-host"))]
-        let Ok(proto) = picker.new_protocol(
-            image::DynamicImage::ImageRgba8(buf_img),
-            area,
-            Resize::Fit(None),
-        ) else {
-            self.images_missing += 1;
-            self.mark_image(c0, r0, c1, r1);
-            return;
-        };
-        #[cfg(not(feature = "native-host"))]
-        let mut buf = Buffer::empty(area);
-        #[cfg(not(feature = "native-host"))]
-        Image::new(&proto).render(area, &mut buf);
-        #[cfg(not(feature = "native-host"))]
-        let rgb = |c: Color| match c {
-            Color::Rgb(r, g, b) => Some([r, g, b]),
-            _ => None,
-        };
-        #[cfg(not(feature = "native-host"))]
-        for ry in 0..area.height {
-            for rx in 0..area.width {
-                let cell = &buf[(rx, ry)];
-                let Some(ch) = cell.symbol().chars().next() else {
-                    continue;
-                };
-                let (fg, bg) = (rgb(cell.fg), rgb(cell.bg));
-                if ch == ' ' && bg.is_none() {
-                    continue;
-                }
-                let dst = &mut self.cells[(r0 + ry as usize) * self.cols + (c0 + rx as usize)];
-                dst.ch = ch;
-                if let Some(fg) = fg {
-                    dst.fg = fg;
-                }
-                if let Some(bg) = bg {
-                    dst.bg = Some(bg);
-                }
-            }
-        }
-        #[cfg(not(feature = "native-host"))]
-        {
             self.images_placed += 1;
         }
     }
@@ -439,13 +384,9 @@ impl TtyGrid {
             return;
         }
         if col < 0 || row < 0 || col as usize >= self.cols || row as usize >= self.rows {
-            self.chars_clipped += 1;
             return;
         }
         let idx = row as usize * self.cols + col as usize;
-        if self.cells[idx].ch != ' ' && self.cells[idx].ch != ch {
-            self.cell_collisions += 1;
-        }
         let underline = self.cells[idx].underline;
         let bg = self.cells[idx].bg;
         self.cells[idx] = Cell {
@@ -456,20 +397,18 @@ impl TtyGrid {
             italic,
             underline,
         };
-        self.chars_placed += 1;
     }
 
     pub fn render_ansi(&mut self) -> String {
         self.apply_rules();
         let mut out = String::with_capacity(self.cols * self.rows * 2);
         let bg = self.page_bg.unwrap_or([255, 255, 255]);
-        let bg_seq = format!("\x1b[48;2;{};{};{}m", bg[0], bg[1], bg[2]);
+        let bg_seq = ansi_bg(bg);
         let mut last_fg: Option<[u8; 3]> = None;
         let mut last_attr: Option<(bool, bool, bool)> = None;
         for row in 0..self.rows {
-            let mut last_bg: Option<[u8; 3]>;
             out.push_str(&bg_seq);
-            last_bg = Some(bg);
+            let mut last_bg = Some(bg);
             let line = &self.cells[row * self.cols..(row + 1) * self.cols];
             let mut end = line.iter().rposition(|c| c.ch != ' ').map_or(0, |i| i + 1);
             if let Some(i) = line.iter().rposition(|c| c.bg.is_some() || c.underline) {
@@ -478,7 +417,7 @@ impl TtyGrid {
             for cell in &line[..end] {
                 let want = cell.bg.unwrap_or(bg);
                 if last_bg != Some(want) {
-                    out.push_str(&format!("\x1b[48;2;{};{};{}m", want[0], want[1], want[2]));
+                    out.push_str(&ansi_bg(want));
                     last_bg = Some(want);
                 }
                 {
@@ -515,6 +454,10 @@ impl TtyGrid {
         }
         out
     }
+}
+
+fn ansi_bg(rgb: [u8; 3]) -> String {
+    format!("\x1b[48;2;{};{};{}m", rgb[0], rgb[1], rgb[2])
 }
 
 fn path_bbox(t: &DecodedTransform, path: &[DecodedPathEl]) -> Option<(f32, f32, f32, f32)> {
@@ -567,264 +510,6 @@ fn apply(t: &DecodedTransform, x: f32, y: f32) -> (f32, f32) {
     (c[0] * x + c[2] * y + c[4], c[1] * x + c[3] * y + c[5])
 }
 
-fn axis_aligned_rect_bbox(
-    t: &DecodedTransform,
-    path: &[DecodedPathEl],
-) -> Option<(f32, f32, f32, f32)> {
-    const EPS: f32 = 1e-3;
-    let mut corners = [(0.0f32, 0.0f32); 4];
-    let mut n = 0usize;
-    let mut closed = false;
-    for el in path {
-        match *el {
-            DecodedPathEl::Move { x, y } if n == 0 => {
-                corners[0] = apply(t, x, y);
-                n = 1;
-            }
-            DecodedPathEl::Line { x, y } if n > 0 && n < 4 => {
-                corners[n] = apply(t, x, y);
-                n += 1;
-            }
-            DecodedPathEl::Line { x, y } if n == 4 && !closed => {
-                let p = apply(t, x, y);
-                if (p.0 - corners[0].0).abs() > EPS || (p.1 - corners[0].1).abs() > EPS {
-                    return None;
-                }
-                closed = true;
-            }
-            DecodedPathEl::Close if n == 4 => closed = true,
-            _ => return None,
-        }
-    }
-    if n != 4 || !closed {
-        return None;
-    }
-    let mut min_x = corners[0].0;
-    let mut max_x = corners[0].0;
-    let mut min_y = corners[0].1;
-    let mut max_y = corners[0].1;
-    for &(x, y) in &corners[1..] {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    if max_x - min_x <= EPS || max_y - min_y <= EPS {
-        return None;
-    }
-    for &(x, y) in &corners {
-        let on_x = (x - min_x).abs() <= EPS || (x - max_x).abs() <= EPS;
-        let on_y = (y - min_y).abs() <= EPS || (y - max_y).abs() <= EPS;
-        if !on_x || !on_y {
-            return None;
-        }
-    }
-    let mut prev_horizontal = None;
-    for i in 0..4 {
-        let a = corners[i];
-        let b = corners[(i + 1) & 3];
-        let horizontal = (a.1 - b.1).abs() <= EPS;
-        let vertical = (a.0 - b.0).abs() <= EPS;
-        if horizontal == vertical || prev_horizontal == Some(horizontal) {
-            return None;
-        }
-        prev_horizontal = Some(horizontal);
-    }
-    Some((min_x, min_y, max_x, max_y))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RepresentativePaint {
-    Solid([u8; 4]),
-    Image { content_hash: u64 },
-}
-
-const PATTERN_TILE_COVER_TOLERANCE: f32 = 0.5;
-
-fn tile_bits(tile: [f32; 4]) -> [u32; 4] {
-    [
-        tile[0].to_bits(),
-        tile[1].to_bits(),
-        tile[2].to_bits(),
-        tile[3].to_bits(),
-    ]
-}
-
-fn path_covers_tile(tile: [f32; 4], bbox: (f32, f32, f32, f32)) -> bool {
-    if !tile.iter().all(|v| v.is_finite()) || tile[2] <= tile[0] || tile[3] <= tile[1] {
-        return false;
-    }
-    let (x0, y0, x1, y1) = bbox;
-    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
-        return false;
-    }
-    x0 <= tile[0] + PATTERN_TILE_COVER_TOLERANCE
-        && y0 <= tile[1] + PATTERN_TILE_COVER_TOLERANCE
-        && x1 >= tile[2] - PATTERN_TILE_COVER_TOLERANCE
-        && y1 >= tile[3] - PATTERN_TILE_COVER_TOLERANCE
-}
-
-type PatternPaintResult = (Option<[u8; 4]>, Option<u64>);
-type NestedPatternMemo = (Arc<[u8]>, [u32; 4], PatternPaintResult);
-
-#[derive(Default)]
-struct PatternPaintScan {
-    tile: [f32; 4],
-    opaque_solid: Option<[u8; 4]>,
-    image: Option<u64>,
-    depth: u8,
-    nested_memo: Option<NestedPatternMemo>,
-    clip_depth: u32,
-    layer_stack: Vec<bool>,
-}
-
-impl PatternPaintScan {
-    fn scan_nested(&mut self, tile: [f32; 4], ops: &Arc<[u8]>) -> PatternPaintResult {
-        if self.depth >= MAX_PATTERN_DEPTH {
-            return (None, None);
-        }
-        let bits = tile_bits(tile);
-        if let Some((memo_ops, memo_tile, result)) = &self.nested_memo {
-            if Arc::ptr_eq(memo_ops, ops) && *memo_tile == bits {
-                return *result;
-            }
-        }
-        let mut nested = PatternPaintScan {
-            depth: self.depth + 1,
-            tile,
-            ..Default::default()
-        };
-        let result =
-            if crate::paint::scene_decode::decode_sub_ops(ops.as_ref(), &mut nested).is_ok() {
-                (nested.opaque_solid, nested.image)
-            } else {
-                (None, None)
-            };
-        self.nested_memo = Some((Arc::clone(ops), bits, result));
-        result
-    }
-
-    fn record_fill(
-        &mut self,
-        paint: &DecodedPaint,
-        transform: DecodedTransform,
-        path: &[DecodedPathEl],
-    ) {
-        if self.clip_depth > 0 {
-            return;
-        }
-        let Some(bbox) = axis_aligned_rect_bbox(&transform, path) else {
-            return;
-        };
-        if !path_covers_tile(self.tile, bbox) {
-            return;
-        }
-        match paint {
-            DecodedPaint::Solid { r, g, b, a } => {
-                if *a >= 250 {
-                    self.opaque_solid = Some([*r, *g, *b, *a]);
-                }
-            }
-            DecodedPaint::Image { content_hash } => {
-                self.image.get_or_insert(*content_hash);
-            }
-            DecodedPaint::Pattern { tile, ops, .. } => {
-                let (nested_solid, image) = self.scan_nested(*tile, ops);
-                if let Some(content_hash) = image {
-                    self.image.get_or_insert(content_hash);
-                }
-                if let Some(color) = nested_solid {
-                    if color[3] >= 250 {
-                        self.opaque_solid = Some(color);
-                    }
-                }
-            }
-            DecodedPaint::Gradient(_) => {}
-        }
-    }
-}
-
-impl SceneVisitor for PatternPaintScan {
-    fn on_push_layer(
-        &mut self,
-        mix: u8,
-        compose: u8,
-        alpha: f32,
-        _: DecodedTransform,
-        clip: &[DecodedPathEl],
-    ) {
-        let isolates = mix != peniko::Mix::Normal as u8
-            || compose != peniko::Compose::SrcOver as u8
-            || alpha < 1.0
-            || !clip.is_empty();
-        self.layer_stack.push(isolates);
-        if isolates {
-            self.clip_depth += 1;
-        }
-    }
-    fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.layer_stack.push(true);
-        self.clip_depth += 1;
-    }
-    fn on_pop_layer(&mut self) {
-        if self.layer_stack.pop() == Some(true) {
-            self.clip_depth = self.clip_depth.saturating_sub(1);
-        }
-    }
-    fn on_fill(
-        &mut self,
-        _: DecodedFillRule,
-        transform: DecodedTransform,
-        _: Option<DecodedTransform>,
-        paint: DecodedPaint,
-        path: &[DecodedPathEl],
-    ) {
-        self.record_fill(&paint, transform, path);
-    }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Matches the KSC0 Stroke visitor payload."
-    )]
-    fn on_stroke(
-        &mut self,
-        _: f32,
-        _: f32,
-        _: DecodedCap,
-        _: DecodedJoin,
-        _: f32,
-        _: &[f32],
-        _: DecodedTransform,
-        _: Option<DecodedTransform>,
-        _: DecodedPaint,
-        _: &[DecodedPathEl],
-    ) {
-    }
-    fn on_glyph_run(
-        &mut self,
-        _: u32,
-        _: f32,
-        _: &[i16],
-        _: DecodedTransform,
-        _: DecodedPaint,
-        _: &[(u32, f32, f32)],
-    ) {
-    }
-}
-
-fn pattern_representative(ops: &[u8], tile: [f32; 4]) -> Option<RepresentativePaint> {
-    let mut scan = PatternPaintScan {
-        depth: 1,
-        tile,
-        ..Default::default()
-    };
-    crate::paint::scene_decode::decode_sub_ops(ops, &mut scan).ok()?;
-    if let Some(color) = scan.opaque_solid {
-        return Some(RepresentativePaint::Solid(color));
-    }
-    scan.image
-        .map(|content_hash| RepresentativePaint::Image { content_hash })
-}
-
 impl SceneVisitor for TtyGrid {
     fn on_text_run(
         &mut self,
@@ -839,29 +524,19 @@ impl SceneVisitor for TtyGrid {
         _kerns: &[(u16, i8)],
         flags: u8,
     ) {
-        self.text_runs += 1;
         if self.mask_depth > 0 {
             return;
         }
         let Ok(text) = std::str::from_utf8(text_utf8) else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("KS_TTY_COORDS").is_ok() {
-            eprintln!(
-                "run coords={:?} size={:.1} text={:?}",
-                normalized_coords,
-                font_size,
-                text.chars().take(24).collect::<String>()
-            );
-        }
         let (bx, by) = apply(
             &transform,
             start_x_q3 as f32 / Q3_UNITS_PER_PIXEL,
             start_y_q3 as f32 / Q3_UNITS_PER_PIXEL,
         );
         let row = ((by - BASELINE_ASCENT_FRAC * font_size) / self.cell_h).round() as isize;
-        let col0 = (bx / self.cell_w).round() as isize;
+        let col0 = (bx / self.cell_w).floor() as isize;
         let fg = [rgba.0, rgba.1, rgba.2];
         let bold = normalized_coords
             .first()
@@ -882,10 +557,8 @@ impl SceneVisitor for TtyGrid {
         _coords: &[i16],
         _t: DecodedTransform,
         _paint: DecodedPaint,
-        glyphs: &[(u32, f32, f32)],
+        _glyphs: &[(u32, f32, f32)],
     ) {
-        self.glyph_runs += 1;
-        self.glyphs_dropped += glyphs.len() as u64;
     }
 
     fn on_push_layer(
@@ -947,19 +620,6 @@ impl SceneVisitor for TtyGrid {
         if self.mask_depth > 0 {
             return;
         }
-        let paint = match paint {
-            DecodedPaint::Pattern { tile, ops, .. } => match self.pattern_rep(&ops, tile) {
-                Some(RepresentativePaint::Solid([r, g, b, a])) => {
-                    DecodedPaint::Solid { r, g, b, a }
-                }
-                Some(RepresentativePaint::Image { content_hash }) => {
-                    self.draw_image(content_hash, &t, path);
-                    return;
-                }
-                None => return,
-            },
-            other => other,
-        };
         if let DecodedPaint::Image { content_hash } = paint {
             self.draw_image(content_hash, &t, path);
             return;
@@ -973,16 +633,6 @@ impl SceneVisitor for TtyGrid {
         let Some((x0, y0, x1, y1)) = path_bbox(&t, path) else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("KS_TTY_FILLS").is_ok() {
-            eprintln!(
-                "fill  {:.0}x{:.0} at ({:.0},{:.0}) rgba=({r},{g},{b},{a})",
-                x1 - x0,
-                y1 - y0,
-                x0,
-                y0
-            );
-        }
         let (vw, vh) = (
             self.cols as f32 * self.cell_w,
             self.rows as f32 * self.cell_h,
@@ -1054,16 +704,6 @@ impl SceneVisitor for TtyGrid {
         let Some((x0, y0, x1, y1)) = path_bbox(&t, path) else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("KS_TTY_FILLS").is_ok() {
-            eprintln!(
-                "strk  {:.0}x{:.0} at ({:.0},{:.0}) width={stroke_w:.1}",
-                x1 - x0,
-                y1 - y0,
-                x0,
-                y0
-            );
-        }
         if self.take_control(x0, y0, x1, y1) {
             return;
         }
@@ -1075,10 +715,6 @@ impl SceneVisitor for TtyGrid {
         }
         let color = match paint {
             DecodedPaint::Solid { r, g, b, .. } => [r, g, b],
-            DecodedPaint::Pattern { tile, ops, .. } => match self.pattern_rep(&ops, tile) {
-                Some(RepresentativePaint::Solid([r, g, b, _])) => [r, g, b],
-                _ => [0, 0, 0],
-            },
             _ => [0, 0, 0],
         };
         self.note_rule((x0, y0), (x1, y1), stroke_w, color, false);
@@ -1101,13 +737,19 @@ fn grid_dims_ok(cols: u32, rows: u32, cell_w: f32, cell_h: f32) -> bool {
         && (MIN_CELL_PX..=MAX_CELL_PX).contains(&cell_h)
 }
 
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen(js_name = "sceneToAnsi")]
 pub fn scene_to_ansi(scene: &[u8], cols: u32, rows: u32, cell_w: f32, cell_h: f32) -> String {
     let Some(mut grid) = decode_grid(scene, cols, rows, cell_w, cell_h) else {
         return String::new();
     };
     grid.render_ansi()
+}
+
+fn grid_image(img: &peniko::ImageData) -> Rc<GridImage> {
+    Rc::new(GridImage {
+        width: img.width,
+        height: img.height,
+        rgba: img.data.clone(),
+    })
 }
 
 pub fn inline_images(scene: &[u8]) -> HashMap<u64, Rc<GridImage>> {
@@ -1120,16 +762,7 @@ pub fn inline_images(scene: &[u8]) -> HashMap<u64, Rc<GridImage>> {
     };
     crate::paint::scene_replay::decode_inline_images(&mut res)
         .into_iter()
-        .map(|(hash, img)| {
-            (
-                hash,
-                Rc::new(GridImage {
-                    width: img.width,
-                    height: img.height,
-                    rgba: img.data.clone(),
-                }),
-            )
-        })
+        .map(|(hash, img)| (hash, grid_image(&img)))
         .collect()
 }
 
@@ -1188,16 +821,7 @@ impl TtyImages {
         let mut out: HashMap<u64, Rc<GridImage>> = self
             .store
             .images_iter()
-            .map(|(hash, img)| {
-                (
-                    *hash,
-                    Rc::new(GridImage {
-                        width: img.width,
-                        height: img.height,
-                        rgba: img.data.clone(),
-                    }),
-                )
-            })
+            .map(|(hash, img)| (*hash, grid_image(img)))
             .collect();
         out.extend(inline_images(scene));
         out
@@ -1223,149 +847,84 @@ impl TtyImages {
     }
 }
 
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen]
-#[derive(Default)]
-pub struct TtyRenderer {
-    inner: std::cell::RefCell<TtyImages>,
-    last_placed: std::cell::Cell<u32>,
-    last_missing: std::cell::Cell<u32>,
-    last_collisions: std::cell::Cell<u32>,
-    image_mode: std::cell::Cell<ImageMode>,
-    placements: std::cell::RefCell<Vec<KittyPlacement>>,
-}
-
-#[cfg(not(feature = "native-host"))]
-impl std::panic::RefUnwindSafe for TtyRenderer {}
-
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen]
-impl TtyRenderer {
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> TtyRenderer {
-        TtyRenderer::default()
-    }
-
-    #[wasm_bindgen(js_name = "missingImages")]
-    pub fn missing_images(&self, scene: &[u8]) -> Vec<u8> {
-        self.inner.borrow().missing_images(scene)
-    }
-
-    #[wasm_bindgen(js_name = "putResources")]
-    pub fn put_resources(&self, batch: &[u8]) -> u32 {
-        self.inner.borrow_mut().put_resources(batch)
-    }
-
-    #[wasm_bindgen(js_name = "pendingImages")]
-    pub fn pending_images(&self) -> Vec<String> {
-        self.inner.borrow().pending_images()
-    }
-
-    #[wasm_bindgen(js_name = "putImageBytes")]
-    pub fn put_image_bytes(&self, key: &str, bytes: &[u8]) -> u32 {
-        let Ok(parsed) = key.parse::<u64>() else {
-            return 0;
-        };
-        self.inner.borrow_mut().put_image_bytes(parsed, bytes)
-    }
-
-    #[wasm_bindgen(js_name = "abandonImage")]
-    pub fn abandon_image(&self, key: &str) -> u32 {
-        let Ok(parsed) = key.parse::<u64>() else {
-            return 0;
-        };
-        u32::from(self.inner.borrow_mut().abandon_image(parsed))
-    }
-
-    #[wasm_bindgen(js_name = "sceneToAnsi")]
-    pub fn scene_to_ansi(
-        &self,
-        scene: &[u8],
-        cols: u32,
-        rows: u32,
-        cell_w: f32,
-        cell_h: f32,
-    ) -> String {
-        let mut inner = self.inner.borrow_mut();
-        let Some(mut grid) =
-            inner.scene_to_ansi(scene, cols, rows, cell_w, cell_h, self.image_mode.get())
-        else {
-            return String::new();
-        };
-        self.last_placed.set(grid.images_placed);
-        self.last_missing.set(grid.images_missing);
-        self.last_collisions
-            .set(grid.cell_collisions.min(u32::MAX as u64) as u32);
-        *self.placements.borrow_mut() = std::mem::take(&mut grid.placements);
-        grid.render_ansi()
-    }
-
-    #[wasm_bindgen(js_name = "setImageMode")]
-    pub fn set_image_mode(&self, mode: &str) {
-        self.image_mode
-            .set(ImageMode::from_slug(mode).unwrap_or(ImageMode::Halfblocks));
-    }
-
-    #[wasm_bindgen(js_name = "placementMeta")]
-    pub fn placement_meta(&self) -> String {
-        let p = self.placements.borrow();
-        let mut out = String::from("[");
-        for (i, k) in p.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"col\":{},\"row\":{},\"cols\":{},\"rows\":{},\"key\":\"{}\"}}",
-                k.col, k.row, k.cols, k.rows, k.key
-            ));
-        }
-        out.push(']');
-        out
-    }
-
-    #[wasm_bindgen(js_name = "placementPng")]
-    pub fn placement_png(&self, i: usize) -> Vec<u8> {
-        self.placements
-            .borrow()
-            .get(i)
-            .and_then(KittyPlacement::png)
-            .unwrap_or_default()
-    }
-
-    #[wasm_bindgen(js_name = "placementCount")]
-    pub fn placement_count(&self) -> usize {
-        self.placements.borrow().len()
-    }
-
-    #[wasm_bindgen(js_name = "cellCollisions")]
-    pub fn cell_collisions(&self) -> u32 {
-        self.last_collisions.get()
-    }
-
-    #[wasm_bindgen(js_name = "imagesPlaced")]
-    pub fn images_placed(&self) -> u32 {
-        self.last_placed.get()
-    }
-
-    #[wasm_bindgen(js_name = "imagesMissing")]
-    pub fn images_missing(&self) -> u32 {
-        self.last_missing.get()
-    }
-}
-
 type SrcRect = (u32, u32, u32, u32);
 
-type PixelView<'a> = image::ImageBuffer<image::Rgba<u8>, &'a [u8]>;
-
-fn image_view(img: &GridImage) -> Option<PixelView<'_>> {
-    image::ImageBuffer::from_raw(img.width, img.height, img.rgba.data())
+fn image_size_ok(img: &GridImage) -> bool {
+    (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        == Some(img.rgba.data().len())
 }
 
-fn crop_view<'a, 'b>(
-    view: &'a PixelView<'b>,
-    (x, y, w, h): SrcRect,
-) -> image::SubImage<&'a PixelView<'b>> {
-    image::imageops::crop_imm(view, x, y, w, h)
+fn crop_rgba(img: &GridImage, (x, y, w, h): SrcRect) -> Option<image::RgbaImage> {
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    if !image_size_ok(img) || x.checked_add(w)? > img.width as usize {
+        return None;
+    }
+    if y.checked_add(h)? > img.height as usize {
+        return None;
+    }
+    let src = img.rgba.data();
+    let src_stride = img.width as usize * 4;
+    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    for row in y..y + h {
+        let start = row * src_stride + x * 4;
+        out.extend_from_slice(src.get(start..start + w * 4)?);
+    }
+    image::RgbaImage::from_raw(w as u32, h as u32, out)
+}
+
+fn luminance(rgb: [u8; 3]) -> u32 {
+    2126 * u32::from(rgb[0]) + 7152 * u32::from(rgb[1]) + 722 * u32::from(rgb[2])
+}
+
+fn fit_area(width: u32, height: u32, nwidth: u32, nheight: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    let max = f64::from(u16::MAX);
+    let ratio = (nwidth as f64 / width as f64).min(nheight as f64 / height as f64);
+    let clamp = |value: f64| (value.round() as u64).clamp(1, u64::from(u16::MAX)) as u32;
+    let (nw, nh) = (width as f64 * ratio, height as f64 * ratio);
+    if nw.round() > max {
+        let ratio = max / width as f64;
+        (u32::from(u16::MAX), clamp(height as f64 * ratio))
+    } else if nh.round() > max {
+        let ratio = max / height as f64;
+        (clamp(width as f64 * ratio), u32::from(u16::MAX))
+    } else {
+        (clamp(nw), clamp(nh))
+    }
+}
+
+/// Fit cell dimensions and whether the source image needs the first resize pass.
+fn halfblock_area(iw: u32, ih: u32, area: (u16, u16), cell: (u16, u16)) -> (u16, u16, bool) {
+    let (aw, ah) = area;
+    let (fw, fh) = (f32::from(cell.0), f32::from(cell.1));
+    let desired = (
+        (iw as f32 / fw).ceil() as u16,
+        (ih as f32 / fh).ceil() as u16,
+    );
+    let exact = iw == u32::from(desired.0) * u32::from(cell.0)
+        || ih == u32::from(desired.1) * u32::from(cell.1);
+    if desired.0 <= aw && desired.1 <= ah && exact {
+        return (desired.0, desired.1, false);
+    }
+    let (pw, ph) = fit_area(
+        iw,
+        ih,
+        (u32::from(aw) * u32::from(cell.0)).min(iw),
+        (u32::from(ah) * u32::from(cell.1)).min(ih),
+    );
+    let fitted = (
+        (pw as f32 / fw).ceil() as u16,
+        (ph as f32 / fh).ceil() as u16,
+    );
+    if fitted == desired {
+        (desired.0, desired.1, false)
+    } else {
+        (fitted.0, fitted.1, true)
+    }
 }
 
 fn visible_span(len_px: u32, b0: f32, b1: f32, v0: f32, v1: f32) -> (u32, u32) {
@@ -1381,20 +940,14 @@ fn visible_span(len_px: u32, b0: f32, b1: f32, v0: f32, v1: f32) -> (u32, u32) {
 }
 
 fn png_at(img: &GridImage, crop: SrcRect, w: u32, h: u32) -> Option<Vec<u8>> {
-    use image::GenericImageView as _;
-    let view = image_view(img)?;
-    let src = crop_view(&view, crop);
-    let filtered = u64::from(src.width()) * u64::from(h) * 16 + u64::from(w) * u64::from(h) * 4;
+    let cropped = crop_rgba(img, crop)?;
+    let filtered = u64::from(cropped.width()) * u64::from(h) * 16 + u64::from(w) * u64::from(h) * 4;
     let scaled = if filtered <= MAX_RESIZE_BYTES {
-        image::imageops::resize(&*src, w, h, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&cropped, w, h, image::imageops::FilterType::Triangle)
     } else {
-        image::imageops::thumbnail(&*src, w, h)
+        image::imageops::thumbnail(&cropped, w, h)
     };
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(scaled)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .ok()?;
-    Some(out.into_inner())
+    crate::paint::png_fast::encode_png_rgba(scaled.as_raw(), w, h).ok()
 }
 
 fn decode_grid(scene: &[u8], cols: u32, rows: u32, cell_w: f32, cell_h: f32) -> Option<TtyGrid> {
@@ -1431,12 +984,6 @@ fn b64(data: &[u8]) -> String {
         });
     }
     o
-}
-
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen(js_name = "osc52")]
-pub fn osc52_js(text: &str) -> String {
-    osc52(text)
 }
 
 #[cfg(test)]
@@ -1586,329 +1133,6 @@ mod tests {
         let ansi = g.render_ansi();
         assert!(ansi.contains("20;20;20"));
         assert!(!ansi.contains("10;10;10"));
-    }
-
-    #[test]
-    fn an_overpainted_pattern_tile_keeps_the_last_opaque_color() {
-        use crate::paint::scene_decode::decode;
-        use crate::paint::scene_record::RecordingScene;
-        use anyrender::PaintScene as _;
-        let mut tile_scene = anyrender::recording::Scene::new();
-        let tile = kurbo::Rect::new(0.0, 0.0, f64::from(CW), f64::from(CH));
-        let aa = anyrender::AntiAliasing::Enabled;
-        let fill_tile = |scene: &mut anyrender::recording::Scene, color: peniko::Color| {
-            scene.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                color,
-                None,
-                &tile,
-                aa,
-            );
-        };
-        fill_tile(&mut tile_scene, peniko::Color::from_rgba8(255, 0, 0, 255));
-        fill_tile(&mut tile_scene, peniko::Color::from_rgba8(0, 0, 255, 255));
-        let pattern = anyrender::Pattern::new(tile_scene, tile);
-        let mut record = RecordingScene::for_replay();
-        record.set_viewport(CW as u32, CH as u32, 0, 0);
-        record.fill(
-            peniko::Fill::NonZero,
-            kurbo::Affine::IDENTITY,
-            &pattern,
-            None,
-            &tile,
-            aa,
-        );
-        let mut g = grid(1, 1);
-        decode(&record.finish_framed(), &mut g).expect("scene decodes");
-        assert_eq!(g.page_bg, Some([0, 0, 255]));
-    }
-
-    fn pattern_ops(
-        draw: impl FnOnce(&mut crate::paint::scene_record::RecordingScene),
-    ) -> Arc<[u8]> {
-        use crate::paint::scene_record::RecordingScene;
-        let mut scene = RecordingScene::for_replay();
-        draw(&mut scene);
-        Arc::from(scene.op_stream())
-    }
-
-    fn fill_pattern(
-        g: &mut TtyGrid,
-        tile: [f32; 4],
-        ops: Arc<[u8]>,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-    ) {
-        g.on_fill(
-            DecodedFillRule::NonZero,
-            ident(),
-            None,
-            DecodedPaint::Pattern {
-                tile,
-                ops,
-                ops_hash: 0,
-            },
-            &rect(x0, y0, x1, y1),
-        );
-    }
-
-    #[test]
-    fn a_sparse_pattern_tile_does_not_flood_the_fill() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 32.0, 32.0];
-        let aa = anyrender::AntiAliasing::Enabled;
-        let dot_ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                peniko::Color::from_rgba8(255, 0, 0, 255),
-                None,
-                &kurbo::Rect::new(14.0, 14.0, 18.0, 18.0),
-                aa,
-            );
-        });
-        assert_eq!(pattern_representative(dot_ops.as_ref(), tile), None);
-        let mut g = grid(10, 4);
-        fill_pattern(&mut g, tile, dot_ops, 0.0, 0.0, 80.0, 64.0);
-        assert_eq!(g.page_bg, None);
-        assert!(g.cells.iter().all(|cell| cell.bg.is_none()));
-        assert!(!g.render_ansi().contains("255;0;0"));
-
-        let stripe_ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                peniko::Color::from_rgba8(0, 128, 0, 255),
-                None,
-                &kurbo::Rect::new(0.0, 7.5, 32.0, 8.5),
-                aa,
-            );
-        });
-        assert_eq!(pattern_representative(stripe_ops.as_ref(), tile), None);
-        let mut g = grid(10, 4);
-        fill_pattern(&mut g, tile, stripe_ops, 0.0, 0.0, 80.0, 64.0);
-        assert_eq!(g.page_bg, None);
-        assert!(g.cells.iter().all(|cell| cell.bg.is_none()));
-        assert!(!g.render_ansi().contains("0;128;0"));
-    }
-
-    #[test]
-    fn a_clipped_pattern_fill_does_not_represent_the_tile() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 16.0, 16.0];
-        let ops = pattern_ops(|s| {
-            s.push_clip_layer(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
-            );
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                peniko::Color::from_rgba8(0, 0, 255, 255),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                anyrender::AntiAliasing::Enabled,
-            );
-            s.pop_layer();
-        });
-        assert_eq!(pattern_representative(ops.as_ref(), tile), None);
-    }
-
-    #[test]
-    fn a_full_tile_solid_pattern_fills_the_element() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 16.0, 16.0];
-        let ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                peniko::Color::from_rgba8(0, 0, 255, 255),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                anyrender::AntiAliasing::Enabled,
-            );
-        });
-        assert_eq!(
-            pattern_representative(ops.as_ref(), tile),
-            Some(RepresentativePaint::Solid([0, 0, 255, 255]))
-        );
-        let mut g = grid(10, 4);
-        fill_pattern(&mut g, tile, ops, 0.0, 0.0, 80.0, 32.0);
-        assert_eq!(g.page_bg, None);
-        assert!(g.cells[..20]
-            .iter()
-            .all(|cell| cell.bg == Some([0, 0, 255])));
-        assert!(g.cells[20..].iter().all(|cell| cell.bg.is_none()));
-    }
-
-    #[test]
-    fn an_opacity_layer_blocks_the_pattern_representative() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 16.0, 16.0];
-        let ops = pattern_ops(|s| {
-            s.push_layer(
-                peniko::Fill::NonZero,
-                peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
-                0.1,
-                kurbo::Affine::IDENTITY,
-                &kurbo::BezPath::new(),
-                None,
-                None,
-            );
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                peniko::Color::from_rgba8(0, 0, 255, 255),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                anyrender::AntiAliasing::Enabled,
-            );
-            s.pop_layer();
-        });
-        assert_eq!(pattern_representative(ops.as_ref(), tile), None);
-    }
-
-    #[test]
-    fn a_layer_clip_blocks_the_pattern_representative() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 16.0, 16.0];
-        let ops = pattern_ops(|s| {
-            s.push_layer(
-                peniko::Fill::NonZero,
-                peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
-                1.0,
-                kurbo::Affine::IDENTITY,
-                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
-                None,
-                None,
-            );
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                peniko::Color::from_rgba8(0, 0, 255, 255),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                anyrender::AntiAliasing::Enabled,
-            );
-            s.pop_layer();
-        });
-        assert_eq!(pattern_representative(ops.as_ref(), tile), None);
-    }
-
-    #[test]
-    fn a_non_rectangular_full_bbox_tile_does_not_represent_the_tile() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 16.0, 16.0];
-        let aa = anyrender::AntiAliasing::Enabled;
-        let color = peniko::Color::from_rgba8(0, 0, 255, 255);
-        let diamond = {
-            let mut path = kurbo::BezPath::new();
-            path.move_to((8.0, 0.0));
-            path.line_to((16.0, 8.0));
-            path.line_to((8.0, 16.0));
-            path.line_to((0.0, 8.0));
-            path.close_path();
-            path
-        };
-        let diamond_ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                color,
-                None,
-                &diamond,
-                aa,
-            );
-        });
-        assert_eq!(pattern_representative(diamond_ops.as_ref(), tile), None);
-        let circle_ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                color,
-                None,
-                &kurbo::Circle::new((8.0, 8.0), 8.0),
-                aa,
-            );
-        });
-        assert_eq!(pattern_representative(circle_ops.as_ref(), tile), None);
-    }
-
-    #[test]
-    fn only_an_unclipped_full_tile_rect_image_represents_the_tile() {
-        use anyrender::PaintScene as _;
-        let tile = [0.0, 0.0, 16.0, 16.0];
-        let aa = anyrender::AntiAliasing::Enabled;
-        let make_brush = || {
-            peniko::ImageBrush::new(peniko::ImageData {
-                data: peniko::Blob::from(vec![255u8; 2 * 2 * 4]),
-                format: peniko::ImageFormat::Rgba8,
-                alpha_type: peniko::ImageAlphaType::Alpha,
-                width: 2,
-                height: 2,
-            })
-        };
-        let small = make_brush();
-        let small_ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                small.as_ref(),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
-                aa,
-            );
-        });
-        assert_eq!(pattern_representative(small_ops.as_ref(), tile), None);
-        let clipped = make_brush();
-        let clipped_ops = pattern_ops(|s| {
-            s.push_clip_layer(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
-            );
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                clipped.as_ref(),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                aa,
-            );
-            s.pop_layer();
-        });
-        assert_eq!(pattern_representative(clipped_ops.as_ref(), tile), None);
-        let stroked = make_brush();
-        let stroke_ops = pattern_ops(|s| {
-            s.stroke(
-                &kurbo::Stroke::new(1.0),
-                kurbo::Affine::IDENTITY,
-                stroked.as_ref(),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                aa,
-            );
-        });
-        assert_eq!(pattern_representative(stroke_ops.as_ref(), tile), None);
-        let full = make_brush();
-        let full_ops = pattern_ops(|s| {
-            s.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                full.as_ref(),
-                None,
-                &kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                aa,
-            );
-        });
-        assert!(matches!(
-            pattern_representative(full_ops.as_ref(), tile),
-            Some(RepresentativePaint::Image { .. })
-        ));
     }
 
     #[test]
@@ -2708,6 +1932,14 @@ mod tests {
         assert!(g.placements.is_empty());
         assert_eq!(g.images_missing, 1);
         assert!(g.render_ansi().contains('\u{2591}'), "refused, so marked");
+    }
+
+    #[test]
+    fn fit_area_never_exceeds_the_u16_limit() {
+        let (w, h) = fit_area(100_000, 100, 100_000, 100);
+        assert!(w <= u32::from(u16::MAX) && h <= u32::from(u16::MAX));
+        assert_eq!(fit_area(0, 100, 10, 10), (1, 1));
+        assert_eq!(fit_area(100, 0, 10, 10), (1, 1));
     }
 
     #[test]

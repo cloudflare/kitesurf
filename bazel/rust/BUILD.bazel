@@ -62,9 +62,74 @@ rust_lto_flag(
     build_setting_default = "manual",
 )
 
+# Cold, size-dominated crates compile for size on wasm32; the hot crates keep the toolchain -O3.
+_COLD_CRATES = [
+    "anyrender",
+    "base64",
+    "boa_",
+    "brotli-decompressor",
+    "encoding_rs",
+    "fdeflate",
+    "flate2",
+    "fontique",
+    "form_urlencoded",
+    "futures-",
+    "gif",
+    "glifo",
+    "html5ever",
+    "icu_",
+    "idna",
+    "image",
+    "image-webp",
+    "imagesize",
+    "jpeg-encoder",
+    "js-sys",
+    "krilla",
+    "markup5ever",
+    "miniz_oxide",
+    "num-",
+    "opentelemetry",
+    "pdf-writer",
+    "percent-encoding",
+    "png",
+    "regress",
+    "roxmltree",
+    "rustybuzz",
+    "ryu",
+    "serde",
+    "simplecss",
+    "svgtypes",
+    "time",
+    "tiny-skia-path",
+    "tracing",
+    "ttf-parser",
+    "unicode-",
+    "url",
+    "usvg",
+    "wasm-bindgen",
+    "wuff",
+    "xml5ever",
+    "zune-jpeg",
+]
+_COLD_FLAGS = [
+    "--@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+%s__%s@-Copt-level=z" % (repo, crate)
+    for repo in ["crates", "crates_renderer"]
+    for crate in _COLD_CRATES
+]
+
+# Wave inlines small functions and those marked `#[inline]`. Higher limits only grew the wasm.
+_WAVE_FLAGS = [
+    "--@rules_rust//rust/settings:per_crate_rustc_flag=packages/wave-@" + flag
+    for flag in [
+        "-Copt-level=3",
+        "-Cllvm-args=-inline-threshold=75 -inlinehint-threshold=325",
+    ]
+]
+
 wasm32_rust(
     name = "wasm32_unwind",
     constraint = ":unwind",
+    flags = _COLD_FLAGS + _WAVE_FLAGS,
     rust_std = "@wasm32_unwind_std//:rust_std",
     rustflags = RUSTFLAGS,
 )

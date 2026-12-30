@@ -14,15 +14,20 @@ fn insert_before_an_unregistered_anchor_appends() {
 <html><head><style>.a { color: red; }</style></head><body><p class="a">x</p></body></html>"##;
     let dom = DomHandle::new(html, "https://test.example/");
     dom.resolve_layout();
-    let mut doc = dom.doc.borrow_mut();
-    let doc = doc.as_mut();
-    let before = doc.stylist.sheet_count(Origin::Author);
-    let ghost = doc.make_stylesheet(".ghost { color: blue; }", Origin::Author);
-    let sheet = doc.make_stylesheet(".b { color: green; }", Origin::Author);
-    let lock = sheet.0.shared_lock.clone();
-    doc.stylist
-        .insert_stylesheet_before(sheet, ghost, &lock.read());
-    assert_eq!(doc.stylist.sheet_count(Origin::Author), before + 1);
+    let mut doc = dom.doc_for_test().borrow_mut();
+    let before = doc.dom.stylist().sheet_count(Origin::Author);
+    let root = doc.dom.root();
+    let head = doc
+        .dom
+        .query_selector(root, "head")
+        .expect("selector parses")
+        .expect("head exists");
+    // An out-of-range index is WaveDoc's unregistered anchor: the sheet appends.
+    assert!(doc
+        .dom
+        .insert_stylesheet_at(head, ".b { color: green; }", None, usize::MAX));
+    assert_eq!(doc.dom.stylist().sheet_count(Origin::Author), before + 1);
+    assert_eq!(doc.dom.author_stylesheets().count(), before + 1);
 }
 
 #[test]
@@ -142,4 +147,51 @@ fn next_stylesheet_in_scope_wide_siblings_and_deep_nesting() {
         Some("rgb(3, 0, 0)"),
         "deeply nested style must beat earlier head style"
     );
+}
+
+#[test]
+fn linked_stylesheet_urls_resolve_against_the_stylesheet_url() {
+    let html = r##"<!DOCTYPE html><html><head>
+    <link id="s" rel="stylesheet" href="support/relative-urls.css">
+    <style>
+      :root { --from-doc: url("images/test.png"); }
+      #d { background-image: url(images/test.png); }
+    </style></head><body>
+    <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
+    <div id="e" style="background-image: url(images/test.png)"></div>
+    </body></html>"##;
+    let dom = DomHandle::new(html, "https://test.example/values-dir/x.html");
+    dom.set_viewport(800, 600);
+    let css = r#"
+        #a { background-image: url(images/test.png); }
+        :root { --from-sheet: url("images/test.png"); }
+        #b { background-image: var(--from-sheet); }
+        #c { background-image: var(--from-doc); }
+    "#;
+    assert!(
+        dom.deliver_resource(1, css.as_bytes().to_vec()),
+        "the pending stylesheet request accepts the sheet"
+    );
+    dom.resolve_layout();
+    for id in ["#a", "#b", "#c"] {
+        let node = query_selector_id(&dom, id);
+        let value = dom
+            .computed_style_value(node, "background-image")
+            .unwrap_or_default();
+        assert!(
+            value.contains("https://test.example/values-dir/support/images/test.png"),
+            "{id}: {value}"
+        );
+    }
+    for id in ["#d", "#e"] {
+        let node = query_selector_id(&dom, id);
+        let value = dom
+            .computed_style_value(node, "background-image")
+            .unwrap_or_default();
+        assert!(
+            value.contains("https://test.example/values-dir/images/test.png"),
+            "{id}: {value}"
+        );
+        assert!(!value.contains("support/images"), "{id}: {value}");
+    }
 }

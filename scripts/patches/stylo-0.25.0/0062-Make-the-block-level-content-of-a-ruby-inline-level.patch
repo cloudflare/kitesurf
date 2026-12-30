@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 15:47:46 +0000
+Subject: [PATCH] Make the block-level content of a ruby inline-level
+
+A block in a ruby or in one of its annotations, or in an inline box there,
+takes the inline-level form of its display, as css-ruby asks. A list item
+keeps its flow, as in 'inline list-item'. A float there does not float.
+---
+ style_adjuster.rs       | 31 +++++++++++++++++++++++++++++++
+ values/specified/box.rs |  3 ++-
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/style_adjuster.rs b/style_adjuster.rs
+index 1c55cec..742b81e 100644
+--- a/style_adjuster.rs
++++ b/style_adjuster.rs
+@@ -723,6 +723,35 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+         }
+     }
+
++    /// Make the blocks and floats in a ruby inline-level. This passes through the inline boxes
++    /// and annotations in the ruby and ends at any other box.
++    #[cfg(feature = "servo")]
++    fn adjust_for_ruby_content(&mut self) {
++        let parent = *self.style.get_parent_box().get_display();
++        let is_inside = self
++            .style
++            .get_parent_flags()
++            .contains(ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
++            && (parent.is_inline_flow() || parent.is_contents() || parent == Display::RubyText);
++        if (!is_inside && parent.inside() != crate::values::specified::box_::DisplayInside::Ruby)
++            || self.style.is_absolutely_positioned()
++        {
++            return;
++        }
++        self.style
++            .add_flags(ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK);
++        if self.style.is_floating() {
++            self.style.mutate_box().set_float(Float::None);
++        }
++        let display = *self.style.get_box().get_display();
++        let inline_display = display.inlinify();
++        if display != inline_display {
++            self.style
++                .mutate_box()
++                .set_adjusted_display(inline_display, false);
++        }
++    }
++
+     /// Do ruby-related style adjustments, which include:
+     /// * propagate the line break suppression flag,
+     /// * inlinify block descendants,
+@@ -1180,6 +1209,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+         self.adjust_for_writing_mode(layout_parent_style);
+         #[cfg(feature = "gecko")]
+         self.adjust_for_ruby(element);
++        #[cfg(feature = "servo")]
++        self.adjust_for_ruby_content();
+         self.adjust_for_appearance(element);
+         #[cfg(feature = "gecko")]
+         self.adjust_for_marker_pseudo(author_or_user_specified_properties);
+diff --git a/values/specified/box.rs b/values/specified/box.rs
+index eea03b8..22c2801 100644
+--- a/values/specified/box.rs
++++ b/values/specified/box.rs
+@@ -457,7 +457,8 @@ impl Display {
+                 let inside = match self.inside() {
+                     // `display: block` inlinifies to `display: inline-block`,
+                     // rather than `inline`, for legacy reasons.
+-                    DisplayInside::Flow => DisplayInside::FlowRoot,
++                    // A list item keeps its flow, as in `inline list-item`.
++                    DisplayInside::Flow if !self.is_list_item() => DisplayInside::FlowRoot,
+                     inside => inside,
+                 };
+                 Display::from3(DisplayOutside::Inline, inside, self.is_list_item())

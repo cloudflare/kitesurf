@@ -50,7 +50,7 @@ fn stalled_pending_image_does_not_force_a_cascade_every_frame() {
     dom.resolve_layout();
     let _ = dom.render_scene(0, 0, 0, 0, false, true);
 
-    let pending = dom.doc.borrow().as_ref().pending_images_count();
+    let pending = dom.doc_for_test().borrow().pending_images_count();
     assert!(
         pending > 0,
         "fixture no longer leaves an image pending, so this test cannot \

@@ -5,9 +5,11 @@
 // Implements CDP Page commands and coordinates navigation, frames, and screencasts.
 
 import type Protocol from "devtools-protocol";
+import { RpcStub, RpcTarget } from "cloudflare:workers";
 import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
+import type { RenderPort, RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
+import type { QueryDomArgs } from "@kitesurf/jsrpc-types/query-dom";
 import {
-  SANDBOX_ALLOW_ALL,
   committedOriginOfUrl,
   embeddingPolicyVerdict,
   intersectSandbox,
@@ -43,7 +45,11 @@ import {
   DEFAULT_TTY_CELL_HEIGHT_PX,
   DEFAULT_TTY_CELL_WIDTH_PX,
 } from "../tty/nav-params.ts";
-import { navigateSourceFromScan, navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import {
+  navigateSourceFromScan,
+  navigateSourceOf,
+  releaseNavigateBytes,
+} from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
 import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
@@ -57,10 +63,12 @@ import {
 } from "./wheel-queue.ts";
 import {
   createDom,
+  createSizedDom,
   extractScriptDescriptorsFromDom,
   scanDocument,
   type DomHandle,
 } from "../wasm.ts";
+import { EarlyDocumentScan } from "../eval/early-document-scan.ts";
 import { prefetchExternalScripts } from "../eval/prefetch-scripts.ts";
 import {
   applyImportMapGate,
@@ -101,10 +109,16 @@ import { nextRouteChunkUrls } from "../eval/next-route-chunks.ts";
 import { maySpeculate, prefetchBestEffort } from "../eval/speculative-prefetch.ts";
 import { scriptGateIsNoop } from "@kitesurf/script-gate";
 import {
+  LinkPrefetchCollector,
+  LinkTagScanner,
+  createEarlyStylesheetPrefetch,
+  cspMayRestrictStyles,
   scanLinkPrefetches,
   startStylesheetPrefetch,
+  type EarlyStylesheetPrefetch,
   type PrefetchedStylesheets,
 } from "../eval/prefetch-stylesheets.ts";
+import { getTracker } from "./network-events-registry.ts";
 import {
   scanForWasmUrls,
   scanForInlineWasm,
@@ -160,6 +174,8 @@ import { walkRedirects } from "../eval/redirect-walk.ts";
 import { navigationFetchMetadata } from "../fetch-metadata.ts";
 import { schemefulSite } from "../public-suffix.ts";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
+import { leadingDoctypeOf } from "@kitesurf/script-gate/doctype";
+import { isXhtmlType, mimeMediaType } from "@kitesurf/script-gate/mime";
 import { PageRendererManager, withTimeout } from "../eval/page-renderer.ts";
 import { headersToRecord, type NetworkEventTracker } from "./network-events.ts";
 import { effectiveExtraHeaders } from "./network.ts";
@@ -189,6 +205,7 @@ import {
   cappedErrorText,
   readCappedBytes,
   readCappedText,
+  type CappedBody,
 } from "../read-capped.ts";
 import {
   clearToolsForNavigate,
@@ -203,8 +220,11 @@ import {
   sessionStorageForTarget,
   announceOopifTarget,
   destroyOopifTarget,
+  pickTarget,
+  recycleRenderer,
 } from "./target.ts";
 import {
+  compactFallbackHtml,
   ensureTargetDom,
   freeDetachedDom,
   releaseFallbackHtml,
@@ -214,6 +234,24 @@ import {
 } from "./dom-release.ts";
 import { clearStyleSheetsForNavigate, syncStyleSheetsFromEnumeration } from "./css.ts";
 import { emitScriptParsed, hasDebuggerListeners, makeCompiledScriptMeta } from "./debugger.ts";
+import {
+  currentDocument,
+  documentHistory,
+  frameStepOwner,
+  joinDocument,
+  keepFrameDocument,
+  keepHistoryEntries,
+  keptFrameDocument,
+  liveHistory,
+  nestedFrameStep,
+  setFrameStepOwner,
+  setNestedFrameStep,
+  shareEntry,
+  sharesDocument,
+  sharesEntry,
+  startDocument,
+  type NestedFrameStep,
+} from "./session-history.ts";
 import type { ScriptBundle } from "../eval/script-bundle.ts";
 import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
@@ -256,12 +294,16 @@ const MIN_ACK_POLL_INTERVAL_MS = 2;
 const MAX_ACK_POLL_INTERVAL_MS = 8;
 const DEFAULT_PDF_PAPER_WIDTH_INCHES = 8.5;
 const DEFAULT_PDF_PAPER_HEIGHT_INCHES = 11;
+const DEFAULT_PDF_MARGIN_INCHES = 1 / 2.54;
 const MAX_PDF_MARGIN_INCHES = 50;
 const MAX_NAVIGATION_ERROR_SAMPLES = 3;
 const MAX_NAVIGATION_ERROR_PREVIEW_CHARS = 120;
 const MAX_CDP_DEBUG_ERROR_PREVIEW_CHARS = 80;
 const MAX_FIRST_ERROR_CHARS = 300;
 const MAX_PENDING_CHILD_POST_MESSAGES = 32;
+// The page's own list has the same limit (dom-shim constants.ts). It is always the tail of this
+// one up to the current entry, so earlier documents' entries go first, then both drop the same.
+const MAX_SESSION_HISTORY_ENTRIES = 50;
 const VALID_NAVIGATION_TRANSITIONS = [
   "link",
   "typed",
@@ -427,6 +469,59 @@ async function renderViaPageRenderer(
   };
 }
 
+// Serves one recorded DomHandle scene to the renderer when no PageScript owns the document.
+class DomSceneRenderPort extends RpcTarget implements RenderPort {
+  private readonly dom: DomHandle;
+
+  constructor(dom: DomHandle) {
+    super();
+    this.dom = dom;
+  }
+
+  async recordScene(args: QueryDomArgs<"recordScene">) {
+    const scene = this.dom.renderSceneRaw(0, 0, 0, 0, args.omitBackground === true, false);
+    return { scene, seq: 0, scrollX: 0, scrollY: 0 };
+  }
+
+  async getPaintResources(args: QueryDomArgs<"getPaintResources">) {
+    const empty = new Uint8Array(0);
+    const batch = this.dom.renderRbiResources(empty, empty, args.imageHashes, args.fontDataHashes);
+    return { batch };
+  }
+
+  async getFontUrlData() {
+    return { bytes: null };
+  }
+
+  async refetchImage() {
+    return { key: null };
+  }
+
+  async recordPdfScenes() {
+    return { error: "no page script" };
+  }
+}
+
+async function renderDomScene(
+  ctx: DispatchCtx,
+  target: TargetState,
+  dom: DomHandle,
+  opts: { format: string; quality: number; omitBackground: boolean },
+): Promise<{ bytes?: Uint8Array; failed?: string }> {
+  const targetPort: RenderPort & Rpc.RpcTargetBranded = new DomSceneRenderPort(dom);
+  const port: RenderPortStub = new RpcStub(targetPort);
+  const source = { getRenderPort: async () => port };
+  try {
+    const res = await getRendererManager(ctx, target).renderFrame(source, opts);
+    if (res.ok && res.bytes && res.bytes.length > 0) return { bytes: res.bytes };
+    return { failed: res.error ?? "renderer returned no bytes" };
+  } finally {
+    try {
+      port[Symbol.dispose]();
+    } catch {}
+  }
+}
+
 type ScreenshotFormat = "png" | "jpeg" | "webp";
 
 interface ScreenshotCapture {
@@ -524,36 +619,251 @@ function assertScreenshotRasterLimits(
   }
 }
 
-async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): Promise<void> {
-  const current = target.navigationHistory[target.navigationHistoryIndex];
-  if (!current) return;
+// For a reload as for a history navigation, and only when the entry's history.scrollRestoration is
+// "auto". https://html.spec.whatwg.org/#restore-persisted-state
+async function restoreHistoryScroll(target: TargetState): Promise<void> {
+  const entry = target.navigationHistory[target.navigationHistoryIndex];
+  if (!entry || !target.pageScript) return;
+  const saved = target.navigationHistoryScroll.get(entry.id);
+  if (!saved) return;
+  // A document starts at the top, so a position there needs no call. One whose URL has a fragment
+  // starts at that element instead.
+  if (saved.x <= 0 && saved.y <= 0 && !entry.url.includes("#")) return;
   try {
-    // The document being left can be stuck in script, so its metrics read is bounded like the
-    // pre-navigate drain: an unanswered read must not hold the navigation that replaces it.
-    const metrics = await withTimeout(
-      sessionOf(ctx, target).callIfLive.layoutMetrics({}),
+    // A restored document can be just as busy as the one left behind; the restore is a
+    // best-effort nicety and is bounded like the save.
+    await withTimeout(
+      target.pageScript.evaluate(
+        `if (typeof history === "undefined" || history.scrollRestoration !== "manual") { window.scrollTo(${saved.x}, ${saved.y}); }`,
+        {},
+      ),
       NAVIGATE_DRAIN_TIMEOUT_MS,
-      "save history scroll",
+      "restore history scroll",
     );
-    if (metrics) {
-      target.navigationHistoryScroll.set(current.id, {
-        x: metrics.scrollX,
-        y: metrics.scrollY,
-      });
-    }
   } catch {}
 }
 
-function recordNavigationHistory(target: TargetState, url: string, transitionType: string): void {
-  if (transitionType === "back_forward") return;
-  if (transitionType === "reload") {
-    const live = target.navigationHistory[target.navigationHistoryIndex];
-    if (live) {
-      live.url = url;
-      live.userTypedURL = url;
+// The page realm reports the distance, so it only selects an entry that already has the URL the
+// caller checked, never one that another document left in the list.
+function traverseNavigationHistory(target: TargetState, url: string, delta: unknown): void {
+  if (typeof delta !== "number") return;
+  const index = target.navigationHistoryIndex + delta;
+  const dest = target.navigationHistory[index];
+  const outgoing = target.navigationHistory[target.navigationHistoryIndex];
+  if (dest?.url !== url || !outgoing || !sharesDocument(dest, outgoing)) return;
+  outgoing.title = target.title;
+  target.navigationHistoryIndex = index;
+}
+
+function stepOwnerForRange(
+  target: TargetState,
+  fromIndex: number,
+  toIndex: number,
+): string | undefined {
+  const low = Math.min(fromIndex, toIndex) + 1;
+  const high = Math.max(fromIndex, toIndex);
+  let owner: string | undefined;
+  for (let i = low; i <= high; i++) {
+    const entry = target.navigationHistory[i];
+    const stepOwner = entry ? frameStepOwner(entry) : undefined;
+    if (!stepOwner) return undefined;
+    if (owner === undefined) owner = stepOwner;
+    else if (owner !== stepOwner) return undefined;
+  }
+  return owner;
+}
+
+// Moves the tab's history index across frame steps owned by a nested frame's embedder isolate.
+function traverseFrameStepHistory(target: TargetState, ownerFrameId: string, delta: unknown): void {
+  if (typeof delta !== "number" || delta === 0) return;
+  const fromIndex = target.navigationHistoryIndex;
+  const index = fromIndex + delta;
+  const dest = target.navigationHistory[index];
+  const outgoing = target.navigationHistory[fromIndex];
+  if (!dest || !outgoing || !sharesDocument(dest, outgoing)) return;
+  if (stepOwnerForRange(target, fromIndex, index) !== ownerFrameId) return;
+  outgoing.title = target.title;
+  target.navigationHistoryIndex = index;
+}
+
+function nestedFrameStepForRange(
+  target: TargetState,
+  fromIndex: number,
+  toIndex: number,
+): { frameId: string; key: string } | undefined {
+  const low = Math.min(fromIndex, toIndex) + 1;
+  const high = Math.max(fromIndex, toIndex);
+  let frameId: string | undefined;
+  for (let i = low; i <= high; i++) {
+    const entry = target.navigationHistory[i];
+    const step = entry ? nestedFrameStep(entry) : undefined;
+    if (!step) return undefined;
+    if (frameId === undefined) frameId = step.frameId;
+    else if (frameId !== step.frameId) return undefined;
+  }
+  if (!frameId) return undefined;
+  const edge = target.navigationHistory[toIndex < fromIndex ? low : high];
+  const step = edge ? nestedFrameStep(edge) : undefined;
+  if (!step) return undefined;
+  return { frameId, key: toIndex < fromIndex ? step.fromKey : step.toKey };
+}
+
+// The page answers false when it no longer has the entry where the engine expects it. A document
+// that a navigation is replacing is not asked: its report of the move would be dropped.
+async function traverseInDocument(
+  ctx: DispatchCtx,
+  target: TargetState,
+  index: number,
+): Promise<boolean> {
+  const dest = target.navigationHistory[index];
+  const current = target.navigationHistory[target.navigationHistoryIndex];
+  if (!dest || !current || !sharesDocument(dest, current)) return false;
+  if (target.pageScriptLoaderId !== target.loaderId) return false;
+  const delta = index - target.navigationHistoryIndex;
+  const nestedTarget = nestedFrameStepForRange(target, target.navigationHistoryIndex, index);
+  if (nestedTarget) {
+    const targetFrame = target.frames.get(nestedTarget.frameId);
+    const doc = keptFrameDocument(target, nestedTarget.key);
+    if (targetFrame && !targetFrame.detached && doc) {
+      current.title = target.title;
+      target.navigationHistoryIndex = index;
+      tellFramesHistoryLength(target);
+      await loadFrameDocument(ctx, target, targetFrame, doc.url, {
+        origin: doc.origin,
+        key: nestedTarget.key,
+      });
+      return true;
     }
+  }
+  const ownerFrameId = stepOwnerForRange(target, target.navigationHistoryIndex, index);
+  if (ownerFrameId) {
+    const ownerFrame = target.frames.get(ownerFrameId);
+    const ownerStub = ownerFrame && !ownerFrame.detached ? ownerFrame.pageScript : null;
+    if (ownerFrame && ownerStub) {
+      const ownerUrl = ownerFrame.pageScriptUrl ?? ownerFrame.url;
+      try {
+        const reply = await withTimeout(
+          stubQueryDom(ownerStub, "traverseHistory", { delta, url: ownerUrl }),
+          NAVIGATE_DRAIN_TIMEOUT_MS,
+          "traverse frame history",
+        );
+        if (reply?.moved === true) return true;
+      } catch {
+        return target.navigationHistory[target.navigationHistoryIndex] === dest;
+      }
+    }
+  }
+  try {
+    const reply = await withTimeout(
+      sessionOf(ctx, target).callIfLive.traverseHistory({ delta, url: dest.url }),
+      NAVIGATE_DRAIN_TIMEOUT_MS,
+      "traverse history",
+    );
+    return reply?.moved === true;
+  } catch {
+    // The page reports the move before its listeners run, and those can outlast the bound:
+    // loading the entry then would throw away the page they are rendering.
+    return target.navigationHistory[target.navigationHistoryIndex] === dest;
+  }
+}
+
+// A new document commits. Only now does the history move, so a navigation that fails or is
+// replaced leaves it on the document that is still there.
+export function recordNavigationHistory(
+  target: TargetState,
+  url: string,
+  transitionType: string,
+): void {
+  target.leavingHistory ??= liveHistory(target);
+  const pending = target.pendingHistoryEntry;
+  target.pendingHistoryEntry = undefined;
+  target.historyNavigation = undefined;
+  const index =
+    typeof pending === "number"
+      ? target.navigationHistory.findIndex((entry) => entry.id === pending)
+      : target.navigationHistoryIndex;
+  const live = target.navigationHistory[index];
+  if (live && (transitionType === "reload" || transitionType === "back_forward")) {
+    target.navigationHistoryIndex = index;
+    target.historyNavigation = transitionType;
+    if (live.url === url) return;
+    startDocument(target, live);
+    live.url = url;
+    live.userTypedURL = url;
     return;
   }
+  if (live && pending === "replace") {
+    startDocument(target, live);
+    target.navigationHistory[index] = newHistoryEntry(target, url, transitionType);
+    return;
+  }
+  addHistoryEntry(target, url, transitionType);
+}
+
+// For a frame of the page that went to another document. The page stays where it is, and so does
+// its URL in the list.
+function recordFrameStep(
+  target: TargetState,
+  ownerFrameId?: string,
+  nestedStep?: NestedFrameStep,
+): void {
+  const from = target.navigationHistory[target.navigationHistoryIndex];
+  if (!from) return;
+  addHistoryEntry(target, from.url, "manual_subframe");
+  const added = target.navigationHistory[target.navigationHistoryIndex];
+  if (added) {
+    shareEntry(added, from);
+    if (ownerFrameId) setFrameStepOwner(added, ownerFrameId);
+    if (nestedStep) setNestedFrameStep(added, nestedStep);
+  }
+}
+
+// What a frame may know of the tab's history: how many entries are around the current one. The
+// step that its own navigation adds is recorded only once it has loaded, and its scripts see it.
+function tabHistoryFor(target: TargetState, f: FrameState): { before: number; after: number } {
+  const { navigationHistory, navigationHistoryIndex: index } = target;
+  if (f.startedBy?.adds) {
+    return { before: Math.min(index + 1, MAX_SESSION_HISTORY_ENTRIES - 1), after: 0 };
+  }
+  return { before: index, after: navigationHistory.length - 1 - index };
+}
+
+// A frame cannot ask when a script reads history.length, because nothing in an isolate can wait
+// for another one. So each frame that has an isolate is told, and only when the number changes.
+function tellFramesHistoryLength(target: TargetState): void {
+  for (const f of target.frames.values()) {
+    const { before, after } = tabHistoryFor(target, f);
+    const length = before + 1 + after;
+    if (!f.pageScript || f.historyLength === length) continue;
+    f.historyLength = length;
+    void stubQueryDom(f.pageScript, "setHistoryLength", { length }).catch(() => {});
+  }
+}
+
+// For a pushState or a new fragment. Loading the entry later gives it back to its document, which
+// only an entry marked as the document's own can do.
+export function recordDocumentEntry(target: TargetState, url: string): void {
+  const from = target.navigationHistory[target.navigationHistoryIndex];
+  addHistoryEntry(target, url, "link");
+  const added = target.navigationHistory[target.navigationHistoryIndex];
+  if (from && added) joinDocument(added, from);
+}
+
+function newHistoryEntry(
+  target: TargetState,
+  url: string,
+  transitionType: string,
+): NavigationHistoryEntry {
+  return {
+    id: target.nextNavigationHistoryId++,
+    url,
+    userTypedURL: url,
+    title: "",
+    transitionType: isNavigationTransitionType(transitionType) ? transitionType : "other",
+  };
+}
+
+function addHistoryEntry(target: TargetState, url: string, transitionType: string): void {
   const outgoing = target.navigationHistory[target.navigationHistoryIndex];
   if (outgoing) outgoing.title = target.title;
 
@@ -563,14 +873,11 @@ function recordNavigationHistory(target: TargetState, url: string, transitionTyp
     }
     target.navigationHistory.length = target.navigationHistoryIndex + 1;
   }
-  const tt = isNavigationTransitionType(transitionType) ? transitionType : "other";
-  target.navigationHistory.push({
-    id: target.nextNavigationHistoryId++,
-    url,
-    userTypedURL: url,
-    title: "",
-    transitionType: tt,
-  });
+  target.navigationHistory.push(newHistoryEntry(target, url, transitionType));
+  if (target.navigationHistory.length > MAX_SESSION_HISTORY_ENTRIES) {
+    const oldest = target.navigationHistory.shift();
+    if (oldest) target.navigationHistoryScroll.delete(oldest.id);
+  }
   target.navigationHistoryIndex = target.navigationHistory.length - 1;
 }
 
@@ -603,17 +910,30 @@ function finitePdfNumber(value: unknown): number | undefined {
 }
 
 // PageScript JSON crosses an isolate boundary; narrow it before applying PDF settings.
+// Returns the layouts of the even and of the odd pages after the first one, if they differ.
 function applyPdfPageBoxJson(
   json: string,
   preferCSSPageSize: boolean,
   layout: PdfPageLayout,
-): void {
+): PdfPageLayout[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
   } catch {
-    return;
+    return [];
   }
+  if (!isRecord(parsed)) return [];
+  const boxes: unknown[] = Array.isArray(parsed.laterPages) ? parsed.laterPages : [];
+  const later = boxes.map((box) => {
+    const laterLayout = { ...layout };
+    applyPdfPageBox(box, preferCSSPageSize, laterLayout);
+    return laterLayout;
+  });
+  applyPdfPageBox(parsed, preferCSSPageSize, layout);
+  return later;
+}
+
+function applyPdfPageBox(parsed: unknown, preferCSSPageSize: boolean, layout: PdfPageLayout): void {
   if (!isRecord(parsed) || Array.isArray(parsed)) return;
 
   const widthPt = finitePdfNumber(parsed.widthPt);
@@ -632,14 +952,15 @@ function applyPdfPageBoxJson(
     layout.cssPageSize = true;
   }
   if (parsed.hasMargin === true) {
-    const marginPx = (point: unknown): number => {
+    // A side that no page rule sets is null and keeps the margin of the request.
+    const marginPx = (point: unknown, requested: number): number => {
       const value = finitePdfNumber(point);
-      return value !== undefined && value > 0 ? value * ptToCssPx : 0;
+      return value === undefined ? requested : Math.max(0, Math.round(value * ptToCssPx));
     };
-    layout.marginTopPx = marginPx(parsed.marginTopPt);
-    layout.marginRightPx = marginPx(parsed.marginRightPt);
-    layout.marginBottomPx = marginPx(parsed.marginBottomPt);
-    layout.marginLeftPx = marginPx(parsed.marginLeftPt);
+    layout.marginTopPx = marginPx(parsed.marginTopPt, layout.marginTopPx);
+    layout.marginRightPx = marginPx(parsed.marginRightPt, layout.marginRightPx);
+    layout.marginBottomPx = marginPx(parsed.marginBottomPt, layout.marginBottomPx);
+    layout.marginLeftPx = marginPx(parsed.marginLeftPt, layout.marginLeftPx);
   }
 }
 
@@ -795,46 +1116,12 @@ export const pageDomain = defineDomain("Page", {
       });
     },
 
-    "Page.navigateToHistoryEntry": async ({ ctx, target }, req) => {
+    "Page.navigateToHistoryEntry": async (page, req) => {
       const entryId: unknown = req.params?.entryId;
       if (typeof entryId !== "number") {
         throw new Error("Page.navigateToHistoryEntry: entryId (integer) is required");
       }
-      const newIndex = target.navigationHistory.findIndex((e) => e.id === entryId);
-      if (newIndex < 0) {
-        throw new Error(`Page.navigateToHistoryEntry: no entry with id ${entryId}`);
-      }
-      if (newIndex === target.navigationHistoryIndex) return {};
-      await saveCurrentHistoryScroll(ctx, target);
-      const dest = target.navigationHistory[newIndex]!;
-      target.navigationHistoryIndex = newIndex;
-      const navReq = {
-        ...req,
-        method: "Page.navigate",
-        params: {
-          url: dest.url,
-          transitionType: "back_forward",
-          _kitesurfInternal: true,
-        },
-      } satisfies InternalHistoryNavigateRequest;
-      await navigatePage({ ctx, target }, navReq);
-      // Restore the saved scroll position when history.scrollRestoration is "auto".
-      // https://html.spec.whatwg.org/multipage/nav-history-apis.html#restore-persisted-state
-      const saved = target.navigationHistoryScroll.get(dest.id);
-      if (saved && (saved.x > 0 || saved.y > 0) && target.pageScript) {
-        try {
-          // A restored document can be just as busy as the one left behind; the restore is a
-          // best-effort nicety and is bounded like the save.
-          await withTimeout(
-            target.pageScript.evaluate(
-              `if (typeof history === "undefined" || history.scrollRestoration !== "manual") { window.scrollTo(${saved.x}, ${saved.y}); }`,
-              {},
-            ),
-            NAVIGATE_DRAIN_TIMEOUT_MS,
-            "restore history scroll",
-          );
-        } catch {}
-      }
+      await navigateToHistoryEntry(page, req, entryId);
       return {};
     },
 
@@ -894,13 +1181,7 @@ export const pageDomain = defineDomain("Page", {
     },
 
     "Page.createIsolatedWorld": ({ ctx }, req) => {
-      const targetForIsoWorld = (() => {
-        try {
-          return resolveTarget(ctx, req.sessionId);
-        } catch {
-          return null;
-        }
-      })();
+      const targetForIsoWorld = pickTarget(ctx, req.sessionId);
       const worldName = req.params?.worldName ?? "";
       const frameId = req.params?.frameId ?? targetForIsoWorld?.frameId ?? "";
       const existing = targetForIsoWorld?.isolatedWorlds?.find(
@@ -959,11 +1240,13 @@ export const pageDomain = defineDomain("Page", {
       target.docCspReportOnly = null;
       target.docCharset = null;
       target.docContentType = null;
+      target.docDefaultStyle = null;
       target.crossOriginIsolated = false;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
-      target.docScan = scanDocument(html);
+      target.docScan = scanDocument(html, isXhtmlType(target.docContentType));
       target.title = target.docScan.title;
+      target.historyNavigation = undefined;
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
@@ -1125,44 +1408,43 @@ export const pageDomain = defineDomain("Page", {
           throw new Error("Page.captureScreenshot failed: renderer returned no bytes");
         }
 
-        let html: string | null = null;
         const leased = ensureTargetDom(target);
-        if (leased) {
-          const epochAtLease = target.domEpoch;
-          target.dom = null;
-          try {
-            await inlineStylesheets(
-              leased,
-              pageUrl,
-              ctx.browser.sandboxOutbound,
-              ctx.connectionId,
-              {
-                cache: ctx.browser.styleCache,
-                tracker: ctx.browser.networkEvents,
-                loaderId: target.loaderId,
-                frameId: target.frameId,
-              },
-            );
-            html = leased.snapshotHTML(0);
-          } finally {
-            returnScreenshotDomLease(target, leased, epochAtLease);
-          }
-        }
-        if (!html) {
+        if (!leased) {
           if (target.fallbackHtmlReleased) throw releasedFallbackError("Page.captureScreenshot");
           return { data: TINY_TRANSPARENT_PNG_B64 };
         }
-        const width = target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
-        const height = target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT;
-        const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(html, pageUrl, width, height, format, quality);
-        if (bytes.length === 0) {
+        const epochAtLease = target.domEpoch;
+        target.dom = null;
+        let rendered: Uint8Array | null = null;
+        let renderError = "";
+        try {
+          await inlineStylesheets(leased, pageUrl, ctx.browser.sandboxOutbound, ctx.connectionId, {
+            cache: ctx.browser.styleCache,
+            tracker: ctx.browser.networkEvents,
+            loaderId: target.loaderId,
+            frameId: target.frameId,
+          });
+          leased.prepareForPaint(
+            target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH,
+            target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT,
+          );
+          const result = await renderDomScene(ctx, target, leased, {
+            format,
+            quality,
+            omitBackground,
+          });
+          if (result.bytes) rendered = result.bytes;
+          else renderError = result.failed ?? "";
+        } finally {
+          returnScreenshotDomLease(target, leased, epochAtLease);
+        }
+        if (!rendered || rendered.length === 0) {
           return {
             data: TINY_TRANSPARENT_PNG_B64,
-            error: "renderHtmlToImage returned empty",
+            error: renderError || "renderer returned no bytes",
           };
         }
-        return { data: bytesToBase64(bytes) };
+        return { data: bytesToBase64(rendered) };
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Page.captureScreenshot failed:")) {
           throw err;
@@ -1188,9 +1470,10 @@ export const pageDomain = defineDomain("Page", {
         const landscape = req.params?.landscape === true;
         const preferCSSPageSize = req.params?.preferCSSPageSize === true;
         const omitBackground = req.params?.omitBackground === true;
-        const readMarginIn = (v: unknown) =>
+        // Margins count in whole points, and the page is laid out in whole pixels.
+        const readMarginIn = (v: unknown = DEFAULT_PDF_MARGIN_INCHES) =>
           typeof v === "number" && Number.isFinite(v) && v > 0
-            ? Math.min(v, MAX_PDF_MARGIN_INCHES) * inchToPx
+            ? Math.round((Math.floor(Math.min(v, MAX_PDF_MARGIN_INCHES) * 72) * inchToPx) / 72)
             : 0;
         const printBackground = req.params?.printBackground === true;
         const pdfLayout: PdfPageLayout = {
@@ -1242,18 +1525,28 @@ export const pageDomain = defineDomain("Page", {
             clearTimerIfSet(pdfGraceTimer);
           }
         }
+        let laterLayouts: PdfPageLayout[] = [];
         // pageBoxJson flushes layout, so read it after the drain's font upgrade dirties it.
         try {
           const pbResp = await stubQueryDom(pdfPs, "pageBoxJson", {});
           if (pbResp?.ok && typeof pbResp.json === "string") {
-            applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
+            laterLayouts = applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
           }
         } catch {}
-        if (landscape && !pdfLayout.cssPageSize) {
-          const tmp = pdfLayout.width;
-          pdfLayout.width = pdfLayout.height;
-          pdfLayout.height = tmp;
+        for (const layout of [pdfLayout, ...laterLayouts]) {
+          if (!landscape || layout.cssPageSize) continue;
+          const tmp = layout.width;
+          layout.width = layout.height;
+          layout.height = tmp;
         }
+        const laterPages = laterLayouts.flatMap((layout) => [
+          layout.width,
+          layout.height,
+          layout.marginTopPx,
+          layout.marginRightPx,
+          layout.marginBottomPx,
+          layout.marginLeftPx,
+        ]);
         let bgSuppressed = false;
         if (!printBackground) {
           try {
@@ -1274,6 +1567,7 @@ export const pageDomain = defineDomain("Page", {
               marginRight: pdfLayout.marginRightPx,
               marginBottom: pdfLayout.marginBottomPx,
               marginLeft: pdfLayout.marginLeftPx,
+              ...(laterPages.length > 0 ? { laterPages } : {}),
             }),
           );
           if (viaRenderer.ok && viaRenderer.bytes && viaRenderer.bytes.length > 0) {
@@ -1506,6 +1800,83 @@ function pageContext(ctx: DispatchCtx, req: CdpRequest): PageContext {
   return { ctx, target: resolveTarget(ctx, req.sessionId) };
 }
 
+async function navigateToHistoryEntry(
+  { ctx, target }: PageContext,
+  req: Pick<CdpRequest, "id" | "sessionId">,
+  entryId: number,
+): Promise<void> {
+  const indexOfEntry = () => {
+    const index = target.navigationHistory.findIndex((e) => e.id === entryId);
+    if (index < 0) throw new Error(`Page.navigateToHistoryEntry: no entry with id ${entryId}`);
+    return index;
+  };
+  if (indexOfEntry() === target.navigationHistoryIndex) return;
+  if (await traverseInDocument(ctx, target, indexOfEntry())) return;
+  // Looked up again: the page can push while it answers, and a push at the limit shifts every
+  // index or drops this entry.
+  const dest = target.navigationHistory[indexOfEntry()]!;
+  const navReq = {
+    ...req,
+    method: "Page.navigate",
+    params: {
+      url: dest.url,
+      transitionType: "back_forward",
+      _kitesurfInternal: true,
+      _kitesurfHistoryEntry: entryId,
+    },
+  } satisfies InternalHistoryNavigateRequest;
+  await navigatePage({ ctx, target }, navReq);
+}
+
+// A script's history.back() out of its document, in the tab's page or in a frame of it.
+// `target` is the tab that script runs in, so it can move no other.
+function traverseFromScript(ctx: DispatchCtx, target: TargetState, delta: unknown): void {
+  if (typeof delta !== "number" || delta === 0) return;
+  const entry = target.navigationHistory[target.navigationHistoryIndex + delta];
+  if (!entry) return;
+  const req = { id: -1, sessionId: targetSessionsNetwork(target, undefined)[0] };
+  void settlePageNavigation(
+    ctx,
+    "script history",
+    navigateToHistoryEntry({ ctx, target }, req, entry.id),
+  );
+}
+
+// A navigation the page started. It takes the page's own target and never looks one up by
+// session: a tab whose session is gone, or that has none, would then navigate the first tab.
+export function navigateFromPage(
+  ctx: DispatchCtx,
+  target: TargetState,
+  what: string,
+  params: CdpParamsOf<"Page.navigate">,
+  sessionId = targetSessionsNetwork(target, undefined)[0],
+): Promise<void> {
+  const req = {
+    id: -1,
+    method: "Page.navigate",
+    params: { ...params, _kitesurfInternal: true },
+    sessionId,
+  } satisfies CdpRequestOf<"Page.navigate">;
+  return settlePageNavigation(ctx, what, navigatePage({ ctx, target }, req));
+}
+
+// No request answers for it: a failure goes to the log, and the last network events have no
+// reply to go out with.
+async function settlePageNavigation(
+  ctx: DispatchCtx,
+  what: string,
+  navigation: Promise<unknown>,
+): Promise<void> {
+  try {
+    await navigation;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`kitesurf: ${what} Page.navigate failed:`, message);
+  } finally {
+    ctx.browser.networkEvents.drain();
+  }
+}
+
 // The Page.navigate handler. A history navigation and a reload call it directly; a history
 // navigation's back_forward transition is Kitesurf's own, not a protocol TransitionType.
 async function navigatePage(
@@ -1550,9 +1921,14 @@ async function navigatePage(
   // Before this navigation takes over the target: a reopened document's lifecycle it may
   // replay belongs to the loader the old document still has.
   if (/^https?:/i.test(url)) await drainBeforeNavigate(ctx, target);
-  if (req.params?.transitionType !== "back_forward" && req.params?.transitionType !== "reload") {
-    await saveCurrentHistoryScroll(ctx, target);
+  // The tab can close while its page answers. Nothing would retire a document loaded into it.
+  // Page.closeTarget aborts what it finds pending, and this navigation is not pending yet.
+  if (ctx.browser.targets.get(target.targetId) !== target) {
+    return navigateReply(target.frameId, target.loaderId, "net::ERR_ABORTED");
   }
+  const traversal = req.params?.transitionType === "back_forward";
+  target.pendingHistoryEntry =
+    ksParams?._kitesurfInternal === true ? ksParams._kitesurfHistoryEntry : undefined;
   // Abort the previous signal so its redirect walk and egress request can stop.
   target.pendingNavAbort?.abort();
   const navAbort = new AbortController();
@@ -1590,6 +1966,7 @@ async function navigatePage(
   target.docReferrer = null;
   target.docCharset = null;
   target.docContentType = null;
+  target.docDefaultStyle = null;
   target.crossOriginIsolated = false;
   teardownOopifStubs(target, "parent navigate", ctx);
   ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
@@ -1609,13 +1986,14 @@ async function navigatePage(
     target.fallbackHtmlReleased = false;
     const blitzUrl = sanitizeBaseUrl(url);
     try {
-      target.dom = createDom(html, blitzUrl, true);
+      target.dom = createDom(html, blitzUrl, true, isXhtmlType(target.docContentType));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.warn("kitesurf: navigate(about:blank) createDom trap:", msg);
       target.dom = null;
       return navigateReply(target.frameId, loaderId, `navigate: wasm trap during parse: ${msg}`);
     }
+    recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     // Page script treats an empty source as the unparsed blank document, which keeps
     // about:blank in CSS1Compat; the synthetic HTML above is only the fallback/layout tree.
     const {
@@ -1624,7 +2002,6 @@ async function navigatePage(
       exceptions,
       sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, "", blitzUrl);
-    recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     emitNavigationLifecycle(ctx, target, req.sessionId);
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, blitzUrl);
     emitExecutionContextCreated(ctx, target, req.sessionId);
@@ -1635,7 +2012,19 @@ async function navigatePage(
     return navigateReply(target.frameId, loaderId);
   }
 
+  if (traversal) emitHistoryNavigationStarted(ctx, target, url, req.sessionId);
   emitFrameStartedLoading(ctx, target, mainFrame(target), req.sessionId);
+
+  let earlyStylesheetPrefetch: EarlyStylesheetPrefetch | null = null;
+  let earlyHoldKey: string | null = null;
+  const abortEarlyPrefetch = (): void => {
+    earlyStylesheetPrefetch?.cancel();
+    earlyStylesheetPrefetch = null;
+    if (earlyHoldKey !== null) {
+      getTracker(ctx.connectionId)?.discardHeld(earlyHoldKey);
+      earlyHoldKey = null;
+    }
+  };
 
   try {
     const reqHeaders: Record<string, string> = {
@@ -1841,7 +2230,7 @@ async function navigatePage(
         status: resp.status,
         statusText: resp.statusText,
         headers: headersToRecord(resp.headers),
-        mimeType: (resp.headers.get("content-type")?.split(";")[0] ?? "").trim() || "text/html",
+        mimeType: mimeMediaType(resp.headers.get("content-type")) || "text/html",
         bodyLength: 0,
         errorText: "net::ERR_ABORTED",
       });
@@ -1854,6 +2243,7 @@ async function navigatePage(
     target.docReferrerPolicy = resp.headers.get("referrer-policy");
     target.docCsp = resp.headers.get("content-security-policy");
     target.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
+    target.docDefaultStyle = docKind === "html" ? resp.headers.get("default-style") : null;
     target.crossOriginIsolated = crossOriginIsolatedFromHeaders(resp.headers);
     recordNavigationHistory(target, finalUrl, req.params?.transitionType ?? "typed");
 
@@ -1867,28 +2257,85 @@ async function navigatePage(
     let pageUtf8: Uint8Array | undefined;
     let networkBody: { body: string; length: number } | null = null;
     if (docKind === "html") {
-      const read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
-        readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId),
-      );
+      const headerCsp = target.docCsp ? [target.docCsp] : [];
+      if (!cspMayRestrictStyles(headerCsp)) {
+        earlyHoldKey = `early-stylesheet-${target.loaderId}`;
+        getTracker(ctx.connectionId)?.beginHold(earlyHoldKey);
+        earlyStylesheetPrefetch = createEarlyStylesheetPrefetch({
+          pageUrl: finalUrl,
+          pageOrigin: pageScriptOriginOf(finalUrl),
+          connectionId: ctx.connectionId,
+          mainFrameId: target.frameId,
+          mainLoaderId: target.loaderId,
+          extraHeaders: effectiveExtraHeaders(target),
+          cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+          referrerPolicy: target.docReferrerPolicy ?? undefined,
+          cspHeaders: headerCsp,
+          sandboxOutbound: ctx.browser.sandboxOutbound,
+          networkHoldKey: earlyHoldKey,
+        });
+      }
+      let earlyLinkScanner: LinkTagScanner | null = null;
+      let earlyTextDecoder: TextDecoder | null = null;
+      const earlyScanner = (): LinkTagScanner => {
+        if (earlyLinkScanner) return earlyLinkScanner;
+        const collector = new LinkPrefetchCollector(finalUrl, (link) => {
+          earlyStylesheetPrefetch?.addLinks([link]);
+        });
+        const scanner: LinkTagScanner = new LinkTagScanner(
+          (attrs) => collector.visit(attrs),
+          () => {
+            scanner.stop();
+            return false;
+          },
+          (href) => collector.setBase(documentBaseUrl(finalUrl, href)),
+        );
+        earlyLinkScanner = scanner;
+        return scanner;
+      };
+      const earlyScan = new EarlyDocumentScan(ct, (chunk) => {
+        if (!earlyStylesheetPrefetch || earlyLinkScanner?.isStopped) return;
+        earlyTextDecoder ??= new TextDecoder("utf-8");
+        const text = earlyTextDecoder.decode(chunk, { stream: true });
+        if (text.length > 0) earlyScanner().push(text);
+      });
+      let read: CappedBody;
+      try {
+        read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
+          readCappedBytes(
+            resp,
+            MAX_DOCUMENT_BYTES,
+            ctx.connectionId,
+            undefined,
+            undefined,
+            (chunk) => earlyScan.push(chunk),
+          ),
+        );
+      } catch (err) {
+        earlyScan.cancel();
+        abortEarlyPrefetch();
+        throw err;
+      }
       if (!read.ok) {
+        earlyScan.cancel();
+        abortEarlyPrefetch();
         const errorText = cappedErrorText(read.failure);
         ctx.browser.networkEvents.failRequest(requestId, errorText);
         clearPendingNavAbort(target, navAbort);
         return navigateReply(target.frameId, loaderId, errorText);
       }
       const buf = read.bytes;
-      const decoded = decodeHtmlBytes(buf, ct);
-      let html = decoded.html;
+      let decoded: ReturnType<typeof decodeHtmlBytes>;
+      try {
+        decoded = decodeHtmlBytes(buf, ct);
+      } catch (err) {
+        earlyScan.cancel();
+        abortEarlyPrefetch();
+        throw err;
+      }
+      const html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
-      let xhtmlPrologAdded = false;
-      if (ct.includes("application/xhtml")) {
-        const sniffHead = html.replace(/^\uFEFF?\s*/, "");
-        if (needsXhtmlXmlProlog(sniffHead)) {
-          html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
-          xhtmlPrologAdded = true;
-        }
-      }
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
@@ -1896,15 +2343,31 @@ async function navigatePage(
       // kept after its BOM stripping. When the buffer is owned whole, reuse the same bytes as the
       // HTML parse input so PageScript also skips TextEncoder and can still detach it.
       const scanInput =
-        decoded.charset === "utf-8" && !xhtmlPrologAdded && decoded.utf8Bytes !== undefined
-          ? decoded.utf8Bytes
-          : html;
-      target.docScan = traceSpan(
-        ctx.env.HOST_TRACER,
-        "navigate.scan_document",
-        () => scanDocument(scanInput),
-        { bytes: html.length },
-      );
+        decoded.charset === "utf-8" && decoded.utf8Bytes !== undefined ? decoded.utf8Bytes : html;
+      let earlyDocScan: DocScan | null = null;
+      if (earlyScan.isScanning && decoded.charset === "utf-8" && decoded.utf8Bytes === buf) {
+        try {
+          earlyDocScan = traceSpan(
+            ctx.env.HOST_TRACER,
+            "navigate.scan_document",
+            () => earlyScan.finish(),
+            { bytes: html.length },
+          );
+        } catch (err) {
+          earlyScan.cancel();
+          throw err;
+        }
+      } else {
+        earlyScan.cancel();
+      }
+      target.docScan =
+        earlyDocScan ??
+        traceSpan(
+          ctx.env.HOST_TRACER,
+          "navigate.scan_document",
+          () => scanDocument(scanInput, isXhtmlType(ct)),
+          { bytes: html.length },
+        );
       target.title = target.docScan.title;
       pageHtml = html;
       if (
@@ -1914,7 +2377,12 @@ async function navigatePage(
         scanInput.byteLength === scanInput.buffer.byteLength
       ) {
         pageUtf8 = scanInput;
+      } else {
+        // Nothing reads the read buffer again; the page gets the source from the string.
+        releaseNavigateBytes(buf);
       }
+      decoded.html = "";
+      decoded.utf8Bytes = undefined;
     } else {
       const read = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId);
       if (!read.ok) {
@@ -1941,7 +2409,7 @@ async function navigatePage(
               : `<html><head></head><body><pre>${escapeHtml(text)}</pre></body></html>`;
       }
       releaseTargetDom(target);
-      target.docScan = scanDocument(wrapper);
+      target.docScan = scanDocument(wrapper, false);
       target.html = wrapper;
       target.fallbackHtmlReleased = false;
       pageHtml = wrapper;
@@ -1952,13 +2420,20 @@ async function navigatePage(
       status: resp.status,
       statusText: resp.statusText,
       headers: headersToRecord(resp.headers),
-      mimeType: (ct.split(";")[0] ?? "").trim() || "text/html",
+      mimeType: mimeMediaType(ct) || "text/html",
       bodyLength: networkBody?.length ?? pageHtml.length,
       body: networkBody?.body ?? pageHtml,
       bodyBase64Encoded: networkBody !== null,
     });
+    networkBody = null;
     // Drain Network completion before Page.frameNavigated for the main frame.
     ctx.browser.networkEvents.drain();
+    // The tab can close as the last bytes arrive, too late for its abort to fail the read. The
+    // frames found from here on would each start an isolate.
+    if (!isOpen(ctx, target)) {
+      abortEarlyPrefetch();
+      return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+    }
 
     {
       const mf = mainFrame(target);
@@ -1966,6 +2441,10 @@ async function navigatePage(
       mf.securityOrigin = originOf(finalUrl);
     }
     emitFrameNavigated(ctx, target, mainFrame(target), req.sessionId);
+    if (earlyHoldKey !== null) {
+      getTracker(ctx.connectionId)?.releaseHeld(earlyHoldKey);
+      earlyHoldKey = null;
+    }
 
     // One admission owner for every child frame and child DOM this navigation retains,
     // shared by discovery and every load branch.
@@ -1999,12 +2478,26 @@ async function navigatePage(
     }
 
     const armedIframeGate = navigateOwesIframeInstalls(target);
+    const navigatePush = pushNavigateToPageScript(
+      ctx,
+      target,
+      pageHtml,
+      finalUrl,
+      armedIframeGate,
+      pageUtf8,
+      earlyStylesheetPrefetch,
+    );
+    // The navigate call has its own source copy; drop this frame's references now.
+    pageHtml = "";
+    pageUtf8 = undefined;
     const {
       console: capturedConsole,
       cdpMutations,
       exceptions,
       sameDocumentNavigations,
-    } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate, pageUtf8);
+    } = await navigatePush;
+    earlyStylesheetPrefetch = null;
+    if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
@@ -2020,8 +2513,10 @@ async function navigatePage(
     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
     emitMutations(ctx, target, cdpMutations);
     if (target.pendingNavAbort === navAbort) target.pendingNavAbort = null;
+    if (target.historyNavigation) await restoreHistoryScroll(target);
     return navigateReply(target.frameId, loaderId);
   } catch (err) {
+    abortEarlyPrefetch();
     const errorText = err instanceof Error ? err.message : String(err);
     return navigateReply(target.frameId, loaderId, errorText);
   }
@@ -2044,17 +2539,6 @@ function rendererFailure(failed: string, width: number, height: number): Error {
 
 function bytesToBase64(bytes: Uint8Array): string {
   return bytes.toBase64();
-}
-
-// blitz-html already routes XHTML PUBLIC/SYSTEM doctypes to its XML parser. A bare
-// `<html xmlns=...>` or a plain `<!DOCTYPE html>` before it still needs the prolog. A
-// PUBLIC/SYSTEM doctype or internal subset must keep its position: the prolog becomes a
-// synthetic empty comment before it, and the HTML doctype scan only matches `^<!doctype`.
-function needsXhtmlXmlProlog(sniffHead: string): boolean {
-  // Only an XML declaration counts as a prolog: `<?xml-stylesheet ...?>` and `<?xml-model ...?>`
-  // are processing instructions, and XHTML served without a declaration still needs one.
-  if (sniffHead.length === 0 || /^<\?xml(?:\s|\?>)/.test(sniffHead)) return false;
-  return !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead);
 }
 
 function sanitizeBaseUrl(url: string): string {
@@ -2090,20 +2574,28 @@ async function pushNavigateToPageScript(
   url: string,
   owesIframeInstalls = false,
   htmlUtf8?: Uint8Array,
+  earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
-  if (target.type !== "page") return { console: [] };
+  if (target.type !== "page") {
+    earlyStylesheetPrefetch?.cancel();
+    return { console: [] };
+  }
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   target.blankReady = gate;
   try {
-    return await pushNavigateToPageScriptInner(
+    const pending = pushNavigateToPageScriptInner(
       ctx,
       target,
       html,
       url,
       owesIframeInstalls,
       htmlUtf8,
+      earlyStylesheetPrefetch,
     );
+    html = "";
+    htmlUtf8 = undefined;
+    return await pending;
   } finally {
     if (target.blankReady === gate) target.blankReady = null;
     release();
@@ -2144,13 +2636,17 @@ async function pushNavigateToPageScriptInner(
   url: string,
   owesIframeInstalls = false,
   htmlUtf8?: Uint8Array,
+  earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
-  const docScan = target.docScan ?? scanDocument(html);
+  let docScan: DocScan | null =
+    target.docScan ?? scanDocument(html, isXhtmlType(target.docContentType));
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
   const preloadSeeds = modulePreloadSeeds(docScan.modulePreloads, scriptBaseUrl);
   target.wheelTeardownDepth += 1;
   const consoleAcc: ConsoleEntry[] = [];
   let pendingBlankRetire: Promise<void> | null = null;
+  const leavingHistory = target.leavingHistory ?? liveHistory(target);
+  target.leavingHistory = undefined;
   try {
     await cancelAndRemoveTargetWheelQueues(ctx.browser, target.targetId);
 
@@ -2201,12 +2697,19 @@ async function pushNavigateToPageScriptInner(
         for (const raw of harvest?.cookieWrites ?? []) {
           jarForTarget(ctx, target).setFromDocumentCookie(retiringUrl, raw);
         }
+        if (leavingHistory) keepHistoryEntries(target, leavingHistory, harvest?.history);
       }
     }
   } finally {
     target.wheelTeardownDepth -= 1;
   }
 
+  // The tab can close while the old document unloads. The checks below would miss it: they
+  // compare the generation, which the next line makes this navigation's own.
+  if (!isOpen(ctx, target)) {
+    earlyStylesheetPrefetch?.cancel();
+    return { console: consoleAcc };
+  }
   // Invalidate late-result checks before clearing per-document state.
   target.navigateGeneration += 1;
   const generation = target.navigateGeneration;
@@ -2220,6 +2723,7 @@ async function pushNavigateToPageScriptInner(
   }
   target.lastLoadAt = 0;
   dropTargetImages(ctx.connectionId, target.targetId);
+  recycleRenderer(ctx, true);
   target.compiledScripts.length = 0;
   clearStyleSheetsForNavigate(ctx, target);
   clearToolsForNavigate(ctx, target);
@@ -2234,19 +2738,32 @@ async function pushNavigateToPageScriptInner(
   let prefetchedResourceTimings: NonNullable<NavigateOptions["resourceTimings"]> = [];
   scriptPrep: try {
     const linkPrefetches = scanLinkPrefetches(html, scriptBaseUrl);
-    stylesheetPrefetch = startStylesheetPrefetch({
-      scannedLinks: linkPrefetches.stylesheets,
-      pageUrl: url,
-      pageOrigin: pageScriptOriginOf(url),
-      connectionId: ctx.connectionId,
-      mainFrameId: target.frameId,
-      mainLoaderId: target.loaderId,
-      extraHeaders: effectiveExtraHeaders(target),
-      cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
-      referrerPolicy: target.docReferrerPolicy ?? undefined,
-      cspHeaders: [...(target.docCsp ? [target.docCsp] : []), ...(docScan.metaCsp ?? [])],
-      sandboxOutbound: ctx.browser.sandboxOutbound,
-    });
+    const stylesheetCspHeaders = [
+      ...(target.docCsp ? [target.docCsp] : []),
+      ...(docScan.metaCsp ?? []),
+    ];
+    if (earlyStylesheetPrefetch) {
+      stylesheetPrefetch = earlyStylesheetPrefetch.finalize(
+        linkPrefetches.stylesheets,
+        stylesheetCspHeaders,
+      )
+        ? earlyStylesheetPrefetch
+        : null;
+    } else {
+      stylesheetPrefetch = startStylesheetPrefetch({
+        scannedLinks: linkPrefetches.stylesheets,
+        pageUrl: url,
+        pageOrigin: pageScriptOriginOf(url),
+        connectionId: ctx.connectionId,
+        mainFrameId: target.frameId,
+        mainLoaderId: target.loaderId,
+        extraHeaders: effectiveExtraHeaders(target),
+        cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+        referrerPolicy: target.docReferrerPolicy ?? undefined,
+        cspHeaders: stylesheetCspHeaders,
+        sandboxOutbound: ctx.browser.sandboxOutbound,
+      });
+    }
     const preNav: ParentScriptDescriptor[] = [];
     if (ctx.browser.preNavScripts.size > 0 || target.preNavScripts.size > 0) {
       for (const source of [
@@ -2623,6 +3140,9 @@ async function pushNavigateToPageScriptInner(
     );
     scriptDescriptors = [];
     scriptBundle = null;
+    if (earlyStylesheetPrefetch && stylesheetPrefetch !== earlyStylesheetPrefetch) {
+      earlyStylesheetPrefetch.cancel();
+    }
   }
 
   try {
@@ -2732,7 +3252,7 @@ async function pushNavigateToPageScriptInner(
             pixelFree: ctx.browser.skipSpeculativeRaster,
             fontDefer: ctx.browser.fontDefer,
             fontProfile: ctx.browser.fontProfile,
-            fontScan: docScan.source?.fonts ?? null,
+            fontScan: docScan?.source?.fonts ?? null,
             userAgent: target.userAgentOverride || null,
             referrerPolicy: target.docReferrerPolicy ?? null,
             referrer: target.docReferrer ?? null,
@@ -2803,6 +3323,7 @@ async function pushNavigateToPageScriptInner(
     const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
     const ps = pendingPageScript;
     const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
+    const history = documentHistory(target, url);
     const sentViewport = viewportNavigateOptions(target);
     const sentLayoutMode = target.layoutMode;
     const raNavStart = ctx.analytics.now();
@@ -2823,7 +3344,7 @@ async function pushNavigateToPageScriptInner(
         );
       }
       const navPromise = ps.navigate(
-        docScan.source
+        docScan?.source
           ? navigateSourceFromScan(htmlUtf8 ?? html, docScan.source)
           : navigateSourceOf(html),
         url,
@@ -2833,6 +3354,7 @@ async function pushNavigateToPageScriptInner(
           expectIframeInstalls: owesIframeInstalls,
           ...(target.docCharset ? { charset: target.docCharset } : {}),
           ...(target.docContentType ? { contentType: target.docContentType } : {}),
+          ...(target.docDefaultStyle ? { defaultStyle: target.docDefaultStyle } : {}),
           ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
             ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
             : {}),
@@ -2863,6 +3385,7 @@ async function pushNavigateToPageScriptInner(
             ? { resourceTimings: prefetchedResourceTimings }
             : {}),
           crossOriginIsolated: target.crossOriginIsolated,
+          ...(history ? { history, navigationType: target.historyNavigation } : {}),
           // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
           scriptPolicy: {
             cspHeaders: target.docCsp ? [target.docCsp] : [],
@@ -2881,7 +3404,12 @@ async function pushNavigateToPageScriptInner(
         },
       );
       ps.armAwaitLoad?.();
-
+      // The page owns the source now; compact the fallback before layout.
+      html = "";
+      htmlUtf8 = undefined;
+      compactFallbackHtml(target);
+      docScan = null;
+      target.docScan = null;
       const sum = await navPromise;
       const ph = sum.phases;
       if (s && ph && typeof ph === "object") {
@@ -3234,6 +3762,12 @@ function navigateReply(
     : { frameId, loaderId, errorText, isDownload: false };
 }
 
+// Nothing ends what a closed tab starts: Target.closeTarget has been through it, and the end of
+// the connection only goes through the tabs that are open.
+function isOpen(ctx: DispatchCtx, target: TargetState): boolean {
+  return ctx.browser.targets.get(target.targetId) === target;
+}
+
 function navErrorText(err: unknown, aborted: boolean): string | null {
   if (aborted) return "net::ERR_ABORTED";
   const name = err instanceof Error ? err.name : "";
@@ -3297,6 +3831,22 @@ export function emitInputNavigationStarted(
   }
 }
 
+function emitHistoryNavigationStarted(
+  ctx: DispatchCtx,
+  target: TargetState,
+  url: string,
+  sessionId: string | undefined,
+): void {
+  const { frameId, loaderId } = target;
+  for (const s of targetSessions(target, sessionId)) {
+    ctx.emit({
+      method: "Page.frameStartedNavigating",
+      params: { frameId, url, loaderId, navigationType: "historyDifferentDocument" },
+      sessionId: s,
+    });
+  }
+}
+
 function emitFrameStartedLoading(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3334,6 +3884,17 @@ function emitFrameNavigated(
   }
 }
 
+// A client can still use an id it had just before a navigation. Older ones are no longer told
+// apart from ids that never were, which gives an error too.
+function retireContextId(target: TargetState, id: number): void {
+  const MAX_RETIRED_CONTEXT_IDS = 100;
+  if (id <= 0) return;
+  const retired = (target.retiredContextIds ??= new Set());
+  retired.add(id);
+  const [oldest] = retired;
+  if (oldest !== undefined && retired.size > MAX_RETIRED_CONTEXT_IDS) retired.delete(oldest);
+}
+
 function emitContextsCleared(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3342,9 +3903,12 @@ function emitContextsCleared(
   if (target.defaultContextId === 0) return;
   target.defaultContextId = 0;
   for (const w of target.isolatedWorlds ?? []) {
-    if (w.id > 0) (target.retiredContextIds ??= new Set()).add(w.id);
+    retireContextId(target, w.id);
     w.id = 0;
   }
+  // The child frames went with the document, and the next one's have other ids, so their worlds
+  // would only pile up in a tab that navigates often.
+  target.isolatedWorlds = target.isolatedWorlds?.filter((w) => target.frames.has(w.frameId));
   for (const s of targetSessions(target, sessionId)) {
     ctx.emit({ method: "Runtime.executionContextsCleared", sessionId: s });
   }
@@ -3447,77 +4011,96 @@ function scheduleLoadCompleteEmit(
   const work = (async () => {
     const iframeWaits: Promise<void>[] = [];
     const installWaits: Promise<void>[] = [];
-    for (const f of target.frames.values()) {
-      if (f.parentFrameId === null) continue;
+    const processed = new Set<FrameState>();
+    const markInstalledFor = new Map<FrameState, () => void>();
+    const processFrame = async (f: FrameState): Promise<void> => {
+      if (processed.has(f)) return;
+      processed.add(f);
+      const isDirectChild = f.parentFrameId === target.frameId;
+      const pending = f.pendingLoad;
+      f.pendingLoad = null;
+      if (pending) await pending.catch(() => {});
+      const ps = target.pageScript;
+      const ownerPs = frameOwnerPageScript(target, f);
+      let removed = false;
+      try {
+        if (browser.wsClosing || target.navigateGeneration !== generationAtSchedule || f.detached) {
+          releaseFrameDom(f);
+          return;
+        }
+        if (
+          ownerPs &&
+          (isDirectChild || f.ownerBackendNodeId >= 0) &&
+          typeof (ownerPs as { installIframeContent?: unknown }).installIframeContent === "function"
+        ) {
+          const crossOrigin = !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
+          // A cross-origin facade has no document to install, so skip the serialization.
+          let html = "";
+          if (f.dom && !crossOrigin) {
+            try {
+              html = f.dom.snapshotHTML(0);
+            } catch {}
+          }
+          try {
+            const installed = await ownerPs.installIframeContent({
+              frameId: f.frameId,
+              ownerBackendNodeId: f.ownerBackendNodeId,
+              html,
+              url: f.url,
+              baseUrl: isSrcdocUrl(f.url) ? f.baseUrl : f.url,
+              failed: !f.dom,
+              mimeType: f.mimeType,
+              crossOrigin,
+              sandbox: f.sandbox,
+              doctype: childFrameDoctypes.get(f) ?? null,
+            });
+            // The page only knows its own iframes, not the ones of a document in a frame.
+            removed = installed?.ok === false && isDirectChild;
+          } catch (err) {
+            console.warn(
+              "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+        releaseFrameDom(f);
+      } finally {
+        if (isDirectChild) markInstalledFor.get(f)?.();
+      }
+      if (removed) {
+        if (target.frames.get(f.frameId) === f) detachFrame(ctx, target, f, sessionId);
+        return;
+      }
+      if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
+        await spawnOopifPipeline(ctx, target, f);
+      } else {
+        announceParentHostedFrameContext(ctx, target, f);
+      }
+      if (!browser.wsClosing && target.navigateGeneration === generationAtSchedule && !f.detached) {
+        const children = [...target.frames.values()].filter(
+          (child) =>
+            child.parentFrameId === f.frameId &&
+            !child.detached &&
+            child.pendingLoad !== null &&
+            !processed.has(child),
+        );
+        if (children.length > 0) {
+          await Promise.all(children.map((child) => processFrame(child)));
+        }
+      }
+      emitChildFrameDclLoad(ctx, target, f, sessionId);
+    };
+    for (const f of [...target.frames.values()]) {
+      if (f.parentFrameId !== target.frameId) continue;
       if (!f.pendingLoad) continue;
-      let markInstalled: () => void = () => {};
       if (frameGatesLoadEvent(f)) {
         installWaits.push(
           new Promise<void>((resolve) => {
-            markInstalled = resolve;
+            markInstalledFor.set(f, resolve);
           }),
         );
       }
-      iframeWaits.push(
-        f.pendingLoad
-          .catch(() => {})
-          .then(async () => {
-            const ps = target.pageScript;
-            try {
-              if (
-                browser.wsClosing ||
-                target.navigateGeneration !== generationAtSchedule ||
-                f.detached
-              ) {
-                releaseFrameDom(f);
-                return;
-              }
-              if (
-                ps &&
-                typeof (ps as { installIframeContent?: unknown }).installIframeContent ===
-                  "function"
-              ) {
-                const crossOrigin =
-                  !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
-                // A cross-origin facade has no document to install, so skip the serialization.
-                let html = "";
-                if (f.dom && !crossOrigin) {
-                  try {
-                    html = f.dom.snapshotHTML(0);
-                  } catch {}
-                }
-                try {
-                  await ps.installIframeContent({
-                    frameId: f.frameId,
-                    ownerBackendNodeId: f.ownerBackendNodeId,
-                    html,
-                    url: f.url,
-                    baseUrl: isSrcdocUrl(f.url) ? f.baseUrl : f.url,
-                    failed: !f.dom,
-                    mimeType: f.mimeType,
-                    crossOrigin,
-                    sandbox: f.sandbox,
-                    doctype: childFrameDoctypes.get(f) ?? null,
-                  });
-                } catch (err) {
-                  console.warn(
-                    "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
-                    err instanceof Error ? err.message : String(err),
-                  );
-                }
-              }
-              releaseFrameDom(f);
-            } finally {
-              markInstalled();
-            }
-            if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
-              await spawnOopifPipeline(ctx, target, f);
-            } else if (ps) {
-              announceParentHostedFrameContext(ctx, target, f);
-            }
-            emitChildFrameDclLoad(ctx, target, f, sessionId);
-          }),
-      );
+      iframeWaits.push(processFrame(f));
     }
     if (armedIframeGate) {
       void Promise.all(installWaits)
@@ -3897,8 +4480,7 @@ function readSetCookieHeaders(resp: Response): string[] {
 // A document is cross-origin isolated only with COOP: same-origin and COEP: require-corp or
 // credentialless. Any other combination, including a missing header, leaves it not isolated.
 function crossOriginIsolatedFromHeaders(headers: Headers): boolean {
-  const token = (name: string): string =>
-    ((headers.get(name) ?? "").split(";")[0] ?? "").trim().toLowerCase();
+  const token = (name: string): string => mimeMediaType(headers.get(name)).toLowerCase();
   const coop = token("cross-origin-opener-policy");
   const coep = token("cross-origin-embedder-policy");
   return coop === "same-origin" && (coep === "require-corp" || coep === "credentialless");
@@ -4007,6 +4589,60 @@ function childFrameIsOpaque(frame: FrameState): boolean {
 
 // A child that needs its own execution context: cross-origin, script-bearing, or opaque. A
 // script-disabled same-origin child keeps the parent-side document, as an unsandboxed one does.
+function frameOwnerPageScript(target: TargetState, f: FrameState): PageScriptStub | null {
+  if (!f.parentFrameId || f.parentFrameId === target.frameId) return target.pageScript;
+  return target.frames.get(f.parentFrameId)?.pageScript ?? null;
+}
+
+function frameDepth(target: TargetState, frame: FrameState): number {
+  let depth = 0;
+  let current: FrameState | undefined = frame;
+  const seen = new Set<string>();
+  while (current && current.parentFrameId !== null && !seen.has(current.frameId)) {
+    seen.add(current.frameId);
+    depth++;
+    current = target.frames.get(current.parentFrameId);
+  }
+  return depth;
+}
+
+function frameAncestorUrls(target: TargetState, frame: FrameState): Set<string> {
+  const urls = new Set<string>([target.url]);
+  let current: FrameState | undefined = frame;
+  const seen = new Set<string>();
+  while (current && !seen.has(current.frameId)) {
+    seen.add(current.frameId);
+    if (current.url) urls.add(current.url);
+    if (current.pageScriptUrl) urls.add(current.pageScriptUrl);
+    current = current.parentFrameId ? target.frames.get(current.parentFrameId) : undefined;
+  }
+  return urls;
+}
+
+// A frame's embedder is its nearest ancestor with an origin of its own: about:blank and srcdoc
+// ancestors take theirs from further up. The top document is only the embedder of last resort.
+function isCrossOriginFrameUrl(
+  target: TargetState,
+  parentFrame: FrameState | undefined,
+  url: string,
+): boolean {
+  if (resolvesToEmbedderOrigin(url)) return false;
+  const urlOrigin = originOf(url);
+  // An origin with no host, such as that of a data: URL, is opaque and matches no other.
+  if (urlOrigin.endsWith("//")) return true;
+  let embedderUrl = target.url;
+  let ancestor = parentFrame;
+  while (ancestor && ancestor.parentFrameId !== null) {
+    const ancestorUrl = ancestor.pageScriptUrl ?? ancestor.url;
+    if (!resolvesToEmbedderOrigin(ancestorUrl)) {
+      embedderUrl = ancestorUrl;
+      break;
+    }
+    ancestor = target.frames.get(ancestor.parentFrameId);
+  }
+  return urlOrigin !== originOf(embedderUrl);
+}
+
 function frameNeedsIsolate(frame: FrameState): boolean {
   return childFrameIsOpaque(frame) || frame.isCrossOrigin || frame.hasScript;
 }
@@ -4055,8 +4691,7 @@ function discoverChildFramesFor(
     const resolvedUrl = childFrameUrl(ifr.src, ifr.srcdoc, baseUrl);
     const childFrameId = mintFrameId();
     const childLoaderId = mintLoaderId();
-    const isCrossOrigin =
-      !resolvesToEmbedderOrigin(resolvedUrl) && originOf(resolvedUrl) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, resolvedUrl);
     const childFrame = makeChildFrameState({
       frameId: childFrameId,
       parentFrameId: parentFrame.frameId,
@@ -4102,8 +4737,8 @@ function admitChildFrame(budget: ChildFrameBudget, at: string): boolean {
 const OOPIF_POLL_TIMEOUT_MS = 10_000;
 
 async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<void> {
-  const parentPs = target.pageScript;
-  if (!parentPs) return;
+  if (!target.pageScript) return;
+  const active: Array<{ frame: FrameState; child: PageScriptStub; depth: number }> = [];
   for (const f of target.frames.values()) {
     const child = f.pageScript;
     if (!child) {
@@ -4118,7 +4753,13 @@ async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<v
       }
       continue;
     }
-    await pollOopifFrame(ctx, target, f, child, parentPs);
+    active.push({ frame: f, child, depth: frameDepth(target, f) });
+  }
+  active.sort((a, b) => b.depth - a.depth);
+  for (const { frame: f, child } of active) {
+    const ownerPs = frameOwnerPageScript(target, f);
+    if (!ownerPs || f.ownerBackendNodeId < 0) continue;
+    await pollOopifFrame(ctx, target, f, child, ownerPs);
   }
 }
 
@@ -4306,6 +4947,8 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     sandbox: f.sandbox,
     ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
+    startedBy: f.startedBy?.origin,
+    tabHistory: tabHistoryFor(target, f),
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),
     attributionHeaders: ctx.browser.attributionHeaders,
@@ -4316,7 +4959,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
       const sealedSandbox = f.sandbox;
       const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
         target,
-        f.frameId,
+        f,
         stub,
         url,
         f.loaderId,
@@ -4327,6 +4970,11 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
           routeChildFramePostMessage(target, f, params, url, sealedSandbox);
         } else if (isWorkerUpstreamEvent(event)) {
           ctx.browser.dedicatedWorkers.handle(ctx, workerOwner, event, params);
+        } else if (target.frames.get(f.frameId) === f && (f.pageScript ?? stub) === stub) {
+          // Not for a document the frame no longer has. One that still loads has no stub yet.
+          // It can start a navigation too, as a page that only redirects does.
+          const from = { url, sandbox: sealedSandbox };
+          handleFrameNavigationEvent(ctx, target, f, event, params, from);
         }
       };
     },
@@ -4467,7 +5115,7 @@ function discardOopifPrespawn(f: FrameState, reason: string, atClose?: Generatio
 }
 
 function clearRefusedFrameBitmap(target: TargetState, f: FrameState): void {
-  const ps = target.pageScript;
+  const ps = frameOwnerPageScript(target, f);
   if (!ps || f.ownerBackendNodeId < 0) return;
   void ps.clearFrameBitmap({ ownerBackendNodeId: f.ownerBackendNodeId }).catch(() => {});
 }
@@ -4490,10 +5138,11 @@ function announceParentHostedFrameContext(
   frame: FrameState,
 ): void {
   if (frame.execContextId > 0 || !isParentHostedFrame(frame)) return;
+  if (!frameOwnerPageScript(target, frame)) return;
   const nextId = ctx.browser.execContextSeq ?? 2;
   ctx.browser.execContextSeq = nextId + 1;
   frame.execContextId = nextId;
-  emitOopifExecutionContext(ctx, frame, target.url);
+  emitOopifExecutionContext(ctx, target, frame);
   drainPendingPostMessagesToFacade(target, frame);
 }
 
@@ -4502,8 +5151,7 @@ async function spawnOopifPipeline(
   target: TargetState,
   f: FrameState,
 ): Promise<void> {
-  const ps = target.pageScript;
-  if (!ps) return;
+  if (!target.pageScript) return;
   if (f.pageScript || f.oopifSpawning || f.detached || f.framePolicyBlocked) return;
   if (!f.url || f.url === "about:blank") return;
   if (!frameNeedsIsolate(f)) return;
@@ -4526,20 +5174,30 @@ async function spawnOopifPipeline(
   const browser = ctx.browser;
   const generationAtStart = target.navigateGeneration;
   const urlAtStart = f.url;
+  const startedByAtStart = f.startedBy;
+  const preExistingChildren = [...target.frames.values()].filter(
+    (c) => c.parentFrameId === f.frameId && !c.detached,
+  );
+  // A frame that reloads itself keeps its URL, and each time gets another startedBy.
+  // The embedder always sets another URL.
+  const movedOn = () => f.url !== urlAtStart || f.startedBy !== startedByAtStart;
   try {
     const { spawnAndNavigateFrame, navigatePrespawnedFrame, recordAndRasterizeFrame } =
       await import("../eval/oopif-render.ts");
     let viewport: { width: number; height: number } | undefined;
-    try {
-      const rectResp = await stubQueryDom(ps, "getRect", {
-        nodeId: f.ownerBackendNodeId,
-      });
-      const w = rectResp?.rect?.width;
-      const h = rectResp?.rect?.height;
-      if (typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1) {
-        viewport = { width: w, height: h };
-      }
-    } catch {}
+    const initialOwnerPs = frameOwnerPageScript(target, f);
+    if (initialOwnerPs && f.ownerBackendNodeId >= 0) {
+      try {
+        const rectResp = await stubQueryDom(initialOwnerPs, "getRect", {
+          nodeId: f.ownerBackendNodeId,
+        });
+        const w = rectResp?.rect?.width;
+        const h = rectResp?.rect?.height;
+        if (typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1) {
+          viewport = { width: w, height: h };
+        }
+      } catch {}
+    }
     const oopifDisposeDeps = {
       budget: browser.workerBudget,
       waitUntil: (p: Promise<unknown>) => ctx.ctx.waitUntil(p),
@@ -4613,7 +5271,7 @@ async function spawnOopifPipeline(
       f.pageScriptLease = null;
       return;
     }
-    if (f.url !== urlAtStart) {
+    if (movedOn()) {
       await disposeStub(
         spawn.stub,
         { unload: "awaited", reason: "oopif spawn stale: src changed mid-spawn" },
@@ -4630,6 +5288,8 @@ async function spawnOopifPipeline(
     f.pageScriptUrl = spawn.finalUrl || urlAtStart;
     f.pageScript = spawn.stub;
     f.pageScriptSandbox = args.sandbox;
+    f.historyLength = args.tabHistory && args.tabHistory.before + 1 + args.tabHistory.after;
+    tellFramesHistoryLength(target);
     if (target.scriptExecutionDisabled !== Boolean(args.scriptExecutionDisabled)) {
       try {
         await stubQueryDom(spawn.stub, "setScriptExecutionDisabled", {
@@ -4647,9 +5307,29 @@ async function spawnOopifPipeline(
       for (const p of queued ?? []) deliverPostMessageToChild(f, p);
     }
     f.execContextId = ctx.browser.execContextSeq++;
-    emitOopifExecutionContext(ctx, f, target.url);
+    emitOopifExecutionContext(ctx, target, f);
     announceOopifTarget(ctx, f);
+    f.referrerPolicy = spawn.referrerPolicy ?? null;
+    await setupOopifChildFrames(
+      ctx,
+      target,
+      f,
+      spawn.stub,
+      spawn.docScan,
+      preExistingChildren,
+      generationAtStart,
+    );
+    if (
+      browser.wsClosing ||
+      target.navigateGeneration !== generationAtStart ||
+      f.detached ||
+      f.pageScript !== spawn.stub
+    ) {
+      return;
+    }
     if (ctx.browser.skipSpeculativeRaster) return;
+    const bitmapOwnerPs = frameOwnerPageScript(target, f);
+    if (!bitmapOwnerPs || f.ownerBackendNodeId < 0) return;
     const manager = getRendererManager(ctx, target);
     const res = await recordAndRasterizeFrame(manager, spawn.stub, {
       raster: { format: "rgba", omitBackground: false },
@@ -4662,7 +5342,7 @@ async function spawnOopifPipeline(
       target.navigateGeneration === generationAtStart &&
       f.pageScript === spawn.stub
     ) {
-      const rc = await ps.setFrameBitmap({
+      const rc = await bitmapOwnerPs.setFrameBitmap({
         ownerBackendNodeId: f.ownerBackendNodeId,
         width: res.width,
         height: res.height,
@@ -4695,12 +5375,14 @@ async function spawnOopifPipeline(
       !f.pageScript &&
       !browser.wsClosing &&
       target.navigateGeneration === generationAtStart &&
-      f.url !== urlAtStart &&
+      movedOn() &&
       f.url &&
       f.url !== "about:blank" &&
       frameNeedsIsolate(f)
     ) {
       ctx.ctx.waitUntil(spawnOopifPipeline(ctx, target, f).catch(() => {}));
+    } else {
+      await reportFrameLoad(ctx, target, f).catch(() => {});
     }
   }
 }
@@ -4713,6 +5395,8 @@ export function teardownOopifStubs(
   ctx?: DispatchCtx,
   atClose?: GenerationDeps,
 ): void {
+  const childIds = [...target.frames.keys()].filter((id) => id !== target.frameId);
+  ctx?.browser.networkEvents.dropFrameBodies(new Set(childIds));
   for (const f of target.frames.values()) {
     teardownOopifStubForFrame(target, f, reason, ctx, atClose);
     releaseFrameDom(f);
@@ -4728,7 +5412,7 @@ function teardownOopifStubForFrame(
 ): void {
   discardOopifPrespawn(f, reason, atClose);
   if (ctx && f.parentFrameId !== null) {
-    ctx.browser.dedicatedWorkers.terminateFrame(target.targetId, f.frameId, reason);
+    ctx.browser.dedicatedWorkers.terminateFrame(f, reason);
   }
   if (ctx && f.parentFrameId !== null) {
     if (ctx.client.connectionMode === "browser" || f.sessions.size > 0) {
@@ -4737,10 +5421,11 @@ function teardownOopifStubForFrame(
       ctx.browser.networkEvents.deleteTargetAttribution(f.frameId);
     }
   }
+  if (ctx) dropTargetImages(ctx.connectionId, f.frameId);
   const destroyedCtxId = f.execContextId;
   f.execContextId = 0;
   if (ctx && destroyedCtxId > 0) {
-    emitOopifExecutionContextDestroyed(ctx, destroyedCtxId);
+    emitOopifExecutionContextDestroyed(ctx, target, destroyedCtxId);
   }
   if (!f.pageScript) return;
   f.lastRenderSeq = -1;
@@ -4777,8 +5462,7 @@ function discoverChildFramesFromScan(
     const resolvedUrl = childFrameUrl(ifr.src, srcdoc, baseUrl);
     const childFrameId = mintFrameId();
     const childLoaderId = mintLoaderId();
-    const isCrossOrigin =
-      !resolvesToEmbedderOrigin(resolvedUrl) && originOf(resolvedUrl) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, resolvedUrl);
     const childFrame = makeChildFrameState({
       frameId: childFrameId,
       parentFrameId: parentFrame.frameId,
@@ -4800,24 +5484,221 @@ function discoverChildFramesFromScan(
   return registered;
 }
 
-async function backfillIframeOwnerNodeIds(target: TargetState): Promise<void> {
-  const ps = target.pageScript;
-  if (!ps) return;
-  const frames = [...target.frames.values()]
-    .filter((f) => f.parentFrameId === mainFrame(target).frameId)
-    .filter((f) => f.ownerBackendNodeId === -1);
+async function backfillChildOwnerNodeIds(
+  ps: PageScriptStub,
+  frames: readonly FrameState[],
+  claimedIds?: ReadonlySet<number>,
+): Promise<void> {
   if (frames.length === 0) return;
   try {
     const r = await stubQueryDom(ps, "querySelectorAll", {
       selector: "iframe",
     });
-    const ids = Array.isArray(r?.nodeIds) ? r.nodeIds : [];
+    const rawIds = Array.isArray(r?.nodeIds) ? r.nodeIds : [];
+    const ids = claimedIds
+      ? rawIds.filter((id): id is number => typeof id === "number" && !claimedIds.has(id))
+      : rawIds.filter((id): id is number => typeof id === "number");
     for (let i = 0; i < frames.length && i < ids.length; i++) {
       const frame = frames[i];
       const id = ids[i];
       if (frame && typeof id === "number") frame.ownerBackendNodeId = id;
     }
   } catch {}
+}
+
+async function backfillIframeOwnerNodeIds(target: TargetState): Promise<void> {
+  const ps = target.pageScript;
+  if (!ps) return;
+  const frames = [...target.frames.values()]
+    .filter((f) => f.parentFrameId === mainFrame(target).frameId)
+    .filter((f) => f.ownerBackendNodeId === -1);
+  await backfillChildOwnerNodeIds(ps, frames);
+}
+
+// Reconciles static nested frames inside a freshly spawned child isolate: backfills live owner
+// node ids for already-registered children, or discovers and loads static children from its scan.
+async function setupOopifChildFrames(
+  ctx: DispatchCtx,
+  target: TargetState,
+  parent: FrameState,
+  stub: PageScriptStub,
+  docScan: DocScan | undefined,
+  preExistingChildren: readonly FrameState[],
+  generationAtStart: number,
+): Promise<void> {
+  const preExistingSet = new Set(preExistingChildren);
+  const claimedIds = new Set<number>();
+  for (const c of target.frames.values()) {
+    if (
+      c.parentFrameId === parent.frameId &&
+      !c.detached &&
+      !preExistingSet.has(c) &&
+      c.ownerBackendNodeId >= 0
+    ) {
+      claimedIds.add(c.ownerBackendNodeId);
+    }
+  }
+  const livePreExisting = preExistingChildren.filter(
+    (c) => !c.detached && target.frames.get(c.frameId) === c,
+  );
+  if (livePreExisting.length > 0) {
+    await backfillChildOwnerNodeIds(stub, livePreExisting, claimedIds);
+    return;
+  }
+  if (!docScan || docScan.iframes.length === 0 || frameDepth(target, parent) >= MAX_IFRAME_DEPTH) {
+    return;
+  }
+  const budget = parent.domBudget ?? newChildFrameBudget();
+  const discovered = discoverChildFramesFromScan(target, parent, docScan, budget);
+  if (discovered.length === 0) return;
+  await backfillChildOwnerNodeIds(stub, discovered, claimedIds);
+  if (
+    ctx.browser.wsClosing ||
+    target.navigateGeneration !== generationAtStart ||
+    parent.detached ||
+    parent.pageScript !== stub
+  ) {
+    return;
+  }
+  const liveDiscovered: FrameState[] = [];
+  for (const child of discovered) {
+    if (child.ownerBackendNodeId < 0) removeFrame(ctx, target, child);
+    else liveDiscovered.push(child);
+  }
+  if (liveDiscovered.length === 0) return;
+  emitChildFrameAttachAndStart(
+    ctx,
+    target.frames,
+    liveDiscovered,
+    targetSessions(target, undefined),
+    target.crossOriginIsolated === true,
+  );
+  const ancestors = frameAncestorUrls(target, parent);
+  await Promise.all(
+    liveDiscovered.map((child) =>
+      finishOopifDiscoveredChild(ctx, target, parent, child, ancestors, generationAtStart),
+    ),
+  );
+}
+
+async function installAndSpawnNestedChild(
+  ctx: DispatchCtx,
+  target: TargetState,
+  child: FrameState,
+  generationAtStart: number,
+): Promise<void> {
+  if (
+    ctx.browser.wsClosing ||
+    target.navigateGeneration !== generationAtStart ||
+    child.detached ||
+    target.frames.get(child.frameId) !== child
+  ) {
+    releaseFrameDom(child);
+    return;
+  }
+  const ownerPs = frameOwnerPageScript(target, child);
+  if (
+    ownerPs &&
+    child.ownerBackendNodeId >= 0 &&
+    typeof (ownerPs as { installIframeContent?: unknown }).installIframeContent === "function"
+  ) {
+    const crossOrigin =
+      !!child.url && child.url !== "about:blank" && frameFacadeIsCrossOrigin(child);
+    let html = "";
+    if (child.dom && !crossOrigin) {
+      try {
+        html = child.dom.snapshotHTML(0);
+      } catch {}
+    }
+    try {
+      await ownerPs.installIframeContent({
+        frameId: child.frameId,
+        ownerBackendNodeId: child.ownerBackendNodeId,
+        html,
+        url: child.url,
+        baseUrl: isSrcdocUrl(child.url) ? child.baseUrl : child.url,
+        failed: !child.dom && !crossOrigin && child.url !== "about:blank",
+        mimeType: child.mimeType,
+        crossOrigin,
+        sandbox: child.sandbox,
+        doctype: childFrameDoctypes.get(child) ?? null,
+      });
+    } catch (err) {
+      console.warn(
+        "[kitesurf-iframe] installIframeContent failed for " + child.url + ":",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+  releaseFrameDom(child);
+  if (child.url && child.url !== "about:blank" && frameNeedsIsolate(child) && target.pageScript) {
+    await spawnOopifPipeline(ctx, target, child);
+  } else {
+    announceParentHostedFrameContext(ctx, target, child);
+  }
+  if (
+    !ctx.browser.wsClosing &&
+    target.navigateGeneration === generationAtStart &&
+    !child.detached
+  ) {
+    const loadedChildren = [...target.frames.values()].filter(
+      (gc) => gc.parentFrameId === child.frameId && !gc.detached && gc.pendingLoad !== null,
+    );
+    if (loadedChildren.length > 0) {
+      await Promise.all(
+        loadedChildren.map(async (gc) => {
+          const pending = gc.pendingLoad;
+          gc.pendingLoad = null;
+          if (pending) await pending.catch(() => {});
+          await installAndSpawnNestedChild(ctx, target, gc, generationAtStart);
+        }),
+      );
+    }
+  }
+  emitChildFrameDclLoad(ctx, target, child, undefined);
+}
+
+async function finishOopifDiscoveredChild(
+  ctx: DispatchCtx,
+  target: TargetState,
+  parent: FrameState,
+  child: FrameState,
+  ancestors: ReadonlySet<string>,
+  generationAtStart: number,
+): Promise<void> {
+  if (
+    ctx.browser.wsClosing ||
+    target.navigateGeneration !== generationAtStart ||
+    parent.detached ||
+    child.detached ||
+    target.frames.get(child.frameId) !== child
+  ) {
+    return;
+  }
+  const cycled = child.url !== "" && child.url !== "about:blank" && ancestors.has(child.url);
+  if (cycled) {
+    console.warn(`[kitesurf-iframe] cycle detected, skipping fetch for ${child.url}`);
+    child.readyState = "complete";
+    emitChildFrameDclLoad(ctx, target, child, undefined);
+    return;
+  }
+  if (
+    !child.isCrossOrigin &&
+    child.sandbox.sameOrigin &&
+    child.url !== "about:blank" &&
+    child.url !== ""
+  ) {
+    await loadChildFrame(
+      ctx,
+      target,
+      child,
+      undefined,
+      frameDepth(target, child),
+      ancestors,
+      child.domBudget ?? newChildFrameBudget(),
+    );
+  }
+  await installAndSpawnNestedChild(ctx, target, child, generationAtStart);
 }
 
 // One navigation may register this many child frames, and retain at most MAX_DOCUMENT_BYTES of
@@ -4877,18 +5758,21 @@ export function installUpstreamEventHandler(
 ): void {
   if (target.navigateGeneration === generation) {
     target.pageScriptUrl = url;
+    target.pageScriptLoaderId = target.loaderId;
+    target.pageScriptDocument = currentDocument(target);
     target.committedDocument = { url, referrerPolicy: target.docReferrerPolicy ?? null };
   }
   if (typeof stub.setUpstreamEventHandler !== "function") return;
   const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
     target,
-    target.frameId,
+    null,
     stub,
     url,
     target.loaderId,
     originOf(url),
   );
   const loaderId = target.loaderId;
+  const document = currentDocument(target);
   stub.setUpstreamEventHandler((event, params) => {
     if (ctx.browser.wsClosing) return;
     // Before the generation check: a write the old document made just before a navigation still
@@ -4945,6 +5829,13 @@ export function installUpstreamEventHandler(
     }
     if (isWorkerUpstreamEvent(event)) {
       ctx.browser.dedicatedWorkers.handle(ctx, workerOwner, event, params);
+      return;
+    }
+    // Before the loader check, so going back also works while a navigation is pending. Once that
+    // one has moved the history, a second click must not count from there and go back twice.
+    if (event === "kitesurf.traverseHistory") {
+      applyReportedCookieWrites(ctx, target, params, url);
+      if (currentDocument(target) === document) traverseFromScript(ctx, target, params.delta);
       return;
     }
     // Page.navigate mints the next loader id and resets target.frames before it bumps the
@@ -5243,13 +6134,25 @@ export function routePostMessageToParent(
   const senderOrigin = frameMessageOrigin(target, f, sealedUrl, sealedSandbox);
   let recipient: PageScriptStub | null = null;
   let recipientOrigin = "";
+  let targetFrameId: string | undefined;
   if (!f.parentFrameId || f.parentFrameId === target.frameId) {
     recipient = target.pageScript;
     recipientOrigin = committedFrameOrigin(mainFrame(target));
   } else {
     const pf = target.frames.get(f.parentFrameId);
-    recipient = pf?.pageScript ?? null;
-    recipientOrigin = pf ? committedFrameOrigin(pf) : "";
+    if (pf?.pageScript) {
+      recipient = pf.pageScript;
+      recipientOrigin = committedFrameOrigin(pf);
+    } else if (
+      pf &&
+      !pf.detached &&
+      pf.parentFrameId === target.frameId &&
+      !frameNeedsIsolate(pf)
+    ) {
+      recipient = target.pageScript;
+      recipientOrigin = committedFrameOrigin(pf);
+      targetFrameId = pf.frameId;
+    }
   }
   if (!recipient) return;
   if (
@@ -5261,7 +6164,7 @@ export function routePostMessageToParent(
     .deliverMessage({
       dataJson: String(params.dataJson ?? "null"),
       origin: senderOrigin,
-      sourceFrameOwnerId: f.ownerBackendNodeId,
+      ...(targetFrameId ? { targetFrameId } : { sourceFrameOwnerId: f.ownerBackendNodeId }),
     })
     .catch(() => {});
 }
@@ -5280,6 +6183,185 @@ export function formPostContentType(raw: unknown): string | null {
   const type = raw.trim();
   if (FORM_POST_CONTENT_TYPES.has(type)) return type;
   return MULTIPART_CONTENT_TYPE.test(type) ? type : null;
+}
+
+// Counts the times in a row that a page, or a frame, takes itself to one URL without staying
+// there. Past the limit it stays where it is.
+function isReloadLoop(
+  page: Pick<FrameState, "autoReloadUrl" | "autoReloadCount" | "lastLoadAt">,
+  url: string,
+): boolean {
+  const { autoReloadUrl, autoReloadCount = 0, lastLoadAt = 0 } = page;
+  const settled = lastLoadAt > 0 && Date.now() - lastLoadAt > AUTO_RELOAD_SETTLED_MS;
+  const count = autoReloadUrl === url && !settled ? autoReloadCount + 1 : 1;
+  page.autoReloadCount = count;
+  page.autoReloadUrl = url;
+  if (count <= MAX_CONSECUTIVE_AUTO_RELOADS) return false;
+  console.warn(
+    `kitesurf: suppressing self-reload #${count} to ${url}; ` +
+      `${MAX_CONSECUTIVE_AUTO_RELOADS} consecutive reloads ` +
+      `fired within ${AUTO_RELOAD_SETTLED_MS}ms of load: reload loop`,
+  );
+  return true;
+}
+
+// A sandbox without allow-top-navigation keeps a frame from moving the tab through its history
+// too. The frame may always navigate itself.
+function handleFrameNavigationEvent(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  event: UpstreamEventName,
+  params: ReceivedUpstreamParams,
+  from: { url: string; sandbox: SandboxRestrictions },
+): void {
+  if (event === "kitesurf.traverseHistory") {
+    if (from.sandbox.topNavigation) traverseFromScript(ctx, target, params.delta);
+  } else if (event === "kitesurf.navigatedWithinDocument" && params.kind === "navigate") {
+    const navigation = navigateFrameFromScript(ctx, target, frame, params, from);
+    ctx.ctx.waitUntil(navigation.catch(() => {}));
+  } else if (event === "kitesurf.navigatedWithinDocument" && params.kind === "frameStep") {
+    if (params.historyDelta === undefined) recordFrameStep(target, frame.frameId);
+    else traverseFrameStepHistory(target, frame.frameId, params.historyDelta);
+    tellFramesHistoryLength(target);
+  } else {
+    handleChildFrameUpstreamEvent(ctx, target, frame, undefined, event, params);
+  }
+}
+
+function setFrameUrl(target: TargetState, frame: FrameState, url: string): void {
+  frame.url = url;
+  frame.securityOrigin = originOf(url);
+  const parentFrame = frame.parentFrameId ? target.frames.get(frame.parentFrameId) : undefined;
+  frame.isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, url);
+}
+
+function detachFrame(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  sessionId: string | undefined,
+): void {
+  removeFrame(ctx, target, frame);
+  for (const s of targetSessions(target, sessionId)) {
+    ctx.emit({
+      method: "Page.frameDetached",
+      params: { frameId: frame.frameId, reason: "remove" },
+      sessionId: s,
+    });
+  }
+}
+
+// A frame that is gone takes its place in the tab with it, and what it holds elsewhere. A page can
+// go through any number of frames before it navigates.
+function removeFrame(ctx: DispatchCtx, target: TargetState, frame: FrameState): void {
+  removeChildFrames(ctx, target, frame);
+  frame.detached = true;
+  teardownOopifStubForFrame(target, frame, "iframe removed from DOM", ctx);
+  releaseFrameDom(frame);
+  target.frames.delete(frame.frameId);
+  target.isolatedWorlds = target.isolatedWorlds?.filter((w) => w.frameId !== frame.frameId);
+}
+
+// For a document that leaves a frame. The engine found the frames under it in its markup, and
+// clients drop them with their parent, so no event names them.
+function removeChildFrames(ctx: DispatchCtx, target: TargetState, parent: FrameState): void {
+  for (const frame of [...target.frames.values()]) {
+    if (frame.parentFrameId === parent.frameId) removeFrame(ctx, target, frame);
+  }
+}
+
+// A frame's script set its location. The new document always gets an isolate: a document read by
+// the embedder's page, as a new src can be, is requested with the embedder's cookies and origin.
+async function navigateFrameFromScript(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  params: ReceivedUpstreamParams,
+  from: { url: string; sandbox: SandboxRestrictions },
+): Promise<void> {
+  const url = typeof params.url === "string" ? params.url : "";
+  if (
+    frame.parentFrameId === null ||
+    frame.detached ||
+    target.frames.get(frame.frameId) !== frame ||
+    !/^(https?|data):/i.test(url)
+  ) {
+    return;
+  }
+  if (from.sandbox.sameOrigin) applyReportedCookieWrites(ctx, target, params, from.url);
+  if (isReloadLoop(frame, url)) return;
+  const origin = (from.sandbox.sameOrigin ? initiatorOriginOf(from.url) : null) ?? "null";
+  const document = { url, origin };
+  // The step that a redirecting document was to add is added by the one it goes to, under the
+  // same key. A reload of a document that the embedder chose has no key, and needs none.
+  let { key, fromKey, adds } = frame.startedBy ?? {};
+  if (params.historyHandling === "replace") key = keepFrameDocument(target, document, key);
+  else if (params.historyHandling !== "reload") {
+    if (!frameOwnerPageScript(target, frame)) {
+      fromKey ??=
+        key ?? keepFrameDocument(target, { url: frame.url, origin: committedFrameOrigin(frame) });
+    }
+    key = keepFrameDocument(target, document);
+    adds = true;
+  }
+  await loadFrameDocument(ctx, target, frame, url, { origin, key, fromKey, adds });
+}
+
+async function loadFrameDocument(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  url: string,
+  startedBy: NonNullable<FrameState["startedBy"]>,
+): Promise<void> {
+  removeChildFrames(ctx, target, frame);
+  teardownOopifStubForFrame(target, frame, "frame navigated itself", ctx);
+  frame.startedBy = { ...startedBy, loading: true };
+  frame.hasScript = true;
+  frame.framePolicyBlocked = false;
+  frame.lifecycle = "init";
+  setFrameUrl(target, frame, url);
+  emitFrameStartedLoading(ctx, target, frame, undefined);
+  emitFrameNavigated(ctx, target, frame, undefined);
+  emitFrameTarget(ctx, frame);
+  // A spawn that still runs starts over once it finds that the frame has moved on, and reports
+  // the load. One that could not start, as for a blocked URL, leaves that to this.
+  await spawnOopifPipeline(ctx, target, frame);
+  await reportFrameLoad(ctx, target, frame);
+}
+
+// Fires the iframe's load event for a document that the frame's own script went to. The page is
+// not told its URL, which another origin's document keeps to itself.
+async function reportFrameLoad(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+): Promise<void> {
+  if (!frame.startedBy?.loading || frame.oopifSpawning) return;
+  if (frame.detached || target.frames.get(frame.frameId) !== frame) return;
+  frame.lastLoadAt = Date.now();
+  const { key, fromKey, adds = false } = frame.startedBy;
+  // Before the page reports the step: from then on the tab's list has it, and a document that
+  // this one goes to later must not add it again.
+  Object.assign(frame.startedBy, { loading: false, adds: false, fromKey: undefined });
+  const ownerPs = frameOwnerPageScript(target, frame);
+  if (ownerPs && frame.ownerBackendNodeId >= 0) {
+    await ownerPs.installIframeContent({
+      frameId: frame.frameId,
+      ownerBackendNodeId: frame.ownerBackendNodeId,
+      html: "",
+      url: "",
+      failed: false,
+      crossOrigin: true,
+      sandbox: frame.sandbox,
+      ...(key ? { ownNavigation: { key, adds } } : {}),
+    });
+  } else if (!ownerPs && adds && key && fromKey) {
+    recordFrameStep(target, undefined, { frameId: frame.frameId, fromKey, toKey: key });
+  }
+  tellFramesHistoryLength(target);
+  emitChildFrameDclLoad(ctx, target, frame, undefined);
 }
 
 function handleUpstreamFrameEvent(
@@ -5320,32 +6402,13 @@ function handleUpstreamFrameEvent(
     const postData = typeof params.postData === "string" ? params.postData : null;
     const postContentType = formPostContentType(params.postContentType);
     if (postData !== null && postContentType === null) return;
-    (async () => {
-      try {
-        const { dispatch } = await import("./dispatch.ts");
-        const navParams: Protocol.Page.NavigateRequest = {
-          url,
-          _kitesurfInternal: true,
-          _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
-          _kitesurfStartedBy: "script",
-        };
-        if (postData !== null && postContentType !== null) {
-          navParams._kitesurfPostData = postData;
-          navParams._kitesurfPostContentType = postContentType;
-        }
-        await dispatch(ctx, {
-          id: -1,
-          method: "Page.navigate",
-          params: navParams,
-          sessionId: targetSessionsNetwork(target, sessionId)[0],
-        });
-      } catch (err) {
-        console.warn(
-          "kitesurf: form-submit Page.navigate failed:",
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-    })();
+    void navigateFromPage(ctx, target, "form-submit", {
+      url,
+      _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
+      _kitesurfStartedBy: "script",
+      _kitesurfPostData: postData ?? undefined,
+      _kitesurfPostContentType: postContentType ?? undefined,
+    });
     return;
   }
 
@@ -5384,58 +6447,44 @@ function handleUpstreamFrameEvent(
 
     if (crossDocument) {
       applyReportedCookieWrites(ctx, target, params, isolateUrl);
-      const settled =
-        target.lastLoadAt > 0 && Date.now() - target.lastLoadAt > AUTO_RELOAD_SETTLED_MS;
-      const consecutive = target.autoReloadUrl === url && !settled;
-      target.autoReloadCount = consecutive ? target.autoReloadCount + 1 : 1;
-      target.autoReloadUrl = url;
-      if (target.autoReloadCount > MAX_CONSECUTIVE_AUTO_RELOADS) {
-        console.warn(
-          `kitesurf: suppressing self-reload #${target.autoReloadCount} to ` +
-            `${url}; ${MAX_CONSECUTIVE_AUTO_RELOADS} consecutive reloads ` +
-            `fired within ${AUTO_RELOAD_SETTLED_MS}ms of load — reload loop`,
-        );
-        return;
-      }
+      if (isReloadLoop(target, url)) return;
     }
 
     if (refetchOnHistoryApi || crossDocument) {
-      (async () => {
-        try {
-          const { dispatch } = await import("./dispatch.ts");
-          await dispatch(ctx, {
-            id: -1,
-            method: "Page.navigate",
-            params: {
-              url,
-              _kitesurfInternal: true,
-              _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
-              _kitesurfStartedBy: "script",
-            },
-            sessionId: targetSessionsNetwork(target, sessionId)[0],
-          });
-        } catch (err) {
-          console.warn(
-            `kitesurf: escalated ${kind} Page.navigate failed:`,
-            err instanceof Error ? err.message : String(err),
-          );
-        }
-      })();
+      void navigateFromPage(ctx, target, `escalated ${kind}`, {
+        url,
+        _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
+        _kitesurfStartedBy: "script",
+        transitionType: params.historyHandling === "reload" ? "reload" : undefined,
+        _kitesurfHistoryEntry: params.historyHandling === "replace" ? "replace" : undefined,
+      });
       return;
     }
 
+    // A step for a frame, or a move over one. The page has not navigated, so no event says so;
+    // the frame's own events do.
+    if (kind === "frameStep") {
+      if (params.historyDelta === undefined) recordFrameStep(target);
+      else traverseNavigationHistory(target, url, params.historyDelta);
+      tellFramesHistoryLength(target);
+      return;
+    }
     // Checked against the isolate's url because target.url is what this event would overwrite.
     if (!canRewriteDocumentUrl(isolateUrl, url)) return;
     target.url = url;
     if (target.committedDocument) target.committedDocument.url = url;
-    if (kind === "replaceState") {
+    if (kind === "replaceState" || kind === "hashReplace") {
       const live = target.navigationHistory[target.navigationHistoryIndex];
-      if (live) {
-        live.url = url;
-        live.userTypedURL = url;
+      for (const entry of target.navigationHistory) {
+        if (!live || !sharesEntry(entry, live)) continue;
+        entry.url = url;
+        entry.userTypedURL = url;
       }
     } else if (kind === "hash" || kind === "pushState") {
-      recordNavigationHistory(target, url, "link");
+      recordDocumentEntry(target, url);
+      tellFramesHistoryLength(target);
+    } else if (kind === "traverse") {
+      traverseNavigationHistory(target, url, params.historyDelta);
     }
     const sessions = targetSessions(target, sessionId);
     for (const s of sessions) {
@@ -5448,22 +6497,38 @@ function handleUpstreamFrameEvent(
     return;
   }
 
+  handleChildFrameUpstreamEvent(ctx, target, mainFrame(target), sessionId, event, params);
+}
+
+function handleChildFrameUpstreamEvent(
+  ctx: DispatchCtx,
+  target: TargetState,
+  parentFrame: FrameState,
+  sessionId: string | undefined,
+  event: UpstreamEventName,
+  params: ReceivedUpstreamParams,
+): void {
   const frameId = typeof params.frameId === "string" ? params.frameId : null;
   if (!frameId) return;
   if (event === "kitesurf.frameAttached") {
     if (target.frames.has(frameId)) return;
+    if (
+      frameDepth(target, parentFrame) >= MAX_IFRAME_DEPTH ||
+      target.frames.size > MAX_CHILD_FRAMES
+    ) {
+      return;
+    }
     const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
     const ownerBackendNodeId =
       typeof params.ownerBackendNodeId === "number" ? params.ownerBackendNodeId : -1;
-    const isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
-    const parentFrame = target.frames.get(target.frameId);
+    const isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, url);
     const frame = makeChildFrameState({
       frameId,
-      parentFrameId: target.frameId,
+      parentFrameId: parentFrame.frameId,
       loaderId: mintLoaderId(),
       url,
       sandbox: childSandboxRestrictions(
-        parentFrame?.sandbox ?? SANDBOX_ALLOW_ALL,
+        parentFrame.sandbox,
         typeof params.sandbox === "string" ? params.sandbox : null,
       ),
       name: typeof params.name === "string" ? params.name : "",
@@ -5479,7 +6544,7 @@ function handleUpstreamFrameEvent(
     for (const s of sessions) {
       ctx.emit({
         method: "Page.frameAttached",
-        params: { frameId, parentFrameId: target.frameId },
+        params: { frameId, parentFrameId: parentFrame.frameId },
         sessionId: s,
       });
     }
@@ -5496,13 +6561,17 @@ function handleUpstreamFrameEvent(
     }
     return;
   }
+  // Unknown when a load of the page ends after its iframe was removed. The frame does not come
+  // back then: an iframe that is inserted again is another frame.
   const frame = target.frames.get(frameId);
-  if (!frame || frame.parentFrameId === null) return;
-  const revived = frame.detached;
-  if (revived) {
-    if (event !== "kitesurf.frameNavigated") return;
-    frame.detached = false;
-    frame.lifecycle = "init";
+  if (!frame || frame.parentFrameId !== parentFrame.frameId) return;
+  if (event === "kitesurf.frameRestored") {
+    const document = keptFrameDocument(target, params.key);
+    if (!document) return;
+    const startedBy = { origin: document.origin, key: String(params.key) };
+    const load = loadFrameDocument(ctx, target, frame, document.url, startedBy);
+    ctx.ctx.waitUntil(load.catch(() => {}));
+    return;
   }
   if (event === "kitesurf.frameNavigated") {
     const url = typeof params.url === "string" && params.url ? params.url : frame.url;
@@ -5513,23 +6582,17 @@ function handleUpstreamFrameEvent(
     // page-script snapshots the owner attribute when the navigation starts; a later attribute
     // change only affects the next navigation.
     if (Object.prototype.hasOwnProperty.call(params, "sandbox")) {
-      const parentFrame = target.frames.get(frame.parentFrameId);
       frame.sandbox = childSandboxRestrictions(
-        parentFrame?.sandbox ?? SANDBOX_ALLOW_ALL,
+        parentFrame.sandbox,
         typeof params.sandbox === "string" ? params.sandbox : null,
       );
     }
-    if (urlChanged) {
-      frame.url = url;
-      frame.securityOrigin = originOf(url);
-      frame.isCrossOrigin =
-        !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
-    }
+    frame.startedBy = undefined;
+    if (urlChanged) setFrameUrl(target, frame, url);
     emitFrameNavigated(ctx, target, frame, sessionId);
-    if (urlChanged && !revived) {
+    if (urlChanged) {
+      removeChildFrames(ctx, target, frame);
       teardownOopifStubForFrame(target, frame, "iframe src changed", ctx);
-    }
-    if (urlChanged || revived) {
       emitFrameTarget(ctx, frame);
     }
     if (!frame.pageScript && !frame.oopifSpawning) {
@@ -5580,17 +6643,7 @@ function handleUpstreamFrameEvent(
     return;
   }
   if (event === "kitesurf.frameDetached") {
-    frame.detached = true;
-    teardownOopifStubForFrame(target, frame, "iframe removed from DOM", ctx);
-    releaseFrameDom(frame);
-    const sessions = targetSessions(target, sessionId);
-    for (const s of sessions) {
-      ctx.emit({
-        method: "Page.frameDetached",
-        params: { frameId, reason: "remove" },
-        sessionId: s,
-      });
-    }
+    detachFrame(ctx, target, frame, sessionId);
     return;
   }
   console.warn(`[kitesurf-iframe] unknown upstream event: ${event}`);
@@ -5659,7 +6712,8 @@ async function loadChildFrame(
   };
   let html: string;
   let docBytes: number;
-  const srcdoc = frame.srcdoc;
+  let defaultStyle: string | undefined;
+  let srcdoc = frame.srcdoc;
   if (srcdoc !== null) {
     // srcdoc wins over src and has no network document; relative URLs use the embedder's base.
     frame.url = "about:srcdoc";
@@ -5719,9 +6773,7 @@ async function loadChildFrame(
       return;
     }
     if (finalUrl !== frame.url) {
-      frame.url = finalUrl;
-      frame.securityOrigin = originOf(finalUrl);
-      frame.isCrossOrigin = originOf(finalUrl) !== originOf(target.url);
+      setFrameUrl(target, frame, finalUrl);
       if (frame.isCrossOrigin) {
         try {
           await resp.body?.cancel();
@@ -5753,11 +6805,12 @@ async function loadChildFrame(
       return;
     }
     {
-      const ct = contentType.split(";")[0]?.trim();
+      const ct = mimeMediaType(contentType);
       if (ct) frame.mimeType = ct;
     }
     // Read before the grandchildren below are discovered and fetched.
     frame.referrerPolicy = resp.headers.get("referrer-policy");
+    defaultStyle = resp.headers.get("default-style") ?? undefined;
     try {
       // Cap the read at what this navigation's child-document budget still admits.
       const read = await readCappedBytes(
@@ -5782,9 +6835,11 @@ async function loadChildFrame(
     }
   }
   const docBaseUrl = srcdoc !== null ? (frame.baseUrl ?? target.url) : frame.url;
+  srcdoc = null;
   childFrameDoctypes.set(frame, leadingDoctypeOf(html));
   const strip = stripIframeScripts(html, frame.url);
   html = strip.html;
+  let xml = false;
   if (frame.mimeType) {
     const m = frame.mimeType.toLowerCase();
     if (
@@ -5794,12 +6849,8 @@ async function loadChildFrame(
       m === "image/svg+xml"
     ) {
       html = html.replace(/\s+$/, "");
-      if (m === "application/xhtml+xml") {
-        const sniffHead = html.replace(/^\uFEFF?\s*/, "");
-        if (needsXhtmlXmlProlog(sniffHead)) {
-          html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
-        }
-      }
+      // An SVG frame keeps the XML parser only when it opens with an XML declaration.
+      xml = m !== "image/svg+xml" || /^\uFEFF?\s*<\?xml/.test(html);
     }
   }
   if (frame.detached || target.frames.get(frame.frameId) !== frame) {
@@ -5829,7 +6880,10 @@ async function loadChildFrame(
     return;
   }
   try {
-    frame.dom = createDom(html, docBaseUrl, false);
+    frame.dom = createDom(html, docBaseUrl, false, xml, defaultStyle);
+    // The frame DOM owns the tree now; release the source before grandchildren load.
+    html = "";
+    strip.html = "";
     budget.bytes += docBytes;
     frame.domBytes = docBytes;
     frame.domBudget = budget;
@@ -5899,108 +6953,6 @@ async function loadChildFrame(
 // snapshot, which drops it, and a document type's identifiers cannot be recovered from the tree.
 // A frame reused for a new document overwrites the entry, so a stale doctype never leaks.
 const childFrameDoctypes = new WeakMap<FrameState, IframeDoctype | null>();
-
-const DOCTYPE_OPEN = "<!doctype";
-
-function isHtmlSpace(char: string | undefined): boolean {
-  return char === " " || char === "\t" || char === "\n" || char === "\r" || char === "\f";
-}
-
-function skipHtmlSpace(html: string, at: number): number {
-  let i = at;
-  while (i < html.length && isHtmlSpace(html[i])) i++;
-  return i;
-}
-
-// The leading trivia is whitespace, comments and XML declarations or processing instructions. A
-// lazy regex can backtrack across many empty comments, so this scans forward once.
-function skipLeadingDoctypeTrivia(html: string): number {
-  let i = 0;
-  for (;;) {
-    i = skipHtmlSpace(html, i);
-    if (html.startsWith("<!--", i)) {
-      const end = html.indexOf("-->", i + 4);
-      if (end < 0) return html.length;
-      i = end + 3;
-    } else if (html.startsWith("<?", i)) {
-      const end = html.indexOf("?>", i + 2);
-      if (end < 0) return html.length;
-      i = end + 2;
-    } else {
-      return i;
-    }
-  }
-}
-
-function readDoctypeId(html: string, at: number): { value: string; end: number } | null {
-  const quote = html[at];
-  if (quote !== '"' && quote !== "'") return null;
-  const close = html.indexOf(quote, at + 1);
-  return close < 0 ? null : { value: html.slice(at + 1, close), end: close + 1 };
-}
-
-// Past an internal subset: `[` through its closing `]`, skipping quoted declarations. An XML
-// internal subset does not nest.
-function skipDoctypeSubset(html: string, at: number): number {
-  let quote: string | null = null;
-  for (let i = at + 1; i < html.length; i++) {
-    const char = html[i];
-    if (quote !== null) {
-      if (char === quote) quote = null;
-    } else if (char === '"' || char === "'") {
-      quote = char;
-    } else if (char === "]") {
-      return i + 1;
-    }
-  }
-  return html.length;
-}
-
-/** The leading doctype's identifiers, or null when the document opens with none. */
-function leadingDoctypeOf(html: string): IframeDoctype | null {
-  let i = skipLeadingDoctypeTrivia(html);
-  if (html.slice(i, i + DOCTYPE_OPEN.length).toLowerCase() !== DOCTYPE_OPEN) return null;
-  i += DOCTYPE_OPEN.length;
-  if (!isHtmlSpace(html[i])) return null;
-  i = skipHtmlSpace(html, i);
-
-  let nameEnd = i;
-  while (
-    nameEnd < html.length &&
-    !isHtmlSpace(html[nameEnd]) &&
-    html[nameEnd] !== ">" &&
-    html[nameEnd] !== "["
-  ) {
-    nameEnd++;
-  }
-  const name = html.slice(i, nameEnd);
-  if (!name) return null;
-  i = skipHtmlSpace(html, nameEnd);
-
-  let publicId = "";
-  let systemId = "";
-  const keyword = html.slice(i, i + 6).toLowerCase();
-  if (keyword === "public" || keyword === "system") {
-    if (!isHtmlSpace(html[i + 6])) return null;
-    i = skipHtmlSpace(html, i + 6);
-    const first = readDoctypeId(html, i);
-    if (!first) return null;
-    i = skipHtmlSpace(html, first.end);
-    if (keyword === "system") {
-      systemId = first.value;
-    } else {
-      publicId = first.value;
-      const second = readDoctypeId(html, i);
-      if (second) {
-        systemId = second.value;
-        i = skipHtmlSpace(html, second.end);
-      }
-    }
-  }
-  if (html[i] === "[") i = skipDoctypeSubset(html, i);
-  i = skipHtmlSpace(html, i);
-  return html[i] === ">" ? { name, publicId, systemId } : null;
-}
 
 function stripIframeScripts(html: string, url: string): { html: string; count: number } {
   const spans = htmlTagSpans(html, "script", true);
@@ -6306,16 +7258,28 @@ async function screencastLoop(
   try {
     const sendPlaceholder = async (): Promise<boolean> => {
       try {
-        const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(
+        const dom = createSizedDom(
           PLACEHOLDER_HTML,
           "https://kitesurf.local/",
           state.maxWidth,
           state.maxHeight,
-          state.format,
-          state.quality,
         );
+        let bytes: Uint8Array | undefined;
+        try {
+          const result = await renderDomScene(ctx, target, dom, {
+            format: state.format,
+            quality: state.quality,
+            omitBackground: false,
+          });
+          bytes = result.bytes;
+        } finally {
+          freeDetachedDom(dom, "[kitesurf-screencast]", {
+            event: "placeholder_dom_free_failed",
+            targetId: target.targetId,
+          });
+        }
         if (
+          !bytes ||
           bytes.length === 0 ||
           state.stopped ||
           ctx.browser.wsClosing ||

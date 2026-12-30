@@ -75,7 +75,7 @@ export declare function ks_bridge_install_desc_helpers(
 // O(1) gate for the above: false until the page mints its first wrapper.
 export declare function ks_bridge_ever_minted(): boolean;
 export declare function ks_snapshot_v8_intrinsics(): void;
-export { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
+export { DomHandle, DomParse, XmlDocument } from "../../core/pkg/kitesurf_core";
 
 export declare function ks_parse_stylesheet_structured(css: string): {
   rules: Array<{
@@ -98,8 +98,6 @@ export declare function ks_parse_typed_numeric_value(cssText: string): unknown;
 
 export declare function ks_counter_style_rule(css: string, field: string, value: string): unknown;
 
-export declare function ks_serialize_inline_style(css: string): string;
-
 export declare function ks_get_property_value(css: string, property: string): string;
 
 export declare function ks_canonicalize_page_selectors(prelude: string): string | undefined;
@@ -112,6 +110,18 @@ export declare function ks_percent_encode_after_encoding(
   spaceAsPlus: boolean,
 ): string;
 export declare function ks_encode_html(encoding: string, input: string): Uint8Array;
+
+export declare class ZlibTextEncoder {
+  push(chunk: Uint8Array): void;
+  finish(): Uint8Array;
+  free(): void;
+}
+
+export declare class ZlibTextDecoder {
+  constructor(input: Uint8Array, maxBytes: number);
+  readChunk(maxChunkBytes: number): Uint8Array;
+  free(): void;
+}
 
 export declare class RuleStyleDeclarationStore {
   constructor(
@@ -161,6 +171,8 @@ export declare function register_cjk_font(bytes: Uint8Array): boolean;
 export declare function register_cjk_region_font(bytes: Uint8Array, region: string): boolean;
 
 export declare function register_script_font(bytes: Uint8Array, script_tag: string): boolean;
+
+export declare function register_line_dictionary(bytes: Uint8Array, script_tag: string): boolean;
 
 export declare function setPixelFreeSession(enabled: boolean): void;
 

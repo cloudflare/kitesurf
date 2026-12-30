@@ -249,4 +249,6 @@ export function drainInitShims(): void {
       .then(f.resolve, f.reject);
   }
   queuedFetches = [];
+  canceled.clear();
+  canceledIntervals.clear();
 }
