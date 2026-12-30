@@ -59,6 +59,8 @@ import {
   htmlForCache,
   sandboxCache,
   sizesCache,
+  weakMapLookup,
+  weakMapStore,
 } from "./registries.js";
 import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
@@ -5819,25 +5821,24 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
   return makeStaticNodeListFromArray(scopedQueryElements(rootId, selectorArg));
 }
 
-const nodeListLenSym = Symbol.for("kitesurf.nodeListLength");
+const nodeListLengths = new WeakMap<object, number>();
 Object.defineProperty(NodeListCls.prototype, "length", {
   configurable: true,
   enumerable: false,
   get() {
-    const v = this[nodeListLenSym];
-    return typeof v === "number" ? v : 0;
+    return weakMapLookup(nodeListLengths, this) ?? 0;
   },
 });
 
 function makeStaticNodeListFromArray<T extends NodeBase>(snapshot: T[]): NodeListCls<T> {
-  // SAFETY: every numeric index and the length slot are installed before return.
+  // SAFETY: every numeric index is installed before return.
   type WritableNodeList = {
     -readonly [K in keyof NodeListCls<T>]: NodeListCls<T>[K];
-  } & { [nodeListLenSym]: number };
+  };
   const writable = Object.create(NodeListCls.prototype) as WritableNodeList;
   const n = snapshot.length;
   for (let i = 0; i < n; i++) writable[i] = snapshot[i];
-  writable[nodeListLenSym] = n;
+  weakMapStore(nodeListLengths, writable, n);
   // item() reads the list through this getter, so give the static list one.
   nodeListSources.set(writable, { items: () => snapshot });
   return writable;

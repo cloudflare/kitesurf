@@ -780,3 +780,11 @@ it("control.labels isolates shadow trees and follows moves and detached roots", 
   detachedLabel.append(detachedInput);
   expect(labelElements(detachedInput)).toEqual([detachedLabel]);
 });
+
+it("a static NodeList hides its length from page symbols", () => {
+  const nodes = list.querySelectorAll("a");
+  const sym = Symbol.for("kitesurf.nodeListLength");
+  expect([Object.getOwnPropertySymbols(nodes), nodes[sym]]).toEqual([[], undefined]);
+  nodes[sym] = 99;
+  expect([nodes.length, nodes[0]]).toEqual([1, pageElement(A)]);
+});
