@@ -49,10 +49,10 @@ impl RestyleEffect {
     }
 }
 
-/// The hash also covers transforms that wait for the size of the box, which `==` leaves out.
-/// `==` in turn covers what the hash leaves out.
+/// Compares every field directly, which also covers the deferred transforms that wait for the
+/// size of the box. Hashing both styles first would only repeat that comparison.
 pub(crate) fn is_same_style(a: &BoxStyle, b: &BoxStyle) -> bool {
-    a.hash64() == b.hash64() && a == b
+    a == b
 }
 
 /// Everything besides the document's content and styles that a layout depends on. A layout with

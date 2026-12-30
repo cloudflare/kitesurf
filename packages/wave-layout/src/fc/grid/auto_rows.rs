@@ -176,8 +176,9 @@ fn has_percentage_edges(s: &BoxStyle) -> bool {
         })
 }
 
-fn has_sticky_box(boxes: &crate::box_tree::BoxTree, id: BoxId) -> bool {
-    let mut stack = vec![id];
+fn has_sticky_box(boxes: &crate::box_tree::BoxTree, id: BoxId, stack: &mut Vec<BoxId>) -> bool {
+    stack.clear();
+    stack.push(id);
     while let Some(current) = stack.pop() {
         let Some(node) = boxes.get(current) else {
             continue;
@@ -329,6 +330,7 @@ pub(super) fn measure_auto_row_heights(
         });
     }
     let mut guess = RowGuess::new(rows);
+    let mut sticky_stack: Vec<BoxId> = Vec::new();
     for idx in order {
         let row = items[idx].y;
         guess.note(row, items[idx].row.span, items[idx].contribution.max_b);
@@ -385,10 +387,12 @@ pub(super) fn measure_auto_row_heights(
             && auto_count(m.block_start, m.block_end) == 0
             && row_explicit.get(item.y).copied().unwrap_or(0.0) > 0.0
             && !ctx.stretches_blank(item.id, space);
-        let known_reject = has_sticky_box(boxes, item.id)
-            || stretched_not_blank
-            || axis_value(s, mode, Axis::Rows).has_percentage()
-            || has_pct_rows(style);
+        // The sticky walk reads a whole subtree, so the cheap tests come before it.
+        let known_reject = keep_trials
+            && (stretched_not_blank
+                || axis_value(s, mode, Axis::Rows).has_percentage()
+                || has_pct_rows(style)
+                || has_sticky_box(boxes, item.id, &mut sticky_stack));
         let keepable = keep_trials
             && !sub_col
             && ratio.is_none()
