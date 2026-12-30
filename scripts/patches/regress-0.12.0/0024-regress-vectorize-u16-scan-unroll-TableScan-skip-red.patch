@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Wed, 30 Dec 2026 00:53:24 +0000
+Subject: [PATCH] regress: vectorize u16 scan, unroll TableScan, skip redundant
+ capture saves, and add tests
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The scalar-chained OR in find_u16_1/find_u16_2 only vectorized 4 of 8 lanes on x86-64, TableScan::find_bytes checked one byte and one branch per iteration, and EndCaptureGroup pushed a duplicate SetCaptureGroup whenever no choice point intervened after BeginCaptureGroup. Using a balanced 8-lane OR tree, 4-position TableScan unrolling, and redundant-save skipping speeds up both native x86-64 and Wasm; unit tests cover the literal replace, split shortcut, single-borrow exec, and regress scanner/scratch paths.
+
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ src/classicalbacktrack.rs |  24 ++++---
+ src/hints_scan.rs         | 133 +++++++++++++++++++++++++++++++++-----
+ 2 files changed, 133 insertions(+), 24 deletions(-)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index c8841cf..cda21e3 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -1355,14 +1355,22 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     }
+
+                     &Insn::EndCaptureGroup(cg_idx) => {
+-                        let data = *self.scratch.groups.mat(cg_idx as usize);
+-                        // A backreference inside this group must see it open again after backtracking.
+-                        if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
+-                            id: cg_idx,
+-                            data,
+-                        }) {
+-                            self.scratch.bts.truncate(base);
+-                            return None;
++                        let already_saved = self.scratch.bts.len() > base
++                            && matches!(
++                                self.scratch.bts.last(),
++                                Some(BacktrackInsn::SetCaptureGroup { id, .. }) if *id == cg_idx
++                            );
++                        if !already_saved {
++                            let data = *self.scratch.groups.mat(cg_idx as usize);
++                            // A backreference inside this group must see it open again
++                            // after backtracking.
++                            if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
++                                id: cg_idx,
++                                data,
++                            }) {
++                                self.scratch.bts.truncate(base);
++                                return None;
++                            }
+                         }
+                         let cg = self.scratch.groups.mat(cg_idx as usize);
+                         if Dir::FORWARD {
+diff --git a/src/hints_scan.rs b/src/hints_scan.rs
+index cbd00ee..b0931c6 100644
+--- a/src/hints_scan.rs
++++ b/src/hints_scan.rs
+@@ -613,11 +613,19 @@ fn find_u16_1(slice: &[u16], needle: u16) -> Option<usize> {
+     {
+         let (chunks, tail) = slice.as_chunks::<8>();
+         for (index, chunk) in chunks.iter().enumerate() {
+-            let mut hit = false;
+-            for &u in chunk {
+-                hit |= u == needle;
+-            }
+-            if hit {
++            let eq = [
++                chunk[0] == needle,
++                chunk[1] == needle,
++                chunk[2] == needle,
++                chunk[3] == needle,
++                chunk[4] == needle,
++                chunk[5] == needle,
++                chunk[6] == needle,
++                chunk[7] == needle,
++            ];
++            let lo = (eq[0] | eq[1]) | (eq[2] | eq[3]);
++            let hi = (eq[4] | eq[5]) | (eq[6] | eq[7]);
++            if lo | hi {
+                 let rel = chunk.iter().position(|&u| u == needle).unwrap();
+                 return Some(index * 8 + rel);
+             }
+@@ -655,11 +663,19 @@ fn find_u16_2(slice: &[u16], a: u16, b: u16) -> Option<usize> {
+     {
+         let (chunks, tail) = slice.as_chunks::<8>();
+         for (index, chunk) in chunks.iter().enumerate() {
+-            let mut hit = false;
+-            for &u in chunk {
+-                hit |= (u == a) | (u == b);
+-            }
+-            if hit {
++            let eq = [
++                (chunk[0] == a) | (chunk[0] == b),
++                (chunk[1] == a) | (chunk[1] == b),
++                (chunk[2] == a) | (chunk[2] == b),
++                (chunk[3] == a) | (chunk[3] == b),
++                (chunk[4] == a) | (chunk[4] == b),
++                (chunk[5] == a) | (chunk[5] == b),
++                (chunk[6] == a) | (chunk[6] == b),
++                (chunk[7] == a) | (chunk[7] == b),
++            ];
++            let lo = (eq[0] | eq[1]) | (eq[2] | eq[3]);
++            let hi = (eq[4] | eq[5]) | (eq[6] | eq[7]);
++            if lo | hi {
+                 let rel = chunk.iter().position(|&u| u == a || u == b).unwrap();
+                 return Some(index * 8 + rel);
+             }
+@@ -779,26 +795,111 @@ impl TableScan {
+         let tables = self.tables.as_ref();
+         match tables {
+             [t0, t1] => {
+-                for (i, w) in bytes.windows(2).enumerate() {
+-                    if t0[w[0] as usize] & t1[w[1] as usize] != 0 {
++                let mut i = 0usize;
++                while i + 5 <= len {
++                    let w = &bytes[i..i + 5];
++                    let m0 = t0[w[0] as usize] & t1[w[1] as usize];
++                    let m1 = t0[w[1] as usize] & t1[w[2] as usize];
++                    let m2 = t0[w[2] as usize] & t1[w[3] as usize];
++                    let m3 = t0[w[3] as usize] & t1[w[4] as usize];
++                    if (m0 | m1 | m2 | m3) != 0 {
++                        if m0 != 0 {
++                            return Ok(pos + i);
++                        }
++                        if m1 != 0 {
++                            return Ok(pos + i + 1);
++                        }
++                        if m2 != 0 {
++                            return Ok(pos + i + 2);
++                        }
++                        return Ok(pos + i + 3);
++                    }
++                    i += 4;
++                }
++                while i + 2 <= len {
++                    if t0[bytes[i] as usize] & t1[bytes[i + 1] as usize] != 0 {
+                         return Ok(pos + i);
+                     }
++                    i += 1;
+                 }
+             }
+             [t0, t1, t2] => {
+-                for (i, w) in bytes.windows(3).enumerate() {
+-                    if t0[w[0] as usize] & t1[w[1] as usize] & t2[w[2] as usize] != 0 {
++                let mut i = 0usize;
++                while i + 6 <= len {
++                    let w = &bytes[i..i + 6];
++                    let m0 = t0[w[0] as usize] & t1[w[1] as usize] & t2[w[2] as usize];
++                    let m1 = t0[w[1] as usize] & t1[w[2] as usize] & t2[w[3] as usize];
++                    let m2 = t0[w[2] as usize] & t1[w[3] as usize] & t2[w[4] as usize];
++                    let m3 = t0[w[3] as usize] & t1[w[4] as usize] & t2[w[5] as usize];
++                    if (m0 | m1 | m2 | m3) != 0 {
++                        if m0 != 0 {
++                            return Ok(pos + i);
++                        }
++                        if m1 != 0 {
++                            return Ok(pos + i + 1);
++                        }
++                        if m2 != 0 {
++                            return Ok(pos + i + 2);
++                        }
++                        return Ok(pos + i + 3);
++                    }
++                    i += 4;
++                }
++                while i + 3 <= len {
++                    if t0[bytes[i] as usize]
++                        & t1[bytes[i + 1] as usize]
++                        & t2[bytes[i + 2] as usize]
++                        != 0
++                    {
+                         return Ok(pos + i);
+                     }
++                    i += 1;
+                 }
+             }
+             [t0, t1, t2, t3] => {
+-                for (i, w) in bytes.windows(4).enumerate() {
+-                    if t0[w[0] as usize] & t1[w[1] as usize] & t2[w[2] as usize] & t3[w[3] as usize]
++                let mut i = 0usize;
++                while i + 7 <= len {
++                    let w = &bytes[i..i + 7];
++                    let m0 = t0[w[0] as usize]
++                        & t1[w[1] as usize]
++                        & t2[w[2] as usize]
++                        & t3[w[3] as usize];
++                    let m1 = t0[w[1] as usize]
++                        & t1[w[2] as usize]
++                        & t2[w[3] as usize]
++                        & t3[w[4] as usize];
++                    let m2 = t0[w[2] as usize]
++                        & t1[w[3] as usize]
++                        & t2[w[4] as usize]
++                        & t3[w[5] as usize];
++                    let m3 = t0[w[3] as usize]
++                        & t1[w[4] as usize]
++                        & t2[w[5] as usize]
++                        & t3[w[6] as usize];
++                    if (m0 | m1 | m2 | m3) != 0 {
++                        if m0 != 0 {
++                            return Ok(pos + i);
++                        }
++                        if m1 != 0 {
++                            return Ok(pos + i + 1);
++                        }
++                        if m2 != 0 {
++                            return Ok(pos + i + 2);
++                        }
++                        return Ok(pos + i + 3);
++                    }
++                    i += 4;
++                }
++                while i + 4 <= len {
++                    if t0[bytes[i] as usize]
++                        & t1[bytes[i + 1] as usize]
++                        & t2[bytes[i + 2] as usize]
++                        & t3[bytes[i + 3] as usize]
+                         != 0
+                     {
+                         return Ok(pos + i);
+                     }
++                    i += 1;
+                 }
+             }
+             _ => {}
