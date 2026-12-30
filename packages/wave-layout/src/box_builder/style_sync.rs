@@ -6,17 +6,19 @@ use markup5ever::local_name;
 use rustc_hash::FxHashSet;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
+use style::selector_parser::PseudoElement;
 use style::values::computed::{Appearance, Display as StyloDisplay};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::element::ElementData;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
-use wave_dom::{Document, NodeId};
+use wave_dom::{Damage, Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
 use super::base_select;
 use super::replaced_metadata::{is_checkable, populate_replaced_metadata};
 use super::{default_display_for_element, inline_display_of, is_replaced_tag};
 use crate::box_tree::{BoxKind, BoxMetadata, BoxTree, StyleId};
+use crate::geometry::LogicalEdges;
 use crate::style_extract::{
     extract_box_style, AlignValue, BorderCollapse, BoxStyle, DisplayMode, FlexDirection, FloatSide,
     LengthPct, LengthPctAuto, PositionKind, VerticalAlign,
@@ -291,6 +293,89 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId
     result
 }
 
+/// The style of one piece of a split inline element, matching `Builder::piece_style`.
+fn split_piece_style(element: &BoxStyle, cut_start: bool, cut_end: bool) -> BoxStyle {
+    if !element.has_inline_edges() || (!cut_start && !cut_end) {
+        return element.clone();
+    }
+    let kept = LogicalEdges {
+        inline_start: f32::from(u8::from(!cut_start)),
+        inline_end: f32::from(u8::from(!cut_end)),
+        block_start: 1.0,
+        block_end: 1.0,
+    };
+    let sides = kept.to_physical(element.writing_mode, element.direction);
+    let mut piece = element.clone();
+    for (side, kept) in [sides.top, sides.right, sides.bottom, sides.left]
+        .into_iter()
+        .enumerate()
+    {
+        if kept == 0.0 {
+            piece.margin[side] = LengthPctAuto::Px(0.0);
+            if piece.padding()[side] != LengthPct::Px(0.0) {
+                piece.rare_mut().padding[side] = LengthPct::Px(0.0);
+            }
+            piece.border[side] = 0.0;
+        }
+    }
+    piece
+}
+
+/// The new style of the box of `nid`, with the cut edges of a split inline piece.
+fn restyled_style_id(
+    tree: &mut BoxTree,
+    doc: &Document,
+    nid: NodeId,
+    cut_start: bool,
+    cut_end: bool,
+) -> Option<StyleId> {
+    let sid = computed_style_id(tree, doc, nid)?;
+    if !tree.is_split_inline(nid) {
+        return Some(sid);
+    }
+    let piece = split_piece_style(tree.style_by_id(sid), cut_start, cut_end);
+    let hash = piece.hash64();
+    let known = tree.find_style_with_hash(&piece, hash);
+    Some(known.unwrap_or_else(|| tree.push_style_hashed(piece, hash)))
+}
+
+/// Whether the new style of the box of `nid` equals its old style in every layout field.
+fn same_layout(
+    tree: &mut BoxTree,
+    doc: &Document,
+    nid: NodeId,
+    cut_start: bool,
+    cut_end: bool,
+    style_id: StyleId,
+) -> bool {
+    restyled_style_id(tree, doc, nid, cut_start, cut_end).is_some_and(|sid| {
+        crate::restyle::is_same_style(tree.style_by_id(style_id), tree.style_by_id(sid))
+    })
+}
+
+/// Whether a marker box still gets the layout style its list item gives it.
+fn marker_keeps_layout(
+    tree: &mut BoxTree,
+    doc: &Document,
+    origin: NodeId,
+    parent_style: Option<StyleId>,
+) -> bool {
+    let restyled = doc.is_layout_dirty(origin)
+        || doc
+            .restyled_markers()
+            .iter()
+            .any(|&(item, _)| item == origin);
+    if restyled {
+        return false;
+    }
+    let Some(parent_style) = parent_style else {
+        return false;
+    };
+    computed_style_id(tree, doc, origin).is_some_and(|sid| {
+        crate::restyle::is_same_style(tree.style_by_id(parent_style), tree.style_by_id(sid))
+    })
+}
+
 fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
@@ -308,6 +393,8 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
         let node_id = node.node_id;
         let kind = node.kind;
         let style_id = node.style_id;
+        let (cut_start, cut_end) = (node.is_piece_cut_start(), node.is_piece_cut_end());
+        let text_slice = tree.text_slice(id, node).is_some();
         let parent_style = node.parent.and_then(|p| tree.get(p)).map(|p| p.style_id);
         let mut descend = node_id.is_none();
         let mut child_dirty = ancestor_dirty;
@@ -320,14 +407,29 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
             child_dirty |= dirty;
             child_subtree |= dirty || dirty_desc;
             let restyled = dirty || ancestor_dirty;
-            if restyled && tree.text_slice(id, node).is_some() {
-                return None;
+            if restyled && text_slice {
+                let base_id = flat_parent(doc, nid)
+                    .and_then(|parent| computed_style_id(tree, doc, parent))
+                    .or(parent_style);
+                let new_id = base_id.map(|base_id| inline_text_style_id(tree, base_id));
+                let same = new_id.is_some_and(|sid| {
+                    crate::restyle::is_same_style(tree.style_by_id(style_id), tree.style_by_id(sid))
+                });
+                if !same {
+                    return None;
+                }
             }
             if restyled
                 && (style_is_list_item(tree, style_id)
                     || (kind != BoxKind::Text && element_is_list_item(doc, nid)))
             {
-                return None;
+                let marker_damaged = doc
+                    .restyled_markers()
+                    .iter()
+                    .any(|&(item, damage)| item == nid && damage.contains(Damage::LAYOUT));
+                if marker_damaged || !same_layout(tree, doc, nid, cut_start, cut_end, style_id) {
+                    return None;
+                }
             }
             if restyled && kind == BoxKind::Text {
                 child_restyled |= dirty;
@@ -342,15 +444,22 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
             {
                 return None;
             } else if dirty {
-                let sid = computed_style_id(tree, doc, nid);
+                let sid = restyled_style_id(tree, doc, nid, cut_start, cut_end);
                 if sid.is_some_and(|sid| {
                     tree.style_by_id(style_id).white_space != tree.style_by_id(sid).white_space
                 }) {
                     return None;
                 }
                 // Each piece of a split element has its own edges, and edges decide which pieces
-                // and lines exist at all. A piece with the element's own style is unchanged.
-                if tree.is_split_inline(nid) && sid != Some(style_id) {
+                // and lines exist at all. A piece with a different layout style rebuilds them.
+                if tree.is_split_inline(nid)
+                    && !sid.is_some_and(|sid| {
+                        crate::restyle::is_same_style(
+                            tree.style_by_id(style_id),
+                            tree.style_by_id(sid),
+                        )
+                    })
+                {
                     return None;
                 }
                 if tree.skips_auto_children(nid)
@@ -371,6 +480,24 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 }
                 updates.extend(sid.map(|sid| (id, sid)));
             }
+        } else if let Some(node) = tree.split_block_node(id) {
+            if doc.is_layout_dirty(node) || ancestor_dirty || ancestor_restyled {
+                let unchanged = computed_style_id(tree, doc, node).is_some_and(|sid| {
+                    split_block_style_of(tree.style_by_id(sid)) == *tree.style_by_id(style_id)
+                });
+                if !unchanged {
+                    return None;
+                }
+            }
+        } else if let Some(source) = tree
+            .generating_pseudo(id)
+            .filter(|source| source.pseudo == PseudoElement::Marker)
+        {
+            let restyled =
+                ancestor_dirty || ancestor_restyled || doc.is_layout_dirty(source.origin);
+            if restyled && !marker_keeps_layout(tree, doc, source.origin, parent_style) {
+                return None;
+            }
         } else if (ancestor_dirty
             && (ancestor_restyled || !anonymous_takes_parent_style(tree, id, kind)))
             || (dirty_subtree && kind.is_anonymous_table_box())
@@ -379,18 +506,6 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 .is_some_and(|source| doc.is_layout_dirty(source.origin))
         {
             return None;
-        } else if let Some(node) = tree
-            .split_block_node(id)
-            .filter(|&node| doc.is_layout_dirty(node))
-        {
-            // Pieces of a split element that show nothing have no box, so the element can be
-            // known by the box of its blocks alone.
-            let unchanged = computed_style_id(tree, doc, node).is_some_and(|sid| {
-                split_block_style_of(tree.style_by_id(sid)) == *tree.style_by_id(style_id)
-            });
-            if !unchanged {
-                return None;
-            }
         }
         if descend {
             stack.extend(

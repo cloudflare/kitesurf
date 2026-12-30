@@ -85,6 +85,7 @@ mod inline_flow_rect;
 mod inline_font_family;
 mod inline_margins;
 mod inline_plain_rects;
+mod outline_restyle;
 mod intersection_geometry;
 mod layout_perf_regressions;
 mod line_and_control_sizes;
