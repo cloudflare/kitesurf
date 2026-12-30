@@ -82,8 +82,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Compiles call arguments into the window starting at `first`, wrapping non-spread ones
-    /// when the call flattens spread arguments.
+    /// Compiles call arguments into the window starting at `first`; with `wrap`, each is
+    /// materialized into an array in source order so spreads iterate before later arguments.
     #[optimize(size)]
     pub(crate) fn emit_call_args(
         &mut self,
@@ -102,6 +102,16 @@ impl<'a> Compiler<'a> {
             let reg = reg_index(offset)?;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
                 self.compile_expr_to(inner, reg)?;
+                if wrap {
+                    let payload = u32::from(reg) | (1u32 << 8);
+                    let spread_span = self.arena.expr(arg).span;
+                    self.emit_ext(
+                        ExtOp::NewArrayWithSpread,
+                        u16::from(reg),
+                        payload,
+                        spread_span,
+                    );
+                }
             } else {
                 self.compile_expr_to(arg, reg)?;
                 if wrap {

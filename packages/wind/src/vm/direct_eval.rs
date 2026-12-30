@@ -25,7 +25,7 @@ use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
 use crate::vm::{call, iter, property, property_cold, upvalue, ExtOutcome, Vm};
 
 use super::{data_script, global_declarations};
-use super::{ExtArgs, Step, put, read_reg, set_dest, unhandled, with_env};
+use super::{ExtArgs, Step, holder_window_values, put, read_reg, set_dest, unhandled, with_env};
 
 #[rustfmt::skip]
 #[optimize(size)]
@@ -883,6 +883,7 @@ pub(super) fn direct_eval(
 ) -> Step {
     let window = usize::from(args.reg0());
     let spread = args.b1() & 2 != 0;
+    let holder_spread = args.b1() & 8 != 0;
     // Verified direct eval allows a == 254 with b0 == 0 (end == 256), where a + 2 overflows u8.
     // Widen to usize and skip empty spreads so boundary windows never wrap or panic.
     let spread_values = if !spread {
@@ -890,7 +891,11 @@ pub(super) fn direct_eval(
     } else if args.b0() == 0 {
         Some(Vec::new())
     } else if let Ok(start) = u8::try_from(window + 2) {
-        Some(iter::spread_arguments(vm, host, base, start, args.b0())?)
+        if holder_spread {
+            Some(holder_window_values(vm, base, start, args.b0())?)
+        } else {
+            Some(iter::spread_arguments(vm, host, base, start, args.b0())?)
+        }
     } else {
         Some(Vec::new())
     };

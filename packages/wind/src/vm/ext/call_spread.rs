@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use super::super::call::{call_ic, construct_ic, copy_elements_to_regs};
 use super::super::{ExtOutcome, iter};
-use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
+use super::{ExtArgs, Step, holder_array_values, holder_window_values, read_reg, set_dest};
 use crate::compiler::bytecode::{SPREAD_REST_MODE, SPREAD_TAIL_MODE};
 use crate::heap::{ElementsKind, ObjectKind};
 use crate::host::HostHooks;
@@ -38,7 +38,7 @@ pub(super) fn call_spread(
         let holder = read_reg(vm, base, args.b0());
         holder_array_values(vm, holder)
     } else {
-        iter::spread_arguments(vm, host, base, args.b0(), args.b1())?
+        holder_window_values(vm, base, args.b0(), args.b1())?
     };
     call_flattened(vm, host, base, args, construct, &flattened, instr_pc)
 }
@@ -310,7 +310,7 @@ fn try_spread_plain(
     let Some(frame) = vm.frames.last().copied() else {
         return Ok(None);
     };
-    if vm.frames.len() >= frame.call_depth(vm.heap.call_limit()) || !iter::arrays_are_intact(vm) {
+    if vm.frames.len() >= frame.call_depth(vm.heap.call_limit()) {
         return Ok(None);
     }
     let array_proto = vm.intrinsics.array_proto;
@@ -615,5 +615,237 @@ mod tests {
             eval(accepted),
             "65535|65535|65535|65535|65535|65535|65535|ok|1"
         );
+    }
+
+    #[test]
+    fn spread_call_arguments_iterate_in_left_to_right_source_order() {
+        for (source, expected) in [
+            (
+                "(() => { const a = [1]; const f = (...x) => x.join(','); \
+                 const r = f(...a, a.push(9)); return r + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const a = [1]; const o = { m(...x) { return x.join(',') } }; \
+                 const r = o.m(...a, a.push(9)); return r + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const a = [1]; const log = []; \
+                 const o = { m(...x) { log.push(x.join(',')) } }; \
+                 o.m(...a, a.push(9)); return log + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const log = []; \
+                 const o = { m1(...x) { log.push('m1:' + x); }, \
+                 m2(...x) { log.push('m2:' + x); } }; \
+                 const it = { [Symbol.iterator]() { log.push('iter'); o.m1 = o.m2; \
+                 let done = false; return { next() { if (done) return { done: true }; \
+                 done = true; return { done: false, value: 1 }; } }; } }; \
+                 o.m1(...it, (log.push('arg'), 2)); return log.join('|'); })()",
+                "iter|arg|m1:1,2",
+            ),
+            (
+                "(() => { const log = []; \
+                 const o = { m1(...x) { log.push('m:' + x); } }; \
+                 const it = { [Symbol.iterator]() { log.push('iter'); let done = false; \
+                 return { next() { if (done) return { done: true }; done = true; \
+                 return { done: false, value: 1 }; } }; } }; \
+                 o[(log.push('key'), 'm1')](...it, (log.push('arg'), 2)); \
+                 return log.join('|'); })()",
+                "key|iter|arg|m:1,2",
+            ),
+            (
+                "(() => { class C { #m(...x) { return x.join(','); } \
+                 run() { const a = [1]; const r = this.#m(...a, a.push(9)); \
+                 return r + '|' + a; } } return new C().run(); })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const a = [1]; \
+                 class C { constructor(...x) { this.x = x.join(','); } } \
+                 const c = new C(...a, a.push(9)); return c.x + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const order = []; let seen = ''; \
+                 let C = class { constructor(...x) { seen = x.join(','); } }; \
+                 const it = { [Symbol.iterator]() { order.push('iter'); \
+                 C = class { constructor() { order.push('wrong'); } }; let done = false; \
+                 return { next() { if (done) return { done: true }; done = true; \
+                 return { done: false, value: 1 }; } }; } }; \
+                 new C(...it, (order.push('arg'), 2)); \
+                 return order.join(',') + '|' + seen; })()",
+                "iter,arg|1,2",
+            ),
+            (
+                "(() => { const order = []; \
+                 class A { m(...x) { return x.join(','); } } \
+                 class B extends A { run() { const it = { [Symbol.iterator]() { \
+                 order.push('iter'); let done = false; return { next() { \
+                 if (done) return { done: true }; done = true; \
+                 return { done: false, value: 1 }; } }; } }; \
+                 return super.m(...it, (order.push('arg'), 2)); } } \
+                 const r = new B().run(); \
+                 return order.join(',') + '|' + r; })()",
+                "iter,arg|1,2",
+            ),
+            (
+                "(() => { const order = []; \
+                 class A { m(...x) { return x.join(','); } } \
+                 class B extends A { run() { const it = { [Symbol.iterator]() { \
+                 order.push('iter'); let done = false; return { next() { \
+                 if (done) return { done: true }; done = true; \
+                 return { done: false, value: 1 }; } }; } }; \
+                 return super['m'](...it, (order.push('arg'), 2)); } } \
+                 const r = new B().run(); \
+                 return order.join(',') + '|' + r; })()",
+                "iter,arg|1,2",
+            ),
+            (
+                "(() => { const log = []; const it = { [Symbol.iterator]() { \
+                 log.push('iter'); let done = false; return { next() { \
+                 if (done) return { done: true }; done = true; \
+                 return { done: false, value: 'log.push(\"ev\")' }; } }; } }; \
+                 eval(...it, log.push('arg')); return log.join(','); })()",
+                "iter,arg,ev",
+            ),
+            (
+                "(() => { const eval = (...x) => x.join(','); const a = [1]; \
+                 const r = eval(...a, a.push(9)); return r + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const log = []; const i2 = [2, 0]; \
+                 const i1 = { [Symbol.iterator]() { log.push('i1a'); i2[1] = 99; \
+                 let done = false; return { next() { if (done) return { done: true }; \
+                 done = true; log.push('i1b'); return { done: false, value: 1 }; } }; } }; \
+                 const f = (...x) => x.join(','); \
+                 const r = f((log.push('a0'), 0), ...i1, \
+                 (log.push('a1'), i2.push(88), 3), ...i2, (log.push('a2'), 4)); \
+                 return log.join(',') + '|' + r; })()",
+                "a0,i1a,i1b,a1,a2|0,1,3,2,99,88,4",
+            ),
+            (
+                "(() => { const order = []; const it = { [Symbol.iterator]() { \
+                 order.push('iter'); let done = false; return { next() { \
+                 if (done) return { done: true }; done = true; \
+                 return { done: false, value: 1 }; } }; } }; \
+                 class A { constructor(...x) { this.x = x; } } \
+                 class B extends A { constructor() { \
+                 super(...it, (order.push('arg'), 2)); } } \
+                 const b = new B(); return order.join(',') + '|' + b.x; })()",
+                "iter,arg|1,2",
+            ),
+            (
+                "(() => { const a = [1]; const o = { m(...x) { return x.join(',') } }; \
+                 const r = o.m?.(...a, a.push(9)); return r + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const a = [1]; const r = [...a, a.push(9)]; \
+                 return r + '|' + a; })()",
+                "1,2|1,9",
+            ),
+            (
+                "(() => { const a = [1]; const f = (...x) => x.join(','); \
+                 return f(...a, 1, 2, 3, 4, 5, 6, 7, 8, a.push(9)); })()",
+                "1,1,2,3,4,5,6,7,8,2",
+            ),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn spread_call_errors_and_iterator_hooks_match_source_order() {
+        for (source, expected) in [
+            (
+                "(() => { const log = []; const f = () => {}; const o = { m() {} }; \
+                 class C { m() {} } class B extends C { run() { \
+                 super.m(...null, log.push('arg')); } } \
+                 const cases = [() => f(...null, log.push('arg')), \
+                 () => o.m(...null, log.push('arg')), \
+                 () => new C(...null, log.push('arg')), () => new B().run(), \
+                 () => eval(...null, log.push('arg')), \
+                 () => (123)(...null, log.push('arg'))]; \
+                 const names = []; for (const fn of cases) { \
+                 try { fn(); names.push('ok'); } catch (e) { names.push(e.name); } } \
+                 return names.join(',') + '|' + log.join(','); })()",
+                "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|",
+            ),
+            (
+                "(() => { const log = []; const f = () => {}; \
+                 const i1 = { [Symbol.iterator]() { log.push('i1'); \
+                 throw new RangeError('boom'); } }; \
+                 try { f((log.push('a0'), 1), ...i1, (log.push('a1'), 2)); } \
+                 catch (e) { return log.join('|') + '|' + e.name + ':' + e.message; } \
+                 return 'no throw'; })()",
+                "a0|i1|RangeError:boom",
+            ),
+            (
+                "(() => { const orig = Array.prototype[Symbol.iterator]; let calls = 0; \
+                 Array.prototype[Symbol.iterator] = function* () { calls++; yield 10; }; \
+                 try { return ((...x) => x.join(','))(...[1], 2) + '|' + calls; } \
+                 finally { Array.prototype[Symbol.iterator] = orig; } })()",
+                "10,2|1",
+            ),
+            (
+                "(() => { const orig = Array.prototype[Symbol.iterator]; let calls = 0; \
+                 Array.prototype[Symbol.iterator] = function* () { calls++; yield 30; }; \
+                 try { return eval(...['1+2'], 99) + '|' + calls; } \
+                 finally { Array.prototype[Symbol.iterator] = orig; } })()",
+                "30|1",
+            ),
+            (
+                "(() => { const orig = Array.prototype[Symbol.iterator]; let calls = 0; \
+                 const eval = (...x) => x.join(','); \
+                 Array.prototype[Symbol.iterator] = function* () { calls++; yield 10; }; \
+                 try { return eval(...[1], 2) + '|' + calls; } \
+                 finally { Array.prototype[Symbol.iterator] = orig; } })()",
+                "10,2|1",
+            ),
+            (
+                "(() => { const orig = Array.prototype[Symbol.iterator]; let calls = 0; \
+                 Array.prototype[Symbol.iterator] = function* () { calls++; yield 10; }; \
+                 try { return ((...x) => x.join(','))(...[1], 2, 3, 4, 5, 6, 7, 8, 9) \
+                 + '|' + calls; } \
+                 finally { Array.prototype[Symbol.iterator] = orig; } })()",
+                "10,2,3,4,5,6,7,8,9|1",
+            ),
+            (
+                "(() => { const orig = Array.prototype[Symbol.iterator]; const log = []; \
+                 Array.prototype[Symbol.iterator] = function* () { log.push('first'); yield 1; }; \
+                 try { const r = ((...x) => x.join(','))(...[0], \
+                 (Array.prototype[Symbol.iterator] = function* () { \
+                 log.push('second'); yield 2; }, 2)); \
+                 return r + '|' + log.join(','); } \
+                 finally { Array.prototype[Symbol.iterator] = orig; } })()",
+                "1,2|first",
+            ),
+            (
+                "(() => { const desc = Object.getOwnPropertyDescriptor(Array.prototype, 0); \
+                 Object.defineProperty(Array.prototype, 0, \
+                 { set() { throw new Error('setter'); }, configurable: true }); \
+                 try { return ((...x) => x)(...[1], 2).join(','); } \
+                 finally { if (desc) Object.defineProperty(Array.prototype, 0, desc); \
+                 else delete Array.prototype[0]; } })()",
+                "1,2",
+            ),
+            (
+                "(() => { let s = ''; let x = 0; \
+                 const desc = Object.getOwnPropertyDescriptor(Array.prototype, 1); \
+                 Object.defineProperty(Array.prototype, 1, \
+                 { get() { s += 'get1,'; x = 7; return 10; }, configurable: true }); \
+                 try { const r = ((...a) => a)(...[1, , 3], (s += 'arg:' + x, x)); \
+                 return s + '|' + r.join(','); } \
+                 finally { if (desc) Object.defineProperty(Array.prototype, 1, desc); \
+                 else delete Array.prototype[1]; } })()",
+                "get1,arg:7|1,10,3,7",
+            ),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
     }
 }
