@@ -240,6 +240,7 @@ impl LayoutEngine {
                 self.boxes.details_opened = self.details_opened.clone();
             }
             if self.auto_box_of(details).is_some()
+                && !self.boxes.skips_auto_children(details)
                 && !self.open_details_in_place(doc, text, details)
             {
                 failed = true;
@@ -262,9 +263,11 @@ impl LayoutEngine {
         text: &mut TextContext,
         node: NodeId,
     ) -> bool {
-        let box_id = self
-            .auto_box_of(node)
-            .filter(|&id| self.boxes.get(id).is_some_and(|b| b.kind == BoxKind::Block));
+        let box_id = self.auto_box_of(node).filter(|&id| {
+            self.boxes
+                .get(id)
+                .is_some_and(|b| b.kind.is_block_container())
+        });
         let Some(box_id) = box_id else {
             return false;
         };
@@ -294,7 +297,11 @@ impl LayoutEngine {
             .filter(|&child| Some(child) != summary)
             .collect();
         let fonts = Some(&text.fonts);
-        let new = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None, true);
+        let multicol = self
+            .boxes
+            .style(wrapper)
+            .is_some_and(|style| style.is_multicol());
+        let new = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None, multicol);
         let fit = new.filter(|new| self.built_children_fit(wrapper, new));
         let Some(new) = fit else {
             return false;

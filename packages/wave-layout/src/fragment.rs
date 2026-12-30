@@ -263,6 +263,8 @@ pub(crate) const SUBTREE_STICKY: u32 = 1 << 28;
 const FLAG_HAS_TRANSFORM: u32 = 1 << 29;
 /// Has a record in `extras`.
 const FLAG_HAS_EXTRAS: u32 = 1 << 30;
+/// Its first child is the outside list marker that layout prepended to it.
+const FLAG_MARKER_CHILD: u32 = 1 << 31;
 const SUBTREE_MARKS: u32 = SUBTREE_EVICTED | SUBTREE_SHAPED | SUBTREE_STICKY;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
@@ -564,6 +566,18 @@ impl Fragment {
         self.flags |= if value { SUBTREE_EVICTED } else { 0 };
         self.set_flag(FLAG_FREED_BLOCK, value);
     }
+
+    /// Whether layout prepended an outside list marker as this fragment's first child.
+    #[inline]
+    pub(crate) fn has_marker_child(&self) -> bool {
+        self.flags & FLAG_MARKER_CHILD != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_marker_child(&mut self, value: bool) {
+        self.set_flag(FLAG_MARKER_CHILD, value);
+    }
+
     pub(crate) fn subtree_marks(&self) -> u32 {
         self.flags & SUBTREE_MARKS
     }
@@ -952,6 +966,8 @@ pub(crate) struct FreedBlock {
     pub(crate) last_baseline: Option<f32>,
     pub(crate) child_count: usize,
     pub(crate) inline_sizes: Box<[crate::fc::text_sizes::InlineSize]>,
+    /// Stand-in piece rects for the inline roots that need them, flat across the block.
+    pub(crate) inline_pieces: Box<[crate::fc::text_sizes::InlinePiece]>,
 }
 
 /// The cold fields of one fragment. A fragment keeps a record of these only when it has at least
@@ -1053,11 +1069,15 @@ pub struct FragmentTree {
     pub(crate) freed_blocks: FxHashMap<FragmentId, FreedBlock>,
     /// The blocks that a read laid out again, with what lays them out once they are freed again.
     pub(crate) thawed_blocks: FxHashMap<FragmentId, FreedBlock>,
+    /// Piece rects of the freed block being laid out now, while its record is taken.
+    pub(crate) pending_inline_pieces: Box<[crate::fc::text_sizes::InlinePiece]>,
     freed_dirty: bool,
     /// Reused scratch for freeing blocks: the ids to free, the nodes walked and their marks.
     freed_scratch: Vec<FragmentId>,
     walk_scratch: Vec<NodeId>,
     stand_in_marks: DenseBits,
+    /// Fragments whose stand-in pieces are their children, so freeing counts them.
+    stand_in_parents: DenseBits,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
@@ -1307,9 +1327,20 @@ impl FragmentTree {
         self.prune_extras(id);
     }
 
+    /// Remember that `id` owns stand-in pieces, which a free counts as children of `id`.
+    pub(crate) fn mark_stand_in_parent(&mut self, id: FragmentId) {
+        self.stand_in_parents.insert(id.index());
+    }
+
+    /// Whether `id` has stand-in pieces, which are its children without being in its child list.
+    pub(crate) fn has_stand_in_children(&self, id: FragmentId) -> bool {
+        self.stand_in_parents.contains(id.index())
+    }
+
     /// Free the slot of a fragment. Another fragment gets the same id next, so every table with
     /// the id as its key must forget it here. Lookups by node are the work of the caller.
     fn free_fragment(&mut self, id: FragmentId) {
+        self.stand_in_parents.remove(id.index());
         fn forget<V>(map: &mut FxHashMap<FragmentId, V>, id: FragmentId) {
             if !map.is_empty() {
                 map.remove(&id);
@@ -1956,6 +1987,11 @@ impl FragmentTree {
             }
             self.marks_above(child_id);
             child = next;
+        }
+        if self.stand_in_parents.contains(new_id.index()) {
+            self.stand_in_parents.insert(old_id.index());
+        } else {
+            self.stand_in_parents.remove(old_id.index());
         }
         self.unregister_node(new.node_id, new_id);
         self.transforms.remove(&new_id);

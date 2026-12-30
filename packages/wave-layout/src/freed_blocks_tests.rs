@@ -412,6 +412,29 @@ fn reads_in_one_large_block_lay_it_out_once() {
 }
 
 #[test]
+fn reads_in_one_section_keep_it_when_older_text_goes_over_budget() {
+    let words = "lorem ipsum dolor sit amet ".repeat(40);
+    let section = format!(
+        "<section><p>{words}</p><p>{words}</p><p>{words}</p>\
+        <p>{words}</p><p>{words}</p></section>"
+    );
+    let body = format!("<div class='spacer'></div>{}", section.repeat(70));
+    let (mut page, kept) = (Page::new(&body, true), Page::new(&body, false));
+    let all = kept.engine.fragments().text_bytes();
+    assert!(all > 2 * crate::far_text::TEXT_BUDGET, "only {all} bytes");
+    let texts = page.select("p");
+    let mut layouts = 0;
+    for &node in &texts {
+        page.engine.evict_far_text();
+        layouts += usize::from(page.materialize(node));
+    }
+    assert_eq!(layouts, texts.len() / 5, "one layout per section");
+    for &node in &texts {
+        assert_eq!(page.rects(node), kept.rects(node), "{node:?}");
+    }
+}
+
+#[test]
 fn freeing_table_blocks_drops_their_box_caches() {
     let body = format!("{BODY}{}", MORE.repeat(12));
     let mut page = Page::new(&body, true);
@@ -817,4 +840,75 @@ fn far_text_across_the_page_flow_keeps_its_size() {
         page.materialize_all();
         page.assert_matches(&kept);
     }
+}
+
+#[test]
+fn a_list_item_with_an_outside_marker_shapes_no_text_when_its_block_is_read() {
+    let body = "<div class='spacer'></div>\
+        <section id='s'><ol><li>one two three</li><li>four five</li></ol></section>";
+    let mut page = build("", body, true, true);
+    let section = page.node("s");
+    let item = page.select("li")[0];
+    assert!(page.is_freed(section), "the list is far");
+    reset_render_line_calls();
+    assert!(page.materialize_block(item), "laid out again");
+    assert_eq!(render_line_calls(), 0, "the record covers the marker");
+}
+
+#[test]
+fn far_lists_and_decorated_links_match_a_fresh_layout() {
+    let cases = [
+        (
+            "nested",
+            "<ol><li>one<ul><li>a</li><li>b</li></ul></li><li>two</li></ol>",
+        ),
+        (
+            "inside",
+            "<ul style='list-style-position:inside'><li>one two</li><li>three</li></ul>",
+        ),
+        (
+            "position",
+            "<ul><li>one</li><li style='list-style-position:inside'>two</li></ul>",
+        ),
+        (
+            "image",
+            "<ul style='list-style-image:linear-gradient(red,red)'>\
+             <li>one</li><li>two</li></ul>",
+        ),
+        (
+            "rtl",
+            "<ol dir='rtl'><li>one two</li><li>three four</li></ol>",
+        ),
+        (
+            "link",
+            "<p>one <a href='#' style='padding:2px 4px;background:#eee'>link</a> two</p>",
+        ),
+    ];
+    for (name, content) in cases {
+        let body = format!("<div class='spacer'></div><section id='far'>{content}</section>");
+        let mut page = build("", &body, true, true);
+        let mut kept = build("", &body, true, false);
+        assert!(
+            page.is_freed(page.node("far")),
+            "{name}: the section is far"
+        );
+        assert_same_rects(&mut page, &mut kept);
+    }
+}
+
+#[test]
+fn a_decorated_link_in_a_far_paragraph_shapes_no_text() {
+    let body = "<div class='spacer'></div><section id='far'>\
+        <p>one <a href='#' style='padding:2px 4px;background:#eee'>link</a> two</p>\
+        <p>more</p></section>";
+    let mut page = build("", body, true, true);
+    let kept = build("", body, true, false);
+    let paragraph = page.select("#far p")[0];
+    let link = page.select("#far a")[0];
+    let kept_link = kept.select("#far a")[0];
+    assert!(page.is_freed(page.node("far")), "the section is far");
+    reset_render_line_calls();
+    assert!(page.materialize_block(paragraph), "laid out again");
+    assert_eq!(rect(&page, link), rect(&kept, kept_link));
+    assert_eq!(render_line_calls(), 0, "the piece rect covers the link");
 }

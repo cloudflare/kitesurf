@@ -430,6 +430,7 @@ impl LayoutEngine {
         space.abs_block_y = abs_y;
         self.forget_places_around(old_id);
         let before = self.fragments.mark();
+        let bytes_before = self.fragments.text_bytes();
         let (new_id, _) = self.lay_out_alone(doc, text, box_id, &space);
         // A box that is not there gives an empty fragment, which must not replace lines.
         let had_lines = matches!(
@@ -459,8 +460,11 @@ impl LayoutEngine {
         self.trim_giant_inline(old_id, abs_y, band, rect.height, writing_mode);
         self.fragments
             .lined_fragments_since(&before, old_id, &mut self.shaped_text);
+        let thawed = self.fragments.text_bytes().saturating_sub(bytes_before);
+        self.largest_thaw = self.largest_thaw.max(thawed);
         if is_columns {
             self.far_state = None;
+            self.largest_thaw = 0;
         }
         if let Some((border, padding)) = edges {
             self.fragments.set_border(old_id, border);

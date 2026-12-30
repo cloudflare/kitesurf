@@ -1237,6 +1237,9 @@ pub fn layout_inline(
         }
         ctx.fragments.marks_above(piece);
     }
+    if !evicted_pieces.is_empty() {
+        ctx.fragments.mark_stand_in_parent(fragment);
+    }
     if ctx.boxes.has_ruby() {
         if let Some(gap) = s
             .plans

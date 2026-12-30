@@ -45,7 +45,10 @@ impl<'a> LayoutCtx<'a> {
             style.direction,
             space.quirks_mode,
         );
-        let inline_size = self.measure_intrinsic(marker, &marker_space).max_content;
+        let inline_size = match crate::fc::text_sizes::lookup(&self.text_sizes, marker) {
+            Some(record) => record.content_width,
+            None => self.measure_intrinsic(marker, &marker_space).max_content,
+        };
         marker_space.used_inline = Some(inline_size);
         let frag = self.layout_child(marker, &marker_space, &mut ExclusionSpace::new());
         let image = self.marker_image(marker);
@@ -88,6 +91,9 @@ impl<'a> LayoutCtx<'a> {
             }
         }
         self.fragments.prepend_child(item_frag, frag);
+        if let Some(item) = self.fragments.get_mut(item_frag) {
+            item.set_marker_child(true);
+        }
     }
 
     fn outside_marker(&self, item: BoxId) -> Option<BoxId> {
