@@ -153,6 +153,23 @@ fn generators_engine(store: Arc<MemStore>, full_at: &'static [u32]) -> Engine {
     engine
 }
 
+fn generators_engine_from(
+    snapshot: &crate::realm::RealmSnapshot,
+    store: Arc<MemStore>,
+    full_at: &'static [u32],
+) -> Engine {
+    let mut engine = Engine::from_snapshot(snapshot);
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.set_code_store(store.clone());
+        install_stress_natives(vm);
+        declare_native(vm, "drainJobs", native_drain_jobs);
+        declare_native(vm, "drainBoom", native_drain_boom);
+    }
+    reset_stress(0, 0, full_at, Some(store));
+    engine
+}
+
 fn eval_poisoned(engine: &mut Engine, source: &str) {
     let err = engine
         .eval_script(source)
@@ -236,23 +253,39 @@ fn full_generators() {
 
 #[test]
 fn full_generator_panics() {
-    // A caught host panic poisons the engine, so every panic site gets its own engine.
+    // One snapshot avoids running two full realm bootstraps inside a single Miri test.
+    // Each caught host panic poisons its engine, so every panic site clones a fresh one.
     let store = Arc::new(MemStore::default());
-    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
+    let snapshot = crate::realm::RealmSnapshot::build().expect("snapshot");
+    let mut engine = generators_engine_from(&snapshot, store.clone(), &[5, 14, 24]);
     eval_poisoned(
         &mut engine,
         "function* pg(x = boom()) { yield x; } survive(() => pg())",
     );
     assert!(engine.realm().vm.frames.is_empty());
 
-    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
+    let mut engine = generators_engine_from(&snapshot, store.clone(), &[5, 14, 24]);
     eval_poisoned(
         &mut engine,
         "function* bg() { boom(); yield 1; } survive(() => bg().next())",
     );
     assert!(engine.realm().vm.frames.is_empty());
 
-    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
+    let mut engine = generators_engine_from(&snapshot, store, &[5, 14, 24]);
+    eval_poisoned(
+        &mut engine,
+        "function* ig() { boom(); yield 1; } function* og() { yield* ig(); } survive(() => og().next())",
+    );
+    assert!(engine.realm().vm.frames.is_empty());
+}
+
+#[test]
+fn full_microtask_panics() {
+    // Split from `full_generator_panics` so each Miri target stays well below the 600s limit.
+    // One snapshot serves all three engines without paying a second full realm bootstrap.
+    let store = Arc::new(MemStore::default());
+    let snapshot = crate::realm::RealmSnapshot::build().expect("snapshot");
+    let mut engine = generators_engine_from(&snapshot, store.clone(), &[5, 14, 24]);
     assert_eq!(
         eval_str(
             &mut engine,
@@ -267,7 +300,7 @@ fn full_generator_panics() {
     );
     assert!(engine.realm().vm.frames.is_empty());
 
-    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
+    let mut engine = generators_engine_from(&snapshot, store.clone(), &[5, 14, 24]);
     let _ = engine
         .realm_mut()
         .vm
@@ -291,7 +324,8 @@ fn full_generator_panics() {
     eval_poisoned(&mut engine, after_script);
 
     // The follow-up scripts need an engine that was not poisoned by the caught panic.
-    let mut engine = generators_engine(store, &[1]);
+    // Cloning the same snapshot verifies normal microtask draining after the panic cases.
+    let mut engine = generators_engine_from(&snapshot, store, &[1]);
     let gc_before = engine.realm().vm.heap.gc_count();
     assert_eq!(eval_str(&mut engine, after_script), "0");
     assert_eq!(eval_str(&mut engine, "afterTop"), "99");
