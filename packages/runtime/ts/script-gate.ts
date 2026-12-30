@@ -13,6 +13,8 @@ import {
   cspAllowsEval,
   cspAllowsInlineHandler,
   cspAllowsScript,
+  cspAllowsStyleAttribute,
+  cspAllowsStyleElement,
   inlineHashAlgorithms,
   parseCspPolicies,
   type CspPolicy,
@@ -63,10 +65,26 @@ export function decideDocumentGate(
   nonce: string | null,
 ): GateReply {
   if (gate === null) return refusal("Refused to execute script: the document gate is unavailable.");
+  const policies = parseCspPolicies(gate.policies.enforced, false);
+  if (kind === "style-element" || kind === "style-attribute") {
+    const directive = kind === "style-element" ? "style" : "style-attribute";
+    const hashes = inlineHashes(body, inlineHashAlgorithms(policies, directive));
+    if (hashes === null) return refusal("Refused to apply style: digest failed.");
+    const verdict =
+      kind === "style-attribute"
+        ? cspAllowsStyleAttribute(policies, hashes)
+        : cspAllowsStyleElement(
+            policies,
+            { url: null, documentUrl: gate.documentUrl, nonce },
+            hashes,
+          );
+    if (verdict.allowed) return { allowed: true };
+    const subject = kind === "style-element" ? "inline style" : "style attribute";
+    return refusal(`Refused to apply ${subject}: "${verdict.directive ?? ""}".`);
+  }
   if (gate.scriptExecutionDisabled || !gate.sandboxScripts) {
     return refusal("Refused to execute script: disabled or sandboxed without allow-scripts.");
   }
-  const policies = parseCspPolicies(gate.policies.enforced, false);
   if (kind === "eval" || kind === "function" || kind === "timer") return evalReply(policies);
   if (kind === "handler") {
     const hashes = inlineHashes(body, inlineHashAlgorithms(policies, "handler"));

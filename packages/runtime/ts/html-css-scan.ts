@@ -29,7 +29,7 @@ function namedHtmlEntity(lower: string): string | null {
   if (lower === "amp") return "&";
   if (lower === "lt") return "<";
   if (lower === "gt") return ">";
-  if (lower === "quot") return "\"";
+  if (lower === "quot") return '"';
   if (lower === "apos") return "'";
   return null;
 }
@@ -103,9 +103,7 @@ export function looksLikeSvgBytes(bytes: Uint8Array | null | undefined): boolean
   let i = 0;
   while (i < bytes.length && i < 512 && /\s/.test(String.fromCharCode(bytes[i]))) i += 1;
   if (bytes[i] !== 0x3c) return false;
-  const head = textDecoder
-    .decode(bytes.subarray(i, Math.min(bytes.length, i + 256)))
-    .toLowerCase();
+  const head = textDecoder.decode(bytes.subarray(i, Math.min(bytes.length, i + 256))).toLowerCase();
   return head.startsWith("<?xml") || head.startsWith("<!--") || head.startsWith("<svg");
 }
 
@@ -211,7 +209,9 @@ export function parseFontWeightToken(raw: string): string | null {
 }
 
 export function parseFontStyleToken(raw: string): string | null {
-  const text = String(raw || "").trim().toLowerCase();
+  const text = String(raw || "")
+    .trim()
+    .toLowerCase();
   if (text.startsWith("italic")) return "italic";
   if (text.startsWith("oblique")) return "oblique";
   return "normal";
@@ -330,7 +330,10 @@ export function applyFontMetaToContentType(
   contentType: string,
   meta: FontMeta | null | undefined,
 ): string {
-  const base = String(contentType || "").split(";")[0].trim() || "font/woff2";
+  const base =
+    String(contentType || "")
+      .split(";")[0]
+      .trim() || "font/woff2";
   if (!meta || !meta.family) return base;
   const parts = [base, `x-kitesurf-font-family=${encodeURIComponent(meta.family)}`];
   const range =
@@ -409,10 +412,7 @@ function decodeBytesWithLabel(bytes: Uint8Array, label: string): string | null {
   }
 }
 
-export function decodeHtmlResponseBytes(
-  bytes: Uint8Array,
-  contentType: string,
-): HtmlDecodeResult {
+export function decodeHtmlResponseBytes(bytes: Uint8Array, contentType: string): HtmlDecodeResult {
   const label =
     charsetFromContentType(contentType) ||
     bomCharsetLabel(bytes) ||
@@ -475,18 +475,19 @@ export function scanSubresources(html: string, baseUrl: string): SubresourceSpec
     kind: SubresourceKind,
     cors: string,
     meta: FontMeta | null,
-  ): void => {
+  ): SubresourceSpec | null => {
     const value = String(raw ?? "").trim();
-    if (!value) return;
+    if (!value) return null;
     const url = resolveSubresourceUrl(value, baseUrl);
-    if (!url) return;
-    if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return;
+    if (!url) return null;
+    if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return null;
     const key = `${kind}:${url}:${cors}:${fontMetaKey(meta)}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) return null;
     seen.add(key);
     const sub: SubresourceSpec = { url, kind, cors };
     if (meta && meta.family) sub.fontMeta = meta;
     out.push(sub);
+    return sub;
   };
   const pushCss = (cssText: string): void => {
     scanCssUrls(cssText, (kind, rawUrl, fontMeta) => {
@@ -498,7 +499,12 @@ export function scanSubresources(html: string, baseUrl: string): SubresourceSpec
     if (!attrPresent(attrs, "src")) continue;
     const type = attrValue(attrs, "type").trim().toLowerCase();
     if (type === "module") continue;
-    push(attrValue(attrs, "src"), "Script", attrPresent(attrs, "crossorigin") ? "cors" : "no-cors", null);
+    push(
+      attrValue(attrs, "src"),
+      "Script",
+      attrPresent(attrs, "crossorigin") ? "cors" : "no-cors",
+      null,
+    );
   }
   for (const match of html.matchAll(/<link\b[^>]*>/gi)) {
     const attrs = tagAttrs(match[0]);
@@ -506,7 +512,11 @@ export function scanSubresources(html: string, baseUrl: string): SubresourceSpec
     if (!attrPresent(attrs, "href")) continue;
     const cors = attrPresent(attrs, "crossorigin") ? "cors" : "no-cors";
     if (rel.includes("stylesheet")) {
-      push(attrValue(attrs, "href"), "Stylesheet", cors, null);
+      const sub = push(attrValue(attrs, "href"), "Stylesheet", cors, null);
+      if (sub) {
+        sub.nonce = attrValue(attrs, "nonce") || null;
+        sub.integrity = attrValue(attrs, "integrity") || null;
+      }
       continue;
     }
     if (!rel.includes("preload")) continue;

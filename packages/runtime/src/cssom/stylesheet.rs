@@ -609,7 +609,10 @@ pub(super) fn js_shadow_inner_html_set(
         let styles = with_state(|s| s.page.get_elements_by_tag_name(node, "style"));
         with_state_mut(|s| {
             for style in styles {
-                s.page.doc.update_style_element(style);
+                let css = s.page.text_content(style);
+                if crate::script_gate::style_element_allowed_on(&s.page, style, &css) {
+                    s.page.doc.update_style_element(style);
+                }
             }
             s.page.mark_mutated();
         });

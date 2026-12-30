@@ -666,6 +666,7 @@ pub struct PendingResourceLoad {
     pub node_raw: u32,
     pub url: String,
     pub is_module: bool,
+    pub runtime_inserted: bool,
 }
 
 /// One in-flight async `XMLHttpRequest` waiting for the host to call `__ks.deliverXhr`.
@@ -681,9 +682,18 @@ pub struct PendingXhr {
 
 /// Outbound dedicated-worker event awaiting the host bridge.
 pub enum WorkerOutboundEvent {
-    Create { worker_id: u32, url: String },
-    PostMessage { worker_id: u32, data_json: String },
-    Terminate { worker_id: u32 },
+    Create {
+        worker_id: u32,
+        url: String,
+        module: bool,
+    },
+    PostMessage {
+        worker_id: u32,
+        data_json: String,
+    },
+    Terminate {
+        worker_id: u32,
+    },
 }
 
 /// Outbound WebSocket operation awaiting the host bridge.

@@ -772,3 +772,43 @@ fn pump_timers_fires_due_timeouts_without_advancing_far() {
     let fired = engine.eval_js("window.__fired").expect("eval fired");
     assert_eq!(fired, "true");
 }
+
+#[test]
+fn pending_script_loads_report_attributes_and_runtime_inserted() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let response = call(&mut engine, "__ks.enableAsyncFetch", r#"{"enabled":true}"#);
+    assert!(response.get("error").is_none());
+    let html = r#"<!doctype html><html><body>
+<script src="/a.js" integrity="sha256-x" crossorigin="use-credentials" nonce="n1"></script>
+<script>
+  var s = document.createElement('script');
+  s.nonce = 'copied';
+  s.integrity = 'sha256-y';
+  s.src = '/b.js';
+  document.body.appendChild(s);
+</script>
+</body></html>"#;
+    let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    let response = call(&mut engine, "__ks.drainHostEvents", "{}");
+    let loads = match result_of(&response).get("pendingScriptLoads") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected pendingScriptLoads: {other:?}"),
+    };
+    assert_eq!(loads.len(), 2);
+    let parser = loads
+        .iter()
+        .find(|load| node_str(load, "url") == "https://example.test/a.js")
+        .expect("parser script load");
+    assert_eq!(node_str(parser, "nonce"), "n1");
+    assert_eq!(node_str(parser, "integrity"), "sha256-x");
+    assert_eq!(node_str(parser, "crossOrigin"), "use-credentials");
+    assert_eq!(parser.get("runtimeInserted"), Some(&Json::Bool(false)));
+    let dynamic = loads
+        .iter()
+        .find(|load| node_str(load, "url") == "https://example.test/b.js")
+        .expect("dynamic script load");
+    assert_eq!(node_str(dynamic, "nonce"), "copied");
+    assert_eq!(node_str(dynamic, "integrity"), "sha256-y");
+    assert_eq!(dynamic.get("runtimeInserted"), Some(&Json::Bool(true)));
+}

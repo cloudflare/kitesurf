@@ -12,6 +12,7 @@ import {
   textDecoder,
   textEncoder,
 } from "./constants.ts";
+import { gateRequest, gateUrl, nextGateRequestId } from "./gate.ts";
 import {
   decodeDataUrl,
   followRedirects,
@@ -38,6 +39,7 @@ import {
   moduleSourceSpecs,
   resolveModuleSpecifier,
 } from "./js-modules.ts";
+import type { GateRequest } from "@kitesurf/jsrpc-types/page-script";
 import type {
   FollowRedirectsResult,
   HeaderPair,
@@ -57,6 +59,7 @@ interface ModuleDefsState {
   queued: Set<string>;
   queue: ModuleQueueItem[];
   bytes: number;
+  failed: Set<string>;
 }
 
 interface ImageAttributes {
@@ -198,10 +201,7 @@ function buildPreloadHeaders(sub: SubresourceSpec): HeaderPair[] {
     headers.push(["x-kitesurf-script-cors", cors]);
   } else {
     headers.push(["x-kitesurf-allow-cross-origin", "1"]);
-    headers.push([
-      sub.kind === "Font" ? "x-kitesurf-font-cors" : "x-kitesurf-image-cors",
-      cors,
-    ]);
+    headers.push([sub.kind === "Font" ? "x-kitesurf-font-cors" : "x-kitesurf-image-cors", cors]);
   }
   return headers;
 }
@@ -315,6 +315,7 @@ function scanCssSubresources(baseUrl: string, cssText: string): SubresourceSpec[
     seen.add(key);
     const child: SubresourceSpec = { url, kind: wireKind };
     if (fontMeta && (fontMeta.weight || fontMeta.style)) child.fontMeta = fontMeta;
+    if (wireKind === "Stylesheet") child.import = true;
     extra.push(child);
   });
   return extra;
@@ -383,10 +384,39 @@ async function preloadResponseBody(
   return true;
 }
 
+async function preloadStylesheetViaGate(
+  session: SessionHost,
+  sub: SubresourceSpec,
+): Promise<boolean> {
+  const target = gateUrl(session, sub.url);
+  if (!target) return false;
+  const request: GateRequest = sub.import
+    ? { requestId: nextGateRequestId(session), kind: "style-import", url: target }
+    : {
+        requestId: nextGateRequestId(session),
+        kind: "style-link",
+        url: target,
+        corsMode: sub.cors === "cors" ? "cors" : "no-cors",
+        nonce: sub.nonce ?? null,
+        integrity: sub.integrity ?? null,
+      };
+  const reply = await gateRequest(session, request);
+  if (!reply.allowed) return false;
+  const bytes = textEncoder.encode(reply.body ?? "");
+  const prepared = await preparePreloadBody(sub, "text/css", bytes);
+  if (!prepared) return false;
+  session.wasm.preload(sub.url, 200, prepared.contentType, prepared.body);
+  session.preloaded.add(sub.url);
+  if (prepared.cssText) await applyStylesheetSideEffects(session, target, prepared.cssText);
+  return true;
+}
+
 async function preloadSubresourceInner(
   session: SessionHost,
   sub: SubresourceSpec,
 ): Promise<boolean> {
+  if (sub.kind === "Script") return false;
+  if (sub.kind === "Stylesheet") return preloadStylesheetViaGate(session, sub);
   if (/^data:/i.test(sub.url)) return preloadDataSubresource(session, sub);
   try {
     const headers = buildPreloadHeaders(sub);
@@ -449,59 +479,27 @@ export async function fetchFontBytes(
   }
 }
 
-export function readPageBlobText(session: SessionHost, url: string): string | null {
-  try {
-    const key = JSON.stringify(url);
-    const response = cdpCall(session, "Runtime.evaluate", {
-      expression:
-        `(globalThis.__ksBlobText && ` +
-        `Object.prototype.hasOwnProperty.call(globalThis.__ksBlobText, ${key})) ` +
-        `? globalThis.__ksBlobText[${key}] : null`,
-      returnByValue: true,
-      awaitPromise: false,
-      skipDrain: true,
-    });
-    const evaluated = asRecord(asRecord(response?.result)?.result);
-    const value = evaluated?.value;
-    return typeof value === "string" ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function fetchModuleSource(
   session: SessionHost,
   url: string,
+  runtimeInserted = false,
 ): Promise<string | null> {
-  if (/^data:/i.test(url)) {
-    const decoded = decodeDataUrl(url);
-    if (!decoded) return null;
-    try {
-      return textDecoder.decode(decoded.bytes);
-    } catch {
-      return null;
-    }
-  }
-  if (/^blob:/i.test(url)) return readPageBlobText(session, url);
-  try {
-    const headers: HeaderPair[] = [
-      ["x-kitesurf-resource-type", "Script"],
-      ["x-kitesurf-initiator", "parser"],
-      ["x-kitesurf-allow-cross-origin", "1"],
-      ["x-kitesurf-script-cors", "no-cors"],
-      ["x-kitesurf-credentials", "same-origin"],
-    ];
-    const followed = await fetchOutboundResource(session, url, headers, "follow");
-    const response = followed?.response;
-    if (!response || response.ok === false) {
-      await cancelResponseBody(response);
-      return null;
-    }
-    const text: string | null = await readResponseText(session, response);
-    return text === null ? null : text;
-  } catch {
-    return null;
-  }
+  const target = gateUrl(session, url);
+  if (!target) return null;
+  const request: GateRequest = {
+    requestId: nextGateRequestId(session),
+    kind: "script",
+    url: target,
+    integrity: null,
+    nonce: null,
+    body: null,
+    module: true,
+    corsMode: "cors",
+    runtimeInserted,
+  };
+  const reply = await gateRequest(session, request);
+  if (!reply.allowed) return null;
+  return reply.body ?? "";
 }
 
 function enqueueModuleDependencies(
@@ -544,22 +542,42 @@ function applyLoadedModuleSource(
 ): void {
   if (state.defs.has(url)) return;
   if (source === null) {
-    if (state.defs.size < MAX_MODULE_SCRIPTS) state.defs.set(url, "");
+    state.failed.add(url);
     return;
   }
   addModuleSource(state, url, source, depth);
+}
+
+function entryReachesFailedModule(state: ModuleDefsState, entry: ModuleEntry): boolean {
+  const seen = new Set<string>();
+  const stack: Array<{ url: string; source: string }> = [
+    { url: entry.url, source: entry.source ?? state.defs.get(entry.url) ?? "" },
+  ];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (!item || seen.has(item.url)) continue;
+    seen.add(item.url);
+    for (const spec of moduleSourceSpecs(item.source, item.url)) {
+      const dep = resolveModuleSpecifier(spec, item.url) ?? spec;
+      if (state.failed.has(dep)) return true;
+      const source = state.defs.get(dep);
+      if (source !== undefined) stack.push({ url: dep, source });
+    }
+  }
+  return false;
 }
 
 async function collectModuleDefs(
   session: SessionHost,
   entries: ModuleEntry[],
   extraRoots: string[],
-): Promise<Map<string, string>> {
+): Promise<ModuleDefsState> {
   const state: ModuleDefsState = {
     defs: new Map<string, string>(),
     queued: new Set<string>(),
     queue: [],
     bytes: 0,
+    failed: new Set<string>(),
   };
   for (const entry of entries) addModuleSource(state, entry.url, entry.source, 0);
   for (const root of extraRoots) {
@@ -573,24 +591,26 @@ async function collectModuleDefs(
       wave.map(async (item) => ({
         url: item.url,
         depth: item.depth,
-        source: await fetchModuleSource(session, item.url),
+        // Chrome lets a trusted module's static imports inherit strict-dynamic trust.
+        source: await fetchModuleSource(session, item.url, true),
       })),
     );
     for (const item of loaded) {
       applyLoadedModuleSource(state, item.url, item.depth, item.source);
     }
   }
-  return state.defs;
+  return state;
 }
 
 export async function buildModuleBundleForEntry(
   session: SessionHost,
   url: string,
   source: string,
-): Promise<string> {
+): Promise<string | null> {
   const entry: ModuleEntry = { url, source, isExternal: true };
-  const defs = await collectModuleDefs(session, [entry], []);
-  return buildModuleBundle([entry], defs);
+  const state = await collectModuleDefs(session, [entry], []);
+  if (entryReachesFailedModule(state, entry)) return null;
+  return buildModuleBundle([entry], state.defs);
 }
 
 async function resolveModuleScriptEntry(
@@ -634,8 +654,10 @@ export async function prepareModuleScripts(
   const entries = fetched.filter((entry): entry is ModuleEntry => Boolean(entry));
   if (entries.length === 0) return extracted.html;
   const preloadUrls = extractModulePreloads(extracted.html, docUrl);
-  const defs = await collectModuleDefs(session, entries, preloadUrls);
-  const bundle = buildModuleBundle(entries, defs);
+  const state = await collectModuleDefs(session, entries, preloadUrls);
+  const runnable = entries.filter((entry) => !entryReachesFailedModule(state, entry));
+  if (runnable.length === 0) return extracted.html;
+  const bundle = buildModuleBundle(runnable, state.defs);
   const safe = bundle.replace(/<\/script/gi, "<\\/script");
   return insertScriptBeforeBodyClose(extracted.html, `<script>${safe}</script>`);
 }
@@ -1009,9 +1031,7 @@ export async function ensureUaFonts(session: SessionHost): Promise<void> {
     ["/fonts/NotoSansSymbols2.shaping.otf", "/fonts/NotoSansSymbols2.ttf"],
   ];
   await Promise.all(
-    faces.map(([shapingPath, rasterPath]) =>
-      preloadUaFont(session, shapingPath, rasterPath),
-    ),
+    faces.map(([shapingPath, rasterPath]) => preloadUaFont(session, shapingPath, rasterPath)),
   );
 }
 
@@ -1116,17 +1136,13 @@ function frameGone(session: SessionHost, frameId: string): boolean {
   return session.closed || session.detachedFrames.has(frameId);
 }
 
-export async function installAttachedFrame(
-  session: SessionHost,
-  frame: JsonRecord,
-): Promise<void> {
+export async function installAttachedFrame(session: SessionHost, frame: JsonRecord): Promise<void> {
   const frameId = typeof frame.frameId === "string" ? frame.frameId : "";
   const ownerBackendNodeId =
     typeof frame.ownerBackendNodeId === "number" ? frame.ownerBackendNodeId : -1;
   if (!frameId || ownerBackendNodeId <= 0) return;
   if (frameGone(session, frameId)) return;
-  const initialUrl =
-    typeof frame.url === "string" && frame.url ? frame.url : "about:blank";
+  const initialUrl = typeof frame.url === "string" && frame.url ? frame.url : "about:blank";
   const srcdoc = typeof frame.srcdoc === "string" ? frame.srcdoc : null;
   const documentUrl =
     typeof frame.documentUrl === "string" && frame.documentUrl ? frame.documentUrl : session.url;

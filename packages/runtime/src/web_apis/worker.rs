@@ -128,6 +128,7 @@ pub(super) fn worker_ctor(
     validate_worker_url(vm, host, &url)?;
     let options = arg(args, 1);
     let name = get_prop_str(vm, host, options, "name");
+    let module = get_prop_str(vm, host, options, "type").eq_ignore_ascii_case("module");
     let proto = proto_of_global(vm, host, "Worker")?;
     let obj = new_object_with_proto(vm, proto);
     define_prop(vm, host, obj, "onmessage", Value::NULL);
@@ -137,8 +138,11 @@ pub(super) fn worker_ctor(
         s.next_worker_id = s.next_worker_id.wrapping_add(1).max(1);
         let id = s.next_worker_id;
         s.workers.insert(format!("w{id}"), Value::from_object(obj));
-        s.worker_events
-            .push(WorkerOutboundEvent::Create { worker_id: id, url });
+        s.worker_events.push(WorkerOutboundEvent::Create {
+            worker_id: id,
+            url,
+            module,
+        });
         id
     });
     define_prop(vm, host, obj, "__ks_worker_id", Value::from_u32(worker_id));

@@ -13,9 +13,9 @@ import {
   MAX_WORKER_IMPORT_TOTAL_BYTES,
   MAX_WORKER_IMPORTS,
   RELOAD_HOOK_BINDING,
-  textDecoder,
 } from "./constants.ts";
 import { decodeCryptoArgs, encodeCryptoResultValue } from "./crypto-codec.ts";
+import { gateRequest, gateUrl, liveBaseUrl, nextGateRequestId } from "./gate.ts";
 import { decodeHtmlAttr } from "./html-css-scan.ts";
 import {
   bodyBuffer,
@@ -35,10 +35,9 @@ import { importScriptsLiterals } from "./js-modules.ts";
 import {
   buildModuleBundleForEntry,
   cancelResponseBody,
-  fetchModuleSource,
   loadPendingImageUrl,
-  readPageBlobText,
 } from "./subresources.ts";
+import type { GateRequest } from "@kitesurf/jsrpc-types/page-script";
 import type {
   FlushHostOptions,
   FlushHostResult,
@@ -77,12 +76,18 @@ interface WorkerImport {
 interface ReopenedScriptMeta {
   url: string;
   type: string;
+  nonce: string | null;
+  integrity: string | null;
+  crossOrigin: string;
 }
 
 interface ReopenedScriptAttrs {
   src: string;
   type: string;
   nomodule: boolean;
+  nonce: string | null;
+  integrity: string | null;
+  crossOrigin: string;
 }
 
 const EXECUTABLE_SCRIPT_TYPES = new Set<string>([
@@ -197,7 +202,10 @@ function absorbFrameEvent(
   return 1;
 }
 
-function absorbFrameEvents(session: SessionHost, events: JsonRecord): {
+function absorbFrameEvents(
+  session: SessionHost,
+  events: JsonRecord,
+): {
   attachedFrames: JsonRecord[];
   count: number;
 } {
@@ -638,7 +646,11 @@ function failPageSocket(session: SessionHost, id: number, message: string): void
   session.wsCloseRequests.delete(id);
   session.wsSockets.delete(id);
   deliverPageSocketEvent(session, { id, kind: "error" }, true);
-  deliverPageSocketEvent(session, { id, kind: "close", code: 1006, reason: "", wasClean: false }, true);
+  deliverPageSocketEvent(
+    session,
+    { id, kind: "close", code: 1006, reason: "", wasClean: false },
+    true,
+  );
 }
 
 async function handlePageSocketMessage(
@@ -804,14 +816,15 @@ function closePageSocket(session: SessionHost, item: JsonRecord): void {
   try {
     socket.close(code, reason);
   } catch {
-    deliverPageSocketEvent(session, { id, kind: "close", code: 1006, reason: "", wasClean: false }, true);
+    deliverPageSocketEvent(
+      session,
+      { id, kind: "close", code: 1006, reason: "", wasClean: false },
+      true,
+    );
   }
 }
 
-export async function handleWsEvents(
-  session: SessionHost,
-  events: JsonRecord[],
-): Promise<void> {
+export async function handleWsEvents(session: SessionHost, events: JsonRecord[]): Promise<void> {
   for (const item of events) {
     if (!isRecord(item)) continue;
     const kind = typeof item.kind === "string" ? item.kind : "";
@@ -836,8 +849,7 @@ export function closePageSockets(session: SessionHost): void {
 function readWorkerName(session: SessionHost, workerId: number): string {
   try {
     const resp = session.wasm.cdp("Runtime.evaluate", {
-      expression:
-        `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
+      expression: `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
       returnByValue: true,
       awaitPromise: false,
       skipDrain: true,
@@ -853,41 +865,27 @@ function readWorkerName(session: SessionHost, workerId: number): string {
 async function fetchWorkerScriptSource(
   session: SessionHost,
   url: string,
-  cors: boolean,
+  workerEntry: boolean,
+  module = false,
 ): Promise<WorkerScriptSource | null> {
-  if (/^data:/i.test(url)) {
-    const decoded = decodeDataUrl(url);
-    if (!decoded) return null;
-    return { source: textDecoder.decode(decoded.bytes), finalUrl: url };
-  }
-  if (/^blob:/i.test(url)) {
-    const source = readPageBlobText(session, url);
-    if (source === null) return null;
-    return { source, finalUrl: url };
-  }
-  const headers: HeaderPair[] = [
-    ["x-kitesurf-resource-type", "Script"],
-    ["x-kitesurf-allow-cross-origin", "1"],
-    ["x-kitesurf-script-cors", cors ? "cors" : "no-cors"],
-    ["x-kitesurf-credentials", cors ? "same-origin" : "include"],
-    ["accept", "*/*"],
-  ];
-  try {
-    const initial = await sendOutbound(session, url, "GET", headers, null);
-    if (!initial) return null;
-    const followed = await followRedirects(session, initial, url, "GET", headers, null, "follow");
-    const response = followed.response;
-    if (!response) return null;
-    const status = Number(response.status) || 0;
-    if (response.ok === false || status >= 400) {
-      await cancelResponseBody(response);
-      return null;
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    return { source: textDecoder.decode(bytes), finalUrl: followed.url || url };
-  } catch {
-    return null;
-  }
+  const target = gateUrl(session, url);
+  if (!target) return null;
+  const request: GateRequest = workerEntry
+    ? { requestId: nextGateRequestId(session), kind: "worker", url: target, module }
+    : {
+        requestId: nextGateRequestId(session),
+        kind: "script",
+        url: target,
+        integrity: null,
+        nonce: null,
+        body: null,
+        module: false,
+        corsMode: "no-cors",
+        runtimeInserted: true,
+      };
+  const reply = await gateRequest(session, request);
+  if (!reply.allowed) return null;
+  return { source: reply.body ?? "", finalUrl: target };
 }
 
 async function loadWorkerImports(
@@ -906,7 +904,7 @@ async function loadWorkerImports(
     const loaded = await Promise.all(
       urls.map(async (url) => ({
         url,
-        script: await fetchWorkerScriptSource(session, url, false),
+        script: await fetchWorkerScriptSource(session, url, false, false),
       })),
     );
     sources = [];
@@ -986,7 +984,7 @@ async function deliverWorkerCreate(
 ): Promise<void> {
   const url = stringValue(ev.url);
   const pageOrigin = originOfUrl(session.url);
-  const loaded = await fetchWorkerScriptSource(session, url, true);
+  const loaded = await fetchWorkerScriptSource(session, url, true, ev.module === true);
   if (!loaded) {
     try {
       session.ksCall("__ks.deliverWorkerEvent", { workerId, kind: "loadError" });
@@ -1038,10 +1036,7 @@ async function deliverWorkerPostMessage(
   } catch {}
 }
 
-function readReopenedScriptAttrs(
-  session: SessionHost,
-  nodeId: number,
-): ReopenedScriptAttrs | null {
+function readReopenedScriptAttrs(session: SessionHost, nodeId: number): ReopenedScriptAttrs | null {
   let attrs: unknown[] = [];
   try {
     const result = session.wasm.cdp("DOM.getAttributes", { nodeId });
@@ -1053,13 +1048,25 @@ function readReopenedScriptAttrs(
   let src = "";
   let type = "";
   let nomodule = false;
+  let nonce: string | null = null;
+  let integrity: string | null = null;
+  let crossOrigin = "";
   for (let i = 0; i + 1 < attrs.length; i += 2) {
     const name = String(attrs[i]).toLowerCase();
     if (name === "src") src = decodeHtmlAttr(String(attrs[i + 1]));
-    else if (name === "type") type = String(attrs[i + 1]).trim().toLowerCase();
+    else if (name === "type")
+      type = String(attrs[i + 1])
+        .trim()
+        .toLowerCase();
     else if (name === "nomodule") nomodule = true;
+    else if (name === "nonce") nonce = String(attrs[i + 1]);
+    else if (name === "integrity") integrity = String(attrs[i + 1]);
+    else if (name === "crossorigin")
+      crossOrigin = String(attrs[i + 1])
+        .trim()
+        .toLowerCase();
   }
-  return { src, type, nomodule };
+  return { src, type, nomodule, nonce, integrity, crossOrigin };
 }
 
 function prepareReopenedScript(
@@ -1082,7 +1089,13 @@ function prepareReopenedScript(
   if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return null;
   if (session.scriptLoadUrls.has(url)) return null;
   reopenedScriptIds(session).add(nodeId);
-  return { url, type: attrs.type };
+  return {
+    url,
+    type: attrs.type,
+    nonce: attrs.nonce,
+    integrity: attrs.integrity,
+    crossOrigin: attrs.crossOrigin,
+  };
 }
 
 function evaluateReopenedExpression(session: SessionHost, expression: string): void {
@@ -1101,20 +1114,32 @@ async function runReopenedScript(
   nodeId: number,
   meta: ReopenedScriptMeta,
 ): Promise<void> {
-  let source: string | null = null;
-  if (/^data:/i.test(meta.url)) {
-    const decoded = decodeDataUrl(meta.url);
-    if (decoded) source = textDecoder.decode(decoded.bytes);
-  } else {
-    source = await fetchModuleSource(session, meta.url);
-  }
-  if (source === null) {
+  const module = meta.type === "module";
+  const request: GateRequest = {
+    requestId: nextGateRequestId(session),
+    kind: "script",
+    url: meta.url,
+    integrity: meta.integrity,
+    nonce: meta.nonce,
+    body: null,
+    module,
+    corsMode: module || meta.crossOrigin ? "cors" : "no-cors",
+    runtimeInserted: false,
+  };
+  const reply = await gateRequest(session, request);
+  if (!reply.allowed) {
     session.dispatchLoadEventForNode(nodeId, "error");
     return;
   }
+  const source = reply.body ?? "";
   let expression = source;
-  if (meta.type === "module") {
-    expression = await buildModuleBundleForEntry(session, meta.url, source);
+  if (module) {
+    const bundle = await buildModuleBundleForEntry(session, meta.url, source);
+    if (bundle === null) {
+      session.dispatchLoadEventForNode(nodeId, "error");
+      return;
+    }
+    expression = bundle;
   }
   evaluateReopenedExpression(session, expression);
   session.dispatchLoadEventForNode(nodeId, "load");
@@ -1149,10 +1174,7 @@ export async function executeReopenedExternalScripts(session: SessionHost): Prom
   if (!rootId) return;
   const ids = reopenedScriptIdsForFrame(session, rootId);
   if (ids === null) return;
-  const baseUrl =
-    session.url && session.url !== "about:blank"
-      ? session.url
-      : session.readLocationHref() || session.url;
+  const baseUrl = liveBaseUrl(session);
   for (const nodeId of ids) {
     if (session.closed) return;
     const meta = prepareReopenedScript(session, nodeId, baseUrl);
@@ -1213,46 +1235,43 @@ async function fetchPendingScriptLoadPayload(
   item: JsonRecord,
 ): Promise<ScriptLoadPayload | null> {
   const id = item.id;
-  const url = stringValue(item.url);
+  const rawUrl = stringValue(item.url);
+  const url = gateUrl(session, rawUrl);
   const isModule = item.isModule === true;
   const crossOrigin = stringValue(item.crossOrigin).trim().toLowerCase();
-  if (url) session.scriptLoadUrls.add(url);
-  const corsMode = isModule || crossOrigin ? "cors" : "no-cors";
-  const credentials =
-    crossOrigin === "use-credentials"
-      ? "include"
-      : corsMode === "cors"
-        ? "same-origin"
-        : "include";
-  const headers: HeaderPair[] = [
-    ["x-kitesurf-resource-type", "Script"],
-    ["x-kitesurf-allow-cross-origin", "1"],
-    ["x-kitesurf-script-cors", corsMode],
-    ["x-kitesurf-credentials", credentials],
-    ["accept", "*/*"],
-  ];
+  const nonce = stringValue(item.nonce);
+  const integrity = stringValue(item.integrity);
+  if (!url) return { id, ok: false, source: "", error: `Failed to load script at ${rawUrl}` };
+  session.scriptLoadUrls.add(url);
+  const request: GateRequest = {
+    requestId: nextGateRequestId(session),
+    kind: "script",
+    url,
+    integrity: integrity || null,
+    nonce: nonce || null,
+    body: null,
+    module: isModule,
+    corsMode: isModule || crossOrigin ? "cors" : "no-cors",
+    runtimeInserted: item.runtimeInserted === true,
+  };
   try {
-    let text: string | null = null;
-    if (/^data:/i.test(url)) {
-      const decoded = decodeDataUrl(url);
-      text = decoded ? textDecoder.decode(decoded.bytes) : null;
-    } else if (/^blob:/i.test(url)) {
-      text = readPageBlobText(session, url);
-    } else {
-      const followed = await session.fetchOutboundResource(url, headers, "follow");
-      const response = followed?.response;
-      if (!response || response.ok === false) {
-        await cancelResponseBody(response ?? null);
-        return { id, ok: false, source: "", error: `Failed to load script at ${url}` };
-      }
-      text = await session.readResponseText(response);
-    }
+    const reply = await gateRequest(session, request);
     if (session.closed) return null;
-    if (text === null) throw new TypeError(`Failed to load script at ${url}`);
+    if (!reply.allowed) {
+      return {
+        id,
+        ok: false,
+        source: "",
+        error: reply.message || `Failed to load script at ${url}`,
+      };
+    }
+    let text = reply.body ?? "";
     if (isModule) {
-      try {
-        text = await buildModuleBundleForEntry(session, url, text);
-      } catch {}
+      const bundle = await buildModuleBundleForEntry(session, url, text);
+      if (bundle === null) {
+        return { id, ok: false, source: "", error: `Failed to load module at ${url}` };
+      }
+      text = bundle;
     }
     return { id, ok: true, source: text, error: null };
   } catch (err) {
@@ -1275,47 +1294,41 @@ export async function deliverPendingStyleLoad(
   item: JsonRecord,
 ): Promise<void> {
   const id = item.id;
-  const url = stringValue(item.url);
-  const headers: HeaderPair[] = [
-    ["x-kitesurf-resource-type", "Stylesheet"],
-    ["x-kitesurf-allow-cross-origin", "1"],
-    ["x-kitesurf-stylesheet-cors", "no-cors"],
-    ["x-kitesurf-credentials", "same-origin"],
-  ];
+  const raw = stringValue(item.url);
+  const url = gateUrl(session, raw);
+  const fail = (error: string): void => {
+    if (session.closed) return;
+    session.ksCall("__ks.deliverStyleLoad", { id, ok: false, css: "", url: raw, error });
+  };
+  if (!url) {
+    fail(`Failed to load style at ${raw}`);
+    return;
+  }
+  const crossOrigin = stringValue(item.crossOrigin).trim().toLowerCase();
+  const request: GateRequest = {
+    requestId: nextGateRequestId(session),
+    kind: "style-link",
+    url,
+    corsMode: crossOrigin ? "cors" : "no-cors",
+    nonce: stringValue(item.nonce) || null,
+    integrity: stringValue(item.integrity) || null,
+  };
   try {
-    const followed = await session.fetchOutboundResource(url, headers, "follow");
-    const response = followed?.response;
-    if (!response || response.ok === false) {
-      await cancelResponseBody(response ?? null);
-      if (session.closed) return;
-      session.ksCall("__ks.deliverStyleLoad", {
-        id,
-        ok: false,
-        css: "",
-        url,
-        error: `Failed to load style at ${url}`,
-      });
+    const reply = await gateRequest(session, request);
+    if (session.closed) return;
+    if (!reply.allowed) {
+      fail(reply.message || `Failed to load style at ${url}`);
       return;
     }
-    const text: string | null = await session.readResponseText(response);
-    if (session.closed) return;
-    if (text === null) throw new TypeError(`Failed to load style at ${url}`);
     session.ksCall("__ks.deliverStyleLoad", {
       id,
       ok: true,
-      css: text,
+      css: reply.body ?? "",
       url,
       error: null,
     });
   } catch (err) {
-    if (session.closed) return;
-    session.ksCall("__ks.deliverStyleLoad", {
-      id,
-      ok: false,
-      css: "",
-      url,
-      error: errorMessage(err),
-    });
+    fail(errorMessage(err));
   }
 }
 
@@ -1409,8 +1422,7 @@ function emitFormSubmitEvents(session: SessionHost, formSubmits: string[]): void
     const params: JsonRecord = { url: data.url };
     if (typeof data.postData === "string") {
       params.postData = data.postData;
-      params.postContentType =
-        typeof data.postContentType === "string" ? data.postContentType : "";
+      params.postContentType = typeof data.postContentType === "string" ? data.postContentType : "";
     }
     session.emitUpstream("kitesurf.formSubmitNavigate", params);
   }
@@ -1435,9 +1447,7 @@ async function deliverLoadBatch(
   let fetchedScripts: ScriptLoadPayload[] = [];
   try {
     const tasks: Promise<unknown>[] = [
-      Promise.all(
-        inlineScriptLoads.map((item) => fetchPendingScriptLoadPayload(session, item)),
-      ),
+      Promise.all(inlineScriptLoads.map((item) => fetchPendingScriptLoadPayload(session, item))),
     ];
     for (const item of pendingStyleLoads) {
       tasks.push(deliverPendingStyleLoad(session, item));
@@ -1478,9 +1488,7 @@ async function processPendingLoads(session: SessionHost, events: JsonRecord): Pr
     return false;
   }
   const hasInline =
-    inlineScriptLoads.length > 0 ||
-    pendingStyleLoads.length > 0 ||
-    pendingImageLoads.length > 0;
+    inlineScriptLoads.length > 0 || pendingStyleLoads.length > 0 || pendingImageLoads.length > 0;
   if (hasInline) {
     await deliverLoadBatch(session, inlineScriptLoads, pendingStyleLoads, pendingImageLoads);
   }
@@ -1521,10 +1529,7 @@ async function processPendingFetches(
 ): Promise<boolean> {
   const pending = recordArray(events.pendingFetches);
   if (pending.length === 0) return false;
-  const capMs = capForDeadline(
-    session.initialNavigateFlush || pumpAsync ? 8000 : 1500,
-    deadlineMs,
-  );
+  const capMs = capForDeadline(session.initialNavigateFlush || pumpAsync ? 8000 : 1500, deadlineMs);
   const inlineFetches: JsonRecord[] = [];
   for (const item of pending) {
     if (session.initialNavigateFlush && isCrossOriginItem(session, item)) {
@@ -1608,10 +1613,7 @@ async function processPendingWsEvents(
 ): Promise<boolean> {
   const pending = recordArray(events.pendingWsEvents);
   if (pending.length === 0) return false;
-  const capMs = capForDeadline(
-    session.initialNavigateFlush || pumpAsync ? 8000 : 1500,
-    deadlineMs,
-  );
+  const capMs = capForDeadline(session.initialNavigateFlush || pumpAsync ? 8000 : 1500, deadlineMs);
   const timeout = new Promise<void>((resolve) => setTimeout(resolve, capMs));
   await Promise.race([handleWsEvents(session, pending).catch(() => {}), timeout]);
   return true;

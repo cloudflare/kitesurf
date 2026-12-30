@@ -1193,31 +1193,24 @@ fn process_external_script(
             .map(|url| url.to_string())
             .unwrap_or_else(|| src.to_owned())
     };
-    if let Some(message) =
-        script_csp_violation(engine, node, info.nonce.as_deref(), Some(&resolved))
-    {
-        push_console_error(engine, message);
-        dispatch_script_event(engine, host, node, "error");
-        return;
-    }
-    let fetched = engine
-        .state
-        .borrow_mut()
-        .take_script_or_stylesheet("GET", src);
-    if let Some(response) = fetched {
-        let status = response.status;
-        let code = match String::from_utf8(response.body) {
-            Ok(code) if status < 400 => code,
-            _ => {
-                dispatch_script_event(engine, host, node, "error");
-                return;
-            }
-        };
-        execute_dynamic_script(engine, host, node, &code, &resolved);
-        dispatch_script_event(engine, host, node, "load");
-        return;
-    }
     if !engine.state.borrow().async_fetch_enabled {
+        let fetched = engine
+            .state
+            .borrow_mut()
+            .take_script_or_stylesheet("GET", src);
+        if let Some(response) = fetched {
+            let status = response.status;
+            let code = match String::from_utf8(response.body) {
+                Ok(code) if status < 400 => code,
+                _ => {
+                    dispatch_script_event(engine, host, node, "error");
+                    return;
+                }
+            };
+            execute_dynamic_script(engine, host, node, &code, &resolved);
+            dispatch_script_event(engine, host, node, "load");
+            return;
+        }
         dispatch_script_event(engine, host, node, "error");
         return;
     }
@@ -1235,6 +1228,7 @@ fn process_external_script(
         node_raw: node.raw(),
         url: resolved,
         is_module: info.script_type == "module",
+        runtime_inserted: true,
     });
 }
 
@@ -1336,6 +1330,7 @@ fn queue_unloaded_styles(engine: &mut crate::WaveWindEngine) {
             node_raw,
             url,
             is_module: false,
+            runtime_inserted: false,
         });
     }
 }

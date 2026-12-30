@@ -827,7 +827,7 @@ impl WaveWindEngine {
             let script_nodes = self.collect_scripts();
             dom_bindings::sync_named_properties(&mut self.realm.vm, &mut host);
             for snode in script_nodes {
-                if self.execute_script_node(snode, &mut host) {
+                if self.execute_script_node(snode, &mut host, false) {
                     scripts_executed += 1;
                 }
             }
@@ -843,7 +843,7 @@ impl WaveWindEngine {
                     break;
                 }
                 for snode in next_batch {
-                    if self.execute_script_node(snode, &mut host) {
+                    if self.execute_script_node(snode, &mut host, true) {
                         scripts_executed += 1;
                     }
                 }
@@ -913,7 +913,7 @@ impl WaveWindEngine {
                 break;
             }
             for snode in scripts {
-                if self.execute_script_node(snode, &mut host) {
+                if self.execute_script_node(snode, &mut host, true) {
                     ran_scripts += 1;
                 }
             }
@@ -948,7 +948,7 @@ impl WaveWindEngine {
                 break;
             }
             for snode in scripts {
-                if self.execute_script_node(snode, &mut host) {
+                if self.execute_script_node(snode, &mut host, true) {
                     ran_scripts += 1;
                 }
             }
@@ -1089,7 +1089,7 @@ impl WaveWindEngine {
             };
             let mut ran_scripts = 0;
             for snode in dynamic_scripts {
-                if self.execute_script_node(snode, host) {
+                if self.execute_script_node(snode, host, true) {
                     scripts_executed += 1;
                     ran_scripts += 1;
                 }
@@ -1102,7 +1102,13 @@ impl WaveWindEngine {
         scripts_executed
     }
 
-    fn queue_async_script_load(&self, node: NodeId, src_url: &str, is_module: bool) -> bool {
+    fn queue_async_script_load(
+        &self,
+        node: NodeId,
+        src_url: &str,
+        is_module: bool,
+        runtime_inserted: bool,
+    ) -> bool {
         let mut s = self.state.borrow_mut();
         if !s.async_fetch_enabled {
             return false;
@@ -1124,11 +1130,17 @@ impl WaveWindEngine {
             node_raw: node.raw(),
             url: resolved,
             is_module,
+            runtime_inserted,
         });
         true
     }
 
-    fn execute_script_node(&mut self, node: NodeId, host: &mut WaveWindHost) -> bool {
+    fn execute_script_node(
+        &mut self,
+        node: NodeId,
+        host: &mut WaveWindHost,
+        runtime_inserted: bool,
+    ) -> bool {
         let (script_type, src, inline_code) = {
             let s = self.state.borrow();
             if s.page.doc.links(node).map(|l| l.kind) != Some(NodeKind::Element) {
@@ -1173,10 +1185,13 @@ impl WaveWindEngine {
         }
 
         let (code, name) = if let Some(src_url) = src {
-            let resp = self
-                .state
-                .borrow_mut()
-                .take_script_or_stylesheet("GET", &src_url);
+            let resp = if self.state.borrow().async_fetch_enabled {
+                None
+            } else {
+                self.state
+                    .borrow_mut()
+                    .take_script_or_stylesheet("GET", &src_url)
+            };
             match resp {
                 Some(r) if r.status < 400 => match String::from_utf8(r.body) {
                     Ok(text) => (text, src_url),
@@ -1186,7 +1201,12 @@ impl WaveWindEngine {
                     }
                 },
                 None => {
-                    if self.queue_async_script_load(node, &src_url, script_type == "module") {
+                    if self.queue_async_script_load(
+                        node,
+                        &src_url,
+                        script_type == "module",
+                        runtime_inserted,
+                    ) {
                         return false;
                     }
                     self.dispatch_node_event(node, "error", host);

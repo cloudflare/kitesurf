@@ -4,6 +4,7 @@
 
 // Shared strict TypeScript types across the runtime loaded-worker.
 
+import type { ReceivedSessionInit, SessionGateRequest } from "@kitesurf/jsrpc-types/page-script";
 import type { RpcTarget } from "cloudflare:workers";
 
 export type HeaderPair = [string, string];
@@ -115,8 +116,19 @@ export interface OutboundStub extends OutboundFetch {
   [Symbol.dispose]?(): void;
 }
 
+export interface GateStub {
+  request: SessionGateRequest;
+  dup?(): GateStub;
+  [Symbol.dispose]?(): void;
+}
+
 export interface OutboundSession {
   outbound: OutboundFetch | null;
+}
+
+export interface GateSession {
+  gate: GateStub | null;
+  gateSeq: number;
 }
 
 export interface FollowRedirectsResult {
@@ -158,6 +170,9 @@ export interface SubresourceSpec {
   cors?: string;
   charset?: string;
   fontMeta?: FontMeta | null;
+  nonce?: string | null;
+  integrity?: string | null;
+  import?: boolean;
 }
 
 export interface HtmlDecodeResult {
@@ -191,9 +206,10 @@ export interface FlushHostResult {
   asyncStarted: boolean;
 }
 
-export interface SessionInit {
+export interface SessionInit extends Omit<ReceivedSessionInit, "upstream" | "outbound" | "gate"> {
   upstream?: UpstreamStub | null;
   outbound?: OutboundStub | null;
+  gate?: GateStub | null;
 }
 
 export interface SessionBoot {
@@ -202,7 +218,7 @@ export interface SessionBoot {
   referrer?: string;
 }
 
-export interface SessionHost extends OutboundSession, CryptoKeySession {
+export interface SessionHost extends OutboundSession, CryptoKeySession, GateSession {
   upstream: UpstreamStub | null;
   stamp: string;
   initScripts: string[];
@@ -302,7 +318,9 @@ export interface SessionHost extends OutboundSession, CryptoKeySession {
   installIframeContent(params: JsonRecord): Promise<JsonRecord>;
   iframeInstallsSettled(): Promise<JsonRecord>;
   releaseDeferredLoadInner(): Promise<boolean>;
-  fetchFrameDocument(url: string): Promise<{ html: string; finalUrl: string; status: number } | null>;
+  fetchFrameDocument(
+    url: string,
+  ): Promise<{ html: string; finalUrl: string; status: number } | null>;
   installAttachedFrame(frame: JsonRecord): Promise<void>;
   trackBackgroundPreload(promise: Promise<unknown>): void;
   trackBackgroundScriptLoad(item: JsonRecord): boolean;

@@ -90,8 +90,11 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
         match special_element_hook(vm, root) {
             Some(SubtreeHook::Style) => {
                 with_state_mut(|s| {
-                    s.page.doc.update_style_element(root);
-                    s.page.mark_mutated();
+                    let css = s.page.text_content(root);
+                    if crate::script_gate::style_element_allowed_on(&s.page, root, &css) {
+                        s.page.doc.update_style_element(root);
+                        s.page.mark_mutated();
+                    }
                 });
             }
             Some(SubtreeHook::Script) => {
@@ -130,7 +133,10 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
     if !styles.is_empty() {
         with_state_mut(|s| {
             for node in styles {
-                s.page.doc.update_style_element(node);
+                let css = s.page.text_content(node);
+                if crate::script_gate::style_element_allowed_on(&s.page, node, &css) {
+                    s.page.doc.update_style_element(node);
+                }
             }
             s.page.mark_mutated();
         });

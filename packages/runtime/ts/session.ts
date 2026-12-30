@@ -66,6 +66,7 @@ import type {
   FlushHostOptions,
   FlushHostResult,
   FollowRedirectsResult,
+  GateStub,
   HeaderPair,
   JsonRecord,
   KeyReply,
@@ -117,6 +118,8 @@ class RenderPort extends RpcTarget {
 export class RetainedPageScriptSession extends RpcTarget implements SessionHost {
   upstream: UpstreamStub | null;
   outbound: OutboundStub | null;
+  gate: GateStub | null;
+  gateSeq = 0;
   stamp: string;
   initScripts: string[];
   userAgent: string;
@@ -187,6 +190,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     const b = boot || {};
     this.upstream = dupStub(open.upstream ?? null);
     this.outbound = dupStub(open.outbound ?? null);
+    this.gate = dupStub(open.gate ?? null);
     this.stamp = stamp || "";
     this.initScripts = Array.isArray(b.initScripts) ? b.initScripts.slice() : [];
     this.userAgent = typeof b.userAgent === "string" ? b.userAgent : "";
@@ -1042,7 +1046,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     } catch {}
     this.closePageSockets();
     this.cryptoKeys.clear();
-    for (const stub of [this.upstream, this.outbound]) {
+    for (const stub of [this.upstream, this.outbound, this.gate]) {
       try {
         stub?.[Symbol.dispose]?.();
       } catch {}

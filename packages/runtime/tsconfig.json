@@ -21,5 +21,5 @@
       "@kitesurf/jsrpc-types/*": ["../jsrpc-types/src/*.ts"]
     }
   },
-  "include": ["ts/**/*.ts"]
+  "include": ["ts/**/*.ts", "tests/**/*.ts"]
 }

@@ -19,6 +19,7 @@ pub(crate) const HANDLER: &str = "handler";
 pub(crate) const JAVASCRIPT_URL: &str = "javascript-url";
 pub(crate) const INLINE_SCRIPT: &str = "inline-script";
 pub(crate) const TIMER: &str = "timer";
+pub(crate) const STYLE_ELEMENT: &str = "style-element";
 
 /// Returns the refusal message from the document policy, or `None` when the code is allowed.
 pub(crate) fn refusal(kind: &str, body: &str, nonce: Option<&str>) -> Option<String> {
@@ -80,4 +81,16 @@ fn node_nonce(node: NodeId) -> Option<String> {
 pub(crate) fn inline_script_allowed(node: NodeId, code: &str) -> bool {
     let nonce = node_nonce(node);
     allowed(INLINE_SCRIPT, code, nonce.as_deref())
+}
+
+pub(crate) fn style_element_allowed_on(
+    page: &crate::traits::WavePage,
+    node: NodeId,
+    css: &str,
+) -> bool {
+    let nonce = page
+        .get_attribute(node, &LocalName::from("nonce"))
+        .map(|(_, value)| value.to_owned())
+        .filter(|value| !value.is_empty());
+    allowed(STYLE_ELEMENT, css, nonce.as_deref())
 }

@@ -278,7 +278,7 @@ tsc_test(
         "//:node_modules/@types/node",
         "//packages/jsrpc-types:pkg",
         "//packages/script-gate:pkg",
-    ],
+    ] + glob(["tests/**"]),
     project = "tsconfig.json",
     project_in_data = True,
 )
@@ -302,6 +302,12 @@ node_test(
         ":worker_srcs",
         "//packages/script-gate:pkg",
     ],
+)
+
+node_test(
+    name = "gate_test",
+    args = ["tests/gate.test.ts"],
+    data = [":worker_srcs"] + glob(["tests/**"]),
 )
 
 rust_test(

@@ -1135,7 +1135,10 @@ fn settle_inserted_styles(page: &mut WavePage, nodes: &[NodeId]) {
     let mut stack: Vec<NodeId> = nodes.to_vec();
     while let Some(node) = stack.pop() {
         if is_html_tag(page, node, "style") {
-            page.doc.update_style_element(node);
+            let css = page.text_content(node);
+            if crate::script_gate::style_element_allowed_on(page, node, &css) {
+                page.doc.update_style_element(node);
+            }
         }
         stack.extend(page.doc.children(node));
     }

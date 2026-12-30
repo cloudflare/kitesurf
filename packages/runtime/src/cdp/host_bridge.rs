@@ -51,6 +51,7 @@ pub(super) fn dispatch_host_bridge(
         "__ks.deliverStyleLoad" => cdp_deliver_style_load(engine, params),
         "__ks.deliverImageLoad" => cdp_deliver_image_load(engine, params),
         "__ks.seedRuntime" => cdp_seed_runtime(engine, params),
+        "__ks.documentBaseUrl" => cdp_document_base_url(engine, params),
         _ => Err(CdpError::new(-32601, format!("Method not found: {method}"))),
     }
 }
@@ -1167,6 +1168,55 @@ fn drain_storage_events_json(state: &mut WaveWindState) -> Vec<Json> {
     out
 }
 
+fn script_loads_json(engine: &mut crate::WaveWindEngine) -> Vec<Json> {
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let pending = state.borrow().pending_script_loads.clone();
+    let nonce_atom = vm.intern("__ks_nonce");
+    let mut out = Vec::with_capacity(pending.len());
+    for load in pending {
+        let (cross_origin, nonce_attr, integrity, reflector) = {
+            let s = state.borrow();
+            let attr = |name: &str| -> String {
+                wave_dom::NodeId::from_raw(load.node_raw)
+                    .and_then(|node| {
+                        s.page
+                            .get_attribute(node, &markup5ever::LocalName::from(name))
+                    })
+                    .map(|(_, value)| value.to_owned())
+                    .unwrap_or_default()
+            };
+            let reflector =
+                wave_dom::NodeId::from_raw(load.node_raw).and_then(|node| s.reflectors.get(node));
+            (
+                attr("crossorigin").trim().to_ascii_lowercase(),
+                attr("nonce"),
+                attr("integrity"),
+                reflector,
+            )
+        };
+        let internal = reflector.and_then(|obj| {
+            let value = get_property(vm, &mut host, Value::from_object(obj), nonce_atom).ok()?;
+            if value.is_undefined() {
+                return None;
+            }
+            Some(with_js_str(vm, value, |text| text.to_owned()))
+        });
+        out.push(json_obj(vec![
+            ("id", Json::Number(f64::from(load.id))),
+            ("url", Json::String(load.url)),
+            ("isModule", Json::Bool(load.is_module)),
+            ("crossOrigin", Json::String(cross_origin)),
+            ("nonce", Json::String(internal.unwrap_or(nonce_attr))),
+            ("integrity", Json::String(integrity)),
+            ("runtimeInserted", Json::Bool(load.runtime_inserted)),
+        ]));
+    }
+    out
+}
+
 fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
     {
         let state = Rc::clone(&engine.state);
@@ -1175,6 +1225,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         super::runtime::flush_pending_resources(engine, &mut host);
     }
     register_document_iframes(engine);
+    let script_load_json = script_loads_json(engine);
     let mut s = engine.state.borrow_mut();
     mark_unloaded_images_failed(&mut s);
     let storage_json = drain_storage_events_json(&mut s);
@@ -1266,32 +1317,37 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             }
         }
     }
-    let mut script_load_json = Vec::with_capacity(s.pending_script_loads.len());
-    for load in &s.pending_script_loads {
-        let crossorigin = wave_dom::NodeId::from_raw(load.node_raw)
-            .and_then(|node| {
-                s.page
-                    .get_attribute(node, &markup5ever::LocalName::from("crossorigin"))
+    let style_load_json: Vec<Json> = {
+        let loads: Vec<(u32, u32, String)> = s
+            .pending_style_loads
+            .iter()
+            .map(|load| (load.id, load.node_raw, load.url.clone()))
+            .collect();
+        loads
+            .into_iter()
+            .map(|(id, node_raw, url)| {
+                let attr = |name: &str| -> String {
+                    wave_dom::NodeId::from_raw(node_raw)
+                        .and_then(|node| {
+                            s.page
+                                .get_attribute(node, &markup5ever::LocalName::from(name))
+                        })
+                        .map(|(_, value)| value.to_owned())
+                        .unwrap_or_default()
+                };
+                json_obj(vec![
+                    ("id", Json::Number(f64::from(id))),
+                    ("url", Json::String(url)),
+                    ("nonce", Json::String(attr("nonce"))),
+                    ("integrity", Json::String(attr("integrity"))),
+                    (
+                        "crossOrigin",
+                        Json::String(attr("crossorigin").trim().to_ascii_lowercase()),
+                    ),
+                ])
             })
-            .map(|(_, value)| value.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        script_load_json.push(json_obj(vec![
-            ("id", Json::Number(f64::from(load.id))),
-            ("url", Json::String(load.url.clone())),
-            ("isModule", Json::Bool(load.is_module)),
-            ("crossOrigin", Json::String(crossorigin)),
-        ]));
-    }
-    let style_load_json: Vec<Json> = s
-        .pending_style_loads
-        .iter()
-        .map(|load| {
-            json_obj(vec![
-                ("id", Json::Number(f64::from(load.id))),
-                ("url", Json::String(load.url.clone())),
-            ])
-        })
-        .collect();
+            .collect()
+    };
     let image_load_json: Vec<Json> = {
         let WaveWindState {
             pending_image_loads,
@@ -1314,10 +1370,15 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     let worker_json: Vec<Json> = worker_events
         .into_iter()
         .map(|event| match event {
-            WorkerOutboundEvent::Create { worker_id, url } => json_obj(vec![
+            WorkerOutboundEvent::Create {
+                worker_id,
+                url,
+                module,
+            } => json_obj(vec![
                 ("kind", Json::String("create".to_owned())),
                 ("workerId", Json::Number(f64::from(worker_id))),
                 ("url", Json::String(url)),
+                ("module", Json::Bool(module)),
             ]),
             WorkerOutboundEvent::PostMessage {
                 worker_id,
@@ -1458,6 +1519,11 @@ fn cdp_seed_runtime(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpRes
         s.date_base_ms = base;
     }
     ok_true()
+}
+
+fn cdp_document_base_url(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
+    let url = engine.state.borrow().page.doc.base_url().to_string();
+    Ok(json_obj(vec![("url", Json::String(url))]))
 }
 
 fn cdp_sync_cookies(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {

@@ -350,6 +350,9 @@ pub(super) fn refresh_style_element_text(
         return;
     }
     let css = rules.join("\n");
+    if !crate::script_gate::style_element_allowed_on(&state.page, node, &css) {
+        return;
+    }
     state.page.set_text_content(node, &css);
     state.page.doc.update_style_element(node);
     state.page.mark_mutated();
@@ -670,7 +673,9 @@ fn sync_adopted_scope(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, scope_node: Nod
             with_state_mut(|s| {
                 s.page.set_text_content(style_node, css);
                 let _ = s.page.append_child(scope_node, style_node);
-                s.page.doc.update_style_element(style_node);
+                if crate::script_gate::style_element_allowed_on(&s.page, style_node, css) {
+                    s.page.doc.update_style_element(style_node);
+                }
                 s.page.mark_mutated();
             });
             if *disabled {

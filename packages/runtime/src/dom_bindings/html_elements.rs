@@ -345,6 +345,7 @@ fn queue_image_load(node: NodeId, url: String) {
             node_raw,
             url,
             is_module: false,
+            runtime_inserted: false,
         });
     });
 }
