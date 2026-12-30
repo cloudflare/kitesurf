@@ -12,6 +12,7 @@ mod import_scripts;
 mod lazy_metadata;
 mod lexer_cases;
 mod slice_boundaries;
+mod using_decls;
 
 use super::*;
 use alloc::string::String;

@@ -194,9 +194,10 @@ impl Parser<'_> {
         matches!(token.kind, TokenKind::Ident) && self.span_bytes(token.span) == name.as_bytes()
     }
 
-    /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
+    /// Reports whether `using` starts a declaration here; in a `for` head, `using of`
+    /// starts a declaration only when `=` follows `of` (otherwise `of` is the loop keyword).
     #[optimize(size)]
-    fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
+    pub(crate) fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
         if first.line_terminator_before
             || !matches!(first.kind, TokenKind::Ident | TokenKind::IdentEsc)
@@ -206,14 +207,15 @@ impl Parser<'_> {
         if !for_head {
             return Ok(true);
         }
-        let using_of =
-            self.token_is_contextual(&first, "of") && self.token_is_contextual(&second, "of");
-        Ok(!using_of)
+        if self.token_is_contextual(&first, "of") {
+            return Ok(matches!(second.kind, Punct::Assign));
+        }
+        Ok(true)
     }
 
     /// Whether an `await using` declaration starts here.
     #[optimize(size)]
-    fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
+    pub(crate) fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
         if first.line_terminator_before
             || !self.token_is_contextual(&first, "using")
@@ -231,6 +233,7 @@ impl Parser<'_> {
     pub(crate) fn try_parse_using_statement(
         &mut self,
         single_position: bool,
+        in_case_clause: bool,
     ) -> Result<Option<StmtId>, JsError> {
         let kind = if self.at_contextual("using") && self.using_starts_declaration(false)? {
             VarKind::Using
@@ -254,7 +257,7 @@ impl Parser<'_> {
         if kind.is_await_using() && self.is_module && self.top_level_code {
             self.has_top_level_await = true;
         }
-        if self.ctx.in_switch > 0 {
+        if in_case_clause {
             return Err(JsError::syntax(
                 "Lexical declaration cannot appear in a case clause",
                 self.cur.span,
