@@ -60,3 +60,32 @@ fn shadow_host_flat_parent_and_assigned_slot() {
     assert_eq!(dom.flat_parent(sp), Some(slot));
     assert_eq!(dom.assigned_slot(sp), Some(slot));
 }
+
+#[test]
+fn direction_state_and_own_dir_match_stylo() {
+    let doc = Document::from_html(
+        "<!doctype html><html id=html dir=ltr><body><div id=a dir=rtl></div>\
+         <div id=b dir=auto>\u{5e9}\u{5dc}</div><div id=c dir=auto>hello</div>\
+         <bdi id=d>\u{5e9}</bdi><input id=e type=tel><input id=f type=text dir=auto value=\u{5e9}>\
+         <input id=g type=checkbox dir=auto value=\u{5e9}><div id=h dir=bogus></div>\
+         <svg id=j dir=rtl></svg></body></html>",
+    );
+    for id in ["html", "a", "b", "c", "d", "e", "f", "g", "h", "j"] {
+        let node = find(&doc, &format!("#{id}"));
+        let sand = dir_state(&doc, node);
+        let stylo = crate::stylo_bridge::dir_state(&doc, node);
+        let same_state = match (sand, stylo) {
+            (None, None) => true,
+            (Some(DirState::Ltr), Some(crate::stylo_bridge::DirState::Ltr)) => true,
+            (Some(DirState::Rtl), Some(crate::stylo_bridge::DirState::Rtl)) => true,
+            (Some(DirState::Auto), Some(crate::stylo_bridge::DirState::Auto)) => true,
+            _ => false,
+        };
+        assert!(same_state, "dir_state #{id}");
+        assert_eq!(
+            own_dir(&doc, node),
+            crate::stylo_bridge::own_dir(&doc, node),
+            "#{id}"
+        );
+    }
+}

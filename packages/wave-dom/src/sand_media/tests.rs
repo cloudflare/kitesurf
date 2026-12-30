@@ -100,7 +100,6 @@ fn flipped_rules_that_restyle_more_than_selectors_need_all() {
 
 #[test]
 fn conditional_epoch_only_for_unjudged_flips() {
-    let limits = StyleLimits::default();
     let (wide, narrow) = (env(1200.0), env(900.0));
     let judged = "@media (max-width: 1000px) { .x { color: red } }";
     let unjudged = "@media (max-width: 1000px) { ul:has(.x) { color: red } }";

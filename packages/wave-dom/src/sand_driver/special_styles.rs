@@ -212,7 +212,8 @@ mod tests {
     }
 
     fn stylo_prop(doc: &Document, node: WaveNodeId, property: &str) -> Option<String> {
-        stylo_cv_prop(&doc.computed_style(node)?, property)
+        let cv = doc.computed_style(node)?;
+        stylo_cv_prop(&cv, property)
     }
 
     fn sand_prop(sand: &SandStyles, style: StyleId, property: &str) -> Option<String> {

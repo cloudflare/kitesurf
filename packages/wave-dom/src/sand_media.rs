@@ -110,7 +110,8 @@ pub fn invalidate_viewport_unit_styles(doc: &Document, styles: &DocumentStyles) 
 pub fn recascade_styles(doc: &Document, styles: &DocumentStyles) -> Vec<NodeId> {
     doc.iter_nodes()
         .filter(|&(node, links)| {
-            links.kind == NodeKind::Element && styles.style_for(node.index() as usize) != StyleId::INITIAL
+            links.kind == NodeKind::Element
+                && styles.style_for(node.index() as usize) != StyleId::INITIAL
         })
         .map(|(node, _)| node)
         .collect()

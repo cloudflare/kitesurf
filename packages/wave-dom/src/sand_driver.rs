@@ -18,7 +18,7 @@ use sand::cascade::{resolve_env, DocumentStyles};
 use sand::computed::{StyleId, StylePool};
 use sand::dom::{DefaultFontMetrics, ElementState as SandState, NodeId as SandNodeId};
 use sand::limits::StyleLimits;
-use sand::properties::{property_meta, PropertyId};
+use sand::properties::property_meta;
 use sand::selectors::invalidation::{Change as SandChange, DirtyMark};
 use sand::selectors::{matches_selector_list, MatchContext, PseudoElement as SandPseudo, SelectorList};
 
@@ -117,6 +117,15 @@ impl SandStyles {
     /// Notes an attribute change on `node`.
     pub fn note_attr_change(&mut self, doc: &Document, node: WaveNodeId, name: &str) {
         self.note_change(doc, node, SandChange::Attr(name));
+        let reads = self
+            .sheets
+            .index()
+            .decl_attr_names
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(name));
+        if reads {
+            self.mark(node, Reach::SelfOnly);
+        }
     }
 
     /// Notes an element state change on `node`.

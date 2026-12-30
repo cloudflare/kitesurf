@@ -64,6 +64,46 @@ impl<'a> SandDom<'a> {
     }
 }
 
+/// A defined state of `dir`, as the attribute gives it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DirState {
+    Ltr,
+    Rtl,
+    Auto,
+}
+
+impl SandDom<'_> {
+    /// The defined `dir` state of `node`, if the attribute sets one.
+    pub(crate) fn dir_state(&self, node: NodeId) -> Option<DirState> {
+        let value = self.attr_value(node, "dir")?;
+        if value.eq_ignore_ascii_case("ltr") {
+            Some(DirState::Ltr)
+        } else if value.eq_ignore_ascii_case("rtl") {
+            Some(DirState::Rtl)
+        } else if value.eq_ignore_ascii_case("auto") {
+            Some(DirState::Auto)
+        } else {
+            None
+        }
+    }
+
+    /// The direction the element sets for itself, if any.
+    pub(crate) fn own_dir(&self, node: NodeId) -> Option<&'static str> {
+        let rtl = sand::selectors::own_direction(self, node)?;
+        Some(if rtl { "rtl" } else { "ltr" })
+    }
+}
+
+/// The defined `dir` state of `node`, if the attribute sets one.
+pub(crate) fn dir_state(doc: &Document, node: WaveNodeId) -> Option<DirState> {
+    SandDom::new(doc).dir_state(NodeId(node.index()))
+}
+
+/// The direction the element sets for itself, if any.
+pub(crate) fn own_dir(doc: &Document, node: WaveNodeId) -> Option<&'static str> {
+    SandDom::new(doc).own_dir(NodeId(node.index()))
+}
+
 fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);

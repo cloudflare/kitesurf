@@ -17,6 +17,10 @@ fn set_class(doc: &mut Document, node: WaveNodeId, name: &str) {
     );
 }
 
+fn set_attr(doc: &mut Document, node: WaveNodeId, name: &str, value: &str) {
+    doc.set_attr(node, LocalName::from(name), NamespaceId::None, None, value);
+}
+
 fn by_id(doc: &Document, id: &str) -> WaveNodeId {
     doc.get_element_by_id(id).expect(id)
 }
@@ -409,7 +413,7 @@ fn container_restyle_only_marks_changed_containers() {
 #[test]
 fn lazy_pseudo_style_resolves_on_demand() {
     let html = "<style>.a::before{content:\"x\";color:red}</style><div id=t class=a></div>";
-    let (mut doc_s, mut doc_n, mut sand) = both(html);
+    let (doc_s, doc_n, mut sand) = both(html);
     let t_s = by_id(&doc_s, "t");
     let t_n = by_id(&doc_n, "t");
     let pseudo = sand::selectors::PseudoElement::Before;
@@ -653,4 +657,75 @@ fn released_and_reused_id_starts_no_transition() {
         Some("rgb(255, 0, 0)".to_owned())
     );
     assert!(transitions_for(&sand, new).is_empty());
+}
+
+fn cv_prop(cv: &style::properties::ComputedValues, property: &str) -> Option<String> {
+    use style::properties::{PropertyDeclarationId, PropertyId};
+    let Ok(PropertyId::NonCustom(id)) = PropertyId::parse_unchecked_for_testing(property) else {
+        return None;
+    };
+    let longhand = id.unaliased().as_longhand()?;
+    Some(cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand)))
+}
+
+#[test]
+fn attr_reads_restyle_and_match_stylo() {
+    for (rules, inline, pseudo) in [
+        ("#t{width:attr(data-w px)}", "", false),
+        ("", "width:attr(data-w px)", false),
+        ("#t::before{content:\"\";width:attr(data-w px)}", "", true),
+    ] {
+        let html = format!(
+            "<!doctype html><style>{rules}</style><div id=t data-w=10 style='{inline}'></div>"
+        );
+        let (mut doc_s, mut doc_n, mut sand) = both(&html);
+        let (t_s, t_n) = (by_id(&doc_s, "t"), by_id(&doc_n, "t"));
+        set_attr(&mut doc_s, t_s, "data-w", "20");
+        set_attr(&mut doc_n, t_n, "data-w", "20");
+        sand.note_attr_change(&doc_n, t_n, "data-w");
+        doc_s.resolve_styles();
+        sand.resolve(&doc_n, 0.0);
+        let case = format!("{rules} {inline}");
+        if pseudo {
+            let cv = doc_s.probe_pseudo_style(t_s, style::selector_parser::PseudoElement::Before);
+            let style = sand.pseudo_style_of(&doc_n, t_n, sand::selectors::PseudoElement::Before);
+            let width = sand
+                .styles
+                .pool
+                .serialize_property(style.expect("style"), "width");
+            assert_eq!(width, cv_prop(&cv.expect("cv"), "width"), "{case}");
+        } else {
+            let width = (
+                stylo_prop(&doc_s, t_s, "width"),
+                sand_prop(&sand, t_n, "width"),
+            );
+            assert_eq!(width.0, width.1, "{case}");
+        }
+        set_attr(&mut doc_n, t_n, "data-z", "x");
+        sand.note_attr_change(&doc_n, t_n, "data-z");
+        sand.resolve(&doc_n, 0.0);
+        assert!(sand.take_restyled().is_empty(), "{case} unread attr");
+    }
+}
+
+#[test]
+fn changed_fixed_cbs_match_stylo() {
+    let html = "<style>#t{color:blue}#t.hot{transform:rotate(1deg)}\
+        #u{contain:paint}#u.hot{color:red}</style><div id=t></div><div id=u></div>";
+    let (mut doc_s, mut doc_n, mut sand) = both(html);
+    let (t_s, t_n) = (by_id(&doc_s, "t"), by_id(&doc_n, "t"));
+    let (u_s, u_n) = (by_id(&doc_s, "u"), by_id(&doc_n, "u"));
+    let old = doc_s.computed_style(t_s).expect("style");
+    for (s, n) in [(t_s, t_n), (u_s, u_n)] {
+        set_class(&mut doc_s, s, "hot");
+        set_class(&mut doc_n, n, "hot");
+        sand.note_class_change(&doc_n, n, None, Some("hot"));
+    }
+    doc_s.resolve_styles();
+    sand.resolve(&doc_n, 0.0);
+    let report = sand.take_restyled();
+    let changed = crate::sand_damage::changed_fixed_cbs(&doc_n, &sand.styles.pool, &report);
+    let new = doc_s.computed_style(t_s).expect("style");
+    let t_changed = crate::establishes_fixed_cb(&old) != crate::establishes_fixed_cb(&new);
+    assert_eq!(changed, if t_changed { vec![t_n] } else { Vec::new() });
 }

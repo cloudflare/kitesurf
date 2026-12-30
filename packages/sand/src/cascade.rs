@@ -4889,16 +4889,6 @@ pub(crate) fn contains_font_relative_unit(text: &str) -> bool {
     false
 }
 
-/// Whether declaration text may use a container query length unit such as `cqw`.
-fn contains_cq_unit(text: &str) -> bool {
-    // `q` is rare in CSS, so most text needs only the byte search.
-    has_either_byte(text.as_bytes(), b'q', b'Q')
-        && text
-            .as_bytes()
-            .windows(2)
-            .any(|pair| pair.eq_ignore_ascii_case(b"cq"))
-}
-
 /// Whether any rule declaration in the index may call sibling-index() or sibling-count().
 fn index_uses_sibling_values(index: &RuleIndex) -> bool {
     index.has_sibling_func

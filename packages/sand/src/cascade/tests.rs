@@ -1544,7 +1544,6 @@ fn height_units_skip_inline_size_container() {
 
 #[test]
 fn cq_units_disable_container_sharing_and_pruning() {
-    assert!(contains_cq_unit("width: 50cqw") && !contains_cq_unit("width: 50px"));
     let mut dom = TestDom::new();
     let root = dom.root();
     let a = element(&mut dom, root, "div", &[("class", "box")]);

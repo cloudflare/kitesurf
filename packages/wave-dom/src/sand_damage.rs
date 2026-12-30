@@ -6,20 +6,21 @@
 //! Callers switch later; nothing calls these yet.
 #![allow(dead_code)]
 
+use sand::cascade::changes::Restyled;
 use sand::cascade::damage::{style_damage as sand_style_damage, StyleDamage};
 use sand::cascade::DocumentStyles;
 use sand::computed::bg_filters::BgImage;
 use sand::computed::{
     BlendMode, ComputedBox, Content, CustomPropsId, DisplayMode, ExtId, FontFamilyId, RareLayoutId,
     StyleId, StylePool, FLAG_COLOR_SCHEME_MASK, FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL,
-    FLAG_RESOLVED, FLAG_WEBKIT_BOX, FLAG_ZOOMED,
+    FLAG_PAGE_LOOK, FLAG_RESOLVED, FLAG_WEBKIT_BOX, FLAG_ZOOMED,
 };
 use sand::properties::ext::ExtValue;
 use sand::properties::{
     property_meta, PropertyId as Prop, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_SIZE,
 };
 use sand::selectors::PseudoElement;
-use crate::Damage;
+use crate::{Damage, Document, NodeId};
 
 type PseudoSet = [Option<StyleId>; 3];
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -306,8 +307,34 @@ pub(crate) fn uses_color_scheme(pool: &StylePool, style: StyleId) -> bool {
     let rare = pool.rare_layout(box_.rare_layout);
     box_.flags & FLAG_COLOR_SCHEME_MASK != 0 || rare.color_scheme != FontFamilyId(0)
 }
-pub(crate) fn style_reads_attr(_pool: &StylePool, _style: StyleId, _name: &str) -> bool {
-    false
+/// Whether the page itself gives `style` a border or a background.
+pub(crate) fn style_has_page_look(pool: &StylePool, style: StyleId) -> bool {
+    pool.get(style).flags & FLAG_PAGE_LOOK != 0
+}
+/// The elements that started or stopped to contain fixed boxes, from a restyle report.
+pub(crate) fn changed_fixed_cbs(
+    doc: &Document,
+    pool: &StylePool,
+    restyled: &[Restyled],
+) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for entry in restyled {
+        if entry.pseudo.is_some() || entry.old == StyleId::INITIAL {
+            continue;
+        }
+        let Some(generation) = doc.node_slot_generation(entry.node.0) else {
+            continue;
+        };
+        let Some(node) = NodeId::from_parts(entry.node.0, generation) else {
+            continue;
+        };
+        let old = establishes_fixed_cb(pool, entry.old);
+        let new = entry.new != StyleId::INITIAL && establishes_fixed_cb(pool, entry.new);
+        if old != new {
+            out.push(node);
+        }
+    }
+    out
 }
 pub(crate) fn display_is_none(pool: &StylePool, style: StyleId) -> bool {
     pool.get(style).display == DisplayMode::None

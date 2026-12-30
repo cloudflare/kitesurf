@@ -18,6 +18,7 @@ pub mod serialize;
 #[cfg(test)]
 mod tests;
 
+pub use directionality::own_direction;
 pub use invalidation::{InvalidationScope, RuleFeatureSet};
 pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
