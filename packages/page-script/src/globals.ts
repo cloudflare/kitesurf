@@ -5728,6 +5728,22 @@ export function installGlobals(
         });
       } catch {}
     }
+    // Workerd's worker-scope constructors leak through the global chain; a window has none.
+    for (const name of [
+      "WorkerGlobalScope",
+      "DedicatedWorkerGlobalScope",
+      "SharedWorkerGlobalScope",
+      "ServiceWorkerGlobalScope",
+    ]) {
+      try {
+        Object.defineProperty(globalThis, name, {
+          value: undefined,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      } catch {}
+    }
   } else {
     delete globalThis.document;
     delete globalThis.window;
