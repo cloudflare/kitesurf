@@ -494,7 +494,7 @@ pub fn descriptor_css(name: &str, value: &str) -> Option<String> {
 fn system_css(system: System) -> String {
     match system {
         System::Cyclic => "cyclic".to_owned(),
-        System::Fixed(value) if value == 1 => "fixed".to_owned(),
+        System::Fixed(1) => "fixed".to_owned(),
         System::Fixed(value) => format!("fixed {value}"),
         System::Symbolic => "symbolic".to_owned(),
         System::Alphabetic => "alphabetic".to_owned(),

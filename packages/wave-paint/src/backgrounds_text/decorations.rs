@@ -55,20 +55,20 @@ pub(crate) struct DecorationRun {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct DecorationList {
+pub(crate) struct DecorationList {
     inline: [Option<DecorationRun>; 2],
     spill: Vec<DecorationRun>,
 }
 
 impl DecorationList {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inline: [None, None],
             spill: Vec::new(),
         }
     }
 
-    pub(super) fn push(&mut self, run: DecorationRun) {
+    pub(crate) fn push(&mut self, run: DecorationRun) {
         if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(run);
         } else {
@@ -76,7 +76,7 @@ impl DecorationList {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.inline.iter().all(Option::is_none) && self.spill.is_empty()
     }
 
@@ -108,7 +108,7 @@ pub(crate) fn is_html_table_element(doc: &Document, node: NodeId) -> bool {
     })
 }
 
-pub(super) fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationList {
+pub(crate) fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationList {
     let mut decorations = DecorationList::new();
     if let Some(spec) = decoration {
         decorations.push(DecorationRun {

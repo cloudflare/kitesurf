@@ -32,7 +32,7 @@ use crate::style_extract::{resolve_box_element, resolve_element_node};
 use crate::GlyphRunStyle;
 
 /// Whether the inline chain around `start` has a filter, cached per node.
-pub fn inline_chain_has_filter(
+pub(crate) fn inline_chain_has_filter(
     ctx: &LinePaintContext<'_>,
     doc: &Document,
     styles: &DocumentStyles,
@@ -61,7 +61,7 @@ pub fn inline_chain_has_filter(
 }
 
 /// One step of the inline effect chain of `id`.
-pub fn inline_effect_step(
+pub(crate) fn inline_effect_step(
     styles: &DocumentStyles,
     doc: &Document,
     id: NodeId,
@@ -87,7 +87,7 @@ pub fn inline_effect_step(
 }
 
 /// The effects of the inline ancestors of `start_node`, outermost first.
-pub fn inline_effect_specs(
+pub(crate) fn inline_effect_specs(
     ctx: &LinePaintContext<'_>,
     styles: &DocumentStyles,
     start_node: NodeId,
@@ -150,7 +150,7 @@ pub fn inline_effect_specs(
 }
 
 /// The effects of `origin` and its inline ancestors, with `style` applied last.
-pub fn pseudo_effect_specs(
+pub(crate) fn pseudo_effect_specs(
     ctx: &LinePaintContext<'_>,
     styles: &DocumentStyles,
     origin: NodeId,
@@ -308,7 +308,7 @@ pub fn first_line_run_style<D: sand::dom::DomView>(
 }
 
 /// The resolved paint style of a text run in `item`.
-pub fn resolve_text_run_style<D: sand::dom::DomView>(
+pub(crate) fn resolve_text_run_style<D: sand::dom::DomView>(
     ctx: &LinePaintContext<'_>,
     resolver: &mut PseudoResolver<'_, D>,
     generated: Option<&GeneratedText>,

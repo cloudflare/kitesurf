@@ -37,13 +37,18 @@ fn timing_matches_stylo() {
         let theirs = stylo::parse_timing(timing, easing).expect("stylo timing");
         let a = computed_timing(&ours, local, rate);
         let b = stylo::computed_timing(&theirs, local, rate);
-        assert!(same_phase(a.phase, b.phase), "{easing} {local}");
-        assert_eq!(a.active_duration, b.active_duration, "{easing} {local}");
-        assert_eq!(a.end_time, b.end_time, "{easing} {local}");
-        assert_eq!(a.current_iteration, b.current_iteration, "{easing} {local}");
+        assert!(same_phase(a.phase, b.phase), "{easing} {local:?}");
+        assert_eq!(a.active_duration, b.active_duration, "{easing} {local:?}");
+        assert_eq!(a.end_time, b.end_time, "{easing} {local:?}");
+        assert_eq!(
+            a.current_iteration, b.current_iteration,
+            "{easing} {local:?}"
+        );
         match (a.progress, b.progress) {
-            (Some(x), Some(y)) => assert!((x - y).abs() < 1e-6, "{easing} {local}: {x} vs {y}"),
-            (x, y) => assert_eq!(x, y, "{easing} {local}"),
+            (Some(x), Some(y)) => {
+                assert!((x - y).abs() < 1e-6, "{easing} {local:?}: {x} vs {y}")
+            }
+            (x, y) => assert_eq!(x, y, "{easing} {local:?}"),
         }
     }
 }
@@ -65,7 +70,10 @@ fn occurrence_ordinals_match_stylo() {
     for names in [vec!["a"], vec!["a", "b", "a"], vec!["a", "a", "a"]] {
         let atoms: Vec<Atom> = names.iter().map(|n| Atom::from(*n)).collect();
         let ours = occurrence_ordinals(names.iter().copied());
-        assert_eq!(ours, stylo::occurrence_ordinals(atoms.iter()));
+        assert_eq!(
+            ours,
+            crate::style::transitions::occurrence_ordinals(atoms.iter())
+        );
     }
 }
 

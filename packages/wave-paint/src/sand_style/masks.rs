@@ -474,7 +474,7 @@ fn border_image_source(
 
 /// Resolve the border image of a Sand style into the shared paint spec.
 #[allow(clippy::too_many_arguments)]
-pub fn extract_border_image(
+pub(crate) fn extract_border_image(
     pool: &StylePool,
     style: StyleId,
     node: Option<NodeId>,

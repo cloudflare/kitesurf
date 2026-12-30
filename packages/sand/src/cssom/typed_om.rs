@@ -51,7 +51,7 @@ pub fn parse_typed_style_value(
     let values = if contains_substitution(text) {
         vec![TypedValue::Unparsed(unparsed_segments(text, limits))]
     } else if property == PropertyId::Transform {
-        vec![reify_transform(text, limits).map_or_else(|| generic(), TypedValue::Transform)]
+        vec![reify_transform(text, limits).map_or_else(&generic, TypedValue::Transform)]
     } else if single_ident(text, limits)
         && (parse_css_wide(text).is_some()
             || !matches!(

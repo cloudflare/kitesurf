@@ -13,7 +13,12 @@ fn hidden_by_itself_matches_stylo() {
     let html = "<div id=\"a\"></div><div id=\"b\" style=\"display:none\"></div>\
         <script id=\"c\"></script><style id=\"d\"></style>";
     let (doc, styles) = styled_by_both(html);
-    for (sel, expected) in [("#a", 0), ("#b", NO_BOX), ("#c", NO_TEXT), ("#d", NO_TEXT)] {
+    for (sel, expected) in [
+        ("#a", 0),
+        ("#b", NO_BOX),
+        ("#c", NO_BOX | NO_TEXT),
+        ("#d", NO_BOX | NO_TEXT),
+    ] {
         let node = find(&doc, sel);
         let stylo = doc.stylo_data(node).expect("data").borrow().styles.clone();
         let no_box = stylo
@@ -26,7 +31,7 @@ fn hidden_by_itself_matches_stylo() {
 
 #[test]
 fn read_pseudo_matches_stylo() {
-    let html = "<style>#a::before{content:\"hi\"}#b::after{content:none}</style>\
+    let html = "<style>#a::before{content:\"hi\"}#b::after{content:\"\"}</style>\
         <div id=\"a\"></div><div id=\"b\"></div>";
     let (doc, styles) = styled_by_both(html);
     let a = find(&doc, "#a");

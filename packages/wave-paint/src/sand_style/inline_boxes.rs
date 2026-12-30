@@ -6,6 +6,8 @@
 
 use sand::cascade::DocumentStyles;
 use sand::computed::{LengthPctAuto, StyleId, StylePool};
+use sand::properties::ext::ExtValue;
+use sand::properties::PropertyId;
 use wave_dom::NodeId;
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 use wave_layout::view::{LayoutView, Piece};
@@ -17,6 +19,8 @@ use super::box_styles::PseudoBox;
 use super::inline_text;
 use super::masks;
 use super::replaced;
+use super::text_runs::{inline_ancestor_opacity, pseudo_effect_specs};
+use crate::backgrounds_text::line_box::{paint_with_inline_effects, LineInlineCache};
 use crate::backgrounds_text::{self as bt, paint_backgrounds, LinePaintContext};
 use crate::borders_shadows as bs;
 use crate::style_extract::{padding_clip_elliptical_radii_from, resolve_element_node};
@@ -312,11 +316,9 @@ pub(super) fn paint_pseudo_inline_box<S: PaintSink>(
 ) {
     let (origin, style) = (pseudo.origin, pseudo.style);
     let pool = &styles.pool;
-    let effects = inline_text::pseudo_effect_specs(ctx, styles, origin, Some(style), target, cache);
+    let effects = pseudo_effect_specs(ctx, styles, origin, Some(style), target, cache);
     let ancestor_opacity = match ctx.frag_node {
-        Some(_) => {
-            inline_text::inline_ancestor_opacity(ctx, styles, Some(origin), &mut cache.opacity)
-        }
+        Some(_) => inline_ancestor_opacity(ctx, styles, Some(origin), &mut cache.opacity),
         None => 1.0,
     };
     let alpha = pool.paint(pool.get(style).paint).opacity * ancestor_opacity * ctx.opacity;

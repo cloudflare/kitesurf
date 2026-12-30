@@ -41,9 +41,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn build_base_frames(&mut self, child_id: Piece, scratch: &mut PlanScratch) -> FrameHead {
-        if self.view.border_box(child_id).is_none() {
-            return None;
-        }
+        self.view.border_box(child_id)?;
         let mut head = None;
         if let Some(parent_id) = self.view.parent(child_id) {
             head = scratch.state.base_head(parent_id).flatten();

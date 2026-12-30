@@ -37,7 +37,7 @@ pub(crate) struct InlinePieceEdges {
 
 /// Total width and height of the pieces of `owner`. One scan serves the whole fragment, because
 /// a long paragraph can have thousands of pieces.
-pub(super) fn inline_piece_total(
+pub(crate) fn inline_piece_total(
     ctx: &LinePaintContext<'_>,
     view: LayoutView,
     piece: Piece,

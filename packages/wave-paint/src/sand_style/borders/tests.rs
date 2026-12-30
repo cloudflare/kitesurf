@@ -67,7 +67,7 @@ fn column_rule_matches_stylo() {
     for css in cases {
         let (_, cv) = stylo(css);
         let expected = sx::extract_column_rule(&cv);
-        let actual = with_sand(css, |pool, style| extract_column_rule(pool, style));
+        let actual = with_sand(css, extract_column_rule);
         match (actual, expected) {
             (Some((aw, ac)), Some((ew, ec))) => {
                 assert!(
@@ -133,7 +133,7 @@ fn border_widths_match_stylo() {
     for css in cases {
         let (_, cv) = stylo(css);
         let expected = sx::computed_border_widths(&cv);
-        let actual = with_sand(css, |pool, style| computed_border_widths(pool, style));
+        let actual = with_sand(css, computed_border_widths);
         assert_edges(actual, expected, css);
     }
 }
@@ -175,7 +175,7 @@ fn corner_shapes_match_stylo() {
     for css in cases {
         let (_, cv) = stylo(css);
         let expected = sx::border_corner_shapes(&cv);
-        let actual = with_sand(css, |pool, style| border_corner_shapes(pool, style));
+        let actual = with_sand(css, border_corner_shapes);
         for (index, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
             assert_shape(*a, *e, &format!("{css} corner {index}"));
         }
@@ -230,7 +230,7 @@ fn outlines_match_stylo() {
     for css in cases {
         let (_, cv) = stylo(css);
         let expected = sx::extract_outline(&cv);
-        let actual = with_sand(css, |pool, style| extract_outline(pool, style));
+        let actual = with_sand(css, extract_outline);
         match (actual, expected) {
             (Some(a), Some(e)) => assert!(
                 close(a.width, e.width)
@@ -260,7 +260,7 @@ fn background_color_matches_stylo() {
             &cv.get_background().background_color,
             &sx::current_color(&cv),
         );
-        let actual = with_sand(css, |pool, style| background_color(pool, style));
+        let actual = with_sand(css, background_color);
         assert_eq!(actual, expected, "{css}");
     }
 }

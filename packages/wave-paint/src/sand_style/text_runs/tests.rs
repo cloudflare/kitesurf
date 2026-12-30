@@ -12,7 +12,7 @@ use style::selector_parser::PseudoElement as StyloPseudo;
 use wave_dom::sand_dom::{styled_by_both, SandDom};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::LineItem;
-use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::geometry::PhysicalPoint;
 
 fn find(doc: &Document, selector: &str) -> NodeId {
     doc.query_selector(doc.root(), selector)

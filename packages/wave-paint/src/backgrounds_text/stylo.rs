@@ -89,7 +89,7 @@ pub(crate) fn inline_chain_has_filter(
     Some(has)
 }
 
-pub(super) fn compute_run_cull_reach(
+pub(crate) fn compute_run_cull_reach(
     ctx: &LinePaintContext<'_>,
     doc: &Document,
     node_id: Option<NodeId>,
@@ -129,7 +129,7 @@ pub(super) fn compute_run_cull_reach(
     }
 }
 
-pub(super) fn decoration_cull_reach(
+pub(crate) fn decoration_cull_reach(
     ctx: &LinePaintContext<'_>,
     doc: &Document,
     item: &LineItem,
@@ -187,7 +187,7 @@ pub(super) fn decoration_cull_reach(
     }
 }
 
-pub(super) fn pseudo_effect_specs(
+pub(crate) fn pseudo_effect_specs(
     ctx: &LinePaintContext<'_>,
     origin: NodeId,
     cv: Option<&ComputedValues>,
@@ -210,7 +210,7 @@ pub(crate) fn box_opacity(cv: &ComputedValues) -> f32 {
     cv.get_effects().opacity.clamp(0.0, 1.0)
 }
 
-pub(super) fn inline_ancestor_opacity(
+pub(crate) fn inline_ancestor_opacity(
     ctx: &LinePaintContext<'_>,
     nearest: Option<NodeId>,
     cache: &mut FxHashMap<NodeId, f32>,
@@ -276,7 +276,7 @@ pub(crate) fn is_inline_level_style(cv: &style::properties::ComputedValues) -> b
     !display.is_none() && display.outside() == DisplayOutside::Inline
 }
 
-pub(super) fn inline_effect_step(
+pub(crate) fn inline_effect_step(
     doc: &Document,
     id: NodeId,
     candidate_rect: PhysicalRect,
@@ -792,7 +792,7 @@ fn resolve_generated_text(
 
 /// Resolve the pseudo-element behind `item`, keeping the last one in `last`: a nested
 /// `::first-letter` costs a cascade, and one box yields a run per font and per line.
-pub(super) fn generated_text_for<'a>(
+pub(crate) fn generated_text_for<'a>(
     ctx: &LinePaintContext<'_>,
     frag_box_id: Option<BoxId>,
     item: &LineItem,
@@ -889,7 +889,7 @@ fn first_line_run_style(
     parent_style
 }
 
-pub(super) fn resolve_text_run_style(
+pub(crate) fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
     generated: Option<&GeneratedText>,
     item: &LineItem,
@@ -1085,6 +1085,7 @@ pub(crate) fn text_clip_layers(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn text_clip_background(
     ctx: &LinePaintContext<'_>,
     view: LayoutView,
@@ -1157,7 +1158,7 @@ fn element_has_text_clip(
     found
 }
 
-pub(super) fn text_clip_may_apply(
+pub(crate) fn text_clip_may_apply(
     ctx: &LinePaintContext<'_>,
     item: &LineItem,
     generated: Option<&GeneratedText>,

@@ -254,7 +254,7 @@ fn computed_font_size(pool: &StylePool, style: StyleId) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub fn collect_stamps(
     doc: &Document,
-    node: NodeId,
+    _node: NodeId,
     element: &ElementData,
     nesting: usize,
     pool: &StylePool,

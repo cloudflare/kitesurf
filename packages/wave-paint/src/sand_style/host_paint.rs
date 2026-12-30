@@ -119,7 +119,7 @@ pub fn reach_into_content(styles: &DocumentStyles, id: NodeId) -> Option<f64> {
 fn length_px(value: LengthPct) -> Option<f32> {
     match value {
         LengthPct::Px(px) => Some(px),
-        LengthPct::Calc { px, pct } if pct == 0.0 => Some(px),
+        LengthPct::Calc { px, pct: 0.0 } => Some(px),
         _ => None,
     }
 }

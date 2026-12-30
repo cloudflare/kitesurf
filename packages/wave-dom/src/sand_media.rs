@@ -5,7 +5,7 @@
 use sand::cascade::DocumentStyles;
 use sand::computed::StyleId;
 use sand::conditional::{changed_media_selectors, eval_media_query_list};
-use sand::dom::{DefaultMediaEnv, DomView, MediaEnv, MediaType};
+use sand::dom::{DefaultMediaEnv, MediaEnv, MediaType};
 use sand::limits::StyleLimits;
 use sand::selectors::{matches_selector_list, parse_selector_list, MatchContext, SelectorList};
 use sand::NodeId as SandNodeId;

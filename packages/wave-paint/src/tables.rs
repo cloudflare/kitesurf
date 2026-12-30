@@ -21,7 +21,7 @@ pub(super) fn has_collapsed_table_ancestor(view: LayoutView, doc: &Document, pie
         }
         if let Some(node) = view.node(piece) {
             if let Some(cv) = doc.primary_styles(node) {
-                if borders_shadows::is_collapsed_table_style(&*cv) {
+                if borders_shadows::is_collapsed_table_style(&cv) {
                     return true;
                 }
             }
@@ -171,7 +171,7 @@ fn paint_table_column_box<S: PaintSink>(
     }
     let radii = [borders_shadows::CornerRadius::ZERO; 4];
     let layers = style_extract::extract_background_layers_with_viewport(
-        &*cv,
+        &cv,
         Some(node),
         bounds,
         bounds,

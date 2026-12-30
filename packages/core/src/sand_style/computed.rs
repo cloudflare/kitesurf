@@ -53,7 +53,7 @@ pub fn element_styles(doc: &Document, styles: &DocumentStyles, node: NodeId) -> 
     if !connected_to_document(doc, node) {
         return None;
     }
-    Some(styles.style_for(node.index()))
+    Some(styles.style_for(node.index() as usize))
 }
 
 /// Whether the node's flat-tree parent chain reaches the document root.
@@ -102,7 +102,7 @@ pub fn computed_pseudo_props(
     let Some(pseudo) = pseudo_element(pseudo) else {
         return Vec::new();
     };
-    let Some(style) = styles.pseudo_style_for(node.index(), pseudo) else {
+    let Some(style) = styles.pseudo_style_for(node.index() as usize, pseudo) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -153,7 +153,7 @@ fn longhand_context(
     style: StyleId,
 ) -> LonghandContext {
     LonghandContext::new(&doc.dom, node, &styles.pool, style, |id| {
-        Some(styles.style_for(id.index()))
+        Some(styles.style_for(id.index() as usize))
     })
 }
 

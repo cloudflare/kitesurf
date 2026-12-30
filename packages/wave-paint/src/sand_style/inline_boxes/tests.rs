@@ -1,11 +1,15 @@
 use super::*;
 use crate::backgrounds_text::LinePaintContext;
-use crate::borders_shadows::{paint_borders, paint_box_shadows, shadow_radii, OutsetShadowClip};
+use crate::borders_shadows::{
+    paint_borders, paint_box_shadows, shadow_radii, CornerRadius, OutsetShadowClip,
+};
 use crate::style_extract as st;
+use crate::Rgba8;
 use sand::selectors::PseudoElement;
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 use style::values::computed::{Length, Margin};
+use wave_dom::Document;
 use wave_layout::fragment::{FragmentInit, FragmentTree};
 use wave_layout::geometry::PhysicalPoint;
 use wave_layout::view::LayoutView;
@@ -166,7 +170,7 @@ fn inset_shadows_match_stylo() {
         let radii = st::border_radii(&cv, target);
         let shadows = st::extract_box_shadows(&cv, target, radii);
         if shadows.iter().any(|shadow| shadow.inset) {
-            let border = st::computed_border_widths(&cv);
+            let border = edges.border;
             let padding = PhysicalRect {
                 x: target.x + border.left,
                 y: target.y + border.top,
@@ -182,6 +186,7 @@ fn inset_shadows_match_stylo() {
                 &shadows,
                 Some(true),
                 Some(crate::elliptical_radii_xy(padding_radii)),
+                OutsetShadowClip::ToBorderShape,
             );
         }
         assert_eq!(sink.shadows, expected.shadows, "{html}");
@@ -227,7 +232,10 @@ fn inline_box_paint_matches_stylo_values() {
             1.0,
             piece,
         );
-        if bt::stylo::visibility_hidden(&cv) {
+        if !matches!(
+            cv.get_inherited_box().visibility,
+            style::values::computed::Visibility::Visible
+        ) {
             assert!(sink.fills.is_empty() && sink.parts.is_empty(), "{html}");
             continue;
         }
@@ -244,7 +252,7 @@ fn inline_box_paint_matches_stylo_values() {
             let spec = st::extract_border_spec_with_radii(&cv, edges.border, edges.radii);
             paint_borders(&mut expected, target, &spec);
         }
-        assert_eq!(sink.fills.len() >= expected.fills.len(), true, "{html}");
+        assert!(sink.fills.len() >= expected.fills.len(), "{html}");
         let has_border = sink.parts.contains(&PaintPartKind::Border);
         let expected_border = !expected.fills.is_empty();
         assert_eq!(has_border, expected_border, "{html}");

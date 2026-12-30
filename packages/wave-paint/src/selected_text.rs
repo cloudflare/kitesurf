@@ -179,9 +179,7 @@ pub(crate) fn source_text<'a, 'b>(
         return None;
     };
     let node = (*node_id)?;
-    if doc.text(node).is_none() {
-        return None;
-    }
+    doc.text(node)?;
     if last.as_ref().is_none_or(|text| text.node != node) {
         *last = Some(SourceText::new(doc, node, selection, wants_text));
     }

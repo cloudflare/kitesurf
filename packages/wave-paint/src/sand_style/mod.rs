@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Reads what paint needs from a style that Sand computed.
+#![allow(dead_code)]
 
 pub mod backgrounds;
 pub mod borders;

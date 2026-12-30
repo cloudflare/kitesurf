@@ -110,7 +110,7 @@ pub fn should_suppress_empty_table_part(
 }
 
 fn table_part_has_cell_fragment(
-    doc: &Document,
+    _doc: &Document,
     view: LayoutView,
     root: Piece,
     styles: &DocumentStyles,
@@ -304,7 +304,7 @@ fn check_cell_element_child(
 }
 
 /// Collapsed-model border edges of a Sand style, in top, right, bottom, left order.
-pub fn border_edges_from_cv(pool: &StylePool, style: StyleId) -> [CollapsedEdge; 4] {
+pub(crate) fn border_edges_from_cv(pool: &StylePool, style: StyleId) -> [CollapsedEdge; 4] {
     let box_ = pool.get(style);
     let paint = pool.paint(box_.paint);
     std::array::from_fn(|index| {
