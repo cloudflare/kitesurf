@@ -4,27 +4,27 @@
 
 //! HTMLButtonElement, HTMLFormElement, shared reflection helpers and SVG rect ctor bindings.
 
-use markup5ever::LocalName;
 use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::events::TargetKey;
-use crate::state::{with_state, with_state_mut};
+use crate::state::with_state;
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::event_target::dispatch_event_on;
-use super::forms::{control_check_validity, form_controls, form_validate, nearest_form};
-use super::helpers::{
-    arg, arg_i32, arg_str, arg_webidl_u32, attr_exists, attr_reflect_get, attr_string, element_tag,
-    node_list_value, remove_attr_raw, resolve_url_attr, set_attr_raw, set_prop, str_of, str_value,
-    this_node, throw_dom_exception, wrap_node, wrap_opt,
+use super::forms::{
+    control_check_validity, form_action_url, form_controls, form_validate, nearest_form,
 };
-use super::html_element::{input_type_of, parse_html_integer};
+use super::helpers::{
+    arg, arg_i32, arg_str, arg_webidl_u32, attr_reflect_get, attr_string, node_list_value,
+    remove_attr_raw, resolve_url_attr, set_attr_raw, set_prop, str_of, str_value, this_node,
+    throw_dom_exception, wrap_node, wrap_opt,
+};
+use super::html_element::parse_html_integer;
 use super::macros::{attr_string_getter, attr_string_setter};
 use super::named_props::sync_named_after_attr;
-use super::select::{select_apply_selected_index, select_options};
 
 pub(super) const REFERRER_POLICY_KEYWORDS: &[&str] = &[
     "no-referrer",
@@ -592,12 +592,7 @@ pub(super) fn button_form_action_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let action = resolve_url_attr(vm, node, "formaction");
-    let action = if action.is_empty() {
-        with_state(|s| s.url.to_string())
-    } else {
-        action
-    };
+    let action = form_action_url(vm, node, "formaction");
     Ok(str_value(vm, &action))
 }
 pub(super) fn button_form_get(
@@ -791,75 +786,6 @@ pub(super) fn form_request_submit(
     }
     let target_val = wrap_node(vm, node);
     let _ = dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event);
-    Ok(Value::UNDEFINED)
-}
-
-fn reset_select_control(vm: &mut Vm, control: NodeId) {
-    let options = select_options(vm, control);
-    let multiple = attr_exists(vm, control, "multiple");
-    if multiple {
-        for &opt in &options {
-            let selected = attr_exists(vm, opt, "selected");
-            if selected {
-                let local = LocalName::from("selected");
-                with_state_mut(|s| {
-                    s.page.set_attribute(opt, local, "");
-                });
-            } else {
-                remove_attr_raw(vm, opt, "selected");
-            }
-        }
-    } else {
-        let mut index = -1;
-        for (i, &opt) in options.iter().enumerate() {
-            if attr_exists(vm, opt, "selected") {
-                index = i as i32;
-                break;
-            }
-        }
-        if index < 0 && !options.is_empty() {
-            index = 0;
-        }
-        select_apply_selected_index(vm, control, &options, index);
-    }
-}
-
-pub(super) fn reset_form_controls(vm: &mut Vm, form: NodeId) {
-    let controls = form_controls(vm, form);
-    for control in controls {
-        let tag = element_tag(vm, control);
-        match tag.as_str() {
-            "input" => {
-                let ty = input_type_of(vm, control);
-                if ty == "checkbox" || ty == "radio" {
-                    let default_checked = attr_exists(vm, control, "checked");
-                    with_state_mut(|s| s.page.set_input_checked(control, default_checked));
-                } else {
-                    let default_value = attr_string(vm, control, "value").unwrap_or_default();
-                    with_state_mut(|s| s.page.set_input_value(control, &default_value));
-                }
-            }
-            "textarea" => {
-                let default_value = with_state(|s| s.page.text_content(control));
-                with_state_mut(|s| s.page.set_input_value(control, &default_value));
-            }
-            "select" => reset_select_control(vm, control),
-            _ => {}
-        }
-    }
-}
-
-pub(super) fn form_reset(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let not_canceled = dispatch_form_event(vm, host, node, "reset");
-    if not_canceled {
-        reset_form_controls(vm, node);
-    }
     Ok(Value::UNDEFINED)
 }
 

@@ -804,9 +804,7 @@ impl WaveWindEngine {
             self.install_bindings(&mut host);
             self.run_init_scripts(&mut host);
             let script_nodes = self.collect_scripts();
-            if !script_nodes.is_empty() {
-                dom_bindings::sync_named_properties(&mut self.realm.vm, &mut host);
-            }
+            dom_bindings::sync_named_properties(&mut self.realm.vm, &mut host);
             for snode in script_nodes {
                 if self.execute_script_node(snode, &mut host) {
                     scripts_executed += 1;

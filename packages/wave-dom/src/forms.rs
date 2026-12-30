@@ -542,6 +542,15 @@ impl Document {
         }
     }
 
+    /// Records whether a page pattern rejects the input, then refreshes its `:invalid` state.
+    pub fn set_control_pattern_invalid(&mut self, node: NodeId, invalid: bool) {
+        if self.element(node).is_none() {
+            return;
+        }
+        self.set_element_state(node, ElementState::INVALID, invalid);
+        self.refresh_element_state(node);
+    }
+
     pub(super) fn note_form_validity_attr(
         &mut self,
         node: NodeId,
@@ -1245,7 +1254,13 @@ pub(super) fn static_element_state(doc: &Document, node: NodeId, el: &ElementDat
             } else {
                 value_empty
             };
+        let pattern_invalid = doc.rare_doc.as_deref().is_some_and(|rare| {
+            rare.dynamic_state
+                .get(&node)
+                .is_some_and(|state| state.contains(ElementState::INVALID))
+        });
         let valid = !missing
+            && !pattern_invalid
             && (name != "input" || is_submit || input_value_is_valid(doc, node, input_type));
         state.insert(if valid {
             ElementState::VALID

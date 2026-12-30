@@ -27,6 +27,7 @@ use super::helpers::{
     set_internal, wrap_node,
 };
 use super::iframe::ensure_ctor_name;
+use super::forms::{nearest_form, sync_form_named_getters};
 
 const MAX_EAGER_DOC_NAMED: usize = 512;
 const NAMED_WINDOW_TAGS: [&str; 5] = ["embed", "form", "img", "object", "iframe"];
@@ -372,12 +373,18 @@ pub(super) fn register_named_subtree(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, 
     if skip_leaf || !is_in_main_document(vm, root) {
         return;
     }
+    if let Some(form) = nearest_form(vm, root) {
+        sync_form_named_getters(vm, host, form);
+    }
     let main_root = with_state(|s| s.page.document_root());
     let doc_val = wrap_node(vm, main_root);
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         register_named_node(vm, host, doc_val, node);
         with_state(|s| s.note_named_tag_node(node));
+        if local_name_string(vm, node).as_deref() == Some("form") {
+            sync_form_named_getters(vm, host, node);
+        }
         let mut child = first_child_of(vm, node);
         while let Some(c) = child {
             stack.push(c);
@@ -454,6 +461,11 @@ pub(super) fn sync_named_after_attr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, n
     let doc_val = wrap_node(vm, main_root);
     register_named_node(vm, host, doc_val, node);
     with_state(|s| s.note_named_tag_node(node));
+    if local_name_string(vm, node).as_deref() == Some("form") {
+        sync_form_named_getters(vm, host, node);
+    } else if let Some(form) = nearest_form(vm, node) {
+        sync_form_named_getters(vm, host, form);
+    }
 }
 
 /// Syncs Document named properties and the Window named-property cache from the current DOM.
@@ -478,6 +490,10 @@ pub fn sync_named_properties(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     bump_dom_epoch();
     set_internal(vm, host, doc_val, "__ks_named_synced", Value::TRUE);
+    let forms = with_state(|s| s.page.get_elements_by_tag_name(main_root, "form"));
+    for form in forms {
+        sync_form_named_getters(vm, host, form);
+    }
     let dirty_atom = vm.intern("__ks_named_dirty");
     let _ = wind::vm::delete_property(vm, host, doc_val, dirty_atom);
 }
