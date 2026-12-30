@@ -1533,6 +1533,25 @@ impl DomHandle {
         }
     }
 
+    #[wasm_bindgen(js_name = "mayPaintNow")]
+    pub fn may_paint_now(&self) -> bool {
+        match self.doc.try_borrow() {
+            Ok(d) => d.may_paint_now(),
+            Err(_) => false,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "isScriptBlockedByPendingStylesheet")]
+    pub fn is_script_blocked_by_pending_stylesheet(&self, node_id: u32) -> bool {
+        let Some(node) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        match self.doc.try_borrow() {
+            Ok(d) => d.is_script_blocked_by_pending_stylesheet(node),
+            Err(_) => false,
+        }
+    }
+
     #[wasm_bindgen(js_name = "documentNodeId")]
     pub fn document_node_id(&self) -> u32 {
         0
