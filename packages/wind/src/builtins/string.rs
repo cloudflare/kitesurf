@@ -646,6 +646,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     vm.root_temp(proto);
     let string_ctor = ctor(vm, &mut host, "String", string_ctor, Some(string_proto));
     vm.root_temp(string_ctor);
+    intrinsics.string_ctor = string_ctor.as_object();
     for &(name, func) in &[
         ("fromCharCode", s_from_chars as NativeFnPtr),
         ("fromCodePoint", s_from_cp as NativeFnPtr),

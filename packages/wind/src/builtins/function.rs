@@ -1182,6 +1182,7 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let Some(function_id) = function_value.as_object() else {
             return Ok(());
         };
+        intrinsics.function_ctor = Some(function_id);
         let _ = define_data(
             vm,
             function_id,
