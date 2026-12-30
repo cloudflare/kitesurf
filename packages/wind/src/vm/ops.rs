@@ -198,6 +198,9 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     }
     if let Some(id) = value.as_string() {
         let strings = &vm.heap.strings;
+        if let Some(val) = crate::vm::call::parse_string_number_strict(strings, id) {
+            return Ok(val.as_f64().unwrap_or(f64::NAN));
+        }
         return strings.try_with_text(id, number_ops::string_to_number);
     }
     if value.is_symbol() {

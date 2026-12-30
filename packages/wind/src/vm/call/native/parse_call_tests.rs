@@ -992,3 +992,352 @@ fn bigint_call_shortcut_matches_v8_and_skips_builtin_call() {
         assert_eq!(total(Event::BuiltinCall), before);
     }
 }
+
+#[test]
+fn short_decimal_scanner_matches_present_parser_on_random_inputs() {
+    use super::super::parse::scan_short_decimal;
+    use crate::builtins::number_ops;
+
+    fn same_f64_bits(a: f64, b: f64) -> bool {
+        (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    }
+    fn check(bytes: &[u8], strict_hits: &mut usize, prefix_hits: &mut usize) {
+        let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+        if let Some(val) = scan_short_decimal(bytes, false) {
+            *strict_hits += 1;
+            let got = val.as_f64().expect("number");
+            let want = number_ops::string_to_number(&text);
+            assert!(
+                same_f64_bits(got, want),
+                "strict {bytes:?} {text:?}: {got} vs {want}"
+            );
+        }
+        if let Some(val) = scan_short_decimal(bytes, true) {
+            *prefix_hits += 1;
+            let got = val.as_f64().expect("number");
+            let want = number_ops::parse_float(&text);
+            assert!(
+                same_f64_bits(got, want),
+                "prefix {bytes:?} {text:?}: {got} vs {want}"
+            );
+        }
+    }
+
+    let mut strict_hits = 0usize;
+    let mut prefix_hits = 0usize;
+    for text in [
+        "",
+        " ",
+        "\t\n\x0B\x0C\r \u{00A0}",
+        "+",
+        "-",
+        ".",
+        "+.",
+        "-.",
+        "0",
+        "-0",
+        "+0",
+        "-0.",
+        "-.0",
+        "-0.00",
+        "-0.00x",
+        "-0x10",
+        "0x10",
+        "0b101",
+        "0o17",
+        "1_000",
+        "12.5_0",
+        "12.34.56",
+        "12.75em",
+        "1e",
+        "1e+",
+        "1e+x",
+        "1e2",
+        "1.5e-2",
+        "Infinity",
+        "+Infinity",
+        "-Infinity",
+        "Infinity!",
+        ".Infinity",
+        "infinity",
+        "NaN",
+        "\u{0085}1",
+        "1\u{0085}",
+        "0.1",
+        "0.2",
+        "0.3",
+        "0.123456789012345",
+        ".000000000000001",
+        "12345678901234.5",
+        "999999999999999",
+        "9999999999999999",
+        "9007199254740991",
+        "9007199254740992",
+        "9007199254740993",
+        "-2147483648",
+        "-2147483648.0",
+        "2147483647",
+        "2147483648",
+    ] {
+        let bytes: Vec<u8> = text
+            .chars()
+            .map(|c| u8::try_from(c).expect("latin1"))
+            .collect();
+        check(&bytes, &mut strict_hits, &mut prefix_hits);
+    }
+
+    let mut state = 0x243F_6A88_85A3_08D3u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..12_000 {
+        let r = next();
+        let digit_len = if r % 4 == 0 {
+            ((r >> 8) % 19) as usize
+        } else {
+            ((r >> 8) % 16) as usize
+        };
+        let mut digits = Vec::with_capacity(digit_len);
+        for _ in 0..digit_len {
+            digits.push(b'0' + (next() % 10) as u8);
+        }
+        let mut bytes = Vec::new();
+        let lead: &[u8] = match next() % 20 {
+            0..=13 => b"",
+            14..=16 => b" ",
+            17 => b"\t",
+            18 => &[0xA0],
+            _ => &[0x85],
+        };
+        bytes.extend_from_slice(lead);
+        match next() % 5 {
+            1 => bytes.push(b'+'),
+            2 => bytes.push(b'-'),
+            _ => {}
+        }
+        match next() % 10 {
+            0..=4 => bytes.extend_from_slice(&digits),
+            5 => {
+                bytes.push(b'.');
+                bytes.extend_from_slice(&digits);
+            }
+            6..=7 => {
+                let cut = if digits.is_empty() {
+                    0
+                } else {
+                    (next() as usize) % (digits.len() + 1)
+                };
+                bytes.extend_from_slice(&digits[..cut]);
+                bytes.push(b'.');
+                bytes.extend_from_slice(&digits[cut..]);
+            }
+            8 => {
+                bytes.extend_from_slice(&digits);
+                bytes.push(b'.');
+            }
+            _ => {
+                bytes.extend_from_slice(&digits);
+                bytes.push(b'.');
+                bytes.extend_from_slice(&digits);
+            }
+        }
+        if next() % 10 == 0 {
+            const EXPS: [&[u8]; 8] = [b"e0", b"e+2", b"e-3", b"E12", b"e", b"e+", b"em", b"E-x"];
+            bytes.extend_from_slice(EXPS[(next() % 8) as usize]);
+        } else {
+            match next() % 20 {
+                0..=9 => {}
+                10 => bytes.push(b' '),
+                11 => bytes.push(b'\t'),
+                12 => bytes.extend_from_slice(b"em"),
+                13 => bytes.extend_from_slice(b"px"),
+                14 => bytes.push(b'.'),
+                15 => bytes.extend_from_slice(b".5"),
+                16 => bytes.extend_from_slice(b"_0"),
+                17 => bytes.push(0xE9),
+                18 => {}
+                _ => bytes.push(b' '),
+            }
+        }
+        if next() % 6 == 0 {
+            bytes.push(b' ');
+        }
+        check(&bytes, &mut strict_hits, &mut prefix_hits);
+    }
+    assert!(strict_hits > 3000, "{strict_hits}");
+    assert!(prefix_hits > 5000, "{prefix_hits}");
+}
+
+#[test]
+fn parse_float_shortcut_matches_v8_and_builtin() {
+    compare(
+        r##"const inputs = ["", " ", "\t\n\x0B\x0C\r \u00A0", "\u00851", "+", "-", ".",
+              "+.", "-.", "0", "-0", "+0", "-0.", "-.0", "-0.00", "-0.00x", "-0x10",
+              "0x10", "0b101", "0o17", "1_000", "12.5_0", "12.34.56", "12.75em",
+              "1e", "1e+", "1e+x", "1e2", "1.5e-2", ".5e2zz", "Infinity", "+Infinity",
+              "-Infinity", "Infinity!", ".Infinity", "infinity", "NaN",
+              "\u0661\u0662", "1.5\u00e9", "\u00e9", "\u200012.5", "\uFEFF12.5",
+              "xx12.5".slice(2), "ab".repeat(20).slice(0, 10) + "3.25",
+              0, -0, 1.5, NaN, Infinity, -Infinity, null, undefined, true, false, 7n,
+              Symbol(), { toString() { return " 3.5x"; } }];
+           same(parseFloat, undefined, undefined, []);
+           same(Number.parseFloat, undefined, undefined, []);
+           for (const v of inputs) {
+               same(parseFloat, undefined, undefined, [v]);
+               same(Number.parseFloat, undefined, undefined, [v]);
+           }"##,
+    );
+    let script = r#"(() => {
+        const tag = (v) => Object.is(v, -0) ? "-0" : String(v);
+        const err = (f) => { try { return tag(f()); } catch (e) { return e.name; } };
+        const log = [];
+        const obj = { toString() { log.push("s"); return " 7.5x"; } };
+        return [
+            tag(parseFloat()),
+            tag(parseFloat("")),
+            tag(parseFloat(" \u00a0\t\n")),
+            tag(parseFloat("12.75em")),
+            tag(parseFloat(" -0.25px")),
+            tag(parseFloat("-0")),
+            tag(parseFloat("-0.0")),
+            tag(parseFloat("-0.00x")),
+            tag(parseFloat("-0x10")),
+            tag(parseFloat("0x10")),
+            tag(parseFloat("0b101")),
+            tag(parseFloat("0o17")),
+            tag(parseFloat("1_000")),
+            tag(parseFloat("12.5_0")),
+            tag(parseFloat("12.34.56")),
+            tag(parseFloat("1e")),
+            tag(parseFloat("1e+")),
+            tag(parseFloat("1e2")),
+            tag(parseFloat(".5e2zz")),
+            tag(parseFloat("Infinity")),
+            tag(parseFloat("-Infinity")),
+            tag(parseFloat("+Infinity")),
+            tag(parseFloat("Infinity!")),
+            tag(parseFloat(".Infinity")),
+            tag(parseFloat("NaN")),
+            tag(parseFloat("\u0661\u0662")),
+            tag(parseFloat("1.5\u00e9")),
+            tag(parseFloat("\u00e9")),
+            tag(parseFloat("\u2000 12.5")),
+            tag(parseFloat("\uFEFF12.5")),
+            tag(parseFloat("\u008512.5")),
+            tag(parseFloat(-0)),
+            tag(parseFloat(null)),
+            tag(parseFloat(undefined)),
+            tag(parseFloat(true)),
+            tag(parseFloat(false)),
+            tag(parseFloat(7n)),
+            err(() => parseFloat(Symbol())),
+            tag(parseFloat(obj)),
+            log.join(","),
+            tag(Number.parseFloat("2.5px")),
+            tag(parseFloat("xx12.5".slice(2))),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("parseFloat edges"),
+        "NaN|NaN|NaN|12.75|-0.25|-0|-0|-0|-0|0|0|0|1|12.5|12.34|1|1|100|50|Infinity|\
+         -Infinity|Infinity|Infinity|NaN|NaN|NaN|1.5|NaN|12.5|12.5|NaN|0|NaN|NaN|NaN|NaN|\
+         7|TypeError|7.5|s|2.5|12.5"
+    );
+    let overrides = r#"(() => {
+        const original = globalThis.parseFloat;
+        let seen = 0;
+        globalThis.parseFloat = (x) => { seen++; return "over"; };
+        const a = parseFloat("1.5");
+        globalThis.parseFloat = original;
+        const b = parseFloat("1.5");
+        return [a, seen, b, globalThis.parseFloat === original].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(overrides).expect("parseFloat override"),
+        "over|1|1.5|true"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function spin(n) { let s = 0; for (let i = 0; i < n; i++) { \
+                 s += parseFloat(\"12.75em\") + Number.parseFloat(\" -0.25px\") \
+                      + Number(\"12.5\") + Number(\"1234\"); } return s; }",
+            )
+            .expect("setup");
+        assert_eq!(engine.eval_script("spin(4)").expect("warm"), "5036");
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "10072");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}
+
+#[test]
+fn unary_plus_and_number_fast_paths_cover_all_edge_cases() {
+    let script = r#"(() => {
+        const tag = (v) => Object.is(v, -0) ? "-0" : String(v);
+        const err = (f) => { try { return tag(f()); } catch (e) { return e.name; } };
+        const order = [];
+        const obj = {
+            valueOf() { order.push("v"); return 5; },
+            toString() { order.push("s"); return "9"; },
+        };
+        const order2 = [];
+        const obj2 = {
+            valueOf() { order2.push("v"); return {}; },
+            toString() { order2.push("s"); return " 6.5 "; },
+        };
+        return [
+            tag(+"12.5"), tag(+(" -0.25 ")), tag(+"-0"), tag(+"-0.0"), tag(+"-.0"),
+            tag(+"-0."), tag(+""), tag(+" \t\n\u00a0"), tag(+"+"), tag(+"-"),
+            tag(+"."), tag(+"+."), tag(+"-."), tag(+"Infinity"), tag(+"-Infinity"),
+            tag(+"+Infinity"), tag(+"Infinity!"), tag(+"0x10"), tag(+"-0x10"),
+            tag(+"0b101"), tag(+"0o17"), tag(+"1_000"), tag(+"12.75em"), tag(+"1e2"),
+            tag(+"\u0661\u0662"), tag(+"1.5\u00e9"), tag(+"\u200012.5"),
+            tag(+"\uFEFF12.5"), tag(+"\u008512.5"), tag(+"999999999999999"),
+            tag(+"9999999999999999"), tag(+"xx12.5".slice(2)),
+            tag(+("12".repeat(3) + ".5")), tag(+`${"12".repeat(7)}.5`),
+            tag(+true), tag(+false), tag(+null), tag(+undefined), tag(+(-0)),
+            tag(+1.5), err(() => +Symbol()), err(() => +7n),
+            tag(Number("12.5")), tag(Number(" -0.25 ")), tag(Number("-0")),
+            tag(Number("-0.0")), tag(Number("-.0")), tag(Number("-0.")),
+            tag(Number("")), tag(Number(" \u00a0")), tag(Number("+")), tag(Number("-")),
+            tag(Number(".")), tag(Number("+.")), tag(Number("-.")),
+            tag(Number("Infinity")), tag(Number("-Infinity")), tag(Number("0x10")),
+            tag(Number("-0x10")), tag(Number("0b101")), tag(Number("0o17")),
+            tag(Number("1_000")), tag(Number("12.75em")), tag(Number("1e2")),
+            tag(Number("\u0661\u0662")), tag(Number("1.5\u00e9")),
+            tag(Number("\u200012.5")), tag(Number("\uFEFF12.5")),
+            tag(Number("\u008512.5")), tag(Number("999999999999999")),
+            tag(Number("9999999999999999")), tag(Number("xx12.5".slice(2))),
+            tag(Number("12".repeat(3) + ".5")), tag(Number(`${"12".repeat(7)}.5`)),
+            tag(Number(true)), tag(Number(false)), tag(Number(null)),
+            tag(Number(undefined)), tag(Number(-0)), tag(Number(1.5)), tag(Number(7n)),
+            err(() => Number(Symbol())), tag(+obj), tag(Number(obj)), order.join(","),
+            tag(+obj2), order2.join(","),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("unary plus and Number edges"),
+        "12.5|-0.25|-0|-0|-0|-0|0|0|NaN|NaN|NaN|NaN|NaN|Infinity|-Infinity|Infinity|\
+         NaN|16|NaN|5|15|NaN|NaN|100|NaN|NaN|12.5|12.5|NaN|999999999999999|\
+         10000000000000000|12.5|121212.5|12121212121212.5|1|0|0|NaN|-0|1.5|TypeError|\
+         TypeError|12.5|-0.25|-0|-0|-0|-0|0|0|NaN|NaN|NaN|NaN|NaN|Infinity|-Infinity|\
+         16|NaN|5|15|NaN|NaN|100|NaN|NaN|12.5|12.5|NaN|999999999999999|\
+         10000000000000000|12.5|121212.5|12121212121212.5|1|0|0|NaN|-0|1.5|7|\
+         TypeError|5|5|v,v|6.5|v,s"
+    );
+
+    let mut limited = Engine::new().expect("engine");
+    limited
+        .eval_script("var s = '1\\u0100'; for (var i = 0; i < 10; i++) s = s + s;")
+        .expect("rope");
+    limited.realm_mut().vm.heap.strings.set_max_total_bytes(1);
+    for source in ["parseFloat(s)", "Number(s)", "+s"] {
+        let err = limited.eval_script(source).expect_err(source);
+        assert_eq!(err.kind, crate::error::ErrorKind::RangeError, "{source}");
+    }
+}

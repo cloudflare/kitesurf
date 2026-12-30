@@ -134,6 +134,7 @@ impl Shortcut {
     pub(in crate::vm::call) const DV_SET_32: Self = Self(0x123);
     pub(in crate::vm::call) const DV_GET_F32: Self = Self(0x124);
     pub(in crate::vm::call) const DV_SET_F32: Self = Self(0x125);
+    pub(in crate::vm::call) const PARSE_FLOAT: Self = Self(0x130);
 
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
     pub(in crate::vm::call) const CEIL: Self = Self(0x81);
