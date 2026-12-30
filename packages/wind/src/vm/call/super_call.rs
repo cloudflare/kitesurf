@@ -18,10 +18,10 @@ use super::super::frame::{
     MAX_CALL_DEPTH, NO_RESULT,
 };
 use super::super::instance_of::{
-    CTOR_KIND_ARRAY, CTOR_KIND_ERROR, CTOR_KIND_MAP, CTOR_KIND_NATIVE_BASE, CTOR_KIND_OBJECT,
-    CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, CTOR_TRIVIAL_BIT, cache_ctor_entry, cache_field_init_target,
-    cached_ctor_slot, cached_field_init_target, constructor_prototype,
-    constructor_prototype_with_header, ctor_cache_hops, ctor_cache_target,
+    CTOR_FLAT_BIT, CTOR_KIND_ARRAY, CTOR_KIND_ERROR, CTOR_KIND_MAP, CTOR_KIND_NATIVE_BASE,
+    CTOR_KIND_OBJECT, CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, CTOR_TRIVIAL_BIT, cache_ctor_entry,
+    cache_field_init_target, cached_ctor_slot, cached_field_init_target, constructor_prototype,
+    constructor_prototype_with_header, ctor_cache_hops, ctor_cache_target, try_construct_flat_slot,
 };
 use super::leave::PackedResume;
 use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
@@ -184,20 +184,26 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         if depth >= caller.call_depth(vm.heap.call_limit()) {
             return PackedResume::NONE;
         }
-        let a = site as u8;
-        let argc = (site >> 8) as u8;
-        let resume_pc = (site >> 32) as u32;
+        let (a, argc, resume_pc) = (site as u8, (site >> 8) as u8, (site >> 32) as u32);
         let base = caller.reg_base() as usize + usize::from(a);
         let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
         let proto = Value(proto_bits).as_object();
-        let trivial = slot_class & CTOR_TRIVIAL_BIT != 0;
-        let target = if trivial {
-            None
-        } else {
+        let target = if slot_class & (CTOR_FLAT_BIT | CTOR_TRIVIAL_BIT) == 0 {
             match ctor_cache_target(vm, cache_slot) {
                 Some(parts) => Some(parts),
                 None => return PackedResume::NONE,
             }
+        } else if slot_class & CTOR_FLAT_BIT != 0 {
+            if let Some(inst) = try_construct_flat_slot(vm, cache_slot, class, proto, base, argc) {
+                store_reg(vm, base, Value::from_object(inst));
+                return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
+            }
+            match ctor_cache_target(vm, cache_slot) {
+                Some(parts) => Some(parts),
+                None => return PackedResume::NONE,
+            }
+        } else {
+            None
         };
         #[cfg(not(feature = "gc_zeal"))]
         let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
@@ -998,6 +1004,5 @@ fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
     let _ = Resume::at_code(vm, &frame, target.code);
     PushOutcome::Pushed
 }
-
 #[cfg(test)]
 mod tests;

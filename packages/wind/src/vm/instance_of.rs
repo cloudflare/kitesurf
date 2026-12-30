@@ -19,6 +19,9 @@ use super::call::{PairPtr, Target, closure_flags, fast_prototype};
 use super::call_cold::BOUND_CHUNK_FLAG;
 use super::property::read_own_slot;
 
+mod flat_ctor;
+pub(super) use flat_ctor::try_construct_flat_slot;
+
 const HANDLER: Atom = Atom::from_symbol(SYMBOL_HAS_INSTANCE);
 const REMEMBERED: usize = 64;
 const FIELD_INIT_TARGETS: usize = 64;
@@ -40,6 +43,7 @@ pub(super) const CTOR_KIND_ERROR: u8 = 8;
 pub(super) const CTOR_KIND_OBJECT: u8 = 9;
 pub(super) const CTOR_MULTI_HOP_BIT: u32 = 1 << 23;
 pub(super) const CTOR_TRIVIAL_BIT: u32 = 1 << 21;
+pub(super) const CTOR_FLAT_BIT: u32 = 1 << 20;
 
 /// Cached constructor layout for plain `instanceof` without setting `FLAG_IS_PROTO` on it.
 /// Dynamic shapes read the inline slot; dict constructors check `DictObject::layout_epoch`.
@@ -127,6 +131,7 @@ pub(crate) struct ConstructorShapes {
     field_inits: [Known; REMEMBERED],
     field_init_targets: Option<Box<[FieldInitEntry; FIELD_INIT_TARGETS]>>,
     ctor_cache: Option<Box<[CtorEntry; CTOR_CACHE_ENTRIES]>>,
+    flat_ctors: Option<Box<[flat_ctor::FlatCtorPlan; CTOR_CACHE_ENTRIES]>>,
     native_proto_shape: Option<ShapeId>,
     closure_proto_shape: Option<ShapeId>,
     fn_proto_shape: Option<ShapeId>,
@@ -142,6 +147,7 @@ impl Clone for ConstructorShapes {
             field_inits: self.field_inits,
             field_init_targets: None,
             ctor_cache: None,
+            flat_ctors: None,
             native_proto_shape: self.native_proto_shape,
             closure_proto_shape: self.closure_proto_shape,
             fn_proto_shape: self.fn_proto_shape,
@@ -163,6 +169,7 @@ impl Default for ConstructorShapes {
             field_inits: empty,
             field_init_targets: None,
             ctor_cache: None,
+            flat_ctors: None,
             native_proto_shape: None,
             closure_proto_shape: None,
             fn_proto_shape: None,
@@ -392,7 +399,7 @@ fn dict_ctor_proto_matches(
 }
 
 /// Clears cached constructor layouts when an outgrown prototype changes its slab class.
-/// Entries are rebuilt lazily by the next settled `new` miss for each constructor.
+/// Entries are rebuilt lazily; `flat_ctors` stays guarded by `ctor_cache` and `evictions`.
 pub(crate) fn clear_ctor_cache(vm: &mut Vm) {
     if let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() {
         table.fill(CtorEntry::EMPTY);
@@ -506,7 +513,8 @@ pub(super) fn cache_ctor_entry(
     upvals: usize,
     upvals_len: u32,
 ) {
-    if vm.chunks.evictions() == u32::MAX {
+    let evictions = vm.chunks.evictions();
+    if evictions == u32::MAX {
         return;
     }
     let Some((callee_shape, slot_bits, dict_layout, proto_bits)) =
@@ -514,19 +522,22 @@ pub(super) fn cache_ctor_entry(
     else {
         return;
     };
-    let trivial_bit = if is_trivial_ctor(vm, chunk, entry) {
+    let cache_slot = ctor_cache_slot(callee);
+    let extra_bits = if is_trivial_ctor(vm, chunk, entry) {
         CTOR_TRIVIAL_BIT
+    } else if flat_ctor::prepare_flat_ctor(vm, cache_slot, proto, chunk, entry, class, evictions) {
+        CTOR_FLAT_BIT
     } else {
         0
     };
-    let slot_class = slot_bits | trivial_bit | (u32::from(class as u8) << 24);
+    let slot_class = slot_bits | extra_bits | (u32::from(class as u8) << 24);
     let gc_count = vm.heap.gc_count();
-    let key = u64::from(callee.raw()) | (u64::from(vm.chunks.evictions()) << 32);
+    let key = u64::from(callee.raw()) | (u64::from(evictions) << 32);
     let table = vm
         .constructor_shapes
         .ctor_cache
         .get_or_insert_with(|| Box::new([CtorEntry::EMPTY; CTOR_CACHE_ENTRIES]));
-    table[ctor_cache_slot(callee)] = CtorEntry {
+    table[cache_slot] = CtorEntry {
         callee_code: key,
         gc_count,
         proto_bits,
