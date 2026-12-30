@@ -89,6 +89,7 @@ impl FragmentTree {
             height: fragment.border_rect.height,
             first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
             last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),
+            width: fragment.border_rect.width,
         })
     }
 

@@ -205,7 +205,7 @@ impl LayoutEngine {
             if !in_place {
                 // Built children already in the old boxes, so their cached layouts no longer match.
                 if let Some(box_id) = self.auto_box_of(open) {
-                    self.cache.prepared.forget_around(&self.boxes, box_id);
+                    self.cache.forget_prepared_around(&self.boxes, box_id);
                     let mut current = Some(box_id);
                     while let Some(id) = current {
                         self.cache.invalidate_box(id);
@@ -653,7 +653,7 @@ impl LayoutEngine {
         self.auto_skipped_applied = self.auto_skipped.clone();
         self.auto_pending = false;
         for id in self.boxes.restyle_boxes(updates) {
-            self.cache.prepared.forget_around(&self.boxes, id);
+            self.cache.forget_prepared_around(&self.boxes, id);
             let mut current = Some(id);
             while let Some(ancestor) = current {
                 self.cache.invalidate_box(ancestor);

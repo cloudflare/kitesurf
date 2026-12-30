@@ -8,6 +8,7 @@
 use super::containers::{cases, describe_lines, evicted, first_difference, fragments, STYLE};
 use super::{Page, HEAD, PARAGRAPH};
 use crate::far_text::TEXT_BUDGET;
+use crate::fc::inline::{reset_shape_calls, shape_calls};
 use crate::lookup_steps::during;
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
@@ -55,6 +56,166 @@ impl Page {
             .doc
             .set_attr(node, name, NamespaceId::None, None, style));
         self.layout();
+    }
+
+    fn set_width(&mut self, width: f32) {
+        let viewport = wave_dom::Viewport {
+            width,
+            height: 720.0,
+            ..self.doc.viewport()
+        };
+        self.doc.set_viewport(viewport);
+        self.layout();
+    }
+}
+
+fn large_paragraphs() -> String {
+    let plain = "<p>some words that wrap onto several lines at a narrow width</p>";
+    let marked =
+        "<p>some <a>linked words</a> and <strong>bold words</strong><br>more words that wrap</p>";
+    format!("{}{}", plain.repeat(4200), marked.repeat(4))
+}
+
+#[test]
+fn resize_replays_far_paragraphs_without_shaping() {
+    let body = large_paragraphs();
+    let mut page = Page::new(&body, true);
+    page.set_width(800.0);
+    for width in [800.0, 400.0, 1000.0] {
+        if width != 800.0 {
+            reset_shape_calls();
+        }
+        page.set_width(width);
+        if width != 800.0 {
+            assert_eq!(shape_calls(), 0, "far text shaped at {width}");
+        }
+        let mut fresh = Page::new(&body, false);
+        fresh.set_width(width);
+        let nodes = page.select("p");
+        for (node, fresh_node) in nodes.into_iter().zip(fresh.select("p")) {
+            assert_eq!(
+                page.engine.client_rects(node),
+                fresh.engine.client_rects(fresh_node),
+                "{width} {node:?}"
+            );
+        }
+    }
+}
+
+fn mutate_far_inputs(page: &mut Page) {
+    let paragraphs = page.select("p");
+    let style = LocalName::from("style");
+    assert!(page.doc.set_attr(
+        paragraphs[0],
+        style.clone(),
+        NamespaceId::None,
+        None,
+        "font-size:20px",
+    ));
+    let text = page
+        .doc
+        .links(paragraphs[1])
+        .and_then(|links| links.first_child())
+        .expect("text");
+    assert!(page
+        .doc
+        .set_text(text, "edited words that wrap onto more than one line here"));
+    let float = page
+        .doc
+        .create_element(LocalName::from("div"), NamespaceId::Html, None);
+    assert!(page.doc.set_attr(
+        float,
+        style,
+        NamespaceId::None,
+        None,
+        "float:left;width:100px;height:20px",
+    ));
+    let text = page
+        .doc
+        .links(paragraphs[2])
+        .and_then(|links| links.first_child())
+        .expect("text");
+    assert!(page.doc.insert_before(text, float));
+}
+
+#[test]
+fn changed_far_inputs_shape_again() {
+    let body = large_paragraphs();
+    let mut page = Page::new(&body, true);
+    let mut fresh = Page::new(&body, false);
+    page.set_width(800.0);
+    fresh.set_width(800.0);
+    mutate_far_inputs(&mut page);
+    mutate_far_inputs(&mut fresh);
+    reset_shape_calls();
+    page.set_width(400.0);
+    assert!(shape_calls() > 0, "changed inputs shaped nothing");
+    fresh.set_width(400.0);
+    let nodes: Vec<_> = page.select("p").into_iter().take(3).collect();
+    for (node, fresh_node) in nodes.into_iter().zip(fresh.select("p")) {
+        assert_eq!(
+            page.engine.client_rects(node),
+            fresh.engine.client_rects(fresh_node),
+            "{node:?}"
+        );
+    }
+}
+
+#[test]
+fn line_records_are_small_and_go_with_their_boxes() {
+    let paragraph = "word ".repeat(48);
+    let body = format!("<p>{paragraph}</p>").repeat(4200);
+    let mut page = Page::new(&body, true);
+    let big = page.engine.cache.line_records.bytes();
+    let chars = paragraph.len() * 4200;
+    assert!(big > 0, "no records");
+    assert!(
+        big <= chars * 8,
+        "records took {big} bytes for {chars} chars"
+    );
+    let small_body = format!("<p>{paragraph}</p>").repeat(10);
+    let small = Page::new(&small_body, true);
+    let small_bytes = small.engine.cache.line_records.bytes();
+    assert!(small_bytes > 0 && small_bytes < big);
+    let mut doc = wave_dom::Document::from_html(&format!("{HEAD}<p>{paragraph}</p></body></html>"));
+    let mut viewport = doc.viewport();
+    viewport.height = 6000.0;
+    doc.set_viewport(viewport);
+    doc.resolve_styles();
+    let (mut text, mut engine) = (wave_text::TextContext::new(), crate::LayoutEngine::new());
+    engine.set_inline_eviction_enabled(true);
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    assert_eq!(
+        engine.cache.line_records.bytes(),
+        0,
+        "near page holds records"
+    );
+    let body_node = page.select("body")[0];
+    let _ = page.doc.detach_all_children(body_node);
+    page.layout();
+    assert_eq!(page.engine.cache.line_records.bytes(), 0, "records stay");
+    assert!(big <= chars * 4, "big={big} small={small_bytes}");
+}
+
+#[test]
+fn a_size_from_the_old_width_is_not_used_at_the_new_one() {
+    let body = "<section id='far'><p>one two three four five six seven eight nine ten</p>\
+        <p>more words that wrap over lines at a narrow width</p></section>";
+    let mut page = Page::new(body, true);
+    let mut fresh = Page::new(body, false);
+    page.set_width(800.0);
+    fresh.set_width(800.0);
+    page.set_width(400.0);
+    fresh.set_width(400.0);
+    let nodes = page.select("p");
+    for (node, fresh_node) in nodes.into_iter().zip(fresh.select("p")) {
+        let Page { doc, text, engine } = &mut page;
+        engine.ensure_block_materialized(doc, text, node);
+        assert_eq!(
+            page.engine.client_rects(node),
+            fresh.engine.client_rects(fresh_node),
+            "{node:?}"
+        );
     }
 }
 

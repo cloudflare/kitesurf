@@ -44,6 +44,16 @@ use wave_text::shape::{
     ShapeContext, ShapeFeatures, ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions,
     ShapeRunParams,
 };
+#[cfg(test)]
+std::thread_local! { static SHAPE_CALLS: Cell<u32> = const { Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn shape_calls() -> u32 {
+    SHAPE_CALLS.with(Cell::get)
+}
+#[cfg(test)]
+pub(crate) fn reset_shape_calls() {
+    SHAPE_CALLS.with(|count| count.set(0));
+}
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(super) fn shape_items(
@@ -527,6 +537,8 @@ fn shape_text(
     next: Option<(RawText, Option<&str>)>,
     metrics_memo: &mut FontMetricsMemo,
 ) -> Option<JoinSpan> {
+    #[cfg(test)]
+    SHAPE_CALLS.with(|count| count.set(count.get() + 1));
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
     let font_generation = fonts.generation();

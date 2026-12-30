@@ -640,11 +640,11 @@ impl LayoutEngine {
             let boxes = self.fragments.boxes_in(id);
             for other in boxes.into_iter().chain(own) {
                 self.cache.invalidate_box(other);
-                self.cache.prepared.forget(other);
+                self.cache.forget_prepared(other);
             }
             self.fragments.drop_subtree(id);
             self.cache.invalidate_box(box_id);
-            self.cache.prepared.forget(box_id);
+            self.cache.forget_prepared(box_id);
         }
     }
 

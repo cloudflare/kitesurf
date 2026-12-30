@@ -448,7 +448,19 @@ pub fn layout_inline(
             relative_block,
             available: Some(inline),
         };
-        prepare(ctx, box_id, &child_space, key, &mut s);
+        // Text that no height can bring near the screen keeps no lines here, so its record can
+        // stand in for shaping it. Anything beside a float needs lines from emit.
+        let far = !space.keeps_inline_block(space.abs_block_y, f32::INFINITY);
+        let restored = far
+            && !strut_quirks
+            && exclusions.is_empty()
+            && ctx
+                .cache
+                .line_records
+                .restore(box_id, &key, inline, style.white_space, &mut s);
+        if !restored {
+            prepare(ctx, box_id, &child_space, key, &mut s, far);
+        }
     }
     let (mut advance, mut advance_end) = (0.0f32, 0usize);
     let mut has_atomic_or_oof = false;

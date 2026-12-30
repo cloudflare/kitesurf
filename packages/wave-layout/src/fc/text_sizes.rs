@@ -4,7 +4,7 @@
 //! Sizes of the inline roots in a freed block, so laying them out again needs no shaping.
 use crate::fragment::{Fragment, FragmentTree};
 use crate::{BoxId, FragmentId};
-/// What an inline root produced, in 24 bytes, so it can be laid out again from its sizes.
+/// What an inline root produced, in 28 bytes, so it can be laid out again from its sizes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InlineSize {
     pub(crate) box_id: BoxId,
@@ -14,6 +14,8 @@ pub(crate) struct InlineSize {
     pub(crate) height: f32,
     pub(crate) first_baseline: f32,
     pub(crate) last_baseline: f32,
+    /// Width of the border box that the other sizes were measured at.
+    pub(crate) width: f32,
 }
 /// The record of `box_id` in a list sorted by box id.
 pub(crate) fn lookup(sizes: &[InlineSize], box_id: BoxId) -> Option<InlineSize> {

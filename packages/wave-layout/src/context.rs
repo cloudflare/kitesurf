@@ -941,6 +941,10 @@ impl ConstraintSpace {
             content_sized, fragmentainer_offset: _,
             rare: _,
         } = self;
+        let (subgrid_cols, subgrid_rows, subgrid_gaps) = {
+            let rare = self.rare_fields();
+            (&rare.subgrid_cols, &rare.subgrid_rows, &rare.subgrid_gaps)
+        };
         u64::from(*writing_mode as u8) | u64::from(*cb_writing_mode as u8) << 8
             | u64::from(*direction as u8) << 16 | u64::from(*definite_block) << 24
             | u64::from(*quirks_mode) << 25 | u64::from(*is_new_bfc) << 26
