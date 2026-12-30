@@ -5,8 +5,10 @@
 //! Where lists of children changed since the last layout. Damage alone would only say that some
 //! boxes of the page are not right any more, and all of them would have to be built again.
 
+use sand::computed::DisplayMode;
 use smallvec::SmallVec;
 
+use crate::sand_damage::display_is_none;
 use crate::{Damage, Document, NodeId, NodeKind};
 
 /// A script that changes more places than this at once mostly fills a page.
@@ -221,8 +223,9 @@ impl ChildChanges {
 fn is_hidden(doc: &Document, node: NodeId) -> bool {
     let mut current = Some(node);
     while let Some(id) = current {
-        if let Some(is_none) = doc.with_computed_style(id, |cv| cv.get_box().display.is_none()) {
-            if is_none {
+        if let Some(style) = doc.style_id(id) {
+            let styles = doc.styles();
+            if display_is_none(&styles.pool, style) {
                 return true;
             }
         }
@@ -239,11 +242,21 @@ fn makes_box_itself(doc: &Document, node: NodeId) -> bool {
     };
     match links.kind {
         NodeKind::Element => doc
-            .with_computed_style(node, |cv| !cv.get_box().display.is_none())
+            .style_id(node)
+            .map(|style| {
+                let styles = doc.styles();
+                !display_is_none(&styles.pool, style)
+            })
             .unwrap_or(true),
         NodeKind::Text => doc.text(node).is_some_and(|text| !text.is_empty()),
         _ => false,
     }
+}
+
+fn display_is_contents(doc: &Document, node: NodeId) -> Option<bool> {
+    let style = doc.style_id(node)?;
+    let styles = doc.styles();
+    Some(styles.pool.get(style).display == DisplayMode::Contents)
 }
 
 /// Whether `node` makes a box: it is not hidden and makes one itself.
@@ -372,8 +385,7 @@ impl Document {
         if matches!(name, "html" | "body" | "slot") {
             return false;
         }
-        self.with_computed_style(parent, |cv| !cv.get_box().display.is_contents())
-            .unwrap_or(true)
+        display_is_contents(self, parent) != Some(true)
     }
 
     pub(crate) fn removed_child(&self, child: NodeId) -> RemovedChild {

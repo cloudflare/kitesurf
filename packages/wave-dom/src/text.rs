@@ -1,5 +1,6 @@
 //! Text node storage and in-place text appends.
 use crate::Document;
+use crate::sand_damage::display_is_none;
 use crate::{Damage, NodeId, NodeKind, TextSpan, always_makes_box, is_style_element};
 
 impl Document {
@@ -97,6 +98,9 @@ impl Document {
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
+        if let Some(parent) = parent {
+            self.styles.borrow_mut().note_text_change(self, parent);
+        }
         if self.note_field_text(parent, node, old_is_empty != new_is_empty) {
             return true;
         }
@@ -167,6 +171,9 @@ impl Document {
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
+        if let Some(parent) = parent {
+            self.styles.borrow_mut().note_text_change(self, parent);
+        }
         if self.note_field_text(parent, node, old_is_empty != new_is_empty) {
             return true;
         }
@@ -212,9 +219,12 @@ impl Document {
     /// inside such an element has no style of its own.
     pub fn is_hidden(&self, node: NodeId) -> bool {
         let parent = |&id: &NodeId| self.links(id)?.parent;
-        let is_none = |style: &style::properties::ComputedValues| style.get_box().display.is_none();
         std::iter::successors(Some(node), parent)
-            .find_map(|id| self.with_computed_style(id, is_none))
+            .find_map(|id| {
+                let style = self.style_id(id)?;
+                let styles = self.styles();
+                Some(display_is_none(&styles.pool, style))
+            })
             .unwrap_or(false)
     }
 

@@ -1720,6 +1720,7 @@ impl RuleIndex {
         }
         set.has_empty = self.has_empty_rules;
         set.has_dir = self.has_dir_rules;
+        set.has_structural |= self.has_sibling_func;
         let lang = InvalidationScope {
             self_dirty: true,
             descendants: true,

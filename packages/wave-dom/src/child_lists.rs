@@ -9,6 +9,7 @@ use std::iter::successors;
 
 use markup5ever::{LocalName, Namespace};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sand::selectors::invalidation::Change as SandChange;
 use selectors::matching::ElementSelectorFlags;
 use selectors::{Element as _, NthIndexCache};
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
@@ -140,6 +141,9 @@ impl Document {
 
     /// Restyle `parent` after all its children are detached in one pass.
     pub(crate) fn restyle_for_emptied_parent(&mut self, parent: NodeId) {
+        self.styles
+            .borrow_mut()
+            .note_change(self, parent, SandChange::Children);
         self.forget_last_index(parent);
         if let Some(rare) = self.rare_doc.as_deref_mut() {
             rare.child_list_changes.remove(&parent);
@@ -165,6 +169,21 @@ impl Document {
         child: NodeId,
         change: ChildChange,
     ) {
+        match change {
+            ChildChange::Inserted => {
+                self.styles
+                    .borrow_mut()
+                    .note_child_inserted(self, parent, child);
+            }
+            ChildChange::Removed(_) => {
+                let new_parent = self.links(child).and_then(|links| links.parent);
+                let mut driver = self.styles.borrow_mut();
+                match new_parent {
+                    Some(_) => driver.note_change(self, parent, SandChange::Children),
+                    None => driver.note_child_removed(self, parent, child),
+                }
+            }
+        }
         let flags = self.selector_flags_of(parent);
         if flags.is_empty() {
             return;

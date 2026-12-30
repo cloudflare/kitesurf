@@ -527,14 +527,18 @@ fn released_id_reused_in_same_pass_is_styled() {
     );
 }
 
-fn animated_opacity(sand: &SandStyles, key: SandNodeId) -> Option<String> {
-    let samples = sand.animations.sample(500.0, |_, _| Some("0.5"));
+fn animated_opacity_at(sand: &SandStyles, key: SandNodeId, at: f64) -> Option<String> {
+    let samples = sand.animations.sample(at, |_, _| Some("0.5"));
     let sample = samples.iter().find(|sample| sample.key.0 == key)?;
     sample
         .animations
         .iter()
         .find(|(property, _)| *property == PropertyId::Opacity)
         .map(|(_, value)| value.clone())
+}
+
+fn animated_opacity(sand: &SandStyles, key: SandNodeId) -> Option<String> {
+    animated_opacity_at(sand, key, 500.0)
 }
 
 #[test]
@@ -731,4 +735,36 @@ fn changed_fixed_cbs_match_stylo() {
     let new = doc_s.computed_style(t_s).expect("style");
     let t_changed = crate::establishes_fixed_cb(&old) != crate::establishes_fixed_cb(&new);
     assert_eq!(changed, if t_changed { vec![t_n] } else { Vec::new() });
+}
+
+#[test]
+fn animation_continues_after_move_and_restarts_after_remove_and_insert() {
+    let html = "<style>@keyframes k{from{opacity:0}to{opacity:1}}\
+        #t{animation:k 1s linear}</style>\
+        <div id=a><span id=t></span></div><div id=b></div>";
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles_at(0.0);
+    let (a, b, t) = (by_id(&doc, "a"), by_id(&doc, "b"), by_id(&doc, "t"));
+    let key = SandNodeId(t.index());
+    assert_eq!(
+        animated_opacity(&doc.styles.borrow(), key),
+        Some("0.5".to_owned())
+    );
+    doc.resolve_styles_at(400.0);
+    assert!(doc.append_child(b, t));
+    doc.resolve_styles_at(500.0);
+    assert_eq!(
+        animated_opacity(&doc.styles.borrow(), key),
+        Some("0.5".to_owned()),
+        "a moved node keeps its animation"
+    );
+    doc.detach_node(t);
+    doc.resolve_styles_at(500.0);
+    assert!(doc.append_child(a, t));
+    doc.resolve_styles_at(500.0);
+    assert_eq!(
+        animated_opacity_at(&doc.styles.borrow(), key, 750.0),
+        Some("0.25".to_owned()),
+        "remove and insert starts the animation again"
+    );
 }

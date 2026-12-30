@@ -46,6 +46,10 @@ fn an_unslotted_node_loses_the_style_of_its_slot() {
     assert_eq!(doc.assigned_slot(a), None);
     let style = doc.computed_style(a);
     assert!(style.is_none(), "it is not in the flat tree");
+    assert!(
+        doc.style_id(a).is_none(),
+        "Sand released the unslotted style"
+    );
     assert_eq!(doc.assigned_slot(b), Some(second));
     assert_eq!(
         color(&doc, b),
