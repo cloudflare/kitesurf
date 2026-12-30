@@ -102,7 +102,8 @@ jobs:
           && steps.setup.outputs.bazel-cache-hit != 'true'
         run: >-
           bazel build --nobuild //:rust_lint //packages/core:host_tests //packages/engine:vitest
-          //packages/engine:dev_build //scripts:lint //scripts:workspace_checks
+          //packages/engine:dev_build //packages/wind:host_tests //scripts:lint
+          //scripts:workspace_checks
       # Only main saves, so PR runs cannot evict main's entry from the 10 GB repository quota. Save
       # after a failure too: the actions that did finish are still valid cache entries.
       - if: >-
@@ -129,7 +130,9 @@ jobs:
           bazel-cache: "true"
           bazelflare: "true"
           pnpm-cache: "false"
-      - run: bazel test --keep_going --test_output=errors //packages/core:host_tests //packages/engine:vitest
+      - run: >-
+          bazel test --keep_going --test_output=errors //packages/core:host_tests
+          //packages/engine:vitest //packages/wind:host_tests
       - if: always()
         run: df -h /
 

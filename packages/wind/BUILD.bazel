@@ -326,6 +326,15 @@ rust_test(
     deps = all_crate_deps(normal = True, normal_dev = True),
 )
 
+# Default unit test suite run in CI's unit job on both bazelflare and fork PR runners.
+# Keeps fork builds to one compilation; zeal and stress variants stay opt-in targets.
+test_suite(
+    name = "host_tests",
+    tests = [
+        ":wind_test",
+    ],
+)
+
 rust_nesting_test(
     name = "nesting_test",
     srcs = glob(["src/**/*.rs"]),
