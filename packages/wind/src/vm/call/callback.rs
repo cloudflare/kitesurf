@@ -24,7 +24,9 @@ use super::super::frame::{
     FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm};
-use super::start::{Place, Target, closure_parts, find_plain, pass, push, target_cached};
+use super::start::{
+    Place, Target, closure_parts, find_plain, pass, push, target_cached, target_from_cached,
+};
 use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
 
 #[path = "driver.rs"]
@@ -460,10 +462,36 @@ fn reaction_target_cold(vm: &mut Vm, handler: ObjectId) -> Option<Target> {
     target
 }
 
+/// Caches the chunk entry a microtask wave reuses so each reaction skips `CallCache` probing.
+/// The eviction count invalidates it whenever chunks swap or sweep between jobs.
+#[derive(Clone, Copy)]
+pub(crate) struct ReactionChunkCache {
+    chunk: u32,
+    evictions: u32,
+    entry: Entry,
+    body: usize,
+    code: usize,
+}
+
+impl ReactionChunkCache {
+    pub(crate) const EMPTY: Self = Self {
+        chunk: 0,
+        evictions: 0,
+        entry: Entry::from_raw(0),
+        body: 0,
+        code: 0,
+    };
+}
+
 /// Pushes a plain reaction handler frame when the stack and cache allow it, returning the
 /// caller's frame depth so a failed run can pop the frames the handler pushed.
 #[inline(always)]
-fn push_reaction_handler(vm: &mut Vm, handler: ObjectId, arg0: Value) -> Option<usize> {
+fn push_reaction_handler_argc<const ARGC: usize>(
+    vm: &mut Vm,
+    handler: ObjectId,
+    arg0: Value,
+    cache: Option<&mut ReactionChunkCache>,
+) -> Option<usize> {
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return None;
     }
@@ -471,8 +499,34 @@ fn push_reaction_handler(vm: &mut Vm, handler: ObjectId, arg0: Value) -> Option<
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    let target = target_cached(vm, handler, index, chunk, marks)
-        .or_else(|| reaction_target_cold(vm, handler))?;
+    let target = match cache {
+        Some(cached)
+            if cached.chunk == chunk.0.get() && cached.evictions == vm.chunks.evictions() =>
+        {
+            target_from_cached(
+                &vm.heap,
+                handler,
+                index,
+                chunk,
+                marks,
+                cached.entry,
+                cached.body,
+                cached.code,
+            )?
+        }
+        cache => {
+            let target = target_cached(vm, handler, index, chunk, marks)
+                .or_else(|| reaction_target_cold(vm, handler))?;
+            if let Some(cache) = cache {
+                cache.chunk = chunk.0.get();
+                cache.evictions = vm.chunks.evictions();
+                cache.entry = target.entry;
+                cache.body = target.body;
+                cache.code = target.code;
+            }
+            target
+        }
+    };
     if target.entry.has(Entry::ASYNC_SYNC) {
         return None;
     }
@@ -488,11 +542,14 @@ fn push_reaction_handler(vm: &mut Vm, handler: ObjectId, arg0: Value) -> Option<
     let base = vm.register_top();
     let place = Place {
         flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED,
-        ..Place::new(base, 1)
+        ..Place::new(base, ARGC)
     };
     let callers = vm.frames.len();
     push(vm, &target, place);
-    pass(vm, base, this, &[arg0]);
+    vm.regs[base] = this;
+    if ARGC == 1 {
+        vm.regs[base + 1] = arg0;
+    }
     Some(callers)
 }
 
@@ -506,10 +563,60 @@ pub(crate) fn call_reaction_handler(
     arg0: Value,
     guarded: bool,
 ) -> Result<Value, Value> {
-    if guarded && let Some(callers) = push_reaction_handler(vm, handler, arg0) {
+    if guarded && let Some(callers) = push_reaction_handler_argc::<1>(vm, handler, arg0, None) {
         return run_reaction_frame(vm, host, callers);
     }
     call_reaction_slow(vm, host, handler, arg0)
+}
+
+/// Calls a plain reaction handler in a microtask wave, reusing its cached chunk entry.
+/// Falls back to the general call path for anything the cache cannot run.
+#[inline(always)]
+pub(crate) fn call_reaction_handler_cached_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+    arg0: Value,
+    cache: &mut ReactionChunkCache,
+) -> Result<Value, Value> {
+    if let Some(callers) = push_reaction_handler_argc::<1>(vm, handler, arg0, Some(cache)) {
+        return run_reaction_frame_slot(vm, host, callers);
+    }
+    call_reaction_slow(vm, host, handler, arg0)
+}
+
+/// Calls a plain zero-argument reaction handler in a microtask wave with the chunk cache.
+/// Falls back to the general call path for anything the cache cannot run.
+#[inline(always)]
+pub(crate) fn call_reaction_handler_zero_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+    cache: &mut ReactionChunkCache,
+) -> Result<Value, Value> {
+    if let Some(callers) =
+        push_reaction_handler_argc::<0>(vm, handler, Value::UNDEFINED, Some(cache))
+    {
+        return run_reaction_frame_slot(vm, host, callers);
+    }
+    call_reaction_zero_slow(vm, host, handler)
+}
+
+/// Calls a plain zero-argument reaction handler in the loop when the stack guard allows it.
+/// Falls back to the general call path for anything the stack guard rejects.
+#[inline]
+pub(crate) fn call_reaction_handler_zero(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+    guarded: bool,
+) -> Result<Value, Value> {
+    if guarded
+        && let Some(callers) = push_reaction_handler_argc::<0>(vm, handler, Value::UNDEFINED, None)
+    {
+        return run_reaction_frame(vm, host, callers);
+    }
+    call_reaction_zero_slow(vm, host, handler)
 }
 
 #[inline(always)]
@@ -527,21 +634,6 @@ fn run_reaction_frame(
         };
         return settle_reaction(vm, callers, value);
     }
-}
-
-/// Calls a plain reaction handler while the caller already holds the active frame guard.
-/// Skips the per-handler guard traffic and leaves root truncation to the caller.
-#[inline(always)]
-pub(crate) fn call_reaction_handler_slot(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    handler: ObjectId,
-    arg0: Value,
-) -> Result<Value, Value> {
-    if let Some(callers) = push_reaction_handler(vm, handler, arg0) {
-        return run_reaction_frame_slot(vm, host, callers);
-    }
-    call_reaction_slow(vm, host, handler, arg0)
 }
 
 #[inline(always)]
@@ -601,6 +693,17 @@ fn call_reaction_slow(
         return outcome;
     }
     vm.call_value(Value::from_object(handler), Value::UNDEFINED, &[arg0], host)
+        .map_err(|error| crate::vm::caught_value(vm, &error))
+}
+
+#[cold]
+#[inline(never)]
+fn call_reaction_zero_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+) -> Result<Value, Value> {
+    vm.call_value(Value::from_object(handler), Value::UNDEFINED, &[], host)
         .map_err(|error| crate::vm::caught_value(vm, &error))
 }
 

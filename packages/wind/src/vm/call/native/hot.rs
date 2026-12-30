@@ -733,7 +733,10 @@ pub(in crate::vm::call) fn run_hot(
                 HotOutcome::Fallback
             }
         }
-        Shortcut::PROMISE_THEN | Shortcut::PROMISE_CATCH | Shortcut::PROMISE_RESOLVE => {
+        Shortcut::PROMISE_THEN
+        | Shortcut::PROMISE_CATCH
+        | Shortcut::PROMISE_RESOLVE
+        | Shortcut::PROMISE_FINALLY => {
             let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
                 return HotOutcome::Fallback;
             };

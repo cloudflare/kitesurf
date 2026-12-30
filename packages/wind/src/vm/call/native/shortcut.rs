@@ -84,6 +84,7 @@ impl Shortcut {
     pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
     pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
     pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
+    pub(in crate::vm::call) const PROMISE_FINALLY: Self = Self(87);
     pub(in crate::vm::call) const JSON_STRINGIFY: Self = Self(88);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTY: Self = Self(89);
     pub(in crate::vm::call) const CLZ32: Self = Self(90);

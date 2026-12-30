@@ -9,11 +9,12 @@ use super::resume::{close_captured, reopen_captured, write_resume_value};
 use super::*;
 use crate::builtins::promise::{
     enqueue_reaction, new_promise, new_resolved_promise, reject_promise, resolve_intrinsic,
-    resolve_promise, wait_for,
+    resolve_promise, settle_fulfilled_inline, wait_for,
 };
 use crate::builtins::with_roots;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
-use crate::heap::Reaction;
+use crate::heap::promise::{PROMISE_INLINE_AWAIT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_PENDING};
+use crate::heap::{FLAG_CLEAN, Reaction};
 use crate::vm::call::{
     pop_frame_cleanup, pop_frame_for_unwind, pop_top_frame_fast, push_generator_end,
     push_invoke_frame, push_suspended,
@@ -137,7 +138,14 @@ pub(crate) fn await_in_async_fn(
                 vm.chunk_body(chunk)
                     .map_or(0, |body| usize::from(body.max_regs))
             };
-            return park_inline_async(vm, host, usize::from(source_reg), dest_reg, in_use_count);
+            return park_inline_async(
+                vm,
+                host,
+                usize::from(source_reg),
+                dest_reg,
+                in_use_count,
+                None,
+            );
         }
     }
     vm.await_suspend =
@@ -219,7 +227,6 @@ fn try_handoff_to_await(
             | u32::from(source_reg);
         return Some(crate::vm::ReturnOutcome::Invoked(value));
     }
-    vm.regs[dst] = value;
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(pc as u32 + 2);
     }
@@ -228,7 +235,14 @@ fn try_handoff_to_await(
     } else {
         max_regs
     };
-    park_inline_async(vm, host, usize::from(source_reg), dest_reg, in_use);
+    park_inline_async(
+        vm,
+        host,
+        usize::from(source_reg),
+        dest_reg,
+        in_use,
+        Some(value),
+    );
     Some(crate::vm::ReturnOutcome::Resumed)
 }
 
@@ -361,14 +375,146 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
 
 #[inline(never)]
 fn alloc_task(vm: &mut Vm) -> Task {
+    #[cfg(not(feature = "gc_zeal"))]
+    if let Some(record) = vm.async_record_pool.pop() {
+        let promise = new_promise(vm);
+        return Task { record, promise };
+    }
+    let saved = vm.saved_reg_pool.pop().unwrap_or_default();
     let promise = new_promise(vm);
     vm.root_temp(Value::from_object(promise));
-    let index = vm.heap.generators.alloc_raw(GeneratorData::default());
-    let mut header = ObjHeader::new(ObjectKind::Generator);
-    header.payload = u64::from(index);
-    let record = vm.rooted_alloc_object(SlabClass::Class0, header);
+    let index = vm.heap.generators.alloc_raw(GeneratorData {
+        saved,
+        ..GeneratorData::default()
+    });
+    #[cfg(not(feature = "gc_zeal"))]
+    let record =
+        vm.heap
+            .alloc_class0_payload_fast(ObjectKind::Generator, None, u64::from(index), 0);
+    #[cfg(feature = "gc_zeal")]
+    let record = {
+        let mut header = ObjHeader::new(ObjectKind::Generator);
+        header.payload = u64::from(index);
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    };
     vm.root_temp(Value::from_object(record));
     Task { record, promise }
+}
+
+#[inline(always)]
+fn recycle_or_complete_record(vm: &mut Vm, record: ObjectId) {
+    let index = vm.heap.kind_payload_of(record).1;
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        let can_pool = vm.async_record_pool.len() < 16;
+        let mut pooled = false;
+        if can_pool
+            && let Some(data) = vm.heap.generators.slot_mut(index)
+            && data.extra.is_none()
+            && data.saved.capacity() <= 32
+        {
+            data.saved.clear();
+            data.closure = None;
+            data.flags = 0;
+            data.saved_stale = true;
+            data.state = GeneratorState::Completed;
+            pooled = true;
+        }
+        if pooled {
+            vm.async_record_pool.push(record);
+            return;
+        }
+    }
+    let recycled = if let Some(mut data) = vm.heap.generators.get_raw_mut_removing(index) {
+        let buf = core::mem::take(&mut data.saved);
+        *data = GeneratorData {
+            state: GeneratorState::Completed,
+            ..GeneratorData::default()
+        };
+        Some(buf)
+    } else {
+        None
+    };
+    if let Some(mut buf) = recycled
+        && buf.capacity() > 0
+        && buf.capacity() <= 32
+        && vm.saved_reg_pool.len() < 32
+    {
+        buf.clear();
+        vm.saved_reg_pool.push(buf);
+    }
+}
+
+/// Releases pooled async records once a drain empties so idle frames hold no arena bytes.
+/// Small saved register buffers move into `saved_reg_pool` for reuse on later awaits.
+pub(crate) fn clear_async_record_pool(vm: &mut Vm) {
+    while let Some(record) = vm.async_record_pool.pop() {
+        let index = vm.heap.kind_payload_of(record).1;
+        let recycled = if let Some(mut data) = vm.heap.generators.get_raw_mut_removing(index) {
+            let buf = core::mem::take(&mut data.saved);
+            *data = GeneratorData {
+                state: GeneratorState::Completed,
+                ..GeneratorData::default()
+            };
+            Some(buf)
+        } else {
+            None
+        };
+        if let Some(mut buf) = recycled
+            && buf.capacity() > 0
+            && buf.capacity() <= 32
+            && vm.saved_reg_pool.len() < 32
+        {
+            buf.clear();
+            vm.saved_reg_pool.push(buf);
+        }
+    }
+}
+
+#[inline(always)]
+fn subscribe_await(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    operand: Value,
+    record: ObjectId,
+    promise: ObjectId,
+) {
+    let reaction = Reaction::Await {
+        frame: record,
+        promise,
+    };
+    if !operand.is_object() {
+        enqueue_reaction(vm, host, reaction, Ok(operand));
+        return;
+    }
+    if let Some(op_id) = operand.as_object() {
+        let idx = op_id.raw() as usize + 1;
+        if let Some([payload, word]) = vm.heap.cells.get(idx).copied()
+            && ((word >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
+        {
+            let tag = (word >> 32) as u32;
+            if tag == PROMISE_INLINE_FULFILLED {
+                enqueue_reaction(vm, host, reaction, Ok(Value::from_bits(payload)));
+                return;
+            }
+            if tag == PROMISE_INLINE_PENDING {
+                if word & u64::from(FLAG_CLEAN) != 0 {
+                    vm.heap.record_write(op_id);
+                }
+                let new_payload = u64::from(record.raw()) | (u64::from(promise.raw()) << 32);
+                let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN))
+                    | (u64::from(PROMISE_INLINE_AWAIT) << 32);
+                if let Some(cell) = vm.heap.cells.get_mut(idx) {
+                    *cell = [new_payload, new_word];
+                }
+                return;
+            }
+        }
+    }
+    if operand.is_gc_managed() {
+        vm.root_temp(operand);
+    }
+    wait_for(vm, host, operand, reaction);
 }
 
 #[inline(never)]
@@ -378,33 +524,91 @@ fn park_inline_async(
     source: usize,
     dest: u8,
     in_use: usize,
+    handoff: Option<Value>,
 ) -> ExtOutcome {
-    let waiting = Waiting {
-        source,
-        dest,
-        in_use,
-    };
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Caught;
     };
     let ret_dst = frame.ret_dst();
-    let Ok(promise) = with_roots(vm, |vm| {
-        let Turn::Wait(Task { record, promise }, operand) = park(vm, frame, &waiting, None, None)
-        else {
-            unreachable!();
+    #[cfg(not(feature = "gc_zeal"))]
+    let promise = {
+        let base = frame.reg_base() as usize;
+        let operand = match handoff {
+            Some(value) => value,
+            None => vm
+                .regs
+                .get_mut(base + source)
+                .map(core::mem::take)
+                .unwrap_or_default(),
         };
-        wait_for(
+        let root_base = vm.heap.roots.len();
+        if operand.is_gc_managed() {
+            vm.root_temp(operand);
+        }
+        let task = alloc_task(vm);
+        vm.root_temp(Value::from_object(task.record));
+        vm.root_temp(Value::from_object(task.promise));
+        let end = (base + in_use).min(frame.reg_end() as usize);
+        let index = vm.heap.kind_payload_of(task.record).1;
+        let captures = vm.open_upvals_top > frame.reg_base();
+        save_async_frame(
             vm,
-            host,
-            operand,
-            Reaction::Await {
+            index,
+            base,
+            end,
+            frame.closure(),
+            frame.pc(),
+            frame.argc(),
+            u16::from(dest),
+            true,
+        );
+        if captures {
+            close_captured(vm, index, 0, frame.reg_base());
+        }
+        pop_top_frame_fast(vm);
+        if handoff.is_some() {
+            enqueue_reaction(
+                vm,
+                host,
+                Reaction::Await {
+                    frame: task.record,
+                    promise: task.promise,
+                },
+                Ok(operand),
+            );
+        } else {
+            subscribe_await(vm, host, operand, task.record, task.promise);
+        }
+        vm.heap.roots.truncate(root_base);
+        task.promise
+    };
+    #[cfg(feature = "gc_zeal")]
+    let promise = {
+        let waiting = Waiting {
+            source,
+            dest,
+            in_use,
+        };
+        let Ok(promise) = with_roots(vm, |vm| {
+            let Turn::Wait(Task { record, promise }, operand) =
+                park(vm, frame, &waiting, None, handoff)
+            else {
+                unreachable!();
+            };
+            let reaction = Reaction::Await {
                 frame: record,
                 promise,
-            },
-        );
-        Ok(promise)
-    }) else {
-        unreachable!();
+            };
+            if handoff.is_some() || !operand.is_object() {
+                enqueue_reaction(vm, host, reaction, Ok(operand));
+            } else {
+                wait_for(vm, host, operand, reaction);
+            }
+            Ok(promise)
+        }) else {
+            unreachable!();
+        };
+        promise
     };
     store_promise_result(vm, ret_dst, promise);
     ExtOutcome::Caught
@@ -783,6 +987,11 @@ pub(crate) fn resume_async_fn(
         return;
     }
     if vm.frames.len() <= callers {
+        if !value.is_object() && !vm.is_terminated() {
+            recycle_or_complete_record(vm, record);
+            settle_fulfilled_inline(vm, host, promise, value);
+            return;
+        }
         finish_settled(vm, host, Some(task), Ok(value));
         return;
     }
@@ -841,17 +1050,18 @@ pub(crate) fn resume_async_fn(
         close_captured(vm, index, 0, reg_base);
     }
     pop_top_frame_fast(vm);
-    if operand.is_gc_managed() {
-        vm.root_temp(operand);
-    }
-    let reaction = Reaction::Await {
-        frame: record,
-        promise,
-    };
-    if handoff || !operand.is_object() {
-        enqueue_reaction(vm, host, reaction, Ok(operand));
+    if handoff {
+        enqueue_reaction(
+            vm,
+            host,
+            Reaction::Await {
+                frame: record,
+                promise,
+            },
+            Ok(operand),
+        );
     } else {
-        wait_for(vm, host, operand, reaction);
+        subscribe_await(vm, host, operand, record, promise);
     }
 }
 

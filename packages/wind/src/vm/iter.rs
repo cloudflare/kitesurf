@@ -814,7 +814,8 @@ pub(super) use super::gen_step::step_frame;
 
 }
 pub(crate) use async_fn::{
-    await_in_async_fn, call_async_fn, finish_inline_async, is_async_fn_frame, resume_async_fn,
+    await_in_async_fn, call_async_fn, clear_async_record_pool, finish_inline_async,
+    is_async_fn_frame, resume_async_fn,
 };
 pub(crate) use async_gen::{
     async_generator_next, async_generator_return, async_generator_throw, async_iter_step_op,

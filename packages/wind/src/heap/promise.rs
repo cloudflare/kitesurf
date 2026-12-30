@@ -24,6 +24,7 @@ pub(crate) const PROMISE_INLINE_ELEMENT: u32 = 5;
 pub(crate) const PROMISE_INLINE_THEN_FULFILL: u32 = 6;
 pub(crate) const PROMISE_INLINE_THEN_REJECT: u32 = 7;
 pub(crate) const PROMISE_INLINE_AWAIT: u32 = 8;
+pub(crate) const PROMISE_INLINE_FINALLY: u32 = 9;
 pub(crate) const SHORTCUT_PROMISE_RESOLVE: u32 = 0x108;
 pub(crate) const SHORTCUT_PROMISE_REJECT: u32 = 0x109;
 
@@ -93,14 +94,25 @@ pub(crate) enum Reaction {
     Adopt(ObjectId),
     /// An async function stopped at an `await`. Only the awaited promise refers to its frame,
     /// so the function goes away together with a promise that nobody can settle.
-    Await { frame: ObjectId, promise: ObjectId },
+    Await {
+        frame: ObjectId,
+        promise: ObjectId,
+    },
     AsyncGenerator {
         generator: ObjectId,
         stage: AsyncStage,
     },
     /// A combinator such as `all` waits for this promise. Page code sees the functions for an
     /// element only in a `then` of its own, so the original one needs none.
-    Element { combinator: ObjectId, index: u32 },
+    Element {
+        combinator: ObjectId,
+        index: u32,
+    },
+    Finally {
+        on_finally: ObjectId,
+        derived: ObjectId,
+    },
+    DelayAdopt(ObjectId),
 }
 
 const _: () = assert!(size_of::<Reaction>() == 20);
@@ -286,6 +298,14 @@ impl Reaction {
             }
             Self::AsyncGenerator { generator, .. } => visit(Value::from_object(generator)),
             Self::Element { combinator, .. } => visit(Value::from_object(combinator)),
+            Self::Finally {
+                on_finally,
+                derived,
+            } => {
+                visit(Value::from_object(on_finally));
+                visit(Value::from_object(derived));
+            }
+            Self::DelayAdopt(promise) => visit(Value::from_object(promise)),
         }
     }
 
@@ -312,6 +332,14 @@ impl Reaction {
             }
             Self::AsyncGenerator { generator, .. } => edges.value(Value::from_object(generator)),
             Self::Element { combinator, .. } => edges.value(Value::from_object(combinator)),
+            Self::Finally {
+                on_finally,
+                derived,
+            } => {
+                edges.value(Value::from_object(on_finally));
+                edges.value(Value::from_object(derived));
+            }
+            Self::DelayAdopt(promise) => edges.value(Value::from_object(promise)),
         }
     }
 }
@@ -349,6 +377,14 @@ pub(crate) fn encode_inline_reaction(reaction: Reaction) -> Option<(u32, u64)> {
             PROMISE_INLINE_ELEMENT,
             u64::from(combinator.raw()) | (u64::from(index) << 32),
         )),
+        Reaction::Finally {
+            on_finally,
+            derived,
+        } => Some((
+            PROMISE_INLINE_FINALLY,
+            u64::from(on_finally.raw()) | (u64::from(derived.raw()) << 32),
+        )),
+        Reaction::DelayAdopt(_) => None,
     }
 }
 
@@ -379,6 +415,10 @@ pub(crate) fn decode_inline_reaction(tag: u32, payload: u64) -> Option<Reaction>
         PROMISE_INLINE_ELEMENT => Some(Reaction::Element {
             combinator: ObjectId::from_raw(lo)?,
             index: hi,
+        }),
+        PROMISE_INLINE_FINALLY => Some(Reaction::Finally {
+            on_finally: ObjectId::from_raw(lo)?,
+            derived: ObjectId::from_raw(hi)?,
         }),
         _ => None,
     }
@@ -596,6 +636,14 @@ mod tests {
                 },
                 PROMISE_INLINE_ELEMENT,
                 vec![Value::from_object(id(60))],
+            ),
+            (
+                Reaction::Finally {
+                    on_finally: id(70),
+                    derived: id(71),
+                },
+                PROMISE_INLINE_FINALLY,
+                vec![Value::from_object(id(70)), Value::from_object(id(71))],
             ),
         ];
         for (reaction, tag, expected) in cases {

@@ -217,6 +217,7 @@ impl Vm {
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        self.async_record_pool.clear();
         host.before_gc(self);
         self.drop_unused_registers();
         self.mark_frames_for_clear();

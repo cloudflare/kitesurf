@@ -234,6 +234,42 @@ fn inline_pending_promises_skip_arena_slots_and_survive_gc() {
 }
 
 #[test]
+fn inline_finally_and_pooled_async_records_survive_gc() {
+    let mut engine = Engine::new().expect("engine");
+    let before = engine.realm().vm.heap.promises.live_len();
+    eval(
+        &mut engine,
+        "var ran = 0, got = '', go; \
+         (() => { const hold = { tag: 'keep' }; \
+           var gate = new Promise(r => { go = r; }); \
+           var derived = gate.finally(() => { ran++; return hold.tag; }); \
+           derived.then(v => { got = v; }); })(); 0",
+    );
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    eval(&mut engine, "go(42); 0");
+    assert_eq!(eval(&mut engine, "ran + ':' + got"), "1:42");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("gc");
+    let value = vm.register_native(atom, gc_now);
+    vm.declare_global(atom, value, true);
+    eval(
+        &mut engine,
+        "var s = 0, out = 0; async function b(i) { if (i % 10 === 0) gc(); return i; } \
+         (async () => { for (let i = 0; i < 40; i++) s += await b(i); out = s; })(); 0",
+    );
+    assert_eq!(eval(&mut engine, "out"), "780");
+    assert!(engine.realm().vm.heap.generators.accounting_exact());
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
 fn inline_pending_promises_spill_cleanly_on_fanout_complex_reject_and_thenable() {
     let mut engine = Engine::new().expect("engine");
     eval(

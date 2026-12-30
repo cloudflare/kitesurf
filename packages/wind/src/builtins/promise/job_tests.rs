@@ -6,9 +6,9 @@
 //! Budgets are here too, because a chain of jobs is a loop without a back edge.
 
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 
-use crate::builtins::promise::{Job, drain_microtasks, run_job};
+use crate::builtins::promise::{Job, JobQueue, drain_microtasks, run_job};
 use crate::counters::{Event, total};
 use crate::error::JsError;
 use crate::host::{HostHooks, RejectionOp};
@@ -90,7 +90,8 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("leaf();", cost(0, 0, 1, 0)),
         ("await leaf();", cost(0, 0, 0, 1)),
         ("waits();", cost(0, 0, 2, 1)),
-        ("await waits();", cost(0, 0, 2, 2)),
+        ("await waits();", cost(0, 0, 1, 2)),
+        ("done.finally(f);", cost(0, 0, 1, 3)),
     ];
     for (body, expected) in rows {
         let actual = cost_per_pass(setup, body);
@@ -103,6 +104,168 @@ fn promise_costs_are_records_and_jobs_not_closures() {
             assert_eq!(actual.objects, expected.objects, "{body}");
         }
     }
+}
+
+#[test]
+fn plain_finally_shortcut_and_fallback_edge_cases() {
+    let run = |source: &str| -> String {
+        let mut realm = Realm::new().expect("realm");
+        let host = &mut DefaultHost;
+        realm.vm.eval_source(source, host).expect(source);
+        drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+        let log = realm.vm.eval_source("log.join('|')", host).expect("log");
+        realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(log.as_string().expect("string"))
+    };
+    assert_eq!(
+        run("var log = []; Promise.resolve(10).finally(function () { \
+             log.push('f:' + arguments.length); return 99; }) \
+             .then(v => log.push('v:' + v));"),
+        "f:0|v:10"
+    );
+    assert_eq!(
+        run(
+            "var log = []; Promise.reject('e').finally(() => { log.push('r'); }) \
+             .catch(e => log.push('c:' + e));"
+        ),
+        "r|c:e"
+    );
+    assert_eq!(
+        run("var log = []; \
+             Promise.resolve(1).finally(() => { throw 'boom'; }) \
+               .catch(e => log.push('t1:' + e)); \
+             Promise.reject('old').finally(() => { throw 'new'; }) \
+               .catch(e => log.push('t2:' + e));"),
+        "t1:boom|t2:new"
+    );
+    assert_eq!(
+        run(
+            "var log = [], go; var wait = new Promise(r => { go = r; }); \
+             Promise.resolve(7).finally(() => { log.push('f'); return wait; }) \
+               .then(v => log.push('v:' + v)); \
+             Promise.resolve().then(() => { log.push('resolve'); go(42); });"
+        ),
+        "f|resolve|v:7"
+    );
+    assert_eq!(
+        run("var log = []; \
+             const thenable = { then(resolve) { log.push('then'); resolve(55); } }; \
+             Promise.resolve(1).finally(() => { log.push('f'); return thenable; }) \
+               .then(v => log.push('v:' + v));"),
+        "f|then|v:1"
+    );
+    assert_eq!(
+        run("var log = []; \
+             Promise.resolve(1).finally(() => { log.push('f'); return Promise.reject('bad'); }) \
+               .catch(e => log.push('c:' + e));"),
+        "f|c:bad"
+    );
+    assert_eq!(
+        run(
+            "var log = []; Promise.resolve(5).finally(123).then(v => log.push('nc:' + v)); \
+             Promise.reject('x').finally().catch(e => log.push('ncr:' + e));"
+        ),
+        "nc:5|ncr:x"
+    );
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            "var log = [], calls = 0; const origThen = Promise.prototype.then; \
+             Promise.resolve(1).finally(() => { \
+               Promise.prototype.then = function (a, b) { calls++; return origThen.call(this, a, b); }; \
+               return 2; \
+             }).then(v => log.push('v:' + v));",
+            host,
+        )
+        .expect("patched then");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+    let log = realm.vm.eval_source("log.join('|')", host).expect("log");
+    assert_eq!(
+        realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(log.as_string().expect("string")),
+        "v:1"
+    );
+    let calls = realm.vm.eval_source("calls", host).expect("calls");
+    assert!(calls.as_i32().is_some_and(|count| count >= 1));
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            "var log = [], speciesCalls = 0; \
+             Promise.resolve(1).finally(() => { log.push('f'); return 2; }) \
+               .then(v => log.push('v:' + v)); \
+             Promise.resolve().then(() => { \
+               Object.defineProperty(Promise, Symbol.species, { \
+                 configurable: true, \
+                 get() { speciesCalls++; return Promise; } \
+               }); \
+             });",
+            host,
+        )
+        .expect("species");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+    let log = realm.vm.eval_source("log.join('|')", host).expect("log");
+    assert_eq!(
+        realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(log.as_string().expect("string")),
+        "f|v:1"
+    );
+    let calls = realm.vm.eval_source("speciesCalls", host).expect("calls");
+    assert!(calls.as_i32().is_some_and(|count| count >= 1));
+    assert_eq!(
+        run("var log = []; class Sub extends Promise {}; \
+             var sub = Sub.resolve(1).finally(() => {}); \
+             log.push(String(sub instanceof Sub)); sub.then(() => {});"),
+        "true"
+    );
+}
+
+#[test]
+fn job_queue_wraparound_growth_and_shrink() {
+    let job = |i: u32| Job::report_rejection(ObjectId::from_raw(i + 1).expect("id"));
+    let mut queue = JobQueue::new();
+    for i in 0..20 {
+        queue.push_back(job(i));
+    }
+    for i in 0..10 {
+        assert_eq!(queue.pop_front(), Some(job(i)));
+    }
+    for i in 20..40 {
+        queue.push_back(job(i));
+    }
+    assert_eq!(queue.len(), 30);
+    assert_eq!(queue.peek_ahead(0), Some(&job(10)));
+    assert_eq!(queue.peek_ahead(29), Some(&job(39)));
+    assert_eq!(queue.peek_ahead(30), None);
+    for i in 10..40 {
+        assert_eq!(queue.pop_front(), Some(job(i)));
+    }
+    assert_eq!(queue.iter().count(), 0);
+    for i in 0..1100 {
+        queue.push_back(job(i % 40));
+    }
+    assert!(queue.capacity() >= 1100);
+    let mut drained = 0;
+    while let Some(actual) = queue.pop_front() {
+        assert_eq!(actual, job((drained % 40) as u32));
+        drained += 1;
+    }
+    assert_eq!(drained, 1100);
+    queue.shrink_to_fit();
+    assert_eq!(queue.capacity(), 0);
+    assert_eq!(queue.iter().count(), 0);
 }
 
 /// Plain `all` and `allSettled` on plain arrays allocate only the combinator record and one

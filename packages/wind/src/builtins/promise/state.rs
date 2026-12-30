@@ -169,26 +169,81 @@ fn new_promise_with_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
+#[cfg_attr(not(feature = "gc_zeal"), inline(always))]
 pub(crate) fn new_promise(vm: &mut Vm) -> ObjectId {
-    let mut header = ObjHeader::new(ObjectKind::Promise);
-    header.proto = vm.intrinsics.promise.proto;
-    header.aux_u32 = PROMISE_INLINE_PENDING;
-    vm.rooted_alloc_object(SlabClass::Class0, header)
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap
+            .alloc_inline_promise_fast(vm.intrinsics.promise.proto)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = ObjHeader::new(ObjectKind::Promise);
+        header.proto = vm.intrinsics.promise.proto;
+        header.aux_u32 = PROMISE_INLINE_PENDING;
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
 }
 
+#[cfg_attr(not(feature = "gc_zeal"), inline(always))]
 pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
-    let mut header = ObjHeader::new(ObjectKind::Promise);
-    header.proto = vm.intrinsics.promise.proto;
-    header.payload = value.to_bits();
-    header.aux_u32 = PROMISE_INLINE_FULFILLED;
-    if value.is_gc_managed() {
-        let base = vm.enter_roots();
-        vm.root_temp(value);
-        let id = vm.rooted_alloc_object(SlabClass::Class0, header);
-        vm.exit_roots(base);
-        return id;
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_class0_payload_fast(
+            ObjectKind::Promise,
+            vm.intrinsics.promise.proto,
+            value.to_bits(),
+            PROMISE_INLINE_FULFILLED,
+        )
     }
-    vm.rooted_alloc_object(SlabClass::Class0, header)
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = ObjHeader::new(ObjectKind::Promise);
+        header.proto = vm.intrinsics.promise.proto;
+        header.payload = value.to_bits();
+        header.aux_u32 = PROMISE_INLINE_FULFILLED;
+        if value.is_gc_managed() {
+            let base = vm.enter_roots();
+            vm.root_temp(value);
+            let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+            vm.exit_roots(base);
+            return id;
+        }
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
+}
+
+#[inline(always)]
+pub(super) fn decode_fulfilled_inline_reaction(tag: u32, payload: u64) -> Option<Reaction> {
+    if tag == crate::heap::promise::PROMISE_INLINE_THEN_REJECT {
+        return ObjectId::from_raw((payload >> 32) as u32).map(Reaction::Adopt);
+    }
+    decode_inline_reaction(tag, payload)
+}
+
+#[inline(always)]
+pub(crate) fn settle_fulfilled_inline(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    value: Value,
+) {
+    let idx = promise.raw() as usize + 1;
+    let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
+        return;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return;
+    }
+    if tag != PROMISE_SPILLED {
+        settle_inline_fulfilled(vm, host, promise, payload, word, value);
+        return;
+    }
+    settle_fulfilled(vm, host, promise, value);
 }
 
 pub(crate) fn new_resolved_promise(vm: &mut Vm, host: Host<'_>, value: Value) -> ObjectId {
@@ -292,7 +347,7 @@ fn settle_inline_fulfilled(
     value: Value,
 ) {
     let tag = (word >> 32) as u32;
-    let reaction = decode_inline_reaction(tag, payload);
+    let reaction = decode_fulfilled_inline_reaction(tag, payload);
     let mut new_word = (word & 0xFFFF_FFFF) | (u64::from(PROMISE_INLINE_FULFILLED) << 32);
     if value.is_gc_managed() && word & u64::from(FLAG_CLEAN) != 0 {
         vm.heap.record_write(promise);
@@ -398,7 +453,7 @@ fn settle_many(vm: &mut Vm, host: Host<'_>, index: u32, value: Value) {
 }
 
 crate::vm::slot::slot_dispatch!(
-    pub(super) fn settle_fulfilled -> (
+    pub(crate) fn settle_fulfilled -> (
         settle_fulfilled_slot,
         settle_fulfilled_slow,
         settle_fulfilled_body
@@ -617,49 +672,6 @@ fn react_to_slow(vm: &mut Vm, host: Host<'_>, promise: ObjectId, index: u32, rea
         });
     }
     enqueue(vm, host, Job::react(reaction, outcome));
-}
-
-/// Subscribes to a pending promise that has no reaction yet, without the slow path.
-/// Returns `false` when the promise is settled or already has reactions.
-#[inline(always)]
-pub(super) fn react_to_pending_fast(vm: &mut Vm, promise: ObjectId, reaction: Reaction) -> bool {
-    let idx = promise.raw() as usize + 1;
-    let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
-        return false;
-    };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
-        return false;
-    }
-    let tag = (word >> 32) as u32;
-    if tag == PROMISE_INLINE_PENDING {
-        let Some((new_tag, new_payload)) = encode_inline_reaction(reaction) else {
-            return false;
-        };
-        if word & u64::from(FLAG_CLEAN) != 0 {
-            vm.heap.record_write(promise);
-        }
-        let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN)) | (u64::from(new_tag) << 32);
-        if let Some(cell) = vm.heap.cells.get_mut(idx) {
-            *cell = [new_payload, new_word];
-        }
-        return true;
-    }
-    if tag != PROMISE_SPILLED {
-        return false;
-    }
-    let index = payload as u32;
-    {
-        let Some(data) = vm.heap.promises.slot_mut(index) else {
-            return false;
-        };
-        if !matches!(&data.phase, Phase::Pending(Reactions::None)) {
-            return false;
-        }
-        data.handled = true;
-        data.phase = Phase::Pending(Reactions::One(reaction));
-    }
-    vm.heap.promises.note_write(index);
-    true
 }
 
 /// Whether the host still has to hear about this rejection; asking marks it as reported.
