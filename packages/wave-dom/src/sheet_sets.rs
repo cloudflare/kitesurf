@@ -83,10 +83,13 @@ impl Document {
 
     fn sheet_set_updates(&self, name: &str) -> Vec<(NodeId, bool)> {
         let mut updates = Vec::new();
-        for entry in &self.author_stylesheets {
-            let Some(owner) = entry.owner else {
-                continue;
-            };
+        let owners: Vec<(NodeId, bool)> = self
+            .sheets()
+            .document_owners()
+            .into_iter()
+            .filter_map(|(owner, disabled)| owner.map(|owner| (owner, disabled)))
+            .collect();
+        for (owner, current) in owners {
             if self.containing_shadow_root_for(owner).is_some() {
                 continue;
             }
@@ -94,7 +97,7 @@ impl Document {
                 continue;
             };
             let disabled = title != name;
-            if entry.disabled != disabled {
+            if current != disabled {
                 updates.push((owner, disabled));
             }
         }
@@ -238,6 +241,10 @@ impl Document {
         let Some((payload, sheet)) = self.shadow_sheet(node) else {
             return false;
         };
+        {
+            let dom = crate::sand_dom::SandDom::new(self);
+            self.sheets_mut().set_owner_disabled(node, disabled, &dom);
+        }
         if !sheet.0.set_disabled(disabled) {
             return true;
         }
