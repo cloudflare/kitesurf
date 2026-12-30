@@ -399,11 +399,26 @@ fn dict_ctor_proto_matches(
             .is_some_and(|slot| slot.value.to_bits() == proto_bits)
 }
 
-/// Clears cached constructor layouts when an outgrown prototype changes its slab class.
-/// Entries are rebuilt lazily; `flat_ctors` stays guarded by `ctor_cache` and `evictions`.
+/// Clears all cached constructor layouts on prototype-epoch or code-cache invalidation.
+/// Entries rebuild lazily; `flat_ctors` stays guarded by `ctor_cache` and `evictions`.
 pub(crate) fn clear_ctor_cache(vm: &mut Vm) {
     if let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() {
         table.fill(CtorEntry::EMPTY);
+    }
+}
+
+/// Clears cached constructor layouts targeting `proto` after its slab class grows.
+/// Unrelated constructors keep their entries; `flat_ctors` stays guarded by `ctor_cache`.
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_ctor_cache_for_proto(vm: &mut Vm, proto: ObjectId) {
+    let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() else {
+        return;
+    };
+    for entry in table.iter_mut() {
+        if Value(entry.proto_bits).as_object() == Some(proto) {
+            *entry = CtorEntry::EMPTY;
+        }
     }
 }
 
