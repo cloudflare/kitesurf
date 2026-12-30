@@ -9,6 +9,7 @@ use wave_dom::element::FormControlState;
 use wind::value::Value;
 use wind::vm::Vm;
 
+use crate::dom_bindings::{byte_to_utf16, set_text_input_selection_utf16};
 use crate::state::{WaveWindHost, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
@@ -37,13 +38,43 @@ fn read_text_control(page: &mut WavePage, node: NodeId) -> Option<TextControlSta
     let len = units.len();
     Some(TextControlState {
         units,
-        anchor: selection.0.min(len),
-        caret: selection.1.min(len),
+        anchor: byte_to_utf16(value, selection.0).min(len),
+        caret: byte_to_utf16(value, selection.1).min(len),
     })
 }
 
 pub(super) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
+}
+
+fn is_high(unit: u16) -> bool {
+    unit & 0xFC00 == 0xD800
+}
+
+fn is_low(unit: u16) -> bool {
+    unit & 0xFC00 == 0xDC00
+}
+
+fn step_forward(units: &[u16], at: usize) -> usize {
+    if at >= units.len() {
+        return at;
+    }
+    if is_high(units[at]) && at + 1 < units.len() && is_low(units[at + 1]) {
+        at + 2
+    } else {
+        at + 1
+    }
+}
+
+fn step_back(units: &[u16], at: usize) -> usize {
+    if at == 0 {
+        return 0;
+    }
+    if at >= 2 && is_low(units[at - 1]) && is_high(units[at - 2]) {
+        at - 2
+    } else {
+        at - 1
+    }
 }
 
 fn line_boundary(units: &[u16], caret: usize, forward: bool) -> usize {
@@ -190,7 +221,7 @@ fn insert_text_in_target(host: &mut WaveWindHost, target: NodeId, text: &str) ->
     let next = String::from_utf16_lossy(&control.units);
     page.set_input_value(target, &next);
     let caret = start + inserted_len;
-    page.doc.set_text_input_selection(target, caret, caret);
+    set_text_input_selection_utf16(page, target, caret, caret);
     true
 }
 
@@ -210,21 +241,21 @@ fn caret_destination(
     let len = control.units.len();
     let (anchor, caret) = (control.anchor, control.caret);
     match movement {
-        CaretMove::Left if extend => (anchor, caret.saturating_sub(1)),
+        CaretMove::Left if extend => (anchor, step_back(&control.units, caret)),
         CaretMove::Left => {
             let next = if anchor != caret {
                 anchor.min(caret)
             } else {
-                caret.saturating_sub(1)
+                step_back(&control.units, caret)
             };
             (next, next)
         }
-        CaretMove::Right if extend => (anchor, (caret + 1).min(len)),
+        CaretMove::Right if extend => (anchor, step_forward(&control.units, caret)),
         CaretMove::Right => {
             let next = if anchor != caret {
                 anchor.max(caret)
             } else {
-                (caret + 1).min(len)
+                step_forward(&control.units, caret)
             };
             (next, next)
         }
@@ -271,7 +302,7 @@ pub(super) fn move_text_caret(
         return false;
     };
     let (anchor, caret) = caret_destination(&control, movement, tag == "textarea", extend);
-    page.doc.set_text_input_selection(target, anchor, caret)
+    set_text_input_selection_utf16(page, target, anchor, caret)
 }
 
 pub(super) fn select_all_text_control(host: &mut WaveWindHost, target: NodeId) -> bool {
@@ -285,7 +316,7 @@ pub(super) fn select_all_text_control(host: &mut WaveWindHost, target: NodeId) -
         return false;
     };
     let len = control.units.len();
-    page.doc.set_text_input_selection(target, 0, len)
+    set_text_input_selection_utf16(page, target, 0, len)
 }
 
 pub(super) fn delete_text_at_target(
@@ -343,17 +374,32 @@ fn delete_in_text_control(page: &mut WavePage, target: NodeId, backward: bool) -
         if start == 0 {
             return false;
         }
-        control.units.remove(start - 1);
-        start - 1
+        let step = if start >= 2
+            && is_low(control.units[start - 1])
+            && is_high(control.units[start - 2])
+        {
+            2
+        } else {
+            1
+        };
+        control.units.drain(start - step..start);
+        start - step
     } else {
         if start >= len {
             return false;
         }
-        control.units.remove(start);
+        let step =
+            if start + 1 < len && is_high(control.units[start]) && is_low(control.units[start + 1])
+            {
+                2
+            } else {
+                1
+            };
+        control.units.drain(start..start + step);
         start
     };
     let next = String::from_utf16_lossy(&control.units);
     page.set_input_value(target, &next);
-    page.doc.set_text_input_selection(target, caret, caret);
+    set_text_input_selection_utf16(page, target, caret, caret);
     true
 }
