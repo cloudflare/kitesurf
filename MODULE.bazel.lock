@@ -258,8 +258,8 @@
   "moduleExtensions": {
     "//bazel:executor_profiles.bzl%executor_profiles": {
       "general": {
-        "bzlTransitiveDigest": "koALcERVkPHDgiJPBz/pGwIxSCh+eCiJtoBROuu2zmU=",
-        "usagesDigest": "WjCHSebxWdg2x0PBuPfRxNakPN2uk1Z18prBVvcvmOY=",
+        "bzlTransitiveDigest": "5Gu58vPdpdh9ajbbiJ3hYeh5dC8Ax6y3/GATgKuAFtw=",
+        "usagesDigest": "pSwhpwzxW3leQrTRSXlSWMDaR4VVNHJe2SrGmoGApMI=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "kitesurf_executor_profiles": {
@@ -270,6 +270,12 @@
                 "instance": "standard-4",
                 "max-vcpu": "400",
                 "slots": "2"
+              },
+              "rust_lto": {
+                "idle-ms": "120000",
+                "instance": "standard-4",
+                "max-vcpu": "400",
+                "slots": "1"
               },
               "e2e": {
                 "idle-ms": "60000",
@@ -303,9 +309,9 @@
     "//bazel/rust:crates.bzl%cargo_workspaces": {
       "general": {
         "bzlTransitiveDigest": "BYfR5sve+NPu+jyKNHFH2VLCH5jr8ww/c7Wh++nSsKU=",
-        "usagesDigest": "WJ3Yz2nsIPQDy5N++5eY5ffi1my+NwPOb6Y8/lAE5zE=",
+        "usagesDigest": "oaFy7GezFcLvf9eeUeUUgv5a8ejWE0FiloQiSK3jFV8=",
         "recordedInputs": [
-          "FILE:@@//Cargo.toml eb68cc98c88b484861acc74512e98be8bfb4c4d34144a6762061ba114088453a"
+          "FILE:@@//Cargo.toml 99a47a729bcb5fefc1612a6b65078eb8f2c38a611d86d8cc5376aa1828d11204"
         ],
         "generatedRepoSpecs": {
           "patched_vello_cpu-0.5.0": {
@@ -578,6 +584,15 @@
               "patches_marker": "@@//scripts:patches/README.md"
             }
           },
+          "patched_futures-util-0.3.32": {
+            "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
+            "attributes": {
+              "crate": "futures-util",
+              "version": "0.3.32",
+              "sha256": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
+              "patches_marker": "@@//scripts:patches/README.md"
+            }
+          },
           "cargo_ws_memprof": {
             "repoRuleId": "@@//bazel/rust:crates.bzl%_standalone_workspace",
             "attributes": {
@@ -637,7 +652,8 @@
                 "wasm-bindgen-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support-0.2.130": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
-                "js-sys-0.3.107": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel"
+                "js-sys-0.3.107": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
+                "futures-util-0.3.32": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel"
               }
             }
           },
@@ -679,7 +695,8 @@
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
-                "js-sys": "js-sys-0.3.107"
+                "js-sys": "js-sys-0.3.107",
+                "futures-util": "futures-util-0.3.32"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -711,7 +728,8 @@
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
-                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel"
+                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
+                "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -742,6 +760,7 @@
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
                 "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+                "futures-util-0.3.32": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
                 "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
                 "wasm-bindgen-cli-support-0.2.130": "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
                 "wasm-bindgen-macro-support-0.2.130": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
@@ -786,7 +805,8 @@
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
-                "js-sys": "js-sys-0.3.107"
+                "js-sys": "js-sys-0.3.107",
+                "futures-util": "futures-util-0.3.32"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -818,7 +838,8 @@
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
-                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel"
+                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
+                "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -849,6 +870,7 @@
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
                 "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+                "futures-util-0.3.32": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
                 "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
                 "wasm-bindgen-cli-support-0.2.130": "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
                 "wasm-bindgen-macro-support-0.2.130": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
@@ -893,7 +915,8 @@
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
-                "js-sys": "js-sys-0.3.107"
+                "js-sys": "js-sys-0.3.107",
+                "futures-util": "futures-util-0.3.32"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -925,7 +948,8 @@
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
-                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel"
+                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
+                "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -956,6 +980,7 @@
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
                 "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+                "futures-util-0.3.32": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
                 "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
                 "wasm-bindgen-cli-support-0.2.130": "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
                 "wasm-bindgen-macro-support-0.2.130": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
@@ -1000,7 +1025,8 @@
                 "wasm-bindgen": "wasm-bindgen-0.2.130",
                 "wasm-bindgen-macro-support": "wasm-bindgen-macro-support-0.2.130",
                 "wasm-bindgen-cli-support": "wasm-bindgen-cli-support-0.2.130",
-                "js-sys": "js-sys-0.3.107"
+                "js-sys": "js-sys-0.3.107",
+                "futures-util": "futures-util-0.3.32"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.5.0//:BUILD.bazel",
@@ -1032,7 +1058,8 @@
                 "wasm-bindgen": "@@+cargo_workspaces+patched_wasm-bindgen-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-macro-support": "@@+cargo_workspaces+patched_wasm-bindgen-macro-support-0.2.130//:BUILD.bazel",
                 "wasm-bindgen-cli-support": "@@+cargo_workspaces+patched_wasm-bindgen-cli-support-0.2.130//:BUILD.bazel",
-                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel"
+                "js-sys": "@@+cargo_workspaces+patched_js-sys-0.3.107//:BUILD.bazel",
+                "futures-util": "@@+cargo_workspaces+patched_futures-util-0.3.32//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -1063,6 +1090,7 @@
                 "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
                 "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
                 "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+                "futures-util-0.3.32": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
                 "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
                 "wasm-bindgen-cli-support-0.2.130": "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
                 "wasm-bindgen-macro-support-0.2.130": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
@@ -1408,18 +1436,18 @@
           "REPO_MAPPING:rules_rust+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock e6e592b25f28e8c766738927a37083723a5bd20c9faa4ceb0bc7ce6d493133af",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml b22753310281337337a4dee9c7ef21438db9000dde7dc9b5beb5412b20776574",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 982fa5594baa98616e9748220320e49bd4ab423cd2ed3cfa72405b414b478ead",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 0cebe9a438ef732537d04d7923d277c226e1bef2abb6296c043b0d86aff86632",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 46d926fcd198efca9bbd1c5d5f3f89e84e9ef7964375d359419ca527f735be57",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 982fa5594baa98616e9748220320e49bd4ab423cd2ed3cfa72405b414b478ead",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock c6ae6fa74ae39164f028c8464c600eadd813df774ab205425325a76dd1adcaca",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml ce0e544c4b1d84e445257d2e1766f7d64587270d199b87dd6c8ec4412fd4108d",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 982fa5594baa98616e9748220320e49bd4ab423cd2ed3cfa72405b414b478ead",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 7f2652823960d36834776717e27f7481f086309c4390df1dd5e5fe65595fd9a8",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 1db9a5df8a218546c235469dcc0177f1fdb7d390c30fc57c3ab3a7bbebc3190a",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 982fa5594baa98616e9748220320e49bd4ab423cd2ed3cfa72405b414b478ead",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 876ec521e388a338837f063b108081f406b4ad9d6646295820da452bb26d6986",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 40a33d9be70115475e86e0f2aa43662b7e47402870175f9aa2559c3312286646",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 54c0eb36cbce21bf19aaf9633ce7b1092e01de426ca124cd72e8399797d8893a",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 71dc2e1aaed31d14380a02c86332a5ff13ed686ec0fde3c13daca4fa13ac0485",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 83db938cf8ed2b43571321f08de294bf84bf5922ab2bfb21fe253acfee7b1026",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 54c0eb36cbce21bf19aaf9633ce7b1092e01de426ca124cd72e8399797d8893a",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock dbbedf0db6e6c96b5d3398b9f492629d69af005d7925d4f229f1729d445c0c88",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 4769b796d0a3171a08e5b4bf8098eb494f1647db718eb9a27ddcd65124fc373a",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 54c0eb36cbce21bf19aaf9633ce7b1092e01de426ca124cd72e8399797d8893a",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 02f6955611429dcd0d58aa60ad97d45531bc6a98bd8647b12170480471a4db57",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml f92309fc4ba67b493c133e26b6b21d5eadc42b0899b5cf9f24d8bbc71536dd87",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 54c0eb36cbce21bf19aaf9633ce7b1092e01de426ca124cd72e8399797d8893a",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -3396,6 +3424,12 @@
           "crates__futures-util-0.3.32": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
+              "patch_args": [
+                "-p1"
+              ],
+              "patches": [
+                "@@//scripts:patches/futures-util-0.3.32/0001-Keep-catch_unwind-poll-out-of-fat-LTO-inlining.patch"
+              ],
               "remote_patch_strip": 1,
               "sha256": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
               "type": "tar.gz",
@@ -7854,6 +7888,12 @@
           "crates_renderer__futures-util-0.3.32": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
+              "patch_args": [
+                "-p1"
+              ],
+              "patches": [
+                "@@//scripts:patches/futures-util-0.3.32/0001-Keep-catch_unwind-poll-out-of-fat-LTO-inlining.patch"
+              ],
               "remote_patch_strip": 1,
               "sha256": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
               "type": "tar.gz",

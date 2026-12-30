@@ -54,6 +54,7 @@ const CRATES = [
   { name: "wasm-bindgen-macro-support", version: "0.2.130" },
   { name: "wasm-bindgen-cli-support", version: "0.2.130" },
   { name: "js-sys", version: "0.3.107" },
+  { name: "futures-util", version: "0.3.32" },
 ];
 
 // Keep generated nested-repo commits independent of user/global Git configuration.
