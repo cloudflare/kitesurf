@@ -9,8 +9,10 @@
 use core::num::NonZeroI32;
 
 use crate::atom::Atom;
+use crate::builtins::object::CLOSURE_META_FLAG;
 use crate::compiler::bytecode::{
-    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, decode_bx,
+    DEFINE_OWN, ExceptionHandler, ExtOp, HAS_THROUGH_CACHE, IcKind, REGEXP_REPLACE_LIT,
+    REGEXP_TEST_LIT, decode_bx,
 };
 use crate::heap::{
     CompiledHandle, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED,
@@ -52,6 +54,8 @@ pub(super) fn fast_step(
         }
         ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),
         ExtOp::DefineComputedProp => define_computed_prop_in_loop(vm, pin, payload).then_some(2),
+        ExtOp::DefineDataProp => define_data_prop_in_loop(vm, pin, word, payload).then_some(2),
+        ExtOp::HasPrivateKey => has_private_key_in_loop(vm, pin, word, payload).then_some(2),
         ExtOp::GetSuperProp => get_super_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::AppendLocal => {
             let base = vm.top_reg_base();
@@ -422,19 +426,31 @@ fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bo
     crate::vm::property::spread::copy_plain_fast(vm, dest_id, src_id)
 }
 
-// Defines a string-keyed own data property inline when the shape transition already exists.
-// Existing properties, missing transitions, overflow slots and exotic targets fall back.
-#[inline(never)]
-fn define_computed_prop_in_loop(vm: &mut Vm, pin: Pin, payload: u32) -> bool {
-    if (payload >> 24) as u8 != 0 {
+// Answers `#x in o` directly on a monomorphic private-cache shape hit without root setup.
+// Misses, non-objects, polymorphic sites, and re-evaluated classes fall through unchanged.
+#[inline(always)]
+fn has_private_key_in_loop(vm: &Vm, pin: Pin, word: u32, payload: u32) -> bool {
+    if (payload >> 24) as u8 != HAS_THROUGH_CACHE {
         return false;
     }
     let Some(id) = pin.reg(usize::from(payload as u8)).as_object() else {
         return false;
     };
-    let Some(key_id) = pin.reg(usize::from((payload >> 8) as u8)).as_string() else {
+    let cache = *pin.ic_at(vm, (payload >> 8) as u8);
+    if cache.private_place().is_none()
+        || !matches!(cache.kind(), IcKind::OwnInline | IcKind::OwnOverflow)
+        || vm.heap.shape_of(id) != cache.shape
+    {
         return false;
-    };
+    }
+    pin.set_reg(usize::from(decode_bx(word) as u8), Value::TRUE);
+    true
+}
+
+// Defines an inline own data property when the default-flag transition already exists.
+// Prototype, exotic, dictionary, duplicate, and overflow cases return false untouched.
+#[inline(always)]
+fn define_inline_data(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) -> bool {
     let Some((w0, _, w3)) = vm.heap.array_header_words(id) else {
         return false;
     };
@@ -447,7 +463,6 @@ fn define_computed_prop_in_loop(vm: &mut Vm, pin: Pin, payload: u32) -> bool {
     if shape != ShapeId::EMPTY && !shape.is_dynamic() {
         return false;
     }
-    let atom = crate::vm::string_key::string_to_atom(vm, key_id);
     let Some(next) = vm
         .heap
         .shapes
@@ -462,10 +477,92 @@ fn define_computed_prop_in_loop(vm: &mut Vm, pin: Pin, payload: u32) -> bool {
     if offset >= cap {
         return false;
     }
-    let value = pin.reg(usize::from((payload >> 16) as u8));
     vm.heap.set_shape(id, next);
     vm.heap.set_inline_value(id, offset as u8, value);
     true
+}
+
+// Defines a literal plain own data field inline without entering the cold property family.
+// Function-name definitions and private or uncached transitions fall back to `define_data_prop`.
+#[inline(never)]
+fn define_data_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bool {
+    if decode_bx(word) != 0 {
+        return false;
+    }
+    let Some(id) = pin.reg(usize::from(payload as u8)).as_object() else {
+        return false;
+    };
+    let Some(&atom) = pin
+        .body(vm)
+        .atoms()
+        .get(usize::from((payload >> 16) as u16))
+    else {
+        return false;
+    };
+    if crate::vm::call_cold::is_user_private(vm, atom) {
+        return false;
+    }
+    let value = pin.reg(usize::from((payload >> 8) as u8));
+    define_inline_data(vm, id, atom, value)
+}
+
+// Records lazy closure `name`/`length` metadata or defines a plain inline data property.
+// Materialized closures, mismatched names, missing transitions, and exotics fall back.
+#[inline(never)]
+fn define_computed_prop_in_loop(vm: &mut Vm, pin: Pin, payload: u32) -> bool {
+    let flags_byte = (payload >> 24) as u8;
+    if flags_byte == (DEFINE_OWN | PropertyFlags::CONFIGURABLE.0) {
+        let Some(id) = pin.reg(usize::from(payload as u8)).as_object() else {
+            return false;
+        };
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Closure
+            || header.flags & CLOSURE_META_FLAG != 0
+            || header.shape != ShapeId::EMPTY
+        {
+            return false;
+        }
+        let Some(key_id) = pin.reg(usize::from((payload >> 8) as u8)).as_string() else {
+            return false;
+        };
+        let atom = crate::vm::string_key::string_to_atom(vm, key_id);
+        let value = pin.reg(usize::from((payload >> 16) as u8));
+        if atom == Atom::NAME {
+            let Some(name_id) = value.as_string() else {
+                return false;
+            };
+            let name = crate::vm::string_key::string_to_atom(vm, name_id);
+            if !name.is_invalid()
+                && upvalue::closure_chunk(header)
+                    .and_then(|chunk| vm.chunks.get(chunk))
+                    .is_some_and(|entry| entry.property_name() == name)
+            {
+                return true;
+            }
+            return upvalue::record_closure_name(vm, id, name);
+        }
+        if atom == Atom::LENGTH {
+            let Some(length) = value.as_i32() else {
+                return false;
+            };
+            return upvalue::closure_chunk(header)
+                .and_then(|chunk| vm.chunks.get(chunk))
+                .is_some_and(|entry| i32::from(entry.length()) == length);
+        }
+        return false;
+    }
+    if flags_byte != 0 && flags_byte != (DEFINE_OWN | PropertyFlags::DEFAULT.0) {
+        return false;
+    }
+    let Some(id) = pin.reg(usize::from(payload as u8)).as_object() else {
+        return false;
+    };
+    let Some(key_id) = pin.reg(usize::from((payload >> 8) as u8)).as_string() else {
+        return false;
+    };
+    let atom = crate::vm::string_key::string_to_atom(vm, key_id);
+    let value = pin.reg(usize::from((payload >> 16) as u8));
+    define_inline_data(vm, id, atom, value)
 }
 
 fn reg_at(vm: &Vm, index: usize) -> Value {
@@ -1269,5 +1366,226 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn has_private_key_fast_path_hits_misses_re_eval_and_errors() {
+        let source = r##"(() => {
+            class Priv {
+                #a = 1;
+                static has(o) { return #a in o; }
+                static hasEval(o) { return eval("#a in o"); }
+            }
+            class Other { #a = 2; }
+            class Big {
+                #f0 = 0; #f1 = 1; #f2 = 2; #f3 = 3; #f4 = 4; #f5 = 5;
+                #f6 = 6; #f7 = 7; #f8 = 8; #f9 = 9; #f10 = 10; #f11 = 11;
+                static has(o) { return #f11 in o; }
+            }
+            class Sub extends Priv { extra = 1; }
+            const p = new Priv();
+            const b = new Big();
+            let loopOk = true;
+            for (let i = 0; i < 16; i++) {
+                if (!Priv.has(p)) loopOk = false;
+                if (!Big.has(b)) loopOk = false;
+            }
+            const misses = [
+                Priv.has({}),
+                Priv.has(Object.create(null)),
+                Priv.has(new Other()),
+                Priv.has(new Proxy(p, {})),
+            ].join(",");
+            const sub = new Sub();
+            let polyOk = true;
+            for (let i = 0; i < 16; i++) {
+                if (!Priv.has(p) || !Priv.has(sub)) polyOk = false;
+            }
+            const throws = [null, undefined, 1, "x", true, Symbol()].map((v) => {
+                try { Priv.has(v); return "none"; }
+                catch (e) { return e instanceof TypeError ? "TypeError" : e.name; }
+            }).join(",");
+            const evalRes = [Priv.hasEval(p), Priv.hasEval({})].join(",");
+            const make = () => class {
+                #k = 1;
+                static has(o) { return #k in o; }
+            };
+            const A = make(), a = new A();
+            let warm = true;
+            for (let i = 0; i < 16; i++) if (!A.has(a)) warm = false;
+            const B = make(), b2 = new B();
+            const reeval = [A.has(a), A.has(b2), B.has(a), B.has(b2)].join(",");
+            return [loopOk, misses, polyOk, throws, evalRes, warm, reeval].join("|");
+        })()"##;
+        assert_eq!(
+            crate::eval_fresh(source).expect("has_private_key_in_loop"),
+            "true|false,false,false,false|true|\
+             TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|true,false|true|\
+             true,false,false,true"
+        );
+    }
+
+    #[test]
+    fn define_computed_and_data_prop_fast_paths_and_fallbacks() {
+        let source = r#"(() => {
+            class Arrow {
+                n = 0;
+                click = () => this.n;
+                fn = function () { return this.n; };
+            }
+            let arrowOk = true;
+            for (let i = 0; i < 16; i++) {
+                const a = new Arrow(), b = new Arrow();
+                if (a.click.name !== "click" || a.fn.name !== "fn") arrowOk = false;
+                const d = Object.getOwnPropertyDescriptor(a.click, "name");
+                if (!(d.value === "click" && d.writable === false
+                    && d.enumerable === false && d.configurable === true)) arrowOk = false;
+                if (a.click === b.click) arrowOk = false;
+                a.n = 7;
+                if (a.click() !== 7 || b.click() !== 0) arrowOk = false;
+            }
+            const make = (k) => class { [k] = () => k; };
+            const A = make("alpha"), B = make("beta");
+            for (let i = 0; i < 8; i++) new A();
+            const bInst = new B();
+            const aInst = new A();
+            const computed = [
+                aInst.alpha.name, bInst.beta.name, aInst.alpha(), bInst.beta()
+            ].join(",");
+            const sym = Symbol("s");
+            class Sym { [sym] = () => 1; }
+            const symName = new Sym()[sym].name;
+            const k = "x";
+            let threw = false;
+            class P { [k] = 42; }
+            Object.defineProperty(P.prototype, "x", { set() { threw = true; } });
+            const p = new P();
+            const protoSetter = [
+                p.x, threw, Object.prototype.hasOwnProperty.call(p, "x")
+            ].join(",");
+            const k0 = "0";
+            class ArrKey { [k0] = 7; }
+            const arrKey = new ArrKey();
+            const indexKey = [arrKey[0], Object.keys(arrKey).join()].join(":");
+            let frozenData = "", frozenComp = "";
+            class FrozenBase { constructor() { return Object.freeze({}); } }
+            class FrozenData extends FrozenBase { x = 1; }
+            class FrozenComp extends FrozenBase { [k] = 1; }
+            try { new FrozenData(); } catch (e) { frozenData = e.name; }
+            try { new FrozenComp(); } catch (e) { frozenComp = e.name; }
+            let nonExt = "";
+            class NonExtBase { constructor() { return Object.preventExtensions({}); } }
+            class NonExt extends NonExtBase { [k] = 1; }
+            try { new NonExt(); } catch (e) { nonExt = e.name; }
+            class Overflow {
+                a = 1; b = 2; c = 3; d = 4; e = 5; f = 6; g = 7; h = 8;
+                i = 9; j = 10; kk = 11; l = 12;
+            }
+            const ov = new Overflow();
+            const overflow = [
+                ov.a, ov.b, ov.c, ov.d, ov.e, ov.f, ov.g, ov.h, ov.i, ov.j, ov.kk, ov.l
+            ].join(",");
+            class Methods {
+                m() { return 1; }
+                m() { return 2; }
+                static s() { return 3; }
+            }
+            const md = Object.getOwnPropertyDescriptor(Methods.prototype, "m");
+            const sd = Object.getOwnPropertyDescriptor(Methods, "s");
+            const methodFlags = [md.writable, md.enumerable, md.configurable].join(",");
+            const methodResult = [
+                Methods.prototype.m(), Methods.s(),
+                sd.writable, sd.enumerable, sd.configurable
+            ].join(",");
+            return [
+                arrowOk, computed, symName, protoSetter, indexKey, frozenData,
+                frozenComp, nonExt, overflow, methodFlags, methodResult
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("define_computed_and_data_prop"),
+            "true|alpha,beta,alpha,beta|[s]|42,false,true|7:0|TypeError|TypeError|\
+             TypeError|1,2,3,4,5,6,7,8,9,10,11,12|true,false,true|2,3,true,false,true"
+        );
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function addField(o, k, v) { return { ...o, [k]: v }; }
+                 var k = \"tag\";
+                 var old = {};
+                 var youngObj = null;
+                 class Base { constructor() { return old; } }
+                 class C extends Base { [k] = youngObj; }
+                 addField({}, k, 0); 0",
+            )
+            .expect("gc setup");
+        assert_eq!(
+            engine
+                .eval_script("addField({}, 'other', 5).other")
+                .expect("addField"),
+            "5"
+        );
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "youngObj = { n: 42 }; var inst = new C(); \
+                     String(inst === old) + ':' + old.tag.n"
+                )
+                .expect("define on tenured"),
+            "true:42"
+        );
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        assert_eq!(
+            engine.eval_script("old.tag.n").expect("young survival"),
+            "42"
+        );
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(
+            engine.eval_script("old.tag.n").expect("full survival"),
+            "42"
+        );
+        assert!(engine.realm().vm.heap.miscounted().is_empty());
+    }
+
+    #[test]
+    fn new_target_of_derived_chain_and_reflect_construct() {
+        let source = r#"(() => {
+            class A { constructor() { this.a = new.target; } }
+            class B extends A {}
+            class C extends B { constructor() { super(); this.c = new.target; } }
+            function Other() {}
+            const a = new A(), b = new B(), c = new C();
+            const rc = Reflect.construct(C, [], Other);
+            const rb = Reflect.construct(B, [], Other);
+            class Ret {
+                constructor() { this.nt = new.target; return { custom: new.target }; }
+            }
+            class SubRet extends Ret { constructor() { super(); } }
+            const sr = new SubRet();
+            return [
+                a.a === A,
+                b.a === B,
+                c.a === C,
+                c.c === C,
+                rc.a === Other,
+                rc.c === Other,
+                Object.getPrototypeOf(rc) === Other.prototype,
+                rb.a === Other,
+                Object.getPrototypeOf(rb) === Other.prototype,
+                sr.custom === SubRet,
+            ].join(",");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("new_target_of"),
+            "true,true,true,true,true,true,true,true,true,true"
+        );
     }
 }

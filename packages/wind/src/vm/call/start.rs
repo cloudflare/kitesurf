@@ -699,17 +699,20 @@ impl Vm {
         super::super::raw_check::note_frame_reg_end(self);
     }
 
-    /// `new.target` in `frame`. It is the function itself unless `super()` or a built-in called
-    /// the constructor, and only then is there a record of it.
+    /// Returns `new.target` for `frame`, defaulting to its closure when no cold record exists.
+    /// Checking `has_cold()` first skips loading `cold_frames` on ordinary constructor calls.
+    #[inline(always)]
     pub(crate) fn new_target_of(&self, frame: &CallFrame) -> Value {
         if !frame.has_flag(FRAME_IS_CONSTRUCT) {
             return Value::UNDEFINED;
         }
-        let recorded = self
-            .cold_frames
-            .get(frame.cold_idx() as usize)
-            .filter(|cold| frame.has_cold() && !cold.new_target.is_undefined());
-        recorded.map_or(Value::from_object(frame.closure()), |cold| cold.new_target)
+        if frame.has_cold()
+            && let Some(cold) = self.cold_frames.get(frame.cold_idx() as usize)
+            && !cold.new_target.is_undefined()
+        {
+            return cold.new_target;
+        }
+        Value::from_object(frame.closure())
     }
 }
 
