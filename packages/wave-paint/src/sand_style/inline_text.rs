@@ -73,7 +73,7 @@ pub(crate) fn text_run_cull_reach(
     if pseudo_style.is_some_and(|style| has_effects_filter(pool, style)) {
         return None;
     }
-    let element = crate::style_extract::resolve_element_node(doc, start)?;
+    let element = crate::element_lookup::resolve_element_node(doc, start)?;
     if inline_chain_has_filter(ctx, doc, styles, element, cache)? {
         return None;
     }
@@ -122,7 +122,7 @@ pub(crate) fn decoration_cull_reach(
     let (origin, pseudo_style) = match pseudo {
         Some(pseudo) => (pseudo.origin, Some(pseudo.style)),
         None => (
-            crate::style_extract::resolve_element_node(doc, (*node_id)?)?,
+            crate::element_lookup::resolve_element_node(doc, (*node_id)?)?,
             None,
         ),
     };

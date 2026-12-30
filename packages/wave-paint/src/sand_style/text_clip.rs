@@ -20,7 +20,7 @@ use super::inline_text::{has_effects_filter, is_inline_level_style};
 use crate::backgrounds_text::{
     line_bounds, text_run_rect, LinePaintContext, TextClipBackground, TextClipBoxes,
 };
-use crate::style_extract::resolve_box_element;
+use crate::element_lookup::resolve_box_element;
 
 /// The pseudo-element behind generated text or a first letter, with a Sand style.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

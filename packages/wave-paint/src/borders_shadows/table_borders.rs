@@ -6,7 +6,8 @@
 
 use super::border_paint::{border_side_visible, paint_border_side, side_geometries};
 use super::BorderStyleKind;
-use crate::style_extract::{current_color, resolve_color, resolve_element_node};
+use crate::element_lookup::resolve_element_node;
+use crate::style_extract::{current_color, resolve_color};
 use crate::{PaintSink, Rgba8};
 use sand::computed::{
     BorderCollapse as SandBorderCollapse, Direction as SandDirection, DisplayMode,

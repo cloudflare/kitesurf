@@ -6,10 +6,9 @@
 
 use crate::backgrounds_text::BackgroundLayer;
 use crate::borders_shadows::{CornerRadius, CornerShape};
-use crate::style_extract::{
-    gradient_layer, layer_geometry, nth_layer, resolve_color, rounded_clip_shape, IntrinsicSize,
-    LayerGeometry, LayerLists,
-};
+use crate::background_layers::{nth_layer, IntrinsicSize};
+use crate::radii::rounded_clip_shape;
+use crate::style_extract::{gradient_layer, layer_geometry, resolve_color, LayerGeometry, LayerLists};
 use crate::{BlendModeKind, ClipShape, FilterOp, PaintPartKind, PaintResourceProvider, PaintSink};
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;

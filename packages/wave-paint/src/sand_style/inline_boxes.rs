@@ -23,7 +23,8 @@ use super::text_runs::{inline_ancestor_opacity, pseudo_effect_specs};
 use crate::backgrounds_text::line_box::{paint_with_inline_effects, LineInlineCache};
 use crate::backgrounds_text::{self as bt, paint_backgrounds, LinePaintContext};
 use crate::borders_shadows as bs;
-use crate::style_extract::{padding_clip_elliptical_radii_from, resolve_element_node};
+use crate::element_lookup::resolve_element_node;
+use crate::radii::padding_clip_elliptical_radii_from;
 use crate::{ClipShape, PaintPartKind, PaintSink};
 
 /// Resolve the four used margins of `style` against `basis`, matching Stylo.

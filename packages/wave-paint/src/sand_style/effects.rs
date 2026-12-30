@@ -17,7 +17,8 @@ use super::clip_path::extract_clip_path;
 use super::filters_text::{blend_mode, extract_backdrop_filters, extract_filters};
 use crate::borders_shadows::CornerRadius;
 use crate::effects_replaced::EffectLayerSpec;
-use crate::style_extract::{bake_transform_origin, filter_layer_bounds};
+use crate::layer_bounds::filter_layer_bounds;
+use crate::transforms::bake_transform_origin;
 
 const BACKDROP_ROOT_NAMES: [&str; 6] = [
     "opacity",

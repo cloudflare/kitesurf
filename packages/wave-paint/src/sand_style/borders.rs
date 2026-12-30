@@ -11,10 +11,8 @@ use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 
 use super::{resolve_color, resolve_length};
 use crate::borders_shadows::{BorderSpec, BorderStyleKind, CornerRadius, CornerShape};
-use crate::style_extract::{
-    border_widths_visible, corner_shape_from_k, empty_border_spec,
-    padding_clip_elliptical_radii_from, OutlineSpec,
-};
+use crate::border_spec::{border_widths_visible, corner_shape_from_k, empty_border_spec, OutlineSpec};
+use crate::radii::padding_clip_elliptical_radii_from;
 use crate::{BoxShadowParams, Rgba8};
 
 const BORDER_STYLES: [BorderStyle; 10] = [

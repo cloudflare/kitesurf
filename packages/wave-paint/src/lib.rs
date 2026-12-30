@@ -19,16 +19,24 @@ pub mod stacking;
 pub mod style_extract;
 mod text_field;
 
+mod background_layers;
+mod border_spec;
 mod canvas;
 mod display_list;
+mod element_lookup;
+mod filter_matrices;
 mod form_controls;
 mod fragment;
 mod geometry;
+mod gradients;
+mod layer_bounds;
 mod markers;
+mod radii;
 mod replaced;
 mod sink;
 mod stylo;
 mod tables;
+mod transforms;
 
 pub use display_list::DisplayListBuilder;
 pub use sink::{

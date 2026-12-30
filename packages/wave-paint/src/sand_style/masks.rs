@@ -20,9 +20,8 @@ use crate::backgrounds_text::BackgroundLayer;
 use crate::border_image::{border_image_spec, source_from_layer, BorderImageSpec, RepeatMode, Source};
 use crate::borders_shadows::{CornerRadius, CornerShape};
 use crate::effects_replaced::{MaskCompositeKind, MaskLayerSpec, MaskModeKind, MaskSpec};
-use crate::style_extract::{
-    layer_geometry_of, nth_layer, rounded_clip_shape, BoxKind, IntrinsicSize, LayerGeometry,
-};
+use crate::background_layers::{layer_geometry_of, nth_layer, BoxKind, IntrinsicSize, LayerGeometry};
+use crate::radii::rounded_clip_shape;
 use crate::{rect, PaintResourceProvider};
 
 fn keyword_prop<T>(

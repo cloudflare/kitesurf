@@ -177,7 +177,8 @@ fn inset_shadows_match_stylo() {
                 width: (target.width - border.left - border.right).max(0.0),
                 height: (target.height - border.top - border.bottom).max(0.0),
             };
-            let padding_radii = st::padding_clip_elliptical_radii_from(edges.radii, border);
+            let padding_radii =
+                crate::radii::padding_clip_elliptical_radii_from(edges.radii, border);
             paint_box_shadows(
                 &mut expected,
                 padding,
