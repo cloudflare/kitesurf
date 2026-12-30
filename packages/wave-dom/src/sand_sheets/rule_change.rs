@@ -162,6 +162,18 @@ pub(crate) fn has_tracked_pseudo(selector: &CompiledSelector) -> bool {
     )
 }
 
+fn has_keyframes(rules: &[CssRule]) -> bool {
+    rules.iter().any(|rule| {
+        matches!(
+            rule,
+            CssRule::At {
+                kind: AtRuleKind::Keyframes,
+                ..
+            }
+        )
+    })
+}
+
 fn has_page_wide_rules(rule: &CssRule) -> bool {
     match rule {
         CssRule::At {
@@ -227,6 +239,7 @@ pub(crate) struct RuleChange {
 pub(crate) struct AppliedRuleChange {
     pub is_local: bool,
     pub page_wide: bool,
+    pub keyframes: bool,
     pub changed: bool,
     pub changed_selectors: Vec<SelectorList>,
 }
@@ -311,6 +324,7 @@ impl SandSheets {
             parsed.is_some() && !had_full && self.rules_are_local(rules.iter(), &animated);
         let page_wide = rules.iter().any(has_page_wide_rules);
         let changed = parsed.is_some() && !rules.is_empty();
+        let keyframes = has_keyframes(&rules);
         let changed_selectors = report_changed_rules(&rules, &[], &self.limits);
         let key = self.add_sheet(spec, env);
         if is_local && !page_wide {
@@ -319,6 +333,7 @@ impl SandSheets {
         let outcome = AppliedRuleChange {
             is_local,
             page_wide,
+            keyframes,
             changed,
             changed_selectors,
         };
@@ -338,6 +353,7 @@ impl SandSheets {
             .iter()
             .chain(&change.removed)
             .any(has_page_wide_rules);
+        let keyframes = has_keyframes(&change.added) || has_keyframes(&change.removed);
         let changed_selectors = if changed {
             report_changed_rules(&change.added, &change.removed, &self.limits)
         } else {
@@ -356,6 +372,7 @@ impl SandSheets {
         AppliedRuleChange {
             is_local,
             page_wide,
+            keyframes,
             changed,
             changed_selectors,
         }
