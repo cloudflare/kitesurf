@@ -4,7 +4,7 @@
 
 //! Line-box painting: paint context, culling, scratch and the item loop.
 
-use super::decorations::TextDecorationSpec;
+use super::decorations::{DecorationList, TextDecorationSpec, TextShadowSpec};
 use super::form_control::positive_or;
 use super::inline_box::{InlinePiece, InlinePieceTotals};
 use super::stylo::{
@@ -19,7 +19,7 @@ use crate::rect;
 use crate::selected_text::{source_text, SelectedTexts};
 use crate::stacking::union_rect;
 use crate::style_extract::resolve_element_node;
-use crate::{PaintGlyph, PaintResourceProvider, PaintSink, Rgba8};
+use crate::{GlyphRunStyle, PaintGlyph, PaintResourceProvider, PaintSink, Rgba8};
 use rustc_hash::FxHashMap;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
@@ -83,17 +83,6 @@ pub fn paint_line_boxes<S: PaintSink>(
     paint_line_boxes_with_context(sink, view, piece, &ctx, glyph_scratch);
 }
 
-/// Paint line boxes with document-backed per-run colors, decorations, and spans.
-fn flat_depth(doc: &Document, node: NodeId) -> usize {
-    let mut depth = 0usize;
-    let mut current = flat_parent(doc, node);
-    while let Some(id) = current {
-        depth += 1;
-        current = flat_parent(doc, id);
-    }
-    depth
-}
-
 /// How deep an inline box is nested, since an inner box paints over the boxes around it. A
 /// pseudo-element's box is one level inside its element, or innermost for a first letter.
 fn decoration_depth(
@@ -118,12 +107,23 @@ fn decoration_depth(
 }
 
 fn cached_flat_depth(cache: &mut LineInlineCache, doc: &Document, node: NodeId) -> usize {
-    if let Some(&depth) = cache.depths.get(&node) {
-        return depth;
+    let mut path = Vec::new();
+    let mut current = Some(node);
+    let mut above = None;
+    while let Some(id) = current {
+        above = cache.depths.get(&id).copied();
+        if above.is_some() {
+            break;
+        }
+        path.push(id);
+        current = flat_parent(doc, id);
     }
-    let depth = flat_depth(doc, node);
-    cache.depths.insert(node, depth);
-    depth
+    for id in path.into_iter().rev() {
+        let depth = above.map_or(0, |above| above + 1);
+        cache.depths.insert(id, depth);
+        above = Some(depth);
+    }
+    above.unwrap_or(0)
 }
 
 /// How far a blur carries past the box it blurs, as the damage walk measures it.
@@ -516,9 +516,9 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                     continue;
                 };
                 let key = (*node_id, *generated_by, font_size_px.to_bits());
-                let resolved = style_cache
-                    .entry(key)
-                    .or_insert_with(|| resolve_text_run_style(ctx, generated, item));
+                let resolved = style_cache.entry(key).or_insert_with(|| {
+                    resolve_text_run_style(ctx, generated, item, &mut line_cache)
+                });
                 if let Some(style) = resolved.as_ref() {
                     let effects = text_run_effects(ctx, line, item, generated, &mut line_cache);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
@@ -654,6 +654,23 @@ pub(crate) fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<
     ))
 }
 
+/// Folded inline ancestors of an element: opacity factors in walk order and decorations.
+/// Free of Stylo types so the Sand twin can share it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct InlineChainFold {
+    pub(super) opacities: Vec<f32>,
+    pub(super) decorations: DecorationList,
+}
+
+/// The element's own run style, cached per fragment beside the folded ancestor chain.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct InlineRunStyle {
+    pub(super) visible: bool,
+    pub(super) color: Rgba8,
+    pub(super) shadows: Vec<TextShadowSpec>,
+    pub(super) glyph_style: GlyphRunStyle,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct LineInlineCache {
     decorations: FxHashMap<NodeId, PhysicalRect>,
@@ -665,6 +682,8 @@ pub(super) struct LineInlineCache {
     depths: FxHashMap<NodeId, usize>,
     clip_text: FxHashMap<NodeId, bool>,
     walked: Vec<NodeId>,
+    pub(super) folds: FxHashMap<(NodeId, u32, bool), InlineChainFold>,
+    pub(super) run_styles: FxHashMap<(NodeId, bool), Option<InlineRunStyle>>,
 }
 
 impl LineInlineCache {
@@ -678,6 +697,8 @@ impl LineInlineCache {
         self.depths.clear();
         self.clip_text.clear();
         self.walked.clear();
+        self.folds.clear();
+        self.run_styles.clear();
     }
 }
 
@@ -727,12 +748,12 @@ pub(super) fn inline_effect_specs(
     let Some(doc) = ctx.doc else {
         return specs;
     };
-    if cache.effect_chains.contains_key(&start_node) {
-        return specs;
-    }
     let Some(start) = resolve_element_node(doc, start_node) else {
         return specs;
     };
+    if cache.effect_chains.contains_key(&start) {
+        return specs;
+    }
     let mut current = Some(start);
     let mut any_effect = false;
     let mut exhaustive = true;
@@ -781,7 +802,7 @@ pub(super) fn inline_effect_specs(
         }
     }
     if !any_effect && exhaustive {
-        cache.effect_chains.insert(start_node, ());
+        cache.effect_chains.insert(start, ());
         for index in 0..cache.walked.len() {
             let id = cache.walked[index];
             cache.effect_chains.insert(id, ());

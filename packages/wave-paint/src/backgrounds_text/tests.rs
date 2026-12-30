@@ -1,4 +1,4 @@
-use super::line_box::paint_line_boxes_with_context;
+use super::line_box::{paint_line_boxes_with_context, LineInlineCache};
 use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes};
 use super::{
     BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext,
@@ -876,12 +876,13 @@ fn generated_text_inherits_the_line_owners_glyph_style() {
         inline_piece_totals: InlinePieceTotals::default(),
         selection: None,
     };
-    let style =
-        super::stylo::resolve_text_run_style(&ctx, None, &run).expect("visible generated text");
+    let mut cache = LineInlineCache::default();
+    let style = super::stylo::resolve_text_run_style(&ctx, None, &run, &mut cache)
+        .expect("visible generated text");
     assert_close(style.glyph_style.weight, 700.0);
     assert!(style.glyph_style.italic);
     ctx.fragment_hidden = true;
-    assert!(super::stylo::resolve_text_run_style(&ctx, None, &run).is_none());
+    assert!(super::stylo::resolve_text_run_style(&ctx, None, &run, &mut cache).is_none());
     ctx.fragment_hidden = false;
     let own_box = BoxId::from_index(0).expect("box id");
     let provider = PseudoProvider(
@@ -896,7 +897,9 @@ fn generated_text_inherits_the_line_owners_glyph_style() {
     ctx.frag_node = None;
     let mut last = None;
     let marker = super::stylo::generated_text_for(&ctx, Some(own_box), &run, &mut last);
-    let style = super::stylo::resolve_text_run_style(&ctx, marker, &run).expect("visible marker");
+    let mut cache = LineInlineCache::default();
+    let style = super::stylo::resolve_text_run_style(&ctx, marker, &run, &mut cache)
+        .expect("visible marker");
     assert_close(style.glyph_style.weight, 700.0);
     assert_eq!(style.color, Rgba8::new(0, 128, 0, 255));
     assert!(style.decorations.is_empty());
@@ -945,7 +948,8 @@ fn generated_style(
     let mut last = None;
     let line_box = BoxId::from_index(0).expect("box id");
     let generated = super::stylo::generated_text_for(&ctx, Some(line_box), &run, &mut last);
-    super::stylo::resolve_text_run_style(&ctx, generated, &run)
+    let mut cache = LineInlineCache::default();
+    super::stylo::resolve_text_run_style(&ctx, generated, &run, &mut cache)
 }
 
 #[test]
@@ -1005,6 +1009,81 @@ fn generated_text_visibility_and_decoration_reach_follow_the_pseudo() {
     let outside = generated_style(marker, PseudoElement::Marker, false).expect("visible");
     assert_eq!(outside.color, Rgba8::new(0, 255, 0, 255));
     assert!(outside.decorations.is_empty());
+}
+
+#[test]
+fn nested_inline_chain_folds_once_for_a_paragraph_of_runs() {
+    let mut html = String::from(
+        "<!doctype html><html><head><style>#outer{color:rgb(1,2,3);opacity:.5;\
+         text-decoration:underline}</style></head><body><div id='outer'><span id='inline'>",
+    );
+    for index in 0..50 {
+        html.push_str(&format!("r{index}<i></i>"));
+    }
+    html.push_str("</span><span id='other'>x</span></div></body></html>");
+    let (doc, inline) = styled_doc(&html, "#inline");
+    let text_nodes: Vec<NodeId> = doc
+        .children(inline)
+        .into_iter()
+        .filter(|&id| doc.element(id).is_none())
+        .collect();
+    assert_eq!(text_nodes.len(), 50);
+    let other = doc.query_selector(doc.root(), "#other").unwrap().unwrap();
+    let other_text = doc
+        .children(other)
+        .into_iter()
+        .find(|&id| doc.element(id).is_none())
+        .expect("other text node");
+    let ctx = LinePaintContext {
+        scrolled: PhysicalPoint::default(),
+        doc: Some(&doc),
+        frag_node: None,
+        abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
+        text_color: Rgba8::BLACK,
+        opacity: 1.0,
+        decoration: None,
+        viewport_clip: rect(0.0, 0.0, 200.0, 200.0),
+        provider: None,
+        fragment_hidden: false,
+        inline_piece_totals: InlinePieceTotals::default(),
+        selection: None,
+    };
+    let mut run = text_run(0, 0, 1, 1, false);
+    if let LineItem::TextRun { node_id, .. } = &mut run {
+        *node_id = Some(text_nodes[0]);
+    }
+    let mut single_cache = LineInlineCache::default();
+    super::stylo::reset_fold_steps();
+    let single = super::stylo::resolve_text_run_style(&ctx, None, &run, &mut single_cache)
+        .expect("visible run");
+    let single_steps = super::stylo::fold_steps();
+    assert!(single_steps >= 3, "nested inline chain has ancestors");
+    assert_eq!(single.color, Rgba8::new(1, 2, 3, 255));
+    assert_close(single.opacity, 0.5);
+    let mut cache = LineInlineCache::default();
+    super::stylo::reset_fold_steps();
+    for &text in &text_nodes {
+        if let LineItem::TextRun { node_id, .. } = &mut run {
+            *node_id = Some(text);
+        }
+        let style = super::stylo::resolve_text_run_style(&ctx, None, &run, &mut cache)
+            .expect("visible run");
+        assert_eq!(style.color, Rgba8::new(1, 2, 3, 255));
+    }
+    assert_eq!(
+        super::stylo::fold_steps(),
+        single_steps,
+        "fifty runs share one folded ancestor chain"
+    );
+    if let LineItem::TextRun { node_id, .. } = &mut run {
+        *node_id = Some(other_text);
+    }
+    super::stylo::resolve_text_run_style(&ctx, None, &run, &mut cache).expect("visible run");
+    assert_eq!(
+        super::stylo::fold_steps(),
+        single_steps + 1,
+        "a second inline folds its own step and reuses the shared ancestors"
+    );
 }
 
 #[test]

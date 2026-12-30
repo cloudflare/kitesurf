@@ -11,7 +11,8 @@ use super::decorations::{
 use super::inline_box::{inline_piece_total, inline_shadow_clip, InlinePiece, InlinePieceEdges};
 use super::line_box::{
     decoration_target, inline_effect_specs, line_bounds, paint_with_inline_effects, text_run_rect,
-    InlineEffectStep, LineCullCache, LineInlineCache, LinePaintContext, LINE_CULL_SHADOW_REACH,
+    InlineChainFold, InlineEffectStep, InlineRunStyle, LineCullCache, LineInlineCache,
+    LinePaintContext, LINE_CULL_SHADOW_REACH,
 };
 use super::text_clip::{TextClipBackground, TextClipBoxes};
 use super::text_run::ResolvedTextRunStyle;
@@ -893,6 +894,7 @@ pub(super) fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
     generated: Option<&GeneratedText>,
     item: &LineItem,
+    cache: &mut LineInlineCache,
 ) -> Option<ResolvedTextRunStyle> {
     let LineItem::TextRun {
         node_id,
@@ -944,28 +946,42 @@ pub(super) fn resolve_text_run_style(
         Some(text) => text.style.clone(),
         None => None,
     };
-    let run_style = |cv: &ComputedValues| {
-        (
-            matches!(
-                cv.get_inherited_box().visibility,
-                style::values::computed::Visibility::Visible
-            ),
-            if node_id.is_none() || generated.is_some() {
-                generated_text_fill(cv)
-            } else {
-                absolute_to_rgba8(&cv.get_inherited_text().color)
-            },
-            extract_text_shadows(cv),
-            glyph_run_style(ctx.provider, cv),
-        )
+    let generated_fill = node_id.is_none() || generated.is_some();
+    let run_style = |cv: &ComputedValues| InlineRunStyle {
+        visible: matches!(
+            cv.get_inherited_box().visibility,
+            style::values::computed::Visibility::Visible
+        ),
+        color: if generated_fill {
+            generated_text_fill(cv)
+        } else {
+            absolute_to_rgba8(&cv.get_inherited_text().color)
+        },
+        shadows: extract_text_shadows(cv),
+        glyph_style: glyph_run_style(ctx.provider, cv),
     };
     let resolved = match pseudo_style.as_deref() {
         Some(cv) => Some(run_style(cv)),
-        None => doc.with_computed_style(element, run_style),
+        None => match cache.run_styles.get(&(element, generated_fill)) {
+            Some(found) => found.clone(),
+            None => {
+                let found = doc.with_computed_style(element, run_style);
+                cache
+                    .run_styles
+                    .insert((element, generated_fill), found.clone());
+                found
+            }
+        },
     };
-    let Some((visible, color, shadows, glyph_style)) = resolved else {
+    let Some(own) = resolved else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
+    let InlineRunStyle {
+        visible,
+        color,
+        shadows,
+        glyph_style,
+    } = own;
     if !visible {
         return None;
     }
@@ -973,7 +989,7 @@ pub(super) fn resolve_text_run_style(
     let mut decorations = DecorationList::new();
     // An inline pseudo-element has no effect scope, so the run applies its opacity. Without a
     // line owner the origin's opacity is already an enclosing scope.
-    let mut below_frag = generated.is_none() || node_id.is_some() || ctx.frag_node.is_some();
+    let below_frag = generated.is_none() || node_id.is_some() || ctx.frag_node.is_some();
     let mut is_detached = generated.is_some_and(|text| text.is_marker && text.owns_fragment);
     if let Some(cv) = pseudo_style.as_deref() {
         if generated.is_some_and(|text| !text.owns_fragment) {
@@ -984,33 +1000,14 @@ pub(super) fn resolve_text_run_style(
         }
         is_detached |= is_decoration_boundary(cv, doc, element);
     }
-    let mut cur = (!is_detached).then_some(element);
-    let root = doc.root();
-    while let Some(id) = cur {
-        if id == root {
-            break;
+    if !is_detached {
+        let fold = fold_inline_chain(ctx, doc, element, *font_size_px, below_frag, cache);
+        for opacity in &fold.opacities {
+            inline_opacity *= *opacity;
         }
-        if Some(id) == ctx.frag_node {
-            below_frag = false;
+        for run in fold.decorations.iter() {
+            decorations.push(*run);
         }
-        let step = doc.with_computed_style(id, |cv| {
-            let opacity = if below_frag { box_opacity(cv) } else { 1.0 };
-            let boundary = is_decoration_boundary(cv, doc, id);
-            below_frag &= !is_item_container(cv);
-            (opacity, boundary, text_decoration_run(cv, *font_size_px))
-        });
-        let mut boundary = false;
-        if let Some((opacity, is_boundary, deco)) = step {
-            inline_opacity *= opacity;
-            if let Some(run) = deco {
-                decorations.push(run);
-            }
-            boundary = is_boundary;
-        }
-        if boundary {
-            break;
-        }
-        cur = flat_parent(doc, id);
     }
     if decorations.is_empty() {
         decorations = fallback_decorations(ctx.decoration);
@@ -1023,6 +1020,86 @@ pub(super) fn resolve_text_run_style(
         glyph_style,
         rtl_override,
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FOLD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_fold_steps() {
+    FOLD_STEPS.with(|steps| steps.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn fold_steps() -> usize {
+    FOLD_STEPS.with(|steps| steps.get())
+}
+
+/// Fold the inline ancestors of `node`: opacity factors in walk order, propagated decorations and
+/// whether a decoration boundary ended the chain. The folds of the node and of its parent are
+/// kept, so the runs of one element and the elements of one paragraph share the walk.
+fn fold_inline_chain(
+    ctx: &LinePaintContext<'_>,
+    doc: &Document,
+    node: NodeId,
+    font_size_px: f32,
+    below_frag: bool,
+    cache: &mut LineInlineCache,
+) -> InlineChainFold {
+    let size_bits = font_size_px.to_bits();
+    let mut fold = InlineChainFold {
+        opacities: Vec::new(),
+        decorations: DecorationList::new(),
+    };
+    let mut parent_start = None;
+    let mut below = below_frag;
+    let mut current = Some(node);
+    while let Some(id) = current.filter(|&id| id != doc.root()) {
+        if id != node && parent_start.is_none() {
+            let key = (id, size_bits, below);
+            parent_start = Some((key, fold.opacities.len(), fold.decorations.iter().count()));
+        }
+        if let Some(found) = cache.folds.get(&(id, size_bits, below)) {
+            fold.opacities.extend_from_slice(&found.opacities);
+            for run in found.decorations.iter() {
+                fold.decorations.push(*run);
+            }
+            break;
+        }
+        below &= Some(id) != ctx.frag_node;
+        #[cfg(test)]
+        FOLD_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let is_boundary = doc.with_computed_style(id, |cv| {
+            fold.opacities
+                .push(if below { box_opacity(cv) } else { 1.0 });
+            if let Some(run) = text_decoration_run(cv, font_size_px) {
+                fold.decorations.push(run);
+            }
+            below &= !is_item_container(cv);
+            is_decoration_boundary(cv, doc, id)
+        });
+        if is_boundary == Some(true) {
+            break;
+        }
+        current = flat_parent(doc, id);
+    }
+    if let Some((key, opacities, decorations)) = parent_start {
+        cache.folds.entry(key).or_insert_with(|| {
+            let mut shared = DecorationList::new();
+            for run in fold.decorations.iter().skip(decorations) {
+                shared.push(*run);
+            }
+            InlineChainFold {
+                opacities: fold.opacities[opacities..].to_vec(),
+                decorations: shared,
+            }
+        });
+    }
+    let key = (node, size_bits, below_frag);
+    cache.folds.entry(key).or_insert_with(|| fold.clone());
+    fold
 }
 
 pub(crate) fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) -> bool {
