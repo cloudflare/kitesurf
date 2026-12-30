@@ -6,10 +6,10 @@
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, BinaryConstOperands, CallOperands, CompareTest,
-    ConstructOperands, ExtOp, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode, PrimKind, RETURN_UNDEFINED,
-    Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic, Reg2Imm8, Reg2ImmU8, Reg3, ReturnOperands,
-    TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx, decode_imm8, decode_op, decode_sbx,
-    decode_sjx, number,
+    ConstructOperands, ExtOp, IcKind, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode, PrimKind,
+    RETURN_UNDEFINED, Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic, Reg2Imm8, Reg2ImmU8, Reg3,
+    ReturnOperands, TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx, decode_imm8, decode_op,
+    decode_sbx, decode_sjx, number,
 };
 use crate::compiler::case_table::case_hash;
 use crate::heap::ObjectKind;
@@ -23,8 +23,8 @@ use super::dispatch_cold::{
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::{
-    FastCall, FastReturn, call_known_hint, call_leaf_hint, call_map_hint, fast_return,
-    pack_call_one,
+    FastCall, FastReturn, ProtoMethodCall, call_known_hint, call_leaf_hint, call_map_hint,
+    fast_return, pack_call_one,
 };
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
@@ -705,9 +705,34 @@ impl Vm {
                     let argc = op.argc();
                     let c = op.c();
                     let receiver = pin.reg(usize::from(a) + 1);
-                    let slot_aux = pin.ic_at(self, c).slot_aux;
-                    let view = pin.raw(self);
+                    let ic = pin.ic_at(self, c);
+                    let slot_aux = ic.slot_aux;
                     let next = pin.index(pc);
+                    if (slot_aux as u32) & 0xFF == IcKind::ProtoMethod as u32 {
+                        let atom = ic.atom;
+                        match super::call::push_proto_method_fast(
+                            self,
+                            receiver,
+                            c,
+                            atom,
+                            (slot_aux >> 32) as usize,
+                            a,
+                            argc,
+                            next,
+                        ) {
+                            ProtoMethodCall::Pushed(resume) => {
+                                pin = resume.pin;
+                                pc = resume.pc;
+                                continue;
+                            }
+                            ProtoMethodCall::Callee(callee) => {
+                                finish_call_hint!(self, host, pin, callee, a, argc, next, 0u32);
+                                continue;
+                            }
+                            ProtoMethodCall::Miss => {}
+                        }
+                    }
+                    let view = pin.raw(self);
                     let pending = match fast_method_get(self, view, c, slot_aux, receiver) {
                         MethodHit::Direct(direct_callee, direct_sc) => {
                             if let Some(value) = leaf_direct(self, &pin, a, argc, direct_sc) {
