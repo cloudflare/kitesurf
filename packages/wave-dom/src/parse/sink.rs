@@ -403,6 +403,9 @@ impl TreeSink for WaveTreeSink {
         for attr in attrs {
             apply_attr(doc, id, attr);
         }
+        if self.root_override.is_none() && ns.is_html() && matches!(&*local, "link" | "style") {
+            doc.note_parser_inserted(id);
+        }
         if flags.template {
             self.has_templates.set(true);
             let contents = doc.create_node(NodeKind::Document);
@@ -673,6 +676,9 @@ impl FastTreeSink for WaveTreeSink {
                     m5_ns: no_ns.clone(),
                 };
                 set_attr_with_style(doc, id, parsed, value, true);
+            }
+            if self.root_override.is_none() && matches!(&**name, "link" | "style") {
+                doc.note_parser_inserted(id);
             }
             if id != parent.id {
                 if self.is_marking() {

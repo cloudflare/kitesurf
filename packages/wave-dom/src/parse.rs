@@ -4,6 +4,7 @@
 
 //! HTML5 and XML parsing into a [`Document`].
 
+pub(crate) mod blocking;
 mod entry;
 mod selectedcontent;
 mod shadow;
