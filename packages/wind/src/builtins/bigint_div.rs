@@ -9,9 +9,10 @@ use core::cmp::Ordering;
 use alloc::vec::Vec;
 
 use crate::bigint::{
-    BigInt, BigIntOverflow, BigUint, Sign, mul_schoolbook_into, mul_wide, sqr_schoolbook_into,
-    trim_slice,
+    BigInt, BigIntOverflow, BigUint, Sign, mul_schoolbook_into, sqr_schoolbook_into, trim_slice,
 };
+#[cfg(any(not(target_arch = "x86_64"), test))]
+use crate::bigint::mul_wide;
 
 const MAX_CACHED_LIMBS: usize = 2048;
 const MAX_DIVISOR_LIMBS: usize = 64;
@@ -313,8 +314,9 @@ fn reciprocal_u64(d: u64) -> u64 {
 
 /// Moller and Granlund algorithm 4: divides `(u1, u0)` by normalized `d >= 2^63` with `u1 < d`,
 /// using `v = floor((2^128 - 1) / d) - 2^64` and zero-overflow 32-bit-half accumulation.
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
-fn div_by_reciprocal_u64(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+fn div_by_reciprocal_u64_portable(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
     let v_lo = v & 0xffff_ffff;
     let v_hi = v >> 32;
     let u_lo = u1 & 0xffff_ffff;
@@ -335,6 +337,18 @@ fn div_by_reciprocal_u64(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
         r = r.wrapping_sub(d);
     }
     (q1, r)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn div_by_reciprocal_u64(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    div_by_reciprocal_u64_portable(u1, u0, d, v)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn div_by_reciprocal_u64(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    crate::bigint::wide::div_by_reciprocal_u64(u1, u0, d, v)
 }
 
 #[inline(never)]
@@ -529,6 +543,13 @@ fn mul_mod_slices(
     if x_slice.len() == 4 && y_slice.len() == 4 {
         return mul_mod_4x4(scratch, prod_sign, x_slice, y_slice, divisor, same).map(Some);
     }
+    #[cfg(target_arch = "x86_64")]
+    if x_slice.len() == 6 && y_slice.len() == 6 && same {
+        let buf = crate::bigint::wide::sqr_6([
+            x_slice[0], x_slice[1], x_slice[2], x_slice[3], x_slice[4], x_slice[5],
+        ]);
+        return reduce_small_product(scratch, prod_sign, trim_slice(&buf), divisor).map(Some);
+    }
     if x_slice.len() == 6 && y_slice.len() == 6 && !same {
         return mul_mod_6x6(scratch, prod_sign, x_slice, y_slice, divisor).map(Some);
     }
@@ -654,6 +675,7 @@ fn load_dividend_inverted(x_digits: &[u64], shift: u32, out: &mut [u64]) {
     out[len] = !carry;
 }
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[cold]
 #[inline(never)]
 fn refine_quotient_exact(
@@ -689,8 +711,9 @@ fn refine_quotient_exact(
 
 /// Bounds `floor(q * d_next / 2^64)` within `[p11, p11 + q_hi + dn_hi]` using one `imulq` so the
 /// exact 4-mul check and `!rem[w2_idx]` load run only on the <1-in-2^30 boundary case.
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(always)]
-fn refine_quotient(
+fn refine_quotient_portable(
     u1: u64,
     u0: u64,
     rem: &[u64],
@@ -734,10 +757,39 @@ fn refine_quotient(
     refine_quotient_exact(q, r, !rem[w2_idx], d_top, d_next, false)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn refine_quotient(
+    u1: u64,
+    u0: u64,
+    rem: &[u64],
+    w2_idx: usize,
+    d_top: u64,
+    d_next: u64,
+    reciprocal: u64,
+) -> u64 {
+    refine_quotient_portable(u1, u0, rem, w2_idx, d_top, d_next, reciprocal)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn refine_quotient(
+    u1: u64,
+    u0: u64,
+    rem: &[u64],
+    w2_idx: usize,
+    d_top: u64,
+    d_next: u64,
+    reciprocal: u64,
+) -> u64 {
+    crate::bigint::wide::refine_quotient(u1, u0, rem, w2_idx, d_top, d_next, reciprocal)
+}
+
 /// Accumulates `lower[i] + divisor[i] * q + borrow` in 32-bit halves so every intermediate sum
 /// stays within `u64::MAX`, eliminating dual `overflowing_add` carry checks and register spills.
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline(never)]
-fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
+fn sub_mul_inverted_portable(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
     let q_lo = q & 0xffff_ffff;
     let q_hi = q >> 32;
     let mut borrow = 0u64;
@@ -752,6 +804,18 @@ fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
         borrow = d_hi * q_hi + (m1 >> 32) + (m2 >> 32);
     }
     borrow
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
+    sub_mul_inverted_portable(lower, divisor, q)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
+    crate::bigint::wide::sub_mul_inverted(lower, divisor, q)
 }
 
 #[cold]

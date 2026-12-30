@@ -16,6 +16,8 @@ use core::ops::{BitAnd, BitOr, BitXor, Not};
 mod arith;
 mod radix;
 pub(crate) mod small;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod wide;
 #[cfg(test)]
 mod small_tests;
 pub(crate) use arith::{mul_schoolbook_into, mul_wide, sqr_schoolbook_into, trim_slice};
