@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 mod font_demand;
 mod font_needs;
-mod paint_blocking;
 
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -5380,19 +5379,6 @@ fn to_u32(value: f32) -> u32 {
 mod tests {
     use super::*;
 
-    fn pending_request_id(handle: &crate::DomHandle, url: &str) -> u32 {
-        use crate::resources::net::pending_url;
-        let provider = handle
-            .doc_for_test()
-            .borrow()
-            .net_provider
-            .clone()
-            .expect("net provider");
-        (1..=provider.pending_request_count() as u32)
-            .find(|&id| pending_url(&provider, id).as_deref() == Some(url))
-            .expect("request is pending")
-    }
-
     #[test]
     fn a_compressed_image_keeps_its_size_above_the_decode_cap() {
         let dom = crate::DomHandle::new(
@@ -5780,94 +5766,5 @@ mod tests {
             assert!(!doc.media_matches(Some(media)), "{media}");
         }
         assert!(doc.media_matches(None));
-    }
-
-    #[test]
-    fn a_streamed_page_waits_for_the_body_and_head_sheets_before_paint() {
-        use crate::test_support::query_selector_id;
-        let mut parse =
-            crate::DomParse::new("https://stream.test/", false, false, Some(800), Some(600));
-        let handle = parse.handle();
-        parse.feed(b"<!doctype html><html><head>");
-        assert!(!handle.may_paint_now(), "no body element yet");
-        parse.feed(b"<link rel=stylesheet href=/a.css></head><body><p>x</p><script id=s></script>");
-        let script = query_selector_id(&handle, "#s");
-        assert!(
-            !handle.may_paint_now(),
-            "a head sheet still loading holds paint"
-        );
-        assert!(
-            handle.is_script_blocked_by_pending_stylesheet(script),
-            "the head sheet precedes the body script"
-        );
-        assert!(
-            handle.deliver_resource_error(pending_request_id(&handle, "https://stream.test/a.css")),
-            "the sheet request settles"
-        );
-        assert!(handle.may_paint_now(), "a failed load unblocks paint");
-        assert!(
-            !handle.is_script_blocked_by_pending_stylesheet(script),
-            "a failed load unblocks the script"
-        );
-    }
-
-    #[test]
-    fn sheets_that_do_not_apply_do_not_hold_the_paint() {
-        for head in [
-            "<link rel=stylesheet href=/a.css media=print>",
-            "<link rel=stylesheet href=/a.css media=\"(max-width: 100px)\">",
-            "<link rel=alternate stylesheet href=/a.css title=alt>",
-            "<link rel=stylesheet href=/a.css disabled>",
-        ] {
-            let mut parse =
-                crate::DomParse::new("https://stream.test/", false, false, Some(800), Some(600));
-            let handle = parse.handle();
-            let html =
-                format!("<!doctype html><html><head>{head}</head><body><p>x</p></body></html>");
-            parse.feed(html.as_bytes());
-            assert!(handle.may_paint_now(), "{head} holds the paint");
-        }
-    }
-
-    #[test]
-    fn a_body_sheet_blocks_only_the_scripts_after_it() {
-        use crate::test_support::query_selector_id;
-        let mut parse =
-            crate::DomParse::new("https://stream.test/", false, false, Some(800), Some(600));
-        let handle = parse.handle();
-        parse.feed(
-            b"<!doctype html><html><head></head><body>\
-              <script id=before></script><link rel=stylesheet href=/a.css>\
-              <script id=after></script><link rel=stylesheet href=/b.css media=print>\
-              <script id=last></script></body></html>",
-        );
-        let before = query_selector_id(&handle, "#before");
-        let after = query_selector_id(&handle, "#after");
-        let last = query_selector_id(&handle, "#last");
-        assert!(
-            handle.may_paint_now(),
-            "a body sheet does not hold the paint"
-        );
-        assert!(!handle.is_script_blocked_by_pending_stylesheet(before));
-        assert!(handle.is_script_blocked_by_pending_stylesheet(after));
-        assert!(
-            handle.is_script_blocked_by_pending_stylesheet(last),
-            "the body sheet precedes the last script"
-        );
-        let link = query_selector_id(&handle, "link");
-        assert!(
-            !handle.is_script_blocked_by_pending_stylesheet(link),
-            "not a script"
-        );
-        let sheet = pending_request_id(&handle, "https://stream.test/a.css");
-        assert!(handle.deliver_resource_error(sheet));
-        assert!(
-            !handle.is_script_blocked_by_pending_stylesheet(after),
-            "a failed load unblocks the script"
-        );
-        assert!(
-            !handle.is_script_blocked_by_pending_stylesheet(last),
-            "print does not block a script"
-        );
     }
 }
