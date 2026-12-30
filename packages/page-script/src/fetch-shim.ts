@@ -705,9 +705,10 @@ function resolveRequestInput(input: unknown): unknown {
   if (isObjectLike(input) && isRequestInstance(input)) return input;
   if (typeof input === "string" || isObjectLike(input)) {
     const text = String(input);
-    if (state.pageUrl) {
+    const base = state.document?.baseURI || state.pageUrl;
+    if (base) {
       try {
-        return new URL(text, state.pageUrl).toString();
+        return new URL(text, base).toString();
       } catch {
         return text;
       }
@@ -721,7 +722,7 @@ function requestUrlHasCredentials(resolvedInput: unknown): boolean {
   if (typeof resolvedInput !== "string" && !(resolvedInput instanceof URL)) return false;
   let url: URL;
   try {
-    url = new URL(String(resolvedInput), state.pageUrl || undefined);
+    url = new URL(String(resolvedInput), state.document?.baseURI || state.pageUrl || undefined);
   } catch {
     // The native constructor reports a URL it cannot parse.
     return false;
@@ -2644,7 +2645,8 @@ export function installFetchShim(): void {
     if (!(isObjectLike(input) && isRequestInstance(input))) {
       if (typeof input === "string" || isObjectLike(input)) {
         const text = String(input);
-        resolved = (state.pageUrl ? new URL(text, state.pageUrl).toString() : text) as typeof input;
+        const base = state.document?.baseURI || state.pageUrl;
+        resolved = (base ? new URL(text, base).toString() : text) as typeof input;
       }
     }
     const inputRequest =

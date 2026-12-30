@@ -184,6 +184,7 @@ import {
   runExpression,
 } from "./eval-helpers.ts";
 import { installFetchShim, pageOriginFromUrl } from "./fetch-shim.ts";
+import { installCacheShim } from "./cache-shim.ts";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
 import {
   drainCdpMutations,
@@ -2796,6 +2797,7 @@ ksInternals.fontsReady = async (loadRequest) => {
 ksInternals.fontsInflightCount = fontsInflightCount;
 ksInternals.demandDeferredFonts = demandDeferredFonts;
 installFetchShim();
+installCacheShim();
 installConsoleWrapper();
 // Install deferral after the fetch shim so retries still use the page's outbound path.
 installDeferShim();
