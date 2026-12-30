@@ -180,11 +180,27 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
     let first = vm.heap.outside_room(id) == 0;
     let known = if first { count.max(need) } else { count };
     if first {
-        keep_need(vm, proto, header, u32::from(count));
-        crate::vm::instance_of::clear_ctor_cache(vm);
+        let next_need = need.max(count.min(0xFF));
+        let next_word =
+            (word & !(0xFF << NEED_SHIFT)) | (u32::from(next_need) << NEED_SHIFT) | RECORD;
+        if next_word != word {
+            header.aux_u32 = next_word;
+            vm.heap.set_header(proto, &header);
+            // Unsettled prototypes never cache a slab class, and same-class growth keeps layouts
+            // valid; drop only this prototype's entries when its settled class rises.
+            if settled
+                && SlabClass::for_prop_count(next_need.max(1))
+                    != SlabClass::for_prop_count(need.max(1))
+            {
+                crate::vm::instance_of::clear_ctor_cache_for_proto(vm, proto);
+            }
+        }
     } else {
-        header.aux_u32 = (word & !0xFF) | u32::from(late.max(count.min(0xFF))) | RECORD;
-        vm.heap.set_header(proto, &header);
+        let next_word = (word & !0xFF) | u32::from(late.max(count.min(0xFF))) | RECORD;
+        if next_word != word {
+            header.aux_u32 = next_word;
+            vm.heap.set_header(proto, &header);
+        }
     }
     // Shared prototypes can mix small and large object kinds, so an outlier's late count only
     // applies once a doubling buffer for this object would reach the same size class.
