@@ -784,6 +784,16 @@ thread_local! {
     static ANIMATION_CLOCK: Cell<Option<f64>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ANIMATION_CLOCK: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_animation_clock(now: Option<f64>) {
+    TEST_ANIMATION_CLOCK.with(|clock| clock.set(now));
+}
+
 fn now_for_animations() -> f64 {
     #[cfg(target_arch = "wasm32")]
     {
@@ -810,6 +820,10 @@ fn now_for_animations() -> f64 {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        #[cfg(test)]
+        if let Some(now) = TEST_ANIMATION_CLOCK.with(Cell::get) {
+            return now;
+        }
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())

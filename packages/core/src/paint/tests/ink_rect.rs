@@ -397,9 +397,10 @@ fn pinned_rects_does_not_tick_animations_when_layout_clean() {
         "https://example.com/",
     );
     dom.set_viewport(800, 600);
+    crate::set_animation_clock(Some(0.0));
     dom.resolve_layout();
     let before = dom.resolve_counts();
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    crate::set_animation_clock(Some(0.005));
     let _ = dom.pinned_rects();
     let a = dom.query_selector("#a").unwrap() as u32;
     let _ = dom.ink_rect(a);
