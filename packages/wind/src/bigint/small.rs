@@ -6,13 +6,17 @@
 //! Avoids temporary Vec allocations and shrink reallocations on hot VM paths.
 
 use core::cmp::Ordering;
+#[cfg(not(target_pointer_width = "64"))]
 use alloc::boxed::Box;
 
 use super::arith::mul_wide;
 #[cfg(any(not(target_arch = "x86_64"), test))]
 use super::arith::{mul_wide_split, sqr_wide};
-use super::{BigInt, BigUint, Limbs, Sign, inline_u64};
+#[cfg(not(target_pointer_width = "64"))]
+use super::inline_u64;
+use super::{BigInt, BigUint, Limbs, Sign};
 
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     match &mag.limbs {
@@ -27,6 +31,18 @@ fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+#[inline(always)]
+fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
+    match &mag.limbs {
+        Limbs::Inline { limbs, len } if *len <= 4 => {
+            Some(([limbs[0], limbs[1], limbs[2], limbs[3]], usize::from(*len)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
     match &mag.limbs {
@@ -43,6 +59,16 @@ fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+#[inline(always)]
+fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
+    match &mag.limbs {
+        Limbs::Inline { limbs, len } => Some((*limbs, usize::from(*len))),
+        Limbs::Heap(_) => None,
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
     while len > 0 && buf[len - 1] == 0 {
@@ -61,6 +87,23 @@ fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
         sign,
         mag: BigUint {
             limbs: Limbs::Heap(Box::from(&buf[..len])),
+        },
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline(always)]
+fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
+    while len > 0 && buf[len - 1] == 0 {
+        len -= 1;
+    }
+    if len == 0 || sign == Sign::Zero {
+        return BigInt::ZERO;
+    }
+    BigInt {
+        sign,
+        mag: BigUint {
+            limbs: Limbs::from_trimmed_slice(&buf[..len]),
         },
     }
 }
@@ -156,6 +199,7 @@ fn cmp_6(a: &[u64; 6], b: &[u64; 6]) -> Ordering {
     (a[5], a[4], a[3], a[2], a[1], a[0]).cmp(&(b[5], b[4], b[3], b[2], b[1], b[0]))
 }
 
+#[cfg(not(target_pointer_width = "64"))]
 fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -> Option<BigInt> {
     if a_sign == Sign::Zero {
         return Some(BigInt {
@@ -181,6 +225,74 @@ fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -
             } else {
                 BigUint::from(lo)
             };
+            return Some(BigInt { sign: a_sign, mag });
+        }
+        return Some(match a.cmp(&b) {
+            Ordering::Equal => BigInt::ZERO,
+            Ordering::Greater => BigInt {
+                sign: a_sign,
+                mag: BigUint::from(a - b),
+            },
+            Ordering::Less => BigInt {
+                sign: b_sign,
+                mag: BigUint::from(b - a),
+            },
+        });
+    }
+    if let (Some((a, a_len)), Some((b, b_len))) = (read_small(a_mag), read_small(b_mag)) {
+        if a_sign == b_sign {
+            let buf = add_4(a, b);
+            return Some(finish_bigint(a_sign, &buf, a_len.max(b_len) + 1));
+        }
+        return Some(match cmp_4(&a, &b) {
+            Ordering::Equal => BigInt::ZERO,
+            Ordering::Greater => finish_bigint(a_sign, &sub_4(a, b), a_len),
+            Ordering::Less => finish_bigint(b_sign, &sub_4(b, a), b_len),
+        });
+    }
+    let (a, a_len) = read_small_6(a_mag)?;
+    let (b, b_len) = read_small_6(b_mag)?;
+    if a_sign == b_sign {
+        let buf = add_6(a, b);
+        return Some(finish_bigint(a_sign, &buf, a_len.max(b_len) + 1));
+    }
+    match cmp_6(&a, &b) {
+        Ordering::Equal => Some(BigInt::ZERO),
+        Ordering::Greater => Some(finish_bigint(a_sign, &sub_6(a, b), a_len)),
+        Ordering::Less => Some(finish_bigint(b_sign, &sub_6(b, a), b_len)),
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -> Option<BigInt> {
+    if a_sign == Sign::Zero {
+        return Some(BigInt {
+            sign: b_sign,
+            mag: b_mag.clone(),
+        });
+    }
+    if b_sign == Sign::Zero {
+        return Some(BigInt {
+            sign: a_sign,
+            mag: a_mag.clone(),
+        });
+    }
+    if let (
+        Limbs::Inline {
+            limbs: a_limbs,
+            len: 1,
+        },
+        Limbs::Inline {
+            limbs: b_limbs,
+            len: 1,
+        },
+    ) = (&a_mag.limbs, &b_mag.limbs)
+    {
+        let a = a_limbs[0];
+        let b = b_limbs[0];
+        if a_sign == b_sign {
+            let (lo, carry) = a.overflowing_add(b);
+            let mag = BigUint::from_u64_pair(lo, u64::from(carry));
             return Some(BigInt { sign: a_sign, mag });
         }
         return Some(match a.cmp(&b) {
@@ -502,6 +614,7 @@ pub(super) fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt
     finish_bigint(sign, &buf, limbs.len() + usize::from(carry != 0))
 }
 
+#[cfg(not(target_pointer_width = "64"))]
 fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
     match (&a.limbs, &b.limbs) {
         (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
@@ -525,10 +638,36 @@ fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
+    let a = a.as_limbs();
+    let b = b.as_limbs();
+    if a.len() != b.len() {
+        return a.len().cmp(&b.len());
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    Ordering::Equal
+}
+
 impl BigInt {
+    #[cfg(not(target_pointer_width = "64"))]
     #[inline(always)]
     pub(crate) fn is_one(&self) -> bool {
         self.sign == Sign::Plus && self.mag.limbs == Limbs::Inline(1, 0)
+    }
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(crate) fn is_one(&self) -> bool {
+        match &self.mag.limbs {
+            Limbs::Inline { limbs, len: 1 } => self.sign == Sign::Plus && limbs[0] == 1,
+            _ => false,
+        }
     }
 
     pub(crate) fn try_add_small(&self, rhs: &BigInt) -> Option<BigInt> {
@@ -548,6 +687,7 @@ impl BigInt {
         combine_small(self.sign, &self.mag, b_sign, &b_mag)
     }
 
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn try_mul_small(&self, rhs: &BigInt) -> Option<BigInt> {
         if self.is_zero() || rhs.is_zero() {
             return Some(BigInt::ZERO);
@@ -611,6 +751,73 @@ impl BigInt {
             }
         }
     }
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) fn try_mul_small(&self, rhs: &BigInt) -> Option<BigInt> {
+        if self.is_zero() || rhs.is_zero() {
+            return Some(BigInt::ZERO);
+        }
+        let sign = if self.sign == rhs.sign {
+            Sign::Plus
+        } else {
+            Sign::Minus
+        };
+        let (
+            Limbs::Inline {
+                limbs: a_buf,
+                len: a_len,
+            },
+            Limbs::Inline {
+                limbs: b_buf,
+                len: b_len,
+            },
+        ) = (&self.mag.limbs, &rhs.mag.limbs)
+        else {
+            return None;
+        };
+        let a_len = usize::from(*a_len).min(super::INLINE_LIMBS);
+        let b_len = usize::from(*b_len).min(super::INLINE_LIMBS);
+        if a_len == 1 && b_len == 1 {
+            let (hi, lo) = mul_wide(a_buf[0], b_buf[0]);
+            return Some(BigInt {
+                sign,
+                mag: BigUint::from_u64_pair(lo, hi),
+            });
+        }
+        if a_len == 1 {
+            return Some(mul_small_by_u64(sign, &b_buf[..b_len], a_buf[0]));
+        }
+        if b_len == 1 {
+            return Some(mul_small_by_u64(sign, &a_buf[..a_len], b_buf[0]));
+        }
+        let a = &a_buf[..a_len];
+        let b = &b_buf[..b_len];
+        if core::ptr::eq(self, rhs) {
+            if a.len() == 4 {
+                let buf = sqr_4([a[0], a[1], a[2], a[3]]);
+                return Some(finish_bigint(sign, &buf, 8));
+            }
+            #[cfg(target_arch = "x86_64")]
+            if a.len() == 6 {
+                let buf = super::wide::sqr_6([a[0], a[1], a[2], a[3], a[4], a[5]]);
+                return Some(finish_bigint(sign, &buf, 12));
+            }
+            let (buf, len) = sqr_small_slices(a);
+            return Some(finish_bigint(sign, &buf, len));
+        }
+        if a.len() == 4 && b.len() == 4 {
+            let buf = mul_4x4([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]);
+            return Some(finish_bigint(sign, &buf, 8));
+        }
+        if a.len() == 6 && b.len() == 6 {
+            let buf = mul_6x6(
+                [a[0], a[1], a[2], a[3], a[4], a[5]],
+                [b[0], b[1], b[2], b[3], b[4], b[5]],
+            );
+            return Some(finish_bigint(sign, &buf, 12));
+        }
+        let (buf, len) = mul_small_slices(a, b);
+        Some(finish_bigint(sign, &buf, len))
+    }
 
     pub(crate) fn cmp_fast(&self, other: &BigInt) -> Ordering {
         match self.sign.cmp(&other.sign) {
@@ -622,12 +829,33 @@ impl BigInt {
         }
     }
 
+    #[cfg(not(target_pointer_width = "64"))]
     pub(crate) fn eq_fast(&self, other: &BigInt) -> bool {
         if self.sign != other.sign {
             return false;
         }
         match (&self.mag.limbs, &other.mag.limbs) {
             (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => alo == blo && ahi == bhi,
+            (Limbs::Heap(a), Limbs::Heap(b)) => a == b,
+            _ => false,
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) fn eq_fast(&self, other: &BigInt) -> bool {
+        if self.sign != other.sign {
+            return false;
+        }
+        match (&self.mag.limbs, &other.mag.limbs) {
+            (
+                Limbs::Inline {
+                    limbs: a,
+                    len: a_len,
+                },
+                Limbs::Inline {
+                    limbs: b,
+                    len: b_len,
+                },
+            ) => a_len == b_len && a == b,
             (Limbs::Heap(a), Limbs::Heap(b)) => a == b,
             _ => false,
         }
