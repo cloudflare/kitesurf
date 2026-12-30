@@ -6,10 +6,11 @@
 
 use super::*;
 use alloc::{format, vec};
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::compiler::bytecode::{Opcode, decode_op};
+use crate::compiler::{deserialize_chunk, instruction_words, serialize_chunk};
 
 /// Records every operand that is evaluated, so that a condition cannot skip or repeat one.
 const SETUP: &str = "const log = []; const v = (name, value) => { log.push(name); return value };
@@ -335,4 +336,557 @@ fn generator_threads_body_jumps_and_preserves_parameter_prologue() {
         )
         .expect("eval");
     assert_eq!(engine.eval_script("out.join(',')").expect("out"), "10,12");
+}
+
+fn eval_modes(source: &str) -> String {
+    let eager = crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let lazy = engine
+        .eval_script(source)
+        .unwrap_or_else(|error| panic!("lazy {source}: {error}"));
+    assert_eq!(eager, lazy, "lazy differs: {source}");
+    eager
+}
+
+fn named_body(
+    chunks: &crate::compiler::bytecode::ChunkArena,
+    atoms: &crate::atom::AtomTable,
+    name: &str,
+) -> crate::compiler::bytecode::ChunkBody {
+    (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
+        .find(|body| atoms.resolve(body.name) == Some(name))
+        .unwrap_or_else(|| panic!("no function {name}"))
+        .clone()
+}
+
+fn ops_of(body: &crate::compiler::bytecode::ChunkBody) -> Vec<Opcode> {
+    let mut ops = Vec::new();
+    let mut pc = 0;
+    while pc < body.code.len() {
+        ops.push(decode_op(body.code[pc]));
+        pc += instruction_words(body.code[pc]);
+    }
+    ops
+}
+
+fn count_op(ops: &[Opcode], wanted: Opcode) -> usize {
+    ops.iter().filter(|&&op| op == wanted).count()
+}
+
+#[test]
+fn boolean_logical_values_returns_and_discards_match_semantics() {
+    let cases: &[(&str, &str)] = &[
+        ("a === 1 || b === 2", "ROR(() => a === 1, () => b === 2)"),
+        ("a === 1 && b === 2", "RAND(() => a === 1, () => b === 2)"),
+        (
+            "a === 'x' || a === 'y' || a === 'z'",
+            "ROR(() => ROR(() => a === 'x', () => a === 'y'), () => a === 'z')",
+        ),
+        (
+            "(a === 1 || b === 2) && (c === 3 || d === 4)",
+            "RAND(() => ROR(() => a === 1, () => b === 2), () => ROR(() => c === 3, () => d === 4))",
+        ),
+        (
+            "a !== 1 && !(b === 2)",
+            "RAND(() => a !== 1, () => b !== 2)",
+        ),
+        (
+            "(a < 1 ? b === 2 : c === 3) || d === 4",
+            "ROR(() => (a < 1 ? b === 2 : c === 3), () => d === 4)",
+        ),
+        ("(a in o) && b === 1", "RAND(() => (a in o), () => b === 1)"),
+        (
+            "(a instanceof C) || b === 1",
+            "ROR(() => (a instanceof C), () => b === 1)",
+        ),
+        (
+            "(delete o.k) && b === 1",
+            "RAND(() => (delete o.k), () => b === 1)",
+        ),
+        (
+            "a === 1 && v('r', 42)",
+            "RAND(() => a === 1, () => v('r', 42))",
+        ),
+        (
+            "a === 1 || v('r', 'fb')",
+            "ROR(() => a === 1, () => v('r', 'fb'))",
+        ),
+        (
+            "a === 1 && b === 2 && v('r', obj)",
+            "RAND(() => RAND(() => a === 1, () => b === 2), () => v('r', obj))",
+        ),
+        (
+            "a === 1 || b === 2 || v('r', 0)",
+            "ROR(() => ROR(() => a === 1, () => b === 2), () => v('r', 0))",
+        ),
+        (
+            "a !== null && (b === 1 ? 'y' : 'n')",
+            "RAND(() => a !== null, () => (b === 1 ? 'y' : 'n'))",
+        ),
+        (
+            "v('l', 0) && (b === 1)",
+            "RAND(() => v('l', 0), () => (b === 1))",
+        ),
+        (
+            "v('l', '') || (b === 1)",
+            "ROR(() => v('l', ''), () => (b === 1))",
+        ),
+        (
+            "v('l', 42) || (b === 1)",
+            "ROR(() => v('l', 42), () => (b === 1))",
+        ),
+        (
+            "v('l', 'ok') && (b === 1)",
+            "RAND(() => v('l', 'ok'), () => (b === 1))",
+        ),
+        (
+            "v('l', null) ?? (b === 1)",
+            "RNULLISH(() => v('l', null), () => (b === 1))",
+        ),
+        (
+            "v('l', false) ?? (b === 1)",
+            "RNULLISH(() => v('l', false), () => (b === 1))",
+        ),
+    ];
+    let mut script = String::from(
+        r#"
+        const log = [];
+        const v = (name, value) => { log.push(name); return value; };
+        const obj = { tag: 'obj' };
+        const C = function C() {};
+        const cObj = new C();
+        const mkO = () => ({ 1: true, 2: true, k: true });
+        const ROR = (l, r) => { const x = l(); return x || r(); };
+        const RAND = (l, r) => { const x = l(); return x && r(); };
+        const RNULLISH = (l, r) => { const x = l(); return x ?? r(); };
+        const enc = (r) => {
+            let s = typeof r + ':';
+            if (typeof r === 'number') s += Object.is(r, -0) ? '-0' : String(r);
+            else if (typeof r === 'bigint') s += String(r) + 'n';
+            else if (r === obj) s += 'obj';
+            else if (r === cObj) s += 'cObj';
+            else s += String(r);
+            return s;
+        };
+        const inputs = [0, 1, 2, 3, 4, 'x', 'y', 'z', null, undefined, '', NaN, cObj];
+    "#,
+    );
+    for (i, (expr, reference)) in cases.iter().enumerate() {
+        script.push_str(&format!(
+            r#"
+            const c{i}v = (a, b, c, d, o, C) => {{ log.length = 0; const r = {expr}; return enc(r) + '|' + log.join(','); }};
+            const c{i}r = (a, b, c, d, o, C) => {{ log.length = 0; const r = (function(){{ return {expr}; }})(); return enc(r) + '|' + log.join(','); }};
+            const c{i}f = (a, b, c, d, o, C) => {{ log.length = 0; const r = {reference}; return enc(r) + '|' + log.join(','); }};
+        "#
+        ));
+    }
+    script.push_str("const bad = [];\nconst n = inputs.length;\n");
+    for i in 0..cases.len() {
+        script.push_str(&format!(
+            r#"
+            for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {{
+                const a = inputs[i], b = inputs[j], c = inputs[(i + 2) % n], d = inputs[(j + 3) % n];
+                const vals = [c{i}v(a,b,c,d,mkO(),C), c{i}r(a,b,c,d,mkO(),C), c{i}f(a,b,c,d,mkO(),C)];
+                if (vals[0] !== vals[1] || vals[0] !== vals[2]) bad.push('{i}:' + i + '/' + j + ':' + vals.join(' ; '));
+            }}
+        "#
+        ));
+    }
+    script.push_str("bad.slice(0, 5).join(' ')");
+    assert_eq!(eval_modes(&script), "");
+
+    let exceptions = r#"
+        const log = [];
+        const v = (name, value) => { log.push(name); return value; };
+        const boom = (name) => { log.push(name); throw name; };
+        const out = [];
+        const tryRun = (f) => { try { return 'ok:' + f(); } catch (e) { return 'throw:' + e; } };
+        out.push(tryRun(() => { log.length = 0; const r = boom('l') || v('r', 1); return r + log.join(','); }));
+        out.push(log.join(','));
+        out.push(tryRun(() => { log.length = 0; const r = v('l', 0) && boom('r'); return r + log.join(','); }));
+        out.push(log.join(','));
+        out.push(tryRun(() => { log.length = 0; const r = v('l', 1) || boom('r'); return r + log.join(','); }));
+        out.push(log.join(','));
+        out.push(tryRun(() => { log.length = 0; const r = v('l', 1) && boom('r'); return r + log.join(','); }));
+        out.push(log.join(','));
+        out.join('|')
+    "#;
+    assert_eq!(
+        eval_modes(exceptions),
+        "throw:l|l|ok:0l|l|ok:1l|l|throw:r|l,r"
+    );
+
+    let aliasing = r#"
+        function alias1(x) { x = x === 1 || x === 2; return typeof x + ':' + x; }
+        function alias2(x) { x = (x === 1) && (x = 5); return typeof x + ':' + x; }
+        function discard(a, x) {
+            const log = [];
+            a === 1 && (log.push('a'), x++);
+            a === 1 || log.push('b');
+            0 && log.push('no');
+            1 || log.push('no');
+            return log.join(',') + ':' + x;
+        }
+        [alias1(1), alias1(2), alias1(3), alias2(1), alias2(2), discard(1, 0), discard(2, 0)].join('|')
+    "#;
+    assert_eq!(
+        eval_modes(aliasing),
+        "boolean:true|boolean:true|boolean:false|number:5|boolean:false|a:1|b:0"
+    );
+
+    let or_terms = (0..40)
+        .map(|i| format!("a === {i}"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let and_terms = (0..40)
+        .map(|i| format!("a !== {i}"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let chains = format!(
+        r#"
+        function orValue(a) {{ const r = {or_terms}; return r; }}
+        function orReturn(a) {{ return {or_terms}; }}
+        function andValue(a) {{ const r = {and_terms}; return r; }}
+        function andReturn(a) {{ return {and_terms}; }}
+        function discardChains(a) {{
+            const log = [];
+            {or_terms};
+            ({and_terms}) || log.push('y');
+            ({or_terms}) && log.push('x');
+            return log.join(',');
+        }}
+        const out = [];
+        for (const a of [-1, 0, 20, 39, 40]) {{
+            out.push([orValue(a), orReturn(a), andValue(a), andReturn(a), discardChains(a)].join(','));
+        }}
+        out.join('|')
+    "#
+    );
+    assert_eq!(
+        eval_modes(&chains),
+        "false,false,true,true,|true,true,false,false,y,x|true,true,false,false,y,x|true,true,false,false,y,x|false,false,true,true,"
+    );
+}
+
+#[test]
+fn left_constants_preserve_order_nan_neg_zero_bigint_and_coercion() {
+    let ops: &[(&str, &str)] = &[
+        ("8 & x", "c(8) & x"),
+        ("8 | x", "c(8) | x"),
+        ("8 ^ x", "c(8) ^ x"),
+        ("2 * x", "c(2) * x"),
+        ("0 * x", "c(0) * x"),
+        ("255 & x", "c(255) & x"),
+        ("0 | x", "c(0) | x"),
+        ("0 ^ x", "c(0) ^ x"),
+        ("1 + x", "c(1) + x"),
+        ("0 + x", "c(0) + x"),
+        ("1 << x", "c(1) << x"),
+        ("8 >> x", "c(8) >> x"),
+        ("8 >>> x", "c(8) >>> x"),
+        ("10 - x", "c(10) - x"),
+        ("10 / x", "c(10) / x"),
+        ("10 % x", "c(10) % x"),
+    ];
+    let mut script = String::from(
+        r#"
+        const log = [];
+        const c = (v) => v;
+        const makeTP = (value, name) => ({ [Symbol.toPrimitive](hint) { log.push(name + ':' + hint); return value; } });
+        const makeVO = (value, name) => ({ valueOf() { log.push(name + ':valueOf'); return value; } });
+        const makeThrow = (name) => ({ [Symbol.toPrimitive](hint) { log.push(name + ':' + hint + ':throw'); throw new RangeError('boom'); } });
+        const values = [
+            () => 0, () => -0, () => -1, () => 1, () => 1.5, () => NaN,
+            () => Infinity, () => -Infinity, () => '2', () => 'abc', () => 1n,
+            () => makeTP(3, 'tp3'), () => makeTP('2', 'tp2'), () => makeTP(1n, 'tp1n'),
+            () => makeTP(-1, 'tpneg'), () => makeVO(3, 'vo3'), () => makeVO('2', 'vo2'),
+            () => makeThrow('tperr'),
+        ];
+        const enc = (r) => {
+            if (typeof r === 'number') return Object.is(r, -0) ? 'number:-0' : 'number:' + String(r);
+            if (typeof r === 'bigint') return 'bigint:' + String(r) + 'n';
+            return typeof r + ':' + String(r);
+        };
+        const evalf = (fn, make) => {
+            log.length = 0;
+            try { return enc(fn(make())) + '|' + log.join(','); }
+            catch (e) { return 'throw:' + e.name + '|' + log.join(','); }
+        };
+    "#,
+    );
+    for (i, (opt, reference)) in ops.iter().enumerate() {
+        script.push_str(&format!(
+            r#"
+            const o{i} = (x) => ({opt});
+            const r{i} = (x) => ({reference});
+        "#
+        ));
+    }
+    script.push_str("const bad = [];\n");
+    for i in 0..ops.len() {
+        script.push_str(&format!(
+            r#"
+            for (const make of values) {{
+                const a = evalf(o{i}, make);
+                const b = evalf(r{i}, make);
+                if (a !== b) bad.push('{i}:' + a + ' vs ' + b);
+            }}
+        "#
+        ));
+    }
+    script.push_str(
+        r#"
+        if (!Object.is(0 * (-1), -0)) bad.push('zero-neg');
+        if (!Object.is(2 * (-0), -0)) bad.push('two-negzero');
+        if (1 + '2' !== '12') bad.push('add-string-left');
+        if ('2' + 1 !== '21') bad.push('add-string-right');
+        bad.slice(0, 5).join(' ');
+    "#,
+    );
+    assert_eq!(eval_modes(&script), "");
+
+    let comparisons: &[(&str, &str)] = &[
+        ("0 < x", "c(0) < x"),
+        ("0 <= x", "c(0) <= x"),
+        ("0 > x", "c(0) > x"),
+        ("0 >= x", "c(0) >= x"),
+        ("3 == x", "c(3) == x"),
+        ("3 != x", "c(3) != x"),
+        ("!(0 < x)", "!(c(0) < x)"),
+        ("!(0 <= x)", "!(c(0) <= x)"),
+        ("!(0 > x)", "!(c(0) > x)"),
+        ("!(0 >= x)", "!(c(0) >= x)"),
+        ("0 / 0 < x", "c(0 / 0) < x"),
+        ("-0 < x", "c(-0) < x"),
+        ("-0 <= x", "c(-0) <= x"),
+        ("-1 < x", "c(-1) < x"),
+        ("70000 < x", "c(70000) < x"),
+    ];
+    let form = |expr: &str, kind: usize| -> String {
+        match kind {
+            0 => format!("(x) => {{ if ({expr}) return 1; return 0; }}"),
+            1 => format!("(x) => {{ while ({expr}) return 1; return 0; }}"),
+            2 => format!(
+                "(x) => {{ let n = 0; do {{ if (n++) return 1; }} while ({expr}); return 2; }}"
+            ),
+            3 => format!("(x) => ({expr}) ? 1 : 2"),
+            _ => format!("(x) => {{ const r = {expr}; return typeof r + ':' + String(r); }}"),
+        }
+    };
+    let mut script = String::from(
+        r#"
+        const log = [];
+        const c = (v) => v;
+        const makeTP = (value, name) => ({ [Symbol.toPrimitive](hint) { log.push(name + ':' + hint); return value; } });
+        const makeVO = (value, name) => ({ valueOf() { log.push(name + ':valueOf'); return value; } });
+        const makeThrow = (name) => ({ [Symbol.toPrimitive](hint) { log.push(name + ':' + hint + ':throw'); throw new RangeError('boom'); } });
+        const inputs = [
+            () => NaN, () => undefined, () => -0, () => 0, () => 1, () => -1, () => 3, () => 3.5,
+            () => Infinity, () => -Infinity, () => '', () => '0', () => '3', () => 'abc',
+            () => true, () => false, () => null, () => -1n, () => 0n, () => 1n, () => 3n, () => 4n,
+            () => Symbol('s'),
+            () => makeTP(3, 'tp3'), () => makeTP('3', 'tp3s'), () => makeTP('abc', 'tpabc'),
+            () => makeTP(3n, 'tp3n'), () => makeTP(NaN, 'tpnan'), () => makeVO(3, 'vo3'),
+            () => makeThrow('tperr'),
+        ];
+        const evalf = (fn, make) => {
+            log.length = 0;
+            try { const r = fn(make()); return typeof r + ':' + String(r) + '|' + log.join(','); }
+            catch (e) { return 'throw:' + e.name + '|' + log.join(','); }
+        };
+        const bad = [];
+    "#,
+    );
+    for (ci, (opt, reference)) in comparisons.iter().enumerate() {
+        for fi in 0..5 {
+            script.push_str(&format!(
+                "const o{ci}_{fi} = {};\nconst r{ci}_{fi} = {};\n",
+                form(opt, fi),
+                form(reference, fi)
+            ));
+        }
+    }
+    for ci in 0..comparisons.len() {
+        for fi in 0..5 {
+            script.push_str(&format!(
+                r#"
+                for (const make of inputs) {{
+                    const a = evalf(o{ci}_{fi}, make);
+                    const b = evalf(r{ci}_{fi}, make);
+                    if (a !== b) bad.push('{ci}_{fi}:' + a + ' vs ' + b);
+                }}
+            "#
+            ));
+        }
+    }
+    script.push_str("bad.slice(0, 5).join(' ')");
+    assert_eq!(eval_modes(&script), "");
+}
+
+#[test]
+fn not_folding_preserves_boolean_coercion_and_nan() {
+    let cases: &[(&str, &str)] = &[
+        ("!!(a === b)", "not(not(a === b))"),
+        ("!!(a !== b)", "not(not(a !== b))"),
+        ("!!(a < b)", "not(not(a < b))"),
+        (
+            "!!(a === 1 || b === 2)",
+            "not(not(ROR(() => a === 1, () => b === 2)))",
+        ),
+        ("!!(a && b)", "not(not(RAND(() => a, () => b)))"),
+        ("!(a && b)", "not(RAND(() => a, () => b))"),
+        ("!(a || b)", "not(ROR(() => a, () => b))"),
+        ("!!!a", "not(not(not(a)))"),
+        ("!!!!a", "not(not(not(not(a))))"),
+        ("!!a", "not(not(a))"),
+        ("!(a === b)", "not(a === b)"),
+        ("!(a !== b)", "not(a !== b)"),
+        ("!(a == b)", "not(a == b)"),
+        ("!(a != b)", "not(a != b)"),
+        ("!(a < b)", "not(a < b)"),
+        ("!(a <= b)", "not(a <= b)"),
+        ("!(a > b)", "not(a > b)"),
+        ("!(a >= b)", "not(a >= b)"),
+    ];
+    let mut script = String::from(
+        r#"
+        const log = [];
+        const v = (name, value) => { log.push(name); return value; };
+        const not = (value) => !value;
+        const ROR = (l, r) => { const x = l(); return x || r(); };
+        const RAND = (l, r) => { const x = l(); return x && r(); };
+        const makeVO = (value, name) => ({ valueOf() { log.push(name + ':valueOf'); return value; } });
+        const makeThrow = (name) => ({ valueOf() { log.push(name + ':throw'); throw new RangeError('boom'); } });
+        const inputs = [
+            () => 0, () => 1, () => -0, () => NaN, () => undefined, () => null,
+            () => '', () => 'a', () => '1', () => ({}), () => 1n, () => true, () => false,
+            () => makeVO(1, 'vo1'), () => makeVO('', 'voempty'), () => makeThrow('voerr'),
+        ];
+        const run = (fn, ma, mb) => {
+            log.length = 0;
+            try {
+                const r = fn(ma(), mb());
+                if (typeof r !== 'boolean') return 'notbool:' + typeof r + ':' + String(r) + '|' + log.join(',');
+                return 'boolean:' + String(r) + '|' + log.join(',');
+            } catch (e) {
+                return 'throw:' + e.name + '|' + log.join(',');
+            }
+        };
+        const bad = [];
+        const n = inputs.length;
+    "#,
+    );
+    let mut idx = 0;
+    for wrapped in [false, true] {
+        for (opt, reference) in cases {
+            let (opt, reference) = if wrapped {
+                (
+                    opt.replace('a', "v('a', a)").replace('b', "v('b', b)"),
+                    reference
+                        .replace('a', "v('a', a)")
+                        .replace('b', "v('b', b)"),
+                )
+            } else {
+                ((*opt).to_string(), (*reference).to_string())
+            };
+            script.push_str(&format!(
+                r#"
+                const r_{idx} = (a, b) => {{ const r = {reference}; return r; }};
+                const v_{idx} = (a, b) => {{ const r = {opt}; return r; }};
+                const t_{idx} = (a, b) => {{ return {opt}; }};
+            "#
+            ));
+            for i in 0..16 {
+                for off in [0usize, 1, 5] {
+                    let j = (i + off) % 16;
+                    script.push_str(&format!(
+                        r#"
+                        {{
+                            const ma = inputs[{i}], mb = inputs[{j}];
+                            const a = run(r_{idx}, ma, mb), b = run(v_{idx}, ma, mb), c = run(t_{idx}, ma, mb);
+                            if (a !== b || a !== c) bad.push('{idx}:{i}/{j}:' + a + ' ; ' + b + ' ; ' + c);
+                        }}
+                    "#
+                    ));
+                }
+            }
+            idx += 1;
+        }
+    }
+    script.push_str("bad.slice(0, 5).join(' ')");
+    assert_eq!(eval_modes(&script), "");
+}
+
+#[test]
+fn folded_left_constants_respect_tdz_loops_direct_eval_and_with() {
+    let script = r#"
+        const out = [];
+        out.push((() => { try { const r = C < 5; const C = 0; return 'no'; } catch (e) { return e.name; } })());
+        out.push((() => { try { const r = M & 5; const M = 8; return 'no'; } catch (e) { return e.name; } })());
+        out.push((() => { try { const f = () => C < 5; f(); const C = 0; return 'no'; } catch (e) { return e.name; } })());
+        out.push((() => { try { const f = () => M & 5; f(); const M = 8; return 'no'; } catch (e) { return e.name; } })());
+        out.push((() => { const ZERO = 0, MASK = 8; let s = 0; for (let i = 5; ZERO < i; i--) if (MASK & (i * 4)) s += i; return String(s); })());
+        out.push((() => { const C = 0, M = 8; let r; with ({ C: 10, M: 1 }) { r = [C < 5, M & 3].join(','); } return r; })());
+        out.push((() => { const C = 0, M = 8; return (function() { return eval("var C = 10, M = 1; [C < 5, M & 3].join(',')"); })(); })());
+        out.join('|')
+    "#;
+    assert_eq!(
+        eval_modes(script),
+        "ReferenceError|ReferenceError|ReferenceError|ReferenceError|5|false,1|false,1"
+    );
+}
+
+#[test]
+fn lowered_logicals_left_constants_and_nots_emit_short_verified_bytecode() {
+    let source = r#"
+        function f(ch) { return ch === 32 || ch === 9 || ch === 10 || ch === 13 }
+        function g(a, b) { const x = a === 'foo' || b === 'bar'; return x }
+        function h(x) { return (8 & x) + (1 | x) + (3 ^ x) + (2 * x) }
+        function k(x) { if (0 < x) return 1; if (10 > x) return 2; if (3 == x) return 3; return 0 }
+        function m(a, b) { const p = !!(a === b); const q = !(a !== b); const r = !(a === 1 || b === 2); return [p, q, r] }
+    "#;
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    for name in ["f", "g", "h", "k", "m"] {
+        let body = named_body(&chunks, &atoms, name);
+        verify_chunk(&body).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let bytes = serialize_chunk(&body);
+        let decoded = deserialize_chunk(&bytes).expect("decode");
+        verify_chunk(&decoded).expect("decoded verifies");
+        assert_eq!(decoded.code, body.code, "{name}");
+        assert_eq!(decoded.consts, body.consts, "{name}");
+    }
+    let f = ops_of(&named_body(&chunks, &atoms, "f"));
+    assert_eq!(count_op(&f, Opcode::BinaryConst), 0, "{f:?}");
+    assert_eq!(count_op(&f, Opcode::JmpIfTrue), 0, "{f:?}");
+    assert_eq!(count_op(&f, Opcode::JmpIfFalse), 0, "{f:?}");
+    assert_eq!(count_op(&f, Opcode::CmpImmJmp), 4, "{f:?}");
+    let g = ops_of(&named_body(&chunks, &atoms, "g"));
+    assert_eq!(count_op(&g, Opcode::BinaryConst), 0, "{g:?}");
+    assert_eq!(count_op(&g, Opcode::JmpIfTrue), 0, "{g:?}");
+    assert_eq!(count_op(&g, Opcode::CmpConstJmp), 2, "{g:?}");
+    let h = ops_of(&named_body(&chunks, &atoms, "h"));
+    assert_eq!(count_op(&h, Opcode::BinaryConst), 0, "{h:?}");
+    for op in [
+        Opcode::BitAndImm,
+        Opcode::BitOrImm,
+        Opcode::BitXorImm,
+        Opcode::MulImm,
+    ] {
+        assert_eq!(count_op(&h, op), 1, "{op:?}: {h:?}");
+    }
+    let k = ops_of(&named_body(&chunks, &atoms, "k"));
+    assert_eq!(count_op(&k, Opcode::CmpJmp), 0, "{k:?}");
+    assert_eq!(count_op(&k, Opcode::LtJmpFalse), 0, "{k:?}");
+    assert_eq!(count_op(&k, Opcode::CmpImmJmp), 2, "{k:?}");
+    assert_eq!(count_op(&k, Opcode::LtJmpFalseImm), 1, "{k:?}");
+    let m = ops_of(&named_body(&chunks, &atoms, "m"));
+    assert_eq!(count_op(&m, Opcode::Not), 0, "{m:?}");
+    assert_eq!(count_op(&m, Opcode::BinaryConst), 0, "{m:?}");
+    assert_eq!(count_op(&m, Opcode::JmpIfTrue), 0, "{m:?}");
+    assert_eq!(count_op(&m, Opcode::JmpIfFalse), 0, "{m:?}");
+    assert_eq!(count_op(&m, Opcode::StrictEq), 2, "{m:?}");
+    assert_eq!(count_op(&m, Opcode::CmpImmJmp), 2, "{m:?}");
 }

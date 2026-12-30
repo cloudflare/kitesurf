@@ -86,7 +86,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
-    fn compile_return_conditional(
+    pub(crate) fn compile_return_conditional(
         &mut self,
         mut expr: ExprId,
         span: Span,
@@ -94,22 +94,28 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         loop {
             let id = crate::compiler::expr::unwrap_paren(self.arena, expr);
-            let ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } = self.arena.expr(id).kind
-            else {
-                return self.compile_return_leaf(expr, span);
-            };
-            if depth >= 8 {
-                return self.compile_return_leaf(expr, span);
+            match self.arena.expr(id).kind {
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } if depth < 8 => {
+                    let else_label = self.new_label();
+                    self.emit_branch_false(test, else_label, span)?;
+                    self.compile_return_conditional(consequent, span, depth + 1)?;
+                    self.bind_label(else_label);
+                    expr = alternate;
+                }
+                ExprKind::Logical { op, left, right }
+                    if depth < 8
+                        && op != LogicalOp::Nullish
+                        && self.is_boolean_expr(left)
+                        && self.can_branch_logical(id) =>
+                {
+                    return self.compile_return_logical(op, left, right, span, depth);
+                }
+                _ => return self.compile_return_leaf(expr, span),
             }
-            let else_label = self.new_label();
-            self.emit_branch_false(test, else_label, span)?;
-            self.compile_return_conditional(consequent, span, depth + 1)?;
-            self.bind_label(else_label);
-            expr = alternate;
         }
     }
 

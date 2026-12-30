@@ -63,7 +63,7 @@ impl Compiler<'_> {
 
     /// Jumps to `label` when the truth of `expr` is `when`.
     #[optimize(size)]
-    fn emit_branch(
+    pub(crate) fn emit_branch(
         &mut self,
         mut expr: ExprId,
         label: usize,
@@ -160,6 +160,18 @@ impl Compiler<'_> {
                 }
                 if let Some((test, left, right)) = self.unsigned_test(test, (left, right))? {
                     return self.emit_test_jump(test, (left, right), label, when, node.span);
+                }
+                if self.const_u16_operand(right).is_none()
+                    && let Some(flipped) = flip_compare_test(test)
+                    && let Some(imm) = self.const_u16_operand(left)
+                {
+                    return self.emit_left_imm_jump(
+                        flipped,
+                        (right, imm),
+                        label,
+                        when,
+                        (node.span, span),
+                    );
                 }
                 let fused = fused_jump_op(op, false).filter(|_| !when);
                 if let Some(fused) = fused {
@@ -476,4 +488,165 @@ impl Compiler<'_> {
             None
         }
     }
+
+    /// Flips a left-side u16 constant comparison into a single immediate compare-and-jump.
+    /// Safe because the constant is already a primitive integer, so coercion runs only on `right`.
+    #[optimize(size)]
+    fn emit_left_imm_jump(
+        &mut self,
+        flipped: CompareTest,
+        (right, imm): (ExprId, u16),
+        label: usize,
+        when: bool,
+        (operand_span, span): (Span, Span),
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let rreg = self.operand_reg(right)?.0;
+        if !when && matches!(flipped, CompareTest::Lt | CompareTest::Le) {
+            let imm_op = if flipped == CompareTest::Lt {
+                Opcode::LtJmpFalseImm
+            } else {
+                Opcode::LeJmpFalseImm
+            };
+            let pc = self.ctx().code.len();
+            self.emit_abx(imm_op, rreg, imm, span);
+            self.emit(0, span);
+            self.add_fixup(pc, label, FixupKind::ExtRel24);
+        } else {
+            let header = encode_abx(Opcode::CmpImmJmp, rreg, imm);
+            self.ctx_mut()
+                .emit_test(header, flipped, label, when, operand_span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Reports whether `expr` always yields a boolean when it completes without throwing.
+    /// Guarding `||`/`&&` with this preserves non-boolean short-circuit values unchanged.
+    #[optimize(size)]
+    pub(crate) fn is_boolean_expr(&self, expr: ExprId) -> bool {
+        self.is_boolean_expr_depth(expr, 0)
+    }
+
+    #[optimize(size)]
+    fn is_boolean_expr_depth(&self, expr: ExprId, depth: u8) -> bool {
+        if expr.is_none() || depth > CHAIN_LOOP_THRESHOLD as u8 {
+            return false;
+        }
+        let id = unwrap_paren(self.arena, expr);
+        match self.arena.expr(id).kind {
+            ExprKind::Boolean(_) => true,
+            ExprKind::Unary {
+                op: UnaryOp::Not | UnaryOp::Delete,
+                ..
+            } => true,
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::StrictEq
+                    | BinaryOp::StrictNeq
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::In
+                    | BinaryOp::Instanceof
+            ),
+            ExprKind::Logical {
+                op: LogicalOp::And | LogicalOp::Or,
+                left,
+                right,
+            } => {
+                self.is_boolean_expr_depth(right, depth + 1)
+                    && self.is_boolean_expr_depth(left, depth + 1)
+            }
+            ExprKind::Conditional {
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.is_boolean_expr_depth(consequent, depth + 1)
+                    && self.is_boolean_expr_depth(alternate, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Keeps long logical chains on the iterative path so recursive lowering stays bounded.
+    /// Marked size-optimized so `chain_length` is not duplicated into a large wrapper.
+    #[optimize(size)]
+    pub(crate) fn can_branch_logical(&self, id: ExprId) -> bool {
+        self.chain_length(id, super::chains::ChainLink::Logical) <= CHAIN_LOOP_THRESHOLD
+    }
+
+    /// Materializes a boolean `truth` or `!truth` from a branch without computing intermediate
+    /// booleans or `Not` instructions for logical chains.
+    #[optimize(size)]
+    pub(crate) fn emit_branch_bool(
+        &mut self,
+        expr: ExprId,
+        dst: u8,
+        when: bool,
+        truth: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let hit = self.new_label();
+        let end = self.new_label();
+        let hit_val = when == truth;
+        self.emit_branch(expr, hit, when, span)?;
+        self.emit_bool(!hit_val, dst, span);
+        self.emit_jmp_label(end, span);
+        self.bind_label(hit);
+        self.emit_bool(hit_val, dst, span);
+        self.bind_label(end);
+        Ok(())
+    }
+
+    /// Lowers `return left || right` and `return left && right` with a boolean `left` directly
+    /// into compare-and-jump branches and dedicated `Return` leaves without a join jump.
+    #[optimize(size)]
+    pub(crate) fn compile_return_logical(
+        &mut self,
+        op: LogicalOp,
+        left: ExprId,
+        right: ExprId,
+        span: Span,
+        depth: u8,
+    ) -> Result<(), JsError> {
+        let decided = op == LogicalOp::Or;
+        let short = self.new_label();
+        self.emit_branch(left, short, decided, span)?;
+        if self.is_boolean_expr(right) {
+            self.emit_branch(right, short, decided, span)?;
+            self.emit_return_bool(!decided, span)?;
+        } else {
+            self.compile_return_conditional(right, span, depth + 1)?;
+        }
+        self.bind_label(short);
+        self.emit_return_bool(decided, span)
+    }
+
+    #[optimize(size)]
+    fn emit_return_bool(&mut self, value: bool, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        self.emit_bool(value, dst, span);
+        self.emit_abx(Opcode::Return, dst, 0, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+}
+
+/// Swaps operand order for a left-side primitive integer constant without negating NaN.
+/// `StrictEq` is already handled by `emit_constant_test`, and unsigned tests stay as-is.
+fn flip_compare_test(test: CompareTest) -> Option<CompareTest> {
+    Some(match test {
+        CompareTest::Lt => CompareTest::Gt,
+        CompareTest::Le => CompareTest::Ge,
+        CompareTest::Gt => CompareTest::Lt,
+        CompareTest::Ge => CompareTest::Le,
+        CompareTest::LooseEq => CompareTest::LooseEq,
+        _ => return None,
+    })
 }
