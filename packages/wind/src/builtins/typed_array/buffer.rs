@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use super::bytes::{copy_between, copy_bytes};
 use super::view::{
-    AB_IMMUTABLE, TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, VIEW_TRACKING, alloc_buffer,
+    AB_IMMUTABLE, TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, VIEW_OOB, VIEW_TRACKING, alloc_buffer,
     alloc_buffer_header, alloc_immutable_buffer_parts, alloc_view_flags, bounded_trunc,
     buffer_byte_len, buffer_is_immutable, buffer_is_shared, buffer_meta, buffer_mut, buffer_ref,
     buffer_state, ctor_or_super_proto, dv_bounds, element_to_value, external_buffer_call,
@@ -112,6 +112,12 @@ fn dv_recheck(
 ) -> R<crate::heap::TypedArrayData> {
     sync_external_buffer(vm, host, buf);
     let (view, tracking) = if vm.heap.external.has_host_objects() {
+        if this
+            .as_object()
+            .is_some_and(|id| vm.heap.header(id).flags & VIEW_OOB != 0)
+        {
+            return Err(te("DataView is out of bounds"));
+        }
         let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
         (view, tracking)
     } else {

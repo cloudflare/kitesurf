@@ -2,14 +2,24 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use core::cell::RefCell;
 
 use crate::Atom;
 use crate::Engine;
+use crate::builtins::typed_array::view::{
+    alloc_external_buffer, alloc_external_data_view, alloc_external_typed_array,
+    externalize_buffer, typed_array_proto_for_kind,
+};
+use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
+use crate::collections::FxHashMap;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
 use crate::eval_fresh;
-use crate::value::{ChunkId, ShapeId};
+use crate::host::{HostHandle, HostHooks};
+use crate::realm::Realm;
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::vm::Vm;
 
 fn eval(source: &str) -> String {
     eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -296,6 +306,399 @@ fn string_length_on_own_and_polymorphic_sites() {
             )
             .expect("alternate");
         assert_eq!(result, "180");
+        let misses = crate::counters::total(crate::counters::Event::ReadMiss) - before;
+        assert_eq!(misses, 0);
+    }
+}
+
+struct TestBufferHost {
+    buffers: RefCell<FxHashMap<u32, (u32, bool)>>,
+    views: RefCell<FxHashMap<u32, Option<(u32, u32)>>>,
+}
+
+impl TestBufferHost {
+    fn new() -> Self {
+        Self {
+            buffers: RefCell::new(FxHashMap::default()),
+            views: RefCell::new(FxHashMap::default()),
+        }
+    }
+
+    fn set_buffer(&self, raw: u32, len: u32, detached: bool) {
+        self.buffers.borrow_mut().insert(raw, (len, detached));
+    }
+
+    fn set_view(&self, raw: u32, value: Option<(u32, u32)>) {
+        self.views.borrow_mut().insert(raw, value);
+    }
+}
+
+impl HostHooks<Vm> for TestBufferHost {
+    fn host_buffer_len(&mut self, _vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
+        self.buffers.borrow().get(&h.raw()).copied()
+    }
+
+    fn host_view_len(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        _is_data_view: bool,
+    ) -> Option<(u32, u32)> {
+        self.views.borrow().get(&h.raw()).copied().flatten()
+    }
+}
+
+fn keep(vm: &mut Vm, id: ObjectId) -> ObjectId {
+    vm.heap.roots.push(Value::from_object(id));
+    id
+}
+
+fn bind_global(realm: &mut Realm, name: &str, value: Value) {
+    let atom = realm.vm.intern(name);
+    realm.vm.declare_global(atom, value, true);
+}
+
+fn global_value(vm: &mut Vm, name: &str) -> Value {
+    let atom = vm.intern(name);
+    vm.global_binding(atom).expect(name).value
+}
+
+fn eval_text(realm: &mut Realm, host: &mut TestBufferHost, src: &str) -> String {
+    let value = realm
+        .eval_value(src, host)
+        .unwrap_or_else(|error| panic!("{src}: {error}"));
+    if let Some(int) = value.as_i32() {
+        return int.to_string();
+    }
+    if value.is_f64() {
+        return crate::builtins::number_ops::number_to_string(value.as_f64_unchecked(), 10);
+    }
+    let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, host, value)
+        .unwrap_or_else(|error| panic!("{src}: {error}"));
+    let Some(id) = text.as_string() else {
+        return String::new();
+    };
+    realm.vm.heap.strings.to_rust_string_lossy(id)
+}
+
+#[test]
+fn warm_local_buffer_ic_tracks_resize_and_detach() {
+    let source = r#"
+        (() => {
+          const len = (x) => x.length;
+          const bl = (x) => x.byteLength;
+          const bo = (x) => x.byteOffset;
+          const polyLen = (x) => x.length;
+          const polyBl = (x) => x.byteLength;
+          const polyBo = (x) => x.byteOffset;
+          const pObj = { length: 9, byteLength: 9, byteOffset: 9 };
+          const arr = [1, 2];
+          const baseTa = new Uint8Array(4);
+          const baseDv = new DataView(new ArrayBuffer(4));
+          const baseAb = new ArrayBuffer(4);
+          for (let i = 0; i < 3; i++) {
+            len(baseTa); bl(baseTa); bo(baseTa);
+            len(baseDv); bl(baseDv); bo(baseDv);
+            len(baseAb); bl(baseAb); bo(baseAb);
+            polyLen(pObj); polyBl(pObj); polyBo(pObj);
+            polyLen(arr); polyBl(arr); polyBo(arr);
+            polyLen(baseTa); polyBl(baseTa); polyBo(baseTa);
+            polyLen(baseDv); polyBl(baseDv); polyBo(baseDv);
+            polyLen(baseAb); polyBl(baseAb); polyBo(baseAb);
+          }
+          const safe = (fn, x) => {
+            try { return String(fn(x)); } catch (e) { return e.name; }
+          };
+          const triM = (x) => len(x) + ',' + bl(x) + ',' + bo(x);
+          const triP = (x) => polyLen(x) + ',' + polyBl(x) + ',' + polyBo(x);
+          const pairM = (x) => safe(bl, x) + ',' + safe(bo, x);
+          const pairP = (x) => safe(polyBl, x) + ',' + safe(polyBo, x);
+          const out = [];
+          const rb = new ArrayBuffer(8, { maxByteLength: 16 });
+          const tf = new Uint8Array(rb, 4, 4);
+          const tt = new Uint8Array(rb, 4);
+          const df = new DataView(rb, 4, 4);
+          const dt = new DataView(rb, 4);
+          const snap = () => [
+            triM(tf), triM(tt), pairM(df), pairM(dt), String(rb.byteLength),
+            triP(tf), triP(tt), pairP(df), pairP(dt),
+          ].join(';');
+          out.push(snap());
+          rb.resize(4);
+          out.push(snap());
+          rb.resize(2);
+          out.push(snap());
+          rb.resize(16);
+          out.push(snap());
+          const detached = (mode) => {
+            const b = new ArrayBuffer(8, { maxByteLength: 16 });
+            const ta = new Uint8Array(b, 4, 4);
+            const dv = new DataView(b, 4, 4);
+            triM(ta); pairM(dv); triP(ta); pairP(dv);
+            b[mode]();
+            return [triM(ta), pairM(dv), triP(ta), pairP(dv), String(b.byteLength)]
+              .join(';');
+          };
+          out.push(detached('transfer'));
+          out.push(detached('transferToFixedLength'));
+          return out.join('\n');
+        })()
+    "#;
+    let expected = [
+        "4,4,4;4,4,4;4,4;4,4;8;4,4,4;4,4,4;4,4;4,4",
+        "0,0,0;0,0,4;TypeError,TypeError;0,4;4;0,0,0;0,0,4;TypeError,TypeError;0,4",
+        "0,0,0;0,0,0;TypeError,TypeError;TypeError,TypeError;2;0,0,0;0,0,0;\
+         TypeError,TypeError;TypeError,TypeError",
+        "4,4,4;12,12,4;4,4;12,4;16;4,4,4;12,12,4;4,4;12,4",
+        "0,0,0;TypeError,TypeError;0,0,0;TypeError,TypeError;0",
+        "0,0,0;TypeError,TypeError;0,0,0;TypeError,TypeError;0",
+    ];
+    let mut realm = Realm::new().expect("realm");
+    let mut host = TestBufferHost::new();
+    let text = eval_text(&mut realm, &mut host, source);
+    assert_eq!(text, expected.join("\n"));
+}
+
+#[test]
+fn warm_external_buffer_ic_tracks_host_resize_and_detach() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = TestBufferHost::new();
+    host.set_buffer(1, 8, false);
+    let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
+    let ta_proto =
+        typed_array_proto_for_kind(&mut realm.vm, &mut host, Kind::Uint8).expect("ta proto");
+    let dv_proto = realm.vm.intrinsics.data_view_proto.expect("dv proto");
+    let ext_rb = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(1),
+        8,
+        16,
+        true,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    keep(&mut realm.vm, ext_rb);
+    let vtf = alloc_external_typed_array(
+        &mut realm.vm,
+        ext_rb,
+        Kind::Uint8.code(),
+        4,
+        4,
+        Some(ta_proto),
+        HostHandle::new(10),
+        false,
+    );
+    keep(&mut realm.vm, vtf);
+    let vtt = alloc_external_typed_array(
+        &mut realm.vm,
+        ext_rb,
+        Kind::Uint8.code(),
+        4,
+        4,
+        Some(ta_proto),
+        HostHandle::new(11),
+        true,
+    );
+    keep(&mut realm.vm, vtt);
+    let vdf = alloc_external_data_view(
+        &mut realm.vm,
+        ext_rb,
+        4,
+        4,
+        Some(dv_proto),
+        HostHandle::new(12),
+    );
+    keep(&mut realm.vm, vdf);
+    let vdt = alloc_external_typed_array(
+        &mut realm.vm,
+        ext_rb,
+        u8::MAX,
+        4,
+        4,
+        Some(dv_proto),
+        HostHandle::new(13),
+        true,
+    );
+    keep(&mut realm.vm, vdt);
+    host.set_view(10, Some((4, 4)));
+    host.set_view(11, Some((4, 4)));
+    host.set_view(12, Some((4, 4)));
+    host.set_view(13, Some((4, 4)));
+    bind_global(&mut realm, "extRb", Value::from_object(ext_rb));
+    bind_global(&mut realm, "vtf", Value::from_object(vtf));
+    bind_global(&mut realm, "vtt", Value::from_object(vtt));
+    bind_global(&mut realm, "vdf", Value::from_object(vdf));
+    bind_global(&mut realm, "vdt", Value::from_object(vdt));
+    for (name, expr) in [
+        ("wtf", "new Uint8Array(extRb, 4, 4)"),
+        ("wtt", "new Uint8Array(extRb, 4)"),
+        ("wdf", "new DataView(extRb, 4, 4)"),
+        ("wdt", "new DataView(extRb, 4)"),
+    ] {
+        let value = realm.eval_value(expr, &mut host).expect(expr);
+        bind_global(&mut realm, name, value);
+    }
+    let setup = r#"
+        (() => {
+          const len = (x) => x.length;
+          const bl = (x) => x.byteLength;
+          const bo = (x) => x.byteOffset;
+          const polyLen = (x) => x.length;
+          const polyBl = (x) => x.byteLength;
+          const polyBo = (x) => x.byteOffset;
+          const localTa = new Uint8Array(6);
+          const obj = { length: 1, byteLength: 1, byteOffset: 1 };
+          const arr = [1, 2];
+          for (let i = 0; i < 3; i++) {
+            len(localTa); bl(localTa); bo(localTa);
+            polyLen(localTa); polyBl(localTa); polyBo(localTa);
+            polyLen(obj); polyBl(obj); polyBo(obj);
+            polyLen(arr); polyBl(arr); polyBo(arr);
+          }
+          const safe = (fn, x) => {
+            try { return String(fn(x)); } catch (e) { return e.name; }
+          };
+          const triM = (x) => len(x) + ',' + bl(x) + ',' + bo(x);
+          const triP = (x) => polyLen(x) + ',' + polyBl(x) + ',' + polyBo(x);
+          const pairM = (x) => safe(bl, x) + ',' + safe(bo, x);
+          const pairP = (x) => safe(polyBl, x) + ',' + safe(polyBo, x);
+          globalThis.snapM = () => [
+            triM(vtf), triM(vtt), pairM(vdf), pairM(vdt),
+            triM(wtf), triM(wtt), pairM(wdf), pairM(wdt),
+            String(extRb.byteLength),
+          ].join('|');
+          globalThis.snapP = () => [
+            triP(vtf), triP(vtt), pairP(vdf), pairP(vdt),
+            triP(wtf), triP(wtt), pairP(wdf), pairP(wdt),
+            String(extRb.byteLength),
+          ].join('|');
+          return [snapM(), snapP()].join('\n');
+        })()
+    "#;
+    let initial = "4,4,4|4,4,4|4,4|4,4|4,4,4|4,4,4|4,4|4,4|8";
+    assert_eq!(
+        eval_text(&mut realm, &mut host, setup),
+        [initial, initial].join("\n")
+    );
+    let shrink4 = "0,0,0|0,0,4|TypeError,TypeError|0,4|\
+        0,0,0|0,0,4|TypeError,TypeError|0,4|4";
+    host.set_buffer(1, 4, false);
+    host.set_view(10, Some((0, 0)));
+    host.set_view(11, Some((0, 4)));
+    host.set_view(12, None);
+    host.set_view(13, Some((0, 4)));
+    assert_eq!(
+        eval_text(&mut realm, &mut host, "[snapM(), snapP()].join('\\n')"),
+        [shrink4, shrink4].join("\n")
+    );
+    let shrink2 = "0,0,0|0,0,0|TypeError,TypeError|TypeError,TypeError|\
+        0,0,0|0,0,0|TypeError,TypeError|TypeError,TypeError|2";
+    host.set_buffer(1, 2, false);
+    host.set_view(10, Some((0, 0)));
+    host.set_view(11, Some((0, 0)));
+    host.set_view(12, None);
+    host.set_view(13, None);
+    assert_eq!(
+        eval_text(&mut realm, &mut host, "[snapM(), snapP()].join('\\n')"),
+        [shrink2, shrink2].join("\n")
+    );
+    let grow16 = "4,4,4|12,12,4|4,4|12,4|\
+        4,4,4|12,12,4|4,4|12,4|16";
+    host.set_buffer(1, 16, false);
+    host.set_view(10, Some((4, 4)));
+    host.set_view(11, Some((12, 4)));
+    host.set_view(12, Some((4, 4)));
+    host.set_view(13, Some((12, 4)));
+    assert_eq!(
+        eval_text(&mut realm, &mut host, "[snapM(), snapP()].join('\\n')"),
+        [grow16, grow16].join("\n")
+    );
+    let detach = "0,0,0|0,0,0|TypeError,TypeError|TypeError,TypeError|\
+        0,0,0|0,0,0|TypeError,TypeError|TypeError,TypeError|0";
+    host.set_buffer(1, 0, true);
+    host.set_view(10, Some((0, 0)));
+    host.set_view(11, Some((0, 0)));
+    host.set_view(12, None);
+    host.set_view(13, None);
+    assert_eq!(
+        eval_text(&mut realm, &mut host, "[snapM(), snapP()].join('\\n')"),
+        [detach, detach].join("\n")
+    );
+}
+
+#[test]
+fn warm_local_typed_length_stays_fast_after_external_mix_and_externalize() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = TestBufferHost::new();
+    host.set_buffer(1, 8, false);
+    host.set_view(20, Some((8, 0)));
+    let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
+    let ta_proto =
+        typed_array_proto_for_kind(&mut realm.vm, &mut host, Kind::Uint8).expect("ta proto");
+    let ext_buf = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(1),
+        8,
+        16,
+        true,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    keep(&mut realm.vm, ext_buf);
+    let ext_ta = alloc_external_typed_array(
+        &mut realm.vm,
+        ext_buf,
+        Kind::Uint8.code(),
+        0,
+        8,
+        Some(ta_proto),
+        HostHandle::new(20),
+        true,
+    );
+    keep(&mut realm.vm, ext_ta);
+    bind_global(&mut realm, "extTa", Value::from_object(ext_ta));
+    let setup = r#"
+        (() => {
+          const getLen = (x) => x.length;
+          globalThis.getLen = getLen;
+          globalThis.localTa = new Uint8Array(10);
+          globalThis.toExtBuf = new ArrayBuffer(8);
+          globalThis.toExt = new Uint8Array(toExtBuf);
+          const out = [];
+          for (let i = 0; i < 3; i++) {
+            out.push(getLen(localTa), getLen(toExt));
+          }
+          return out.join(',');
+        })()
+    "#;
+    assert_eq!(eval_text(&mut realm, &mut host, setup), "10,8,10,8,10,8");
+    assert_eq!(eval_text(&mut realm, &mut host, "getLen(extTa)"), "8");
+    assert_eq!(eval_text(&mut realm, &mut host, "getLen(extTa)"), "8");
+    let to_ext_buf = global_value(&mut realm.vm, "toExtBuf")
+        .as_object()
+        .expect("toExtBuf");
+    host.set_buffer(2, 8, false);
+    externalize_buffer(&mut realm.vm, to_ext_buf, HostHandle::new(2), 8);
+    host.set_buffer(2, 4, false);
+    host.set_buffer(1, 4, false);
+    host.set_view(20, Some((4, 0)));
+    assert_eq!(eval_text(&mut realm, &mut host, "getLen(toExt)"), "0");
+    assert_eq!(eval_text(&mut realm, &mut host, "getLen(extTa)"), "4");
+    host.set_buffer(2, 0, true);
+    host.set_buffer(1, 0, true);
+    host.set_view(20, Some((0, 0)));
+    assert_eq!(eval_text(&mut realm, &mut host, "getLen(toExt)"), "0");
+    assert_eq!(eval_text(&mut realm, &mut host, "getLen(extTa)"), "0");
+    if !cfg!(feature = "gc_zeal") {
+        let before = crate::counters::total(crate::counters::Event::ReadMiss);
+        let result = eval_text(
+            &mut realm,
+            &mut host,
+            "let s = 0; for (let i = 0; i < 40; i++) s += getLen(localTa); s",
+        );
+        assert_eq!(result, "400");
         let misses = crate::counters::total(crate::counters::Event::ReadMiss) - before;
         assert_eq!(misses, 0);
     }

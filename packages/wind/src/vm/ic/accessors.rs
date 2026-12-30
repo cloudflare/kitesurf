@@ -6,7 +6,7 @@
 //! typed-array `length` and stateless native getter fast paths.
 
 use crate::atom::Atom;
-use crate::builtins::typed_array::view::{FAST_DATA_VIEW, VIEW_OOB};
+use crate::builtins::typed_array::view::{FAST_DATA_VIEW, VIEW_OOB, external_buffer_handle};
 use crate::compiler::bytecode::entry::{TrivialTag, is_trivial_const};
 use crate::compiler::bytecode::{ChunkBody, IcKind, InlineCache, PicEntry};
 use crate::heap::ObjectKind;
@@ -845,6 +845,12 @@ fn typed_length_slow(vm: &Vm, id: ObjectId, proto: Option<ObjectId>) -> Value {
         return Value::EMPTY;
     };
     if view.kind == crate::realm::TYPED_DATA_VIEW || !proto_cache::typed_length_valid(vm, proto) {
+        return Value::EMPTY;
+    }
+    if view
+        .buffer
+        .is_some_and(|buffer| external_buffer_handle(vm, buffer).is_some())
+    {
         return Value::EMPTY;
     }
     let header = vm.heap.header(id);
