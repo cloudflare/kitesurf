@@ -217,6 +217,7 @@ js_library(
 js_binary(
     name = "build_worker_tool",
     data = [
+        "//packages/page-script:node_modules/esbuild",
         "//scripts:declaration_twin_guard",
     ],
     entry_point = "scripts/build-worker.mjs",

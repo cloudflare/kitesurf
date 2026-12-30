@@ -744,7 +744,7 @@ impl WaveWindEngine {
             s.history_index = 0;
         }
         crate::cdp::mutations::clear_mutations();
-        crate::dom_bindings::canvas2d::clear_all_canvases(&mut self.realm.vm);
+        crate::dom_bindings::canvas2d::clear_all_canvases();
         LAST_RECORDED_SCENE.with(|cell| *cell.borrow_mut() = Vec::new());
     }
 
@@ -2257,7 +2257,7 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
     #[test]
     fn crypto_and_blob_urls_use_platform_csprng_not_math_random_state() {
         let mut engine = WaveWindEngine::new(64.0, 64.0).expect("engine");
-        let before = engine.state.borrow().random_seed;
+        let before = engine.state.borrow().rng_state;
         let result = engine
             .eval_js(
                 r#"(function(){
@@ -2271,7 +2271,7 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
                 })()"#,
             )
             .expect("eval");
-        let after = engine.state.borrow().random_seed;
+        let after = engine.state.borrow().rng_state;
         assert_eq!(
             before, after,
             "crypto and blob URLs must not advance Math.random state"

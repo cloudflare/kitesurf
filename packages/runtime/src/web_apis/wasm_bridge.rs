@@ -282,7 +282,9 @@ fn json_u64_field(text: &str, key: &str) -> Option<u64> {
     let needle = format!("\"{key}\":");
     let start = text.find(&needle)? + needle.len();
     let rest = text[start..].trim_start();
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
 
