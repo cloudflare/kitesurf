@@ -7,6 +7,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, TreeSink};
 use html5ever::tendril::StrTendril;
 use html5ever::{local_name, ns, LocalName, QualName};
 use style::context::QuirksMode as StyleQuirksMode;
+use style::values::computed::Image as SImage;
 use url::Url;
 
 const NS: &str = "http://www.w3.org/1999/xhtml";
@@ -68,6 +69,33 @@ fn parses_html5_document_with_style_attributes_and_doctype() {
     assert_eq!(doc.text(child), Some("hello"));
     let quirks = parse("<html><body><p>x</p></body></html>");
     assert_eq!(quirks.quirks_mode(), StyleQuirksMode::Quirks);
+}
+
+#[test]
+fn style_attributes_with_urls_and_escapes_parse_at_once_and_keep_the_base_then() {
+    let mut doc = parse(
+        "<div id=u style='background-image:url(a.png)'>x</div>\
+         <div id=e style='\\62 ackground:red'>y</div>\
+         <base href='/sub/'>",
+    );
+    let find = |doc: &Document, sel: &str| {
+        doc.query_selector(doc.root(), sel)
+            .ok()
+            .flatten()
+            .expect("an element")
+    };
+    let u = find(&doc, "#u");
+    let e = find(&doc, "#e");
+    assert!(doc.element(u).expect("u").inline_style().is_some());
+    assert!(doc.element(e).expect("e").inline_style().is_some());
+    doc.resolve_styles();
+    let cv = doc.computed_style(u).expect("computed style");
+    let image = cv.get_background().background_image.0.first().cloned();
+    let url = match image {
+        Some(SImage::Url(url)) => url.url().map(|url| url.as_str().to_owned()),
+        _ => None,
+    };
+    assert_eq!(url.as_deref(), Some("https://example.test/a.png"));
 }
 
 #[test]
