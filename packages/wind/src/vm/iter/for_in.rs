@@ -105,8 +105,8 @@ fn start_for_in(vm: &mut Vm, host: Host<'_>, source: Value, dst: usize) -> Resul
     Ok(())
 }
 
-/// Lists the keys of any object. Proxies and the embedder answer for their own objects, which can
-/// run code of the page, so every key is asked about in turn.
+/// Collects candidate string keys across `source`'s prototype chain for the slow path.
+/// Proxy descriptors are deferred to `key_if_present` so traps run lazily per step.
 #[optimize(size)]
 fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, JsError> {
     let mut keys = Vec::new();
@@ -117,6 +117,7 @@ fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, J
             break;
         };
         let header = vm.heap.header(id);
+        let is_proxy = property_cold::is_proxy_object(header);
         let own = if header.kind == ObjectKind::Host {
             host.host_own_keys(vm, header.host_handle())?
         } else {
@@ -132,16 +133,20 @@ fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, J
             if !seen.insert(ops::string_to_atom(vm, text)) {
                 continue;
             }
+            if is_proxy {
+                keys.push(key);
+                continue;
+            }
             let desc = property_cold::get_own_property_desc(vm, host, current, key)?;
             if desc.is_some_and(|desc| desc.enumerable == Some(true)) {
                 keys.push(key);
             }
         }
-        let proto = {
+        let proto = if is_proxy {
+            crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)?
+        } else {
             let header = vm.heap.header(id);
-            if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-                crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)?
-            } else if header.kind == ObjectKind::Host {
+            if header.kind == ObjectKind::Host {
                 host.host_get_proto(vm, header.host_handle())?
             } else {
                 header.proto
@@ -878,8 +883,70 @@ fn key_if_present(
     let present = match id.and_then(|id| plain_object::read(vm, id, atom)) {
         Some(found) => found.is_some(),
         None => vm.with_root(Value::from_string(text), |vm| {
-            property_cold::has_property_full(vm, &mut *host, target, atom)
+            has_for_in_property(vm, &mut *host, target, atom)
         })?,
     };
     Ok(key.filter(|_| present))
 }
+
+/// Checks whether `atom` is visible to `for-in` on `target` or its prototypes.
+/// Proxies answer through `[[GetOwnProperty]]` and `[[GetPrototypeOf]]`, never `has`.
+#[inline(never)]
+#[optimize(size)]
+fn has_for_in_property(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: Value,
+    atom: Atom,
+) -> Result<bool, JsError> {
+    let Some(mut current) = target.as_object() else {
+        return Ok(target.is_string() && atom == Atom::LENGTH);
+    };
+    let base = vm.enter_roots();
+    let result = has_for_in_property_walk(vm, host, &mut current, atom);
+    vm.exit_roots(base);
+    result
+}
+
+#[optimize(size)]
+fn has_for_in_property_walk(
+    vm: &mut Vm,
+    host: Host<'_>,
+    current: &mut ObjectId,
+    atom: Atom,
+) -> Result<bool, JsError> {
+    for _ in 0..256 {
+        vm.charge_work(1)?;
+        let id = *current;
+        vm.root_temp(Value::from_object(id));
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Host {
+            let key = property::atom_key_value(vm, atom);
+            vm.root_temp(key);
+            return host.host_has_prop(vm, header.host_handle(), key);
+        }
+        if property_cold::is_proxy_object(header) {
+            if let Some(desc) =
+                crate::builtins::proxy::proxy_get_own_property_descriptor(vm, host, id, atom)?
+            {
+                return Ok(desc.enumerable == Some(true));
+            }
+            let Some(proto) = crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)? else {
+                return Ok(false);
+            };
+            *current = proto;
+            continue;
+        }
+        if property_cold::own_descriptor_atom(vm, host, id, atom)?.is_some() {
+            return Ok(true);
+        }
+        let Some(proto) = vm.heap.header(id).proto else {
+            return Ok(false);
+        };
+        *current = proto;
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod proxy_tests;

@@ -232,13 +232,16 @@ fn string_constructor_keeps_a_converted_argument_while_new_target_reads() {
 }
 
 #[test]
-fn for_in_proxy_keys_keep_their_text_while_has_traps_collect() {
+fn for_in_proxy_keys_keep_their_text_while_descriptor_traps_collect() {
     let mut engine = engine_with_reuse();
     let source = r#"
         const target = {};
         for (let i = 100; i <= 120; i++) target[i] = i;
         const proxy = new Proxy(target, {
-            has(t, key) { reuse(); return key in t; },
+            getOwnPropertyDescriptor(t, key) {
+                reuse();
+                return Reflect.getOwnPropertyDescriptor(t, key);
+            },
         });
         const keys = [];
         for (const key in proxy) keys.push(key);
@@ -272,7 +275,16 @@ fn string_methods_and_for_in_restore_the_root_stack() {
         try { String.raw({ get raw() { return { get length() { throw new Error("stop") } } } }); } catch (e) {}
         try { String.prototype.link.call(receiver, { toString() { throw new Error("stop") } }); } catch (e) {}
         try {
-            const p = new Proxy({ 100: 1 }, { has() { throw new Error("stop") } });
+            const p = new Proxy({ 100: 1 }, {
+                getOwnPropertyDescriptor() { throw new Error("stop") },
+            });
+            for (const key in p) {}
+        } catch (e) {}
+        try {
+            const p = new Proxy({ 100: 1 }, {
+                getOwnPropertyDescriptor() { return undefined; },
+                getPrototypeOf() { throw new Error("stop"); },
+            });
             for (const key in p) {}
         } catch (e) {}
         } 0
