@@ -1323,6 +1323,23 @@ fn hoisted_depth(doc: &Document, node: NodeId, cache: &mut FxHashMap<NodeId, usi
     cache.get(&node).copied().unwrap_or(depth)
 }
 
+/// The markup of an element that an external sprite defines. The sprite stays out of the page
+/// document, so the page script keeps its elements by id.
+#[cfg(target_arch = "wasm32")]
+fn sprite_element(id: &str) -> Option<String> {
+    use wasm_bindgen::JsCast as _;
+    let found = crate::js::internals::get("svgSpriteElement")?;
+    let hook: js_sys::Function = found.dyn_into().ok()?;
+    let arg = wasm_bindgen::JsValue::from_str(id);
+    let value = hook.call1(&wasm_bindgen::JsValue::UNDEFINED, &arg).ok()?;
+    value.as_string().filter(|text| !text.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sprite_element(_id: &str) -> Option<String> {
+    None
+}
+
 fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool) {
     let outer_html = &mut source.text;
     if !outer_html.contains("href=\"#") {
@@ -1350,16 +1367,26 @@ fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool
             continue;
         }
         let target = doc.get_element_by_id(&id);
-        source.borrowed.push((id, target));
-        let Some(target_id) = target else {
-            continue;
+        let sprite = if target.is_none() {
+            sprite_element(&id)
+        } else {
+            None
         };
+        source.borrowed.push((id, target));
         let before = defs.len();
-        let mut writer = SvgWriter::verbatim(doc, SYNTHETIC_ID_PREFIX, keeps_names);
-        writer.write_element(target_id, 0);
-        source.has_reserved_id |= writer.has_reserved_id;
-        source.has_styles |= writer.has_styles;
-        defs.push_str(&writer.out);
+        if let Some(target_id) = target {
+            let mut writer = SvgWriter::verbatim(doc, SYNTHETIC_ID_PREFIX, keeps_names);
+            writer.write_element(target_id, 0);
+            source.has_reserved_id |= writer.has_reserved_id;
+            source.has_styles |= writer.has_styles;
+            defs.push_str(&writer.out);
+        } else if let Some(element) = sprite {
+            source.has_reserved_id |= element.contains(SVG_SNAPSHOT_SEED);
+            source.has_styles |= element.contains("<style");
+            defs.push_str(&element);
+        } else {
+            continue;
+        }
         collect_fragment_refs(&defs[before..], &mut queue);
         collect_ids(&defs[before..], &mut present);
     }

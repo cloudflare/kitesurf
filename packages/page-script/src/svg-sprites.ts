@@ -3,18 +3,50 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Resolves same-origin external SVG sprites used by <use> elements.
-// Inline SVG paints from a usvg snapshot, which cannot fetch, so each sprite file is parsed into a
-// hidden holder in the document and `<use>` is rewritten to the local fragment.
+// Inline SVG paints from a usvg snapshot, which cannot fetch, so each sprite is parsed outside the
+// page document, the core reads its symbols by id, and `<use>` is rewritten to the local fragment.
 
 import type { ShimElement } from "./types.ts";
-import { getInternalState } from "./internal-state.js";
-import { state } from "./state.ts";
+import { getInternalState, getInternals } from "./internal-state.js";
+import { ksGlobal, state } from "./state.ts";
 import { resourceInflight } from "./resource-fetch.ts";
 import { nativeSleep } from "./native-scheduling.ts";
 import { responseOk, responseStatus, responseText } from "./native-http.ts";
 
 const loadedSprites = new Map<string, Set<string>>();
 const failedSprites = new Set<string>();
+const spriteElements = new Map<string, string>();
+getInternals().svgSpriteElement = (id: string) => spriteElements.get(id);
+
+// A separate parser document never joins the page's tree. Its elements are kept by id for the
+// core, which hoists a <use> target from this markup when it snapshots the icon.
+function parseSpriteElements(text: string): Map<string, string> {
+  const elements = new Map<string, string>();
+  const Parser = ksGlobal.DOMParser;
+  if (!Parser) return elements;
+  const parser = new Parser();
+  let parsed: ReturnType<typeof parser.parseFromString> | null = null;
+  try {
+    parsed = parser.parseFromString(text, "image/svg+xml");
+    if (parsed.querySelector("parsererror")) parsed = null;
+  } catch {
+    parsed = null;
+  }
+  if (!parsed) {
+    try {
+      parsed = parser.parseFromString(text, "text/html");
+    } catch {
+      return elements;
+    }
+  }
+  try {
+    for (const element of Array.from(parsed.querySelectorAll("[id]"))) {
+      const id = element.getAttribute("id");
+      if (id && !elements.has(id)) elements.set(id, element.outerHTML);
+    }
+  } catch {}
+  return elements;
+}
 
 interface ExternalRef {
   url: string;
@@ -96,20 +128,11 @@ async function loadSprite(url: string): Promise<void> {
       failedSprites.add(url);
       return;
     }
-    const doc = state.document as any;
-    const holder = doc.createElement("div");
-    holder.setAttribute("style", "display:none");
-    holder.setAttribute("aria-hidden", "true");
-    holder.setAttribute("data-ks-sprite", url);
-    holder.innerHTML = text;
-    (doc.body || doc.documentElement).appendChild(holder);
-    const ids = new Set<string>();
-    for (const element of Array.from(holder.querySelectorAll("[id]")) as any[]) {
-      try {
-        ids.add(String(element.getAttribute("id")));
-      } catch {}
+    const elements = parseSpriteElements(text);
+    for (const [id, markup] of elements) {
+      if (!spriteElements.has(id)) spriteElements.set(id, markup);
     }
-    loadedSprites.set(url, ids);
+    loadedSprites.set(url, new Set(elements.keys()));
   } catch (e) {
     const MAX_SPRITE_ERROR_MESSAGE_CHARS = 160;
     try {

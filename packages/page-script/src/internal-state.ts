@@ -336,6 +336,9 @@ export interface KitesurfInternals {
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;
   noteFormChange?: () => void;
+  // The markup of an element with this id in an external SVG sprite that the page fetched. The
+  // sprite stays out of the page document, so the core reads its symbols from here.
+  svgSpriteElement?: (id: string) => string | undefined;
 
   // Installed by page-script for the wasm core (core/src/js/internals.rs). Close a small V8
   // function over a boa trampoline shim and its pin handle(s), so a crossing costs no closure.
