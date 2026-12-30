@@ -142,6 +142,8 @@ pub fn compute_style_facts(
         && outline.is_none()
         && effects.box_shadows.is_empty()
         && !has_border_image_source(pool, style)
+        && !has_mask_image(pool, style)
+        && extract_column_rule(pool, style).is_none()
         && clip_path(pool, style).is_none()
         && box_.display != DisplayMode::TableCell
         && !super::tables::is_table_style(pool, style)

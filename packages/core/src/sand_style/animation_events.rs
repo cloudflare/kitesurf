@@ -476,7 +476,7 @@ pub(crate) fn collect_events(
                      previous: Option<&Tracked>,
                      current: Option<&Tracked>| {
         let Some(current) = current else {
-            retire(out, key, previous.expect("retire has state"), now);
+            retire(out, key, *previous.expect("retire has state"), now);
             return;
         };
         let from = match previous {
