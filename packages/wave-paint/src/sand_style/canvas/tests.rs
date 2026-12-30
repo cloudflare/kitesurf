@@ -61,6 +61,9 @@ fn canvas_background_matches_stylo() {
         "<html><body></body></html>",
         "<html style='background:rgb(255,0,0)'><body></body></html>",
         "<html><body style='background:rgb(0,0,255)'></body></html>",
+        "<html style='background:rgb(255,0,0)'><body style='background:rgb(0,0,255)'></body></html>",
+        "<html><body style='background:rgb(0,0,255);contain:paint'></body></html>",
+        "<html><body style='background:rgb(0,0,255);display:none'></body></html>",
         "<html style='background:linear-gradient(red, blue)'><body style='background:blue'>\
          </body></html>",
     ];

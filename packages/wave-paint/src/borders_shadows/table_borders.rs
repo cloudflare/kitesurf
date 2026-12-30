@@ -8,17 +8,64 @@ use super::border_paint::{border_side_visible, paint_border_side, side_geometrie
 use super::BorderStyleKind;
 use crate::style_extract::{current_color, resolve_color, resolve_element_node};
 use crate::{PaintSink, Rgba8};
+use sand::computed::{
+    BorderCollapse as SandBorderCollapse, Direction as SandDirection, DisplayMode,
+    Visibility as SandVisibility,
+};
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
 use style::values::computed::{
-    BorderCollapse, BorderSideWidth, BorderStyle, Color, DirectionProperty, Display, EmptyCells,
-    Visibility, WhiteSpaceCollapse,
+    BorderCollapse, BorderSideWidth, BorderStyle, Color, Display, EmptyCells, Visibility,
+    WhiteSpaceCollapse,
 };
+use crate::sand_style::tables::border_edges_from_cv as sand_border_edges;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::RunText;
 use wave_layout::sort::stable_by;
 use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
+
+fn sand_display(doc: &Document, node: NodeId) -> Option<DisplayMode> {
+    let style = doc.style_id(node)?;
+    Some(doc.styles().pool.get(style).display)
+}
+
+fn sand_visibility_collapse(doc: &Document, node: NodeId) -> bool {
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let styles = doc.styles();
+    styles.pool.paint(styles.pool.get(style).paint).visibility == SandVisibility::Collapse
+}
+
+fn sand_visibility_visible(doc: &Document, node: NodeId) -> bool {
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let styles = doc.styles();
+    styles.pool.paint(styles.pool.get(style).paint).visibility == SandVisibility::Visible
+}
+
+fn sand_border_collapse(doc: &Document, node: NodeId) -> Option<SandBorderCollapse> {
+    let style = doc.style_id(node)?;
+    let styles = doc.styles();
+    let box_ = styles.pool.get(style);
+    Some(styles.pool.rare_layout(box_.rare_layout).border_collapse)
+}
+
+fn sand_edges(doc: &Document, node: NodeId) -> Option<[CollapsedEdge; 4]> {
+    let style = doc.style_id(node)?;
+    let styles = doc.styles();
+    Some(sand_border_edges(&styles.pool, style))
+}
+
+fn sand_is_rtl(doc: &Document, node: NodeId) -> bool {
+    let Some(style) = doc.style_id(node) else {
+        return false;
+    };
+    let styles = doc.styles();
+    matches!(styles.pool.get(style).direction, SandDirection::Rtl)
+}
 
 /// Whether a table part cannot paint individual borders in the separated model.
 pub fn is_separated_borderless_table_part(cv: &ComputedValues) -> bool {
@@ -493,13 +540,11 @@ fn collect_collapsed_cells(
 ) {
     for child in view.children(grid) {
         let node = view.node(child);
-        let display = node
-            .and_then(|n| doc.primary_styles(n))
-            .map(|cv| *cv.get_box().get_display());
+        let display = node.and_then(|n| sand_display(doc, n));
         match display {
-            Some(Display::TableRowGroup)
-            | Some(Display::TableHeaderGroup)
-            | Some(Display::TableFooterGroup) => {
+            Some(DisplayMode::TableRowGroup)
+            | Some(DisplayMode::TableHeaderGroup)
+            | Some(DisplayMode::TableFooterGroup) => {
                 let Some(Rounded(border)) = view.border_box(child) else {
                     continue;
                 };
@@ -507,10 +552,10 @@ fn collect_collapsed_cells(
                     collect_collapsed_row(doc, view, row, node, border.x, border.y, out);
                 }
             }
-            Some(Display::TableRow) | None => {
+            Some(DisplayMode::TableRow) | None => {
                 collect_collapsed_row(doc, view, child, None, 0.0, 0.0, out);
             }
-            Some(Display::TableCell) => {
+            Some(DisplayMode::TableCell) => {
                 collect_collapsed_cell(doc, view, child, 0.0, 0.0, None, None, out);
             }
             _ => {}
@@ -556,12 +601,7 @@ fn collect_collapsed_cell(
         return;
     }
     let node = view.node(cell);
-    let collapsed = node.is_some_and(|n| {
-        doc.with_computed_style(n, |cv| {
-            matches!(cv.get_inherited_box().visibility, Visibility::Collapse)
-        })
-        .unwrap_or(false)
-    });
+    let collapsed = node.is_some_and(|n| sand_visibility_collapse(doc, n));
     if collapsed {
         return;
     }
@@ -581,23 +621,20 @@ fn collect_collapsed_cell(
 fn collect_collapsed_columns(doc: &Document, table: NodeId) -> Vec<CollapsedColumnInfo> {
     let mut out = Vec::new();
     for child in doc.children(table) {
-        let Some(cv) = doc.primary_styles(child) else {
+        let Some(display) = sand_display(doc, child) else {
             continue;
         };
-        let collapsed = matches!(cv.get_inherited_box().visibility, Visibility::Collapse);
-        match *cv.get_box().get_display() {
-            Display::TableColumn => out.push(CollapsedColumnInfo {
+        let collapsed = sand_visibility_collapse(doc, child);
+        match display {
+            DisplayMode::TableColumn => out.push(CollapsedColumnInfo {
                 node: Some(child),
                 group: None,
                 collapsed,
             }),
-            Display::TableColumnGroup => {
+            DisplayMode::TableColumnGroup => {
                 let mut cols = Vec::new();
                 for grandchild in doc.children(child) {
-                    let Some(gcv) = doc.primary_styles(grandchild) else {
-                        continue;
-                    };
-                    if matches!(*gcv.get_box().get_display(), Display::TableColumn) {
+                    if sand_display(doc, grandchild) == Some(DisplayMode::TableColumn) {
                         cols.push(grandchild);
                     }
                 }
@@ -610,9 +647,7 @@ fn collect_collapsed_columns(doc: &Document, table: NodeId) -> Vec<CollapsedColu
                     continue;
                 }
                 for col in cols {
-                    let col_collapsed = doc.primary_styles(col).is_some_and(|ccv| {
-                        matches!(ccv.get_inherited_box().visibility, Visibility::Collapse)
-                    });
+                    let col_collapsed = sand_visibility_collapse(doc, col);
                     out.push(CollapsedColumnInfo {
                         node: Some(col),
                         group: Some(child),
@@ -762,18 +797,16 @@ fn offer_collapsed_column_edges(
     };
     let (row_start, row_end) = (grid.row_start, grid.row_end);
     if let Some(node) = col.node {
-        if let Some(cv) = doc.primary_styles(node) {
-            let edges = border_edges_from_cv(&cv);
+        if let Some(edges) = sand_edges(doc, node) {
             grid.box_edges(col_index, col_index + 1, 2, &edges);
         }
     }
     let Some(group) = col.group else {
         return;
     };
-    let Some(cv) = doc.primary_styles(group) else {
+    let Some(edges) = sand_edges(doc, group) else {
         return;
     };
-    let edges = border_edges_from_cv(&cv);
     grid.box_edges(col_index, col_index + 1, 1, &edges);
     // The grid may have more columns than there are column elements.
     let in_group = |index: usize| {
@@ -796,18 +829,16 @@ fn offer_collapsed_row_edges(
     row_groups: &[Option<NodeId>],
 ) {
     if let Some(node) = row_nodes[row_index] {
-        if let Some(cv) = doc.primary_styles(node) {
-            let edges = border_edges_from_cv(&cv);
+        if let Some(edges) = sand_edges(doc, node) {
             grid.row_edges(row_index, 4, &edges, true, true);
         }
     }
     let Some(group) = row_groups[row_index] else {
         return;
     };
-    let Some(cv) = doc.primary_styles(group) else {
+    let Some(edges) = sand_edges(doc, group) else {
         return;
     };
-    let edges = border_edges_from_cv(&cv);
     let group_start = row_index == 0 || row_groups[row_index - 1] != Some(group);
     let group_end = row_index + 1 == grid.rows || row_groups[row_index + 1] != Some(group);
     grid.row_edges(row_index, 3, &edges, group_start, group_end);
@@ -1120,15 +1151,15 @@ fn collect_part_cell_rects(
         let Some(node) = view.node(child) else {
             continue;
         };
-        let Some(cv) = doc.primary_styles(node) else {
+        let Some(display) = sand_display(doc, node) else {
             continue;
         };
         let Some(Rounded(r)) = view.border_box(child) else {
             continue;
         };
         let (x, y) = (ox + r.x, oy + r.y);
-        match *cv.get_box().get_display() {
-            Display::TableCell => {
+        match display {
+            DisplayMode::TableCell => {
                 if !view.visibility_hidden(child) && r.width > 0.0 && r.height > 0.0 {
                     out.push(PhysicalRect {
                         x,
@@ -1138,10 +1169,10 @@ fn collect_part_cell_rects(
                     });
                 }
             }
-            Display::TableRow
-            | Display::TableRowGroup
-            | Display::TableHeaderGroup
-            | Display::TableFooterGroup => collect_part_cell_rects(doc, view, child, x, y, out),
+            DisplayMode::TableRow
+            | DisplayMode::TableRowGroup
+            | DisplayMode::TableHeaderGroup
+            | DisplayMode::TableFooterGroup => collect_part_cell_rects(doc, view, child, x, y, out),
             _ => {}
         }
     }
@@ -1157,10 +1188,11 @@ pub fn table_columns_for_paint(
     if rtl {
         columns.reverse();
     }
-    let has_gaps = doc.primary_styles(table_node).is_some_and(|cv| {
-        let table = cv.get_inherited_table();
-        matches!(table.border_collapse, BorderCollapse::Separate)
-            && table.border_spacing.0.width.px() > 0.0
+    let has_gaps = doc.style_id(table_node).is_some_and(|style| {
+        let styles = doc.styles();
+        let box_ = styles.pool.get(style);
+        let rare = styles.pool.rare_layout(box_.rare_layout);
+        matches!(rare.border_collapse, SandBorderCollapse::Separate) && rare.border_spacing.0 > 0.0
     });
     if has_gaps && columns.len() > 1 {
         let mut spaced = Vec::with_capacity(columns.len() * 2 - 1);
@@ -1190,7 +1222,7 @@ fn nearest_dom_ancestor(doc: &Document, view: LayoutView, piece: Piece) -> Optio
     for _ in 0..4096 {
         let id = current?;
         if let Some(node) = view.node(id) {
-            if doc.primary_styles(node).is_some() {
+            if doc.style_id(node).is_some() {
                 return Some(node);
             }
         }
@@ -1205,26 +1237,20 @@ pub fn anonymous_fragment_has_collapsed_dom_ancestor(
     view: LayoutView,
     piece: Piece,
 ) -> bool {
-    nearest_dom_ancestor(doc, view, piece).is_some_and(|node| {
-        doc.primary_styles(node).is_some_and(|cv| {
-            matches!(
-                cv.get_inherited_table().border_collapse,
-                BorderCollapse::Collapse
-            )
-        })
-    })
+    nearest_dom_ancestor(doc, view, piece)
+        .is_some_and(|node| sand_border_collapse(doc, node) == Some(SandBorderCollapse::Collapse))
 }
 
-fn is_table_internal_display(display: Display) -> bool {
+fn is_table_internal_display(display: DisplayMode) -> bool {
     matches!(
         display,
-        Display::TableRowGroup
-            | Display::TableHeaderGroup
-            | Display::TableFooterGroup
-            | Display::TableRow
-            | Display::TableCell
-            | Display::TableColumn
-            | Display::TableColumnGroup
+        DisplayMode::TableRowGroup
+            | DisplayMode::TableHeaderGroup
+            | DisplayMode::TableFooterGroup
+            | DisplayMode::TableRow
+            | DisplayMode::TableCell
+            | DisplayMode::TableColumn
+            | DisplayMode::TableColumnGroup
     )
 }
 
@@ -1245,8 +1271,8 @@ pub fn is_anonymous_collapsed_table_root(doc: &Document, view: LayoutView, piece
             return true;
         }
         view.node(child)
-            .and_then(|node| doc.primary_styles(node))
-            .is_some_and(|cv| is_table_internal_display(*cv.get_box().get_display()))
+            .and_then(|node| sand_display(doc, node))
+            .is_some_and(is_table_internal_display)
     })
 }
 
@@ -1254,13 +1280,9 @@ fn collapsed_table_ancestor(doc: &Document, node: NodeId) -> Option<NodeId> {
     let mut current = doc.links(node).and_then(|links| links.parent);
     for _ in 0..4096 {
         let id = current?;
-        if let Some(cv) = doc.primary_styles(id) {
-            let display = *cv.get_box().get_display();
-            if matches!(display, Display::Table | Display::InlineTable)
-                && matches!(
-                    cv.get_inherited_table().border_collapse,
-                    BorderCollapse::Collapse
-                )
+        if let Some(display) = sand_display(doc, id) {
+            if matches!(display, DisplayMode::Table | DisplayMode::InlineTable)
+                && sand_border_collapse(doc, id) == Some(SandBorderCollapse::Collapse)
             {
                 return Some(id);
             }
@@ -1275,14 +1297,14 @@ fn last_visible_table_cell(doc: &Document, table: NodeId) -> Option<NodeId> {
     let mut current = doc.last_child(table)?;
     loop {
         let mut inside = None;
-        if let Some(cv) = doc.primary_styles(current) {
-            match *cv.get_box().get_display() {
-                Display::TableCell => {
-                    if matches!(cv.get_inherited_box().visibility, Visibility::Visible) {
+        if let Some(display) = sand_display(doc, current) {
+            match display {
+                DisplayMode::TableCell => {
+                    if sand_visibility_visible(doc, current) {
                         return Some(current);
                     }
                 }
-                Display::None => {}
+                DisplayMode::None => {}
                 _ => inside = doc.last_child(current),
             }
         }
@@ -1356,8 +1378,8 @@ fn named_collapsed_table_grid(
     grid: Piece,
     grid_origin: PhysicalPoint,
 ) -> Option<(NodeId, Piece, PhysicalPoint)> {
-    let style_cv = doc.primary_styles(node)?;
-    let is_cell = matches!(*style_cv.get_box().get_display(), Display::TableCell);
+    let display = sand_display(doc, node)?;
+    let is_cell = matches!(display, DisplayMode::TableCell);
     if !is_cell {
         if last_visible_table_cell(doc, node).is_some() {
             return None;
@@ -1394,29 +1416,19 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     };
     let (rtl, table_edges, columns) = match table_node {
         Some(table) => {
-            let Some(table_cv) = doc.primary_styles(table) else {
+            let Some(table_style) = doc.style_id(table) else {
                 return;
             };
-            let rtl = matches!(
-                *table_cv.get_inherited_box().get_direction(),
-                DirectionProperty::Rtl
-            );
-            (
-                rtl,
-                border_edges_from_cv(&table_cv),
-                collect_collapsed_columns(doc, table),
-            )
+            let rtl = {
+                let styles = doc.styles();
+                matches!(styles.pool.get(table_style).direction, SandDirection::Rtl)
+            };
+            let edges = sand_edges(doc, table).unwrap_or([CollapsedEdge::EMPTY; 4]);
+            (rtl, edges, collect_collapsed_columns(doc, table))
         }
         None => {
             let dom_node = nearest_dom_ancestor(doc, view, grid);
-            let rtl = dom_node
-                .and_then(|node| doc.primary_styles(node))
-                .is_some_and(|cv| {
-                    matches!(
-                        *cv.get_inherited_box().get_direction(),
-                        DirectionProperty::Rtl
-                    )
-                });
+            let rtl = dom_node.is_some_and(|node| sand_is_rtl(doc, node));
             let columns =
                 dom_node.map_or_else(Vec::new, |node| collect_collapsed_columns(doc, node));
             (rtl, [CollapsedEdge::EMPTY; 4], columns)
@@ -1487,8 +1499,8 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
         }
         let edges = cell
             .node
-            .and_then(|node| doc.primary_styles(node))
-            .map_or([CollapsedEdge::EMPTY; 4], |cv| border_edges_from_cv(&cv));
+            .and_then(|node| sand_edges(doc, node))
+            .unwrap_or([CollapsedEdge::EMPTY; 4]);
         mapped.push(CollapsedMappedCell {
             r0,
             r1,

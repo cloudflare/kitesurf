@@ -9,9 +9,9 @@ use wave_layout::view::{LayoutView, Piece};
 
 use crate::backgrounds_text;
 use crate::borders_shadows;
+use crate::sand_style::{backgrounds, replaced, tables};
 use crate::sink::{ClipShape, PaintResourceProvider, PaintSink};
 use crate::stacking;
-use crate::style_extract;
 
 pub(super) fn has_collapsed_table_ancestor(view: LayoutView, doc: &Document, piece: Piece) -> bool {
     let mut current = view.parent(piece);
@@ -20,8 +20,9 @@ pub(super) fn has_collapsed_table_ancestor(view: LayoutView, doc: &Document, pie
             return false;
         }
         if let Some(node) = view.node(piece) {
-            if let Some(cv) = doc.primary_styles(node) {
-                if borders_shadows::is_collapsed_table_style(&cv) {
+            if let Some(style) = doc.style_id(node) {
+                let styles = doc.styles();
+                if tables::is_collapsed_table_style(&styles.pool, style) {
                     return true;
                 }
             }
@@ -72,13 +73,13 @@ pub(super) fn paint_table_column_backgrounds<S: PaintSink>(
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
 ) {
-    let Some(table_cv) = doc.primary_styles(table_node) else {
+    let Some(table_style) = doc.style_id(table_node) else {
         return;
     };
-    let rtl = matches!(
-        *table_cv.get_inherited_box().get_direction(),
-        style::values::computed::DirectionProperty::Rtl
-    );
+    let rtl = {
+        let styles = doc.styles();
+        replaced::is_rtl(&styles.pool, table_style)
+    };
     let Some((xs, ys)) = borders_shadows::table_grid_axes(doc, view, grid) else {
         return;
     };
@@ -156,7 +157,7 @@ fn paint_table_column_box<S: PaintSink>(
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
 ) {
-    let Some(cv) = doc.primary_styles(node) else {
+    let Some(style) = doc.style_id(node) else {
         return;
     };
     let bounds = PhysicalRect {
@@ -170,8 +171,10 @@ fn paint_table_column_box<S: PaintSink>(
         return;
     }
     let radii = [borders_shadows::CornerRadius::ZERO; 4];
-    let layers = style_extract::extract_background_layers_with_viewport(
-        &cv,
+    let styles = doc.styles();
+    let layers = backgrounds::extract_background_layers_with_viewport(
+        &styles.pool,
+        style,
         Some(node),
         bounds,
         bounds,

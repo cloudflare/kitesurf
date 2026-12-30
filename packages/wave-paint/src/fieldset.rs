@@ -4,6 +4,7 @@
 
 //! The painted box and legend gap of an HTML `<fieldset>` with a rendered `<legend>`.
 
+use sand::computed::{FloatSide, PositionKind};
 use wave_dom::{Document, NodeId};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::view::{LayoutView, Piece, Rounded};
@@ -29,12 +30,12 @@ pub fn fieldset_paint(
         if !html_named(doc, legend_node, "legend") {
             return None;
         }
-        let in_flow = doc
-            .with_computed_style(legend_node, |cv| {
-                let b = cv.get_box();
-                !b.position.is_absolutely_positioned() && !b.float.is_floating()
-            })
-            .unwrap_or(true);
+        let in_flow = doc.style_id(legend_node).is_none_or(|style| {
+            let styles = doc.styles();
+            let box_ = styles.pool.get(style);
+            !matches!(box_.position, PositionKind::Absolute | PositionKind::Fixed)
+                && box_.float == FloatSide::None
+        });
         in_flow.then_some(child)
     })?;
     let Rounded(legend_border) = view.border_box(legend)?;

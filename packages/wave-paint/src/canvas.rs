@@ -10,8 +10,8 @@ use wave_layout::view::{LayoutView, Rounded};
 use crate::backgrounds_text;
 use crate::borders_shadows;
 use crate::geometry::shift_rect;
+use crate::sand_style::{backgrounds, borders, canvas};
 use crate::sink::PaintResourceProvider;
-use crate::style_extract;
 
 pub(super) fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
     let mut child = doc.links(parent).and_then(|links| links.first_child());
@@ -109,8 +109,11 @@ pub(super) fn canvas_position_box(
         height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
     };
     let radii = doc
-        .with_computed_style(html, |cv| style_extract::border_radii(cv, border_rect))
-        .unwrap_or([borders_shadows::CornerRadius::ZERO; 4]);
+        .style_id(html)
+        .map_or([borders_shadows::CornerRadius::ZERO; 4], |style| {
+            let styles = doc.styles();
+            borders::border_radii(&styles.pool, style, border_rect)
+        });
     CanvasPositionBox {
         border_rect,
         padding_rect,
@@ -128,25 +131,11 @@ fn canvas_axis_size(
     layout: f32,
     horizontal: bool,
 ) -> f32 {
-    use style::values::computed::{Length, Size};
-    let styled = doc
-        .with_computed_style(html, |cv| {
-            let position = cv.get_position();
-            let size = if horizontal {
-                &position.width
-            } else {
-                &position.height
-            };
-            match size {
-                Size::LengthPercentage(lp) => {
-                    let resolved = lp.0.resolve(Length::new(viewport.max(0.0))).px();
-                    resolved.is_finite().then_some(resolved.max(0.0))
-                }
-                _ => None,
-            }
-        })
-        .flatten();
-    styled.unwrap_or(layout)
+    let Some(style) = doc.style_id(html) else {
+        return layout;
+    };
+    let styles = doc.styles();
+    canvas::canvas_axis_size(&styles.pool, style, viewport, layout, horizontal)
 }
 
 fn canvas_layers_for(
@@ -156,28 +145,29 @@ fn canvas_layers_for(
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<Vec<backgrounds_text::BackgroundLayer>> {
-    doc.with_computed_style(node, |cv| {
-        if !style_extract::has_background(cv) {
-            return None;
-        }
-        let mut layers = style_extract::extract_background_layers_with_viewport(
-            cv,
-            Some(node),
-            position.border_rect,
-            position.padding_rect,
-            position.content_rect,
-            position.radii,
-            position.border,
-            position.padding,
-            resources,
-            Some(viewport_clip),
-        );
-        for layer in &mut layers {
-            clear_layer_clip(layer);
-        }
-        Some(layers)
-    })
-    .flatten()
+    let style = doc.style_id(node)?;
+    let styles = doc.styles();
+    let pool = &styles.pool;
+    if !backgrounds::has_background(pool, style) {
+        return None;
+    }
+    let mut layers = backgrounds::extract_background_layers_with_viewport(
+        pool,
+        style,
+        Some(node),
+        position.border_rect,
+        position.padding_rect,
+        position.content_rect,
+        position.radii,
+        position.border,
+        position.padding,
+        resources,
+        Some(viewport_clip),
+    );
+    for layer in &mut layers {
+        clear_layer_clip(layer);
+    }
+    Some(layers)
 }
 
 pub(super) fn canvas_background(
@@ -190,8 +180,11 @@ pub(super) fn canvas_background(
     let html = element_child(doc, doc.root(), "html")?;
     let body = element_child(doc, html, "body");
     let has_background = |node: NodeId| {
-        doc.with_computed_style(node, style_extract::has_background)
-            .unwrap_or(false)
+        let Some(style) = doc.style_id(node) else {
+            return false;
+        };
+        let styles = doc.styles();
+        backgrounds::has_background(&styles.pool, style)
     };
     if !has_background(html) && !body.is_some_and(has_background) {
         return None;

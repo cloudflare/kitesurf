@@ -131,6 +131,11 @@ impl SandStyles {
         if doc.is_quirks_mode() {
             sheets.add_ua_sheet(Arc::from(crate::ua_css::QUIRKS_UA_CSS), &dom);
         }
+        if let Some(rare) = doc.rare_doc.as_deref() {
+            for css in &rare.ua_stylesheets {
+                sheets.add_ua_sheet(css.clone(), &dom);
+            }
+        }
         sheets
     }
 
@@ -144,7 +149,7 @@ impl SandStyles {
                 tree: SheetTree::Document,
                 media: entry.media.as_deref(),
                 disabled: entry.disabled,
-                base: entry.base_url.as_ref(),
+                base: entry.base_url.as_ref().or(Some(doc.base_url())),
             };
             sheets.add_sheet(spec, &dom);
         }
@@ -165,7 +170,7 @@ impl SandStyles {
                     tree: SheetTree::Shadow(data.host),
                     media: text.media.as_deref(),
                     disabled: sheet.0.disabled(),
-                    base: None,
+                    base: Some(doc.base_url()),
                 };
                 sheets.add_sheet(spec, &dom);
             }
@@ -625,7 +630,7 @@ fn sheet_spec<'a>(doc: &'a Document, node: WaveNodeId, css: Arc<str>) -> SheetSp
         tree,
         media: media_attr(doc, node),
         disabled: false,
-        base: None,
+        base: Some(doc.base_url()),
     };
     spec
 }
