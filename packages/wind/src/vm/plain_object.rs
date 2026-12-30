@@ -442,8 +442,8 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
     let shape = ShapeId(word0 as u32);
     let cacheable = shape.0.wrapping_sub(ShapeId::FIRST_DYNAMIC)
         < crate::string::MAX_CACHED_SHAPE - ShapeId::FIRST_DYNAMIC;
-    if cacheable && vm.heap.strings.text_places.find(shape, str_id).is_some() {
-        return Some(true);
+    if cacheable && let Some(offset) = vm.heap.strings.text_places.find(shape, str_id) {
+        return Some(offset != crate::string::MISSING_OFFSET);
     }
     if shape == ShapeId::EMPTY {
         return Some(false);

@@ -78,7 +78,7 @@ impl OverflowId {
     /// The word index of the first value (`granule * 2`). Because all four low bits now carry
     /// the size class, bit three can be set and must be cleared before scaling.
     #[inline(always)]
-    fn first(self) -> usize {
+    pub(crate) fn first(self) -> usize {
         ((self.raw() >> 4) as usize) << 1
     }
 
