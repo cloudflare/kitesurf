@@ -549,8 +549,12 @@ fn verify_instruction_slow(
                 return Err(invalid("invalid PrimKind immediate"));
             }
         }
-        Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
-            let payload = second_word(body, pc, "truncated AddIntImmJmp instruction")?;
+        Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp | Opcode::InstanceOfJmp => {
+            #[cfg(target_arch = "wasm32")]
+            if op == Opcode::InstanceOfJmp {
+                return Err(invalid("InstanceOfJmp is switched off"));
+            }
+            let payload = second_word(body, pc, "truncated jump instruction")?;
             check_reg2(a, b, max)?;
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);

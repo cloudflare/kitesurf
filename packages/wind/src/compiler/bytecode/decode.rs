@@ -26,7 +26,8 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         | Opcode::CmpConstJmp
         | Opcode::StepLtJmp
         | Opcode::Switch
-        | Opcode::SetGlobalSlot => 2,
+        | Opcode::SetGlobalSlot
+        | Opcode::InstanceOfJmp => 2,
         _ => 1,
     }
 }
@@ -73,7 +74,8 @@ pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
         | Opcode::CmpPrimJmp
-        | Opcode::CmpConstJmp => {
+        | Opcode::CmpConstJmp
+        | Opcode::InstanceOfJmp => {
             let payload = code.get(pc + 1).copied().unwrap_or(0);
             2 + sign_extend_24(payload)
         }

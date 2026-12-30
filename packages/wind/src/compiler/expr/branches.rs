@@ -114,6 +114,10 @@ impl Compiler<'_> {
                 return Ok(());
             }
             ExprKind::Binary { op, left, right } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if op == BinaryOp::Instanceof {
+                    return self.emit_instanceof_jump((left, right), label, when, node.span);
+                }
                 let (mut test, when) = match op {
                     BinaryOp::StrictEq => (CompareTest::StrictEq, when),
                     BinaryOp::StrictNeq => (CompareTest::StrictEq, !when),
@@ -374,6 +378,25 @@ impl Compiler<'_> {
     ) {
         let header = encode_abc(Opcode::CmpJmp, left, right, 0);
         self.ctx_mut().emit_test(header, test, label, when, span);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[optimize(size)]
+    fn emit_instanceof_jump(
+        &mut self,
+        (left, right): (ExprId, ExprId),
+        label: usize,
+        when: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let lreg = self.prepare_binary_left(left, right, span)?;
+        let rreg = self.operand_reg(right)?.0;
+        let header = encode_abc(Opcode::InstanceOfJmp, lreg, rreg, 0);
+        self.ctx_mut()
+            .emit_test(header, CompareTest::StrictEq, label, when, span);
+        self.free_temps(mark);
+        Ok(())
     }
 
     /// Compares two operands and jumps to `label` when the result is `when`.
