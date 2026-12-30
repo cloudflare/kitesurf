@@ -867,8 +867,9 @@ pub struct WaveWindState {
     pub history_stack: Vec<(String, Value)>,
     pub history_index: usize,
     pub history_before: usize,
-    pub history_after: usize,
     pub history_length_override: Option<usize>,
+    /// History entries from `__ks.setInitScripts`, applied on the next load.
+    pub pending_history_seed: Option<HistorySeed>,
     /// Same-document navigation records awaiting host event drain.
     pub same_doc_navigations: Vec<SameDocNavRecord>,
     /// History traversal deltas that leave the local history stack.
@@ -1039,6 +1040,15 @@ pub(crate) fn fetch_bytes(
     None
 }
 
+/// Browser history entries restored on the next page load.
+#[derive(Clone, Debug, Default)]
+pub struct HistorySeed {
+    pub entries: Vec<(String, Option<String>)>,
+    pub index: usize,
+    pub before: usize,
+    pub after: usize,
+}
+
 impl WaveWindState {
     pub fn new(vm: &mut Vm, width: f32, height: f32) -> Self {
         let url = Url::parse("about:blank").expect("valid about:blank");
@@ -1069,10 +1079,9 @@ impl WaveWindState {
             history_stack: vec![("about:blank".to_owned(), Value::NULL)],
             history_index: 0,
             history_before: 0,
-            history_after: 0,
             history_length_override: None,
+            pending_history_seed: None,
             same_doc_navigations: Vec::new(),
-            pending_history_traversals: Vec::new(),
             console_logs: Vec::new(),
             console_entries: Vec::new(),
             cookie_writes: Vec::new(),

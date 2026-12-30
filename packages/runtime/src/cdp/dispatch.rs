@@ -183,7 +183,11 @@ fn dispatch_ks_bridge(
         | "__ks.syncCookies"
         | "__ks.webStorage"
         | "__ks.installBindings"
-        | "__ks.setInitScripts" => super::host_bridge::dispatch_host_bridge(engine, method, params),
+        | "__ks.setInitScripts"
+        | "__ks.traverseHistory"
+        | "__ks.setHistoryLength" => {
+            super::host_bridge::dispatch_host_bridge(engine, method, params)
+        }
         _ => return None,
     })
 }

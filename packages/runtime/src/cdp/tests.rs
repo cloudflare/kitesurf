@@ -18,6 +18,16 @@ fn result_of(response: &Json) -> &Json {
     response.get("result").expect("result envelope")
 }
 
+fn call_ok(engine: &mut WaveWindEngine, method: &str, params: &str) -> Json {
+    let response = call(engine, method, params);
+    assert!(response.get("error").is_none(), "{method} failed");
+    response
+}
+
+fn eval_str(engine: &mut WaveWindEngine, expression: &str) -> String {
+    engine.eval_js(expression).expect(expression)
+}
+
 fn find_node<'a>(node: &'a Json, predicate: &impl Fn(&Json) -> bool) -> Option<&'a Json> {
     if predicate(node) {
         return Some(node);
@@ -771,4 +781,77 @@ fn pump_timers_fires_due_timeouts_without_advancing_far() {
 
     let fired = engine.eval_js("window.__fired").expect("eval fired");
     assert_eq!(fired, "true");
+}
+
+#[test]
+fn history_set_length_bridge_ignores_page_shadowing() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body><script>window.__seen = typeof __ksSetHistoryLength; globalThis.__ksSetHistoryLength = function(){ window.__hijack = 1; };</script></body></html>";
+    let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    assert_eq!(eval_str(&mut engine, "window.__seen"), "undefined");
+    call_ok(&mut engine, "__ks.setHistoryLength", r#"{"length":4}"#);
+    let check =
+        |e: &mut WaveWindEngine| eval_str(e, "history.length + '|' + (window.__hijack || 0)");
+    assert_eq!(check(&mut engine), "4|0");
+    let proxy = r#"{"expression":"globalThis.__ksSetHistoryLength = new Proxy(function(){ window.__hijack = 2; }, { apply: function(){ window.__hijack = 3; } }); 'ok'","returnByValue":true}"#;
+    call_ok(&mut engine, "Runtime.evaluate", proxy);
+    call_ok(&mut engine, "__ks.setHistoryLength", r#"{"length":6}"#);
+    assert_eq!(check(&mut engine), "6|0");
+    let del =
+        r#"{"expression":"delete globalThis.__ksSetHistoryLength; 'ok'","returnByValue":true}"#;
+    call_ok(&mut engine, "Runtime.evaluate", del);
+    call_ok(&mut engine, "__ks.setHistoryLength", r#"{"length":9}"#);
+    assert_eq!(check(&mut engine), "9|0");
+}
+
+#[test]
+fn history_traverse_bridge_ignores_page_shadowing() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body><script>window.__seen = typeof __ksTraverseHistory; globalThis.__ksTraverseHistory = function(){ window.__hijack = 1; return false; }; history.pushState({p:2}, '', '/b');</script></body></html>";
+    let metrics = engine.load_page("https://example.test/a", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    assert_eq!(eval_str(&mut engine, "window.__seen"), "undefined");
+    let traverse = |e: &mut WaveWindEngine| {
+        let response = call_ok(
+            e,
+            "__ks.traverseHistory",
+            r#"{"delta":-1,"url":"https://example.test/a"}"#,
+        );
+        assert_eq!(result_of(&response).get("moved"), Some(&Json::Bool(true)));
+        eval_str(e, "location.pathname + '|' + (window.__hijack || 0)")
+    };
+    assert_eq!(traverse(&mut engine), "/a|0");
+    let proxy = r#"{"expression":"globalThis.__ksTraverseHistory = new Proxy(function(){ window.__hijack = 2; return false; }, { apply: function(){ window.__hijack = 3; return false; } }); history.pushState({p:3}, '', '/c'); 'ok'","returnByValue":true}"#;
+    call_ok(&mut engine, "Runtime.evaluate", proxy);
+    assert_eq!(traverse(&mut engine), "/a|0");
+    let del = r#"{"expression":"delete globalThis.__ksTraverseHistory; history.pushState({p:4}, '', '/d'); 'ok'","returnByValue":true}"#;
+    call_ok(&mut engine, "Runtime.evaluate", del);
+    assert_eq!(traverse(&mut engine), "/a|0");
+}
+
+#[test]
+fn history_seed_ignores_page_replaced_global() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html1 = "<!doctype html><html><body><script>window.__seen = typeof __ksSeedHistory; globalThis.__ksSeedHistory = new Proxy(function(){ window.__hijack = 1; }, { apply: function(){ window.__hijack = 2; } });</script></body></html>";
+    let metrics = engine.load_page("https://example.test/one", html1, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    assert_eq!(eval_str(&mut engine, "window.__seen"), "undefined");
+    let seed = |entries: &str, index: u32, before: u32, after: u32| {
+        format!(
+            r#"{{"scripts":[],"history":{{"entries":[{entries}],"index":{index},"before":{before},"after":{after}}}}}"#
+        )
+    };
+    let entries = r#"{"url":"https://example.test/one","state":"{\"n\":1}"},{"url":"https://example.test/two","state":"{\"n\":2}"}"#;
+    call_ok(&mut engine, "__ks.setInitScripts", &seed(entries, 1, 1, 2));
+    let html2 = "<!doctype html><html><body><script>window.__h1 = history.length + '|' + JSON.stringify(history.state) + '|' + (window.__hijack || 0); delete globalThis.__ksSeedHistory;</script></body></html>";
+    let metrics = engine.load_page("https://example.test/two", html2, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    assert_eq!(eval_str(&mut engine, "window.__h1"), "5|{\"n\":2}|0");
+    let entries = r#"{"url":"https://example.test/three","state":"{\"n\":3}"}"#;
+    call_ok(&mut engine, "__ks.setInitScripts", &seed(entries, 0, 0, 0));
+    let html3 = "<!doctype html><html><body><script>window.__h2 = history.length + '|' + JSON.stringify(history.state) + '|' + (window.__hijack || 0);</script></body></html>";
+    let metrics = engine.load_page("https://example.test/three", html3, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    assert_eq!(eval_str(&mut engine, "window.__h2"), "1|{\"n\":3}|0");
 }

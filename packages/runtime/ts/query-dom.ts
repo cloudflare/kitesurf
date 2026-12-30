@@ -229,11 +229,7 @@ export async function runRuntimeCall(
   return adaptEval(session, converted);
 }
 
-function settleGone(
-  session: SessionHost,
-  reloadMark: number,
-  frameId?: string,
-): JsonRecord | null {
+function settleGone(session: SessionHost, reloadMark: number, frameId?: string): JsonRecord | null {
   if (session.closed) return session.destroyedReply(CONTEXT_DESTROYED_MESSAGE);
   if (session.reloadSerial !== reloadMark) {
     return session.destroyedReply(NAVIGATION_DESTROYED_MESSAGE);
@@ -370,8 +366,7 @@ async function settlePoll(
   frameId: string | undefined,
   deadline: number,
 ): Promise<SettlePollResult> {
-  const readState =
-    `(function () { var s = globalThis[${tokenJson}]; return s ? s.state : 'pending'; })()`;
+  const readState = `(function () { var s = globalThis[${tokenJson}]; return s ? s.state : 'pending'; })()`;
   let state: unknown = "pending";
   for (;;) {
     const tick = await settleTick(session, readState, reloadMark, frameId);
@@ -644,8 +639,7 @@ export function layoutMetrics(session: SessionHost): JsonRecord {
   const cs = asRecord(result?.contentSize);
   const scrollX = typeof lv.pageX === "number" ? lv.pageX : session.scrollX;
   const scrollY = typeof lv.pageY === "number" ? lv.pageY : session.scrollY;
-  const viewportWidth =
-    typeof lv.clientWidth === "number" ? lv.clientWidth : session.viewportWidth;
+  const viewportWidth = typeof lv.clientWidth === "number" ? lv.clientWidth : session.viewportWidth;
   const viewportHeight =
     typeof lv.clientHeight === "number" ? lv.clientHeight : session.viewportHeight;
   session.scrollX = scrollX;
@@ -1012,15 +1006,8 @@ function pageBoxJsonReply(session: SessionHost, a: JsonRecord): JsonRecord {
 async function traverseHistoryReply(session: SessionHost, a: JsonRecord): Promise<JsonRecord> {
   const delta = Number(a.delta) || 0;
   const url = typeof a.url === "string" ? a.url : "";
-  const expression =
-    `(function () { return typeof __ksTraverseHistory === "function"` +
-    ` ? __ksTraverseHistory(${delta}, ${JSON.stringify(url)}) === true : false; })()`;
-  const resp = session.wasm.cdp("Runtime.evaluate", {
-    expression,
-    returnByValue: true,
-    awaitPromise: false,
-  });
-  const moved = asRecord(asRecord(resp?.result).result).value === true;
+  const out = session.ksCall("__ks.traverseHistory", { delta, url });
+  const moved = out?.moved === true;
   const href = readLocationHref(session);
   if (href) session.url = href;
   await session.flushHostEvents({ pumpAsync: false });
@@ -1299,12 +1286,7 @@ function queryDomRuntimeMethods(session: SessionHost, method: string, a: JsonRec
       return traverseHistoryReply(session, a);
     case "setHistoryLength": {
       const length = Math.max(0, Number(a.length) || 0);
-      session.wasm.cdp("Runtime.evaluate", {
-        expression:
-          `if (typeof __ksSetHistoryLength === "function") __ksSetHistoryLength(${length});`,
-        returnByValue: true,
-        awaitPromise: false,
-      });
+      session.ksCall("__ks.setHistoryLength", { length });
       return { ok: true };
     }
     case "snapshotMemoryMeta":
@@ -1315,9 +1297,7 @@ function queryDomRuntimeMethods(session: SessionHost, method: string, a: JsonRec
       return beginMemoryRestoreReply(session, a);
     case "writeMemoryChunk": {
       const ok = session.wasm.writeMemoryChunk(a.offset as number, a.bytes as Uint8Array);
-      return ok
-        ? { ok: true }
-        : { ok: false, error: "drop-v8: writeMemoryChunk out of bounds" };
+      return ok ? { ok: true } : { ok: false, error: "drop-v8: writeMemoryChunk out of bounds" };
     }
     case "finishMemoryRestore":
       return finishMemoryRestoreReply(session);
