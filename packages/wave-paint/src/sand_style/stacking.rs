@@ -16,7 +16,7 @@ use super::backgrounds::has_background;
 use super::borders::{computed_border_widths, extract_column_rule, extract_outline};
 use super::effects;
 use super::interaction::clip_path;
-use super::masks::{has_border_image_source, has_mask_image};
+use super::masks::{border_image_outset_reach, has_border_image_source, has_mask_image};
 use super::tables::{is_separated_borderless_table_part, is_table_style};
 use crate::effects_replaced::{push_effects, ActiveEffectGuard};
 use crate::style_extract::transform_is_singular;
@@ -105,6 +105,7 @@ pub fn compute_style_facts(
     if !effects.box_shadows.is_empty()
         || !effects.text_shadows.is_empty()
         || !effects.filters.is_empty()
+        || border_image_outset_reach(pool, style) > 0.0
     {
         facts |= FACT_REACHES_OUT;
     }

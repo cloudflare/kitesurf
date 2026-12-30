@@ -8,7 +8,7 @@ use style::properties::ComputedValues;
 use style::values::computed::image::Image;
 use style::values::computed::{
     BorderImageSideWidth, BorderImageSlice, BorderImageWidth, Length, NonNegativeLengthOrNumber,
-    NonNegativeLengthOrNumberRect, NumberOrPercentage,
+    NumberOrPercentage,
 };
 use style::values::generics::border::GenericBorderImageSideWidth;
 use style::values::generics::length::GenericLengthOrNumber;
@@ -84,6 +84,29 @@ fn resolve_slice_side(
     } else {
         0.0
     }
+}
+
+/// The top, right, bottom and left border image outset, resolved against the border widths.
+fn border_image_outsets(cv: &ComputedValues, widths: [f32; 4]) -> [f32; 4] {
+    let outset = &cv.get_border().border_image_outset;
+    [
+        resolve_outset_side(&outset.0, widths[0]),
+        resolve_outset_side(&outset.1, widths[1]),
+        resolve_outset_side(&outset.2, widths[2]),
+        resolve_outset_side(&outset.3, widths[3]),
+    ]
+}
+
+/// How far a border image draws past the border box on its widest side.
+pub fn border_image_outset_reach(cv: &ComputedValues) -> f32 {
+    if !has_border_image_source(cv) {
+        return 0.0;
+    }
+    let border = crate::style_extract::computed_border_widths(cv);
+    let widths = [border.top, border.right, border.bottom, border.left];
+    border_image_outsets(cv, widths)
+        .into_iter()
+        .fold(0.0, f32::max)
 }
 
 fn resolve_outset_side(value: &NonNegativeLengthOrNumber, border_width: f32) -> f32 {
@@ -434,11 +457,7 @@ pub(crate) fn resolve_border_image(
 ) -> Option<BorderImageSpec> {
     let style = cv.get_border();
     let border_widths = [border.top, border.right, border.bottom, border.left];
-    let outset: &NonNegativeLengthOrNumberRect = &style.border_image_outset;
-    let out_top = resolve_outset_side(&outset.0, border_widths[0]);
-    let out_right = resolve_outset_side(&outset.1, border_widths[1]);
-    let out_bottom = resolve_outset_side(&outset.2, border_widths[2]);
-    let out_left = resolve_outset_side(&outset.3, border_widths[3]);
+    let [out_top, out_right, out_bottom, out_left] = border_image_outsets(cv, border_widths);
     let area = rect(
         bounds.x - out_left,
         bounds.y - out_top,

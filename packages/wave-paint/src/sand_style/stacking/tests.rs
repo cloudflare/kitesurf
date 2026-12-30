@@ -28,6 +28,12 @@ fn style_facts_match_stylo() {
         ("<div style='display:inline'></div>", false, false),
         ("<div style='background:red'></div>", false, false),
         ("<div style='border:1px solid'></div>", false, false),
+        (
+            "<div style='border-image:linear-gradient(red,red) 1 fill;border-image-outset:40px'></div>",
+            false,
+            false,
+        ),
+        ("<div style='border-image-outset:40px'></div>", false, false),
         ("<div style='clip-path:circle(50%)'></div>", false, false),
         (
             "<div style='mask-image:linear-gradient(red,blue)'></div>",

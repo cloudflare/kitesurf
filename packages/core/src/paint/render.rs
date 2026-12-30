@@ -265,6 +265,9 @@ pub(super) fn outset_reach(styles: &::style::properties::ComputedValues) -> Opti
         };
         own = own.max(width + offset);
     }
+    own = own.max(f64::from(
+        wave_paint::border_image::border_image_outset_reach(styles),
+    ));
     if styles.get_inherited_table().border_collapse == BorderCollapse::Collapse {
         // Collapsed borders lie half in the cells beside them.
         // The side that wins is as wide as it was declared.

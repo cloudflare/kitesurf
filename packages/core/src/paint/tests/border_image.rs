@@ -80,3 +80,14 @@ fn a_url_border_image_paints_each_slice_region() {
     assert_rgb(&px, 20, 35, [0, 255, 255], "bottom edge");
     assert_rgb(&px, 35, 35, [255, 255, 0], "bottom-right corner");
 }
+
+#[test]
+fn a_border_image_outset_band_paints_with_the_border_box_offscreen() {
+    let html = "<!DOCTYPE html><style>html,body{margin:0;background:white}\
+        div{position:absolute;left:0;top:-60px;width:100px;height:20px;\
+        border:10px solid transparent;border-image:linear-gradient(red,red) 1 fill;\
+        border-image-outset:40px}</style><div></div>";
+    let px = pixels(html);
+    assert_rgb(&px, 50, 10, [255, 0, 0], "outset band");
+    assert_rgb(&px, 50, 30, [255, 255, 255], "below the band");
+}

@@ -12,7 +12,7 @@ use wave_layout::style_extract::{
     DisplayMode as WaveDisplayMode, FontFamilies, PositionKind as WavePositionKind,
 };
 use crate::sand_style::backgrounds::background_attachment_fixed;
-use crate::sand_style::borders::computed_border_widths;
+use crate::sand_style::{borders::computed_border_widths, masks::border_image_outset_reach};
 
 /// Stylo's `DisplayOutside` as a plain type: which side of the line the box sits on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -272,6 +272,7 @@ pub(crate) fn outset_reach(pool: &StylePool, style: StyleId) -> Option<f64> {
     for s in effects.text_shadows.iter() {
         own = own.max(shadow(s.offset_x, s.offset_y, s.blur, 0.0));
     }
+    own = own.max(f64::from(border_image_outset_reach(pool, style)));
     if !paint.outline_style.is_none_or_hidden() {
         let width = f64::from(paint.outline_width);
         let offset = if paint.outline_offset.is_finite() {

@@ -632,6 +632,36 @@ fn offscreen_box_shadow_element_is_not_culled() {
     );
 }
 
+#[test]
+fn offscreen_border_image_outset_element_is_not_culled() {
+    let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='image' style='position:absolute;left:-40px;top:0;width:10px;height:10px;\
+             border:5px solid transparent;border-image:linear-gradient(red,red) 1 fill;\
+             border-image-outset:40px'></div>\
+             <div id='plain' style='position:absolute;left:-40px;top:30px;width:10px;height:10px'></div>\
+             </body></html>",
+        );
+    let image_fragment = fragment_for(&doc, &layout, "#image");
+    let plain_fragment = fragment_for(&doc, &layout, "#plain");
+    let plan = build_stacking_plan_with_elliptical_radii(
+        layout.fragments(),
+        layout.scroll(),
+        viewport(),
+        Some(BoxStyles::new(&doc, None)),
+        &|_| [CornerRadius::ZERO; 4],
+    );
+    let planned = ids(&plan);
+    assert!(
+        planned.contains(&image_fragment),
+        "offscreen border image outset reaching viewport must not be culled"
+    );
+    assert!(
+        !planned.contains(&plain_fragment),
+        "plain offscreen fragment is still culled"
+    );
+}
+
 fn fragment_for(doc: &Document, layout: &wave_layout::LayoutEngine, selector: &str) -> FragmentId {
     let node = doc.query_selector(doc.root(), selector).unwrap().unwrap();
     layout.fragments().fragments_for_node(node)[0]

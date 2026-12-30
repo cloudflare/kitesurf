@@ -147,7 +147,7 @@ fn node_display_names_the_wave_display() {
 
 #[test]
 fn outset_reach_matches_stylo_values() {
-    let cases: [(&str, Option<f64>); 13] = [
+    let cases: [(&str, Option<f64>); 16] = [
         ("", Some(0.0)),
         ("filter: blur(1px)", None),
         ("filter: brightness(2)", Some(0.0)),
@@ -161,6 +161,15 @@ fn outset_reach_matches_stylo_values() {
         ("outline: 2px solid; outline-offset: -2px", Some(0.0)),
         ("outline: none; outline-width: 3px", Some(0.0)),
         ("border-collapse: collapse; border: 4px solid", Some(4.0)),
+        (
+            "border-image:linear-gradient(red,red) 1 fill;border-image-outset:40px",
+            Some(40.0),
+        ),
+        ("border-image-outset:40px", Some(0.0)),
+        (
+            "border:10px solid transparent;border-image:linear-gradient(red,red) 1 fill;border-image-outset:2",
+            Some(20.0),
+        ),
     ];
     for (declarations, expected) in cases {
         let (_doc, styles, node) = case(declarations);
