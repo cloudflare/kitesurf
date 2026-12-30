@@ -14,6 +14,7 @@ import {
 } from "./constants.ts";
 import { errorMessage } from "./http.ts";
 import { decideDocumentGate, type DocumentGatePolicy } from "./script-gate.ts";
+import { parseCspPolicies } from "../../script-gate/src/csp.ts";
 import { matchBakedWasmByBytes } from "./wasm-registry.ts";
 import type {
   AllocStats,
@@ -129,6 +130,38 @@ function readDocumentGate(value: unknown): DocumentGatePolicy | null {
   };
 }
 
+const wasmEvalGateReply = (
+  gate: DocumentGatePolicy | null,
+): { allowed: boolean; message?: string } => {
+  if (gate === null) {
+    return {
+      allowed: false,
+      message: "Refused to execute script: the document gate is unavailable.",
+    };
+  }
+  if (gate.scriptExecutionDisabled || !gate.sandboxScripts) {
+    return {
+      allowed: false,
+      message: "Refused to execute script: disabled or sandboxed without allow-scripts.",
+    };
+  }
+  const policies = parseCspPolicies(gate.policies.enforced, false);
+  for (const policy of policies) {
+    const sources = policy.directives.get("script-src") ?? policy.directives.get("default-src");
+    if (!sources) continue;
+    const lower = sources.map((source) => source.toLowerCase());
+    if (!lower.includes("'wasm-unsafe-eval'") && !lower.includes("'unsafe-eval'")) {
+      return {
+        allowed: false,
+        message:
+          "Refused to compile WebAssembly module: neither 'wasm-unsafe-eval' nor " +
+          "'unsafe-eval' is an allowed source of script.",
+      };
+    }
+  }
+  return { allowed: true };
+};
+
 const isAllZeroWords = (words: Uint32Array): boolean => {
   for (let i = 0; i < words.length; i++) {
     if (words[i] !== 0) return false;
@@ -240,8 +273,15 @@ export function createWasm(): WasmRuntime {
     fn = function (...args: unknown[]): unknown {
       const argsBytes = textEncoder.encode(JSON.stringify(args.map(encodeHostVal)));
       const aPtr = ex.rt_alloc(argsBytes.length);
+      if (argsBytes.length > 0 && aPtr === 0) {
+        throw new Error("wasm bridge allocation failed");
+      }
       if (argsBytes.length > 0) new Uint8Array(mem.buffer, aPtr, argsBytes.length).set(argsBytes);
       const outPtr = ex.rt_alloc(8);
+      if (outPtr === 0) {
+        ex.rt_dealloc(aPtr, argsBytes.length);
+        throw new Error("wasm bridge allocation failed");
+      }
       const ok = ex.rt_wasm_invoke_cb!(cbId, aPtr, argsBytes.length, outPtr);
       ex.rt_dealloc(aPtr, argsBytes.length);
       const view = new Uint32Array(mem.buffer, outPtr, 2);
@@ -353,6 +393,9 @@ export function createWasm(): WasmRuntime {
         return { ok: true, v: WebAssembly.validate(bytes) };
       }
       case "new_module": {
+        // The page can rewrite its own gate request, so the host decides here as well.
+        const gate = wasmEvalGateReply(documentGate);
+        if (!gate.allowed) throw new WebAssembly.CompileError(gate.message);
         const bytes = new Uint8Array(mem.buffer, binPtr, binLen).slice();
         const mod = matchBakedWasmByBytes(bytes) ?? constructWasmModule(bytes);
         return { ok: true, id: registerHostObj(mod), imports: WebAssembly.Module.imports(mod) };
@@ -564,9 +607,15 @@ export function createWasm(): WasmRuntime {
 
   const runScriptGateOp = (req: HostRequest): JsonRecord | undefined => {
     if (req.op !== "script_gate") return undefined;
+    const kind = typeof req.kind === "string" ? req.kind : "";
+    if (kind === "wasm-unsafe-eval") {
+      const reply = wasmEvalGateReply(documentGate);
+      if (reply.allowed) return { ok: true, allowed: true };
+      return { ok: true, allowed: false, message: reply.message ?? "Refused to execute script." };
+    }
     const reply = decideDocumentGate(
       documentGate,
-      typeof req.kind === "string" ? req.kind : "",
+      kind,
       typeof req.body === "string" ? req.body : "",
       typeof req.nonce === "string" ? req.nonce : null,
     );
@@ -605,6 +654,7 @@ export function createWasm(): WasmRuntime {
     }
     const outBytes = textEncoder.encode(JSON.stringify(reply));
     const resPtr = ex.rt_alloc(outBytes.length);
+    if (outBytes.length > 0 && resPtr === 0) return 0;
     if (outBytes.length > 0) new Uint8Array(mem.buffer, resPtr, outBytes.length).set(outBytes);
     const pair = new Uint32Array(mem.buffer, outPairPtr, 2);
     pair[0] = resPtr;
@@ -654,6 +704,7 @@ export function createWasm(): WasmRuntime {
   mem = ex.memory;
   const writeBytes = (bytes: Uint8Array): number => {
     const ptr = ex.rt_alloc(bytes.length);
+    if (bytes.length > 0 && ptr === 0) throw new Error("wasm bridge allocation failed");
     if (bytes.length > 0) new Uint8Array(mem.buffer, ptr, bytes.length).set(bytes);
     return ptr;
   };
@@ -744,6 +795,7 @@ export function createWasm(): WasmRuntime {
     if (ex.rt_parse_begin!(urlPtr, urlLen) !== 0) return 0;
     const scratchLen = STREAM_PARSE_CHUNK;
     const scratchPtr = ex.rt_alloc(scratchLen);
+    if (scratchPtr === 0) return 0;
     try {
       if (!streamChunks(html, scratchPtr)) return 0;
       return ex.rt_parse_finish!(runFlag, paintFlag);
