@@ -506,7 +506,7 @@ fn patched_child_edit(css: &str, body: &str, op: &str) {
         "append" => assert!(page.doc.append_child(body_node, new)),
         "start" => assert!(page.doc.insert_before(children[0], new)),
         "middle" => assert!(page.doc.insert_before(children[19], new)),
-        "remove" => page.doc.remove_node(children[5]),
+        "remove" => page.doc.remove_node(page.select("p")[5]),
         _ => unreachable!("{op}"),
     }
     let (builds, _) = page.work_of_layout();
@@ -529,10 +529,46 @@ fn a_body_with_a_float_or_flex_patches_child_lists_without_building_boxes() {
     for css in [
         "i.f{float:left;width:9px;height:10px}",
         "body{display:flex;flex-direction:column}",
+        "body{display:grid}",
+        "body{display:grid;grid-template-columns:1fr 1fr}",
     ] {
         for op in ["append", "start", "middle", "remove"] {
             patched_child_edit(css, &body, op);
+            patched_child_edit(css, &body.replace("</p>", "</p>\n"), op);
         }
+    }
+}
+
+/// Styles that depend on the place in the list make a second change next to the new rows.
+#[test]
+fn many_new_rows_and_a_restyled_row_before_them_build_no_boxes() {
+    let rows = "<p class='row'>row</p>\n".repeat(40);
+    for display in ["flex;flex-direction:column", "grid"] {
+        let css = format!("body{{display:{display}}} p:last-child{{padding:3px}}");
+        let mut page = Page::new(&css, &rows);
+        let body = page.only("body");
+        for _ in 0..100 {
+            let new = page.create("p", "row", "row");
+            assert!(page.doc.append_child(body, new));
+        }
+        let (builds, _) = page.work_of_layout();
+        assert_eq!(builds, 0, "{display}");
+        page.assert_fresh(display);
+    }
+}
+
+/// Text in a flex or grid container is an item of its own.
+#[test]
+fn new_text_in_a_flex_or_grid_container_builds_the_boxes_again() {
+    let rows = "<p class='row'>row</p>".repeat(40);
+    for display in ["flex", "grid"] {
+        let mut page = Page::new(&format!("body{{display:{display}}}"), &rows);
+        let body = page.only("body");
+        let text = page.doc.create_text("three");
+        assert!(page.doc.append_child(body, text));
+        let (builds, _) = page.work_of_layout();
+        assert_eq!(builds, 1, "{display}");
+        page.assert_fresh(display);
     }
 }
 

@@ -5,7 +5,7 @@
 //! Elements that come, go or move in a list of blocks: a message, a line of a log, a row of a feed.
 //! Only the boxes in the gap that the change left are built again.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use wave_dom::child_changes::{ChildChange, ChildPlace};
 use wave_dom::flat_tree::flat_parent;
@@ -36,6 +36,8 @@ pub(super) struct Edits<'a> {
     doc: &'a Document,
     /// A change patched boxes without laying them out, so the rest only patch too.
     pub(super) patched: bool,
+    /// Blocks that a change of this edit made. They have no fragment to be found by yet.
+    made: FxHashMap<NodeId, BoxId>,
     /// A change laid out a block in place, which a later patch makes stale.
     pub(super) laid_out: bool,
 }
@@ -107,6 +109,7 @@ impl<'a> Edits<'a> {
             changes: live,
             doc,
             patched: false,
+            made: FxHashMap::default(),
             laid_out: false,
         };
         // A node comes after those around it in the list. So if one of them is built again, that is
@@ -337,7 +340,11 @@ impl LayoutEngine {
     ) -> Option<()> {
         let doc = edits.doc;
         let (block, has_flow) = self.block_of(doc, change.parent)?;
-        let gap = edits.gap_at(change.place, |node| self.child_block(block, node))?;
+        let known = |node| {
+            let made = edits.made.get(&node).copied();
+            made.or_else(|| self.child_block(block, node))
+        };
+        let gap = edits.gap_at(change.place, known)?;
         let (gap, removed) = self.boxes_in_gap(block, gap)?;
         let list = list_around(doc, change.parent);
         let own_list = list.filter(|&list| list == change.parent);
@@ -368,7 +375,7 @@ impl LayoutEngine {
         if !is_plain {
             return None;
         }
-        if !has_flow && !self.can_patch(doc, block, &gap, &new) {
+        if !has_flow && !self.can_patch(block, &gap, &new) {
             return None;
         }
         let is_at_end = gap.after.is_none();
@@ -390,6 +397,12 @@ impl LayoutEngine {
         let dropped = self.boxes.drop_boxes(&removed);
         if edits.patched || !has_flow {
             edits.patched = true;
+            for &id in &new.boxes {
+                let node = self.boxes.get(id).and_then(|node| node.node_id);
+                if let Some(node) = node.filter(|_| self.is_block_in_flow(id)) {
+                    edits.made.insert(node, id);
+                }
+            }
             self.drop_removed_layouts(&removed);
             return Some(());
         }
@@ -414,12 +427,12 @@ impl LayoutEngine {
     }
 
     /// Whether new children of a box without a flow get the boxes that a full build would make. In
-    /// a flex container that is not so for text, ordered items and generated boxes in the gap.
-    fn can_patch(&self, doc: &Document, block: BoxId, gap: &Gap, new: &NewChildren) -> bool {
+    /// a flex or grid container that is not so for text, ordered items and generated boxes.
+    fn can_patch(&self, block: BoxId, gap: &Gap, new: &NewChildren) -> bool {
         match self.boxes.get(block).map(|node| node.kind) {
             // Inline content gets anonymous blocks around it once there is a block next to it.
             Some(BoxKind::Block) => return !self.has_loose_inline(block),
-            Some(BoxKind::Flex) => {}
+            Some(BoxKind::Flex | BoxKind::Grid) => {}
             _ => return false,
         }
         let no_pseudo = gap
@@ -427,7 +440,9 @@ impl LayoutEngine {
             .into_iter()
             .chain(gap.after)
             .all(|id| self.boxes.made_by(id).is_none());
-        let all_elements = gap.nodes.iter().all(|&node| doc.element(node).is_some());
+        // Text between the elements that makes no box, such as a line break, is no item.
+        let is_of_element = |&id: &BoxId| self.boxes.get(id).is_some_and(|b| b.node_id.is_some());
+        let all_elements = new.boxes.iter().all(is_of_element);
         let in_flow = new.boxes.iter().all(|&id| self.is_block_in_flow(id));
         let no_order = self
             .boxes
