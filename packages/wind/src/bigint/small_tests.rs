@@ -416,3 +416,67 @@ fn x86_wide_mul_and_sqr_match_portable() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_wide_mul_8x8_and_sqr_8_match_portable() {
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut cases: Vec<[u64; 8]> = Vec::new();
+    cases.push([0u64; 8]);
+    cases.push([u64::MAX; 8]);
+    cases.push(core::array::from_fn(
+        |i| {
+            if i % 2 == 0 { 0 } else { u64::MAX }
+        },
+    ));
+    for index in 0..8 {
+        let mut a = [0u64; 8];
+        a[index] = u64::MAX;
+        cases.push(a);
+    }
+    let mut pairs = Vec::new();
+    for _ in 0..60 {
+        let a = core::array::from_fn(|_| rng.next());
+        let b = core::array::from_fn(|_| rng.next());
+        pairs.push((a, b));
+    }
+    for (i, &a) in cases.iter().enumerate() {
+        let mut expected = [0u64; 16];
+        let len = super::arith::sqr_schoolbook_into_portable(&a, &mut expected);
+        assert_eq!(len, 16);
+        assert_eq!(super::wide::sqr_8(a), expected, "sqr_8 case={i}");
+        for (j, &b) in cases.iter().enumerate() {
+            let mut expected = [0u64; 16];
+            let len = super::arith::mul_schoolbook_into_portable(&a, &b, &mut expected);
+            assert_eq!(len, 16);
+            assert_eq!(super::wide::mul_8x8(a, b), expected, "mul_8x8 case={i},{j}");
+        }
+    }
+    for (case, (a, b)) in pairs.into_iter().enumerate() {
+        let mut expected = [0u64; 16];
+        let len = super::arith::mul_schoolbook_into_portable(&a, &b, &mut expected);
+        assert_eq!(len, 16);
+        assert_eq!(
+            super::wide::mul_8x8(a, b),
+            expected,
+            "mul_8x8 random={case}"
+        );
+        let mut expected_sq = [0u64; 16];
+        let len = super::arith::sqr_schoolbook_into_portable(&a, &mut expected_sq);
+        assert_eq!(len, 16);
+        assert_eq!(super::wide::sqr_8(a), expected_sq, "sqr_8 random={case}");
+    }
+}

@@ -436,3 +436,607 @@ pub(crate) fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u6
     }
     borrow
 }
+
+// Computes columns n-1..=n+k of q1 * mu into out[0..k+2], omitting i+j < n-1.
+// Omitted terms sum to < n * B^n, so out[2..] is within 1 of floor(q1*mu/B^(n+1)).
+pub(crate) fn barrett_upper_half(q1: &[u64], mu: &[u64], n: usize, out: &mut [u64]) {
+    debug_assert_eq!(mu.len(), n + 1);
+    debug_assert_eq!(out.len(), q1.len() + 2);
+    let x0 = q1[0];
+    if x0 != 0 {
+        let (lo0, c0) = mul_first(mu[n - 1], x0, 0);
+        out[0] = lo0;
+        let (lo1, c1) = mul_first(mu[n], x0, c0);
+        out[1] = lo1;
+        out[2] = c1;
+    } else {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+    }
+    for (i, &x) in q1.iter().enumerate().skip(1) {
+        if x == 0 {
+            out[i + 2] = 0;
+            continue;
+        }
+        let j_start = (n - 1).saturating_sub(i);
+        let out_start = i + j_start - (n - 1);
+        let mut carry = 0u64;
+        for (slot, &m) in out[out_start..i + 2].iter_mut().zip(&mu[j_start..]) {
+            let (lo, hi) = mac(*slot, m, x, carry);
+            *slot = lo;
+            carry = hi;
+        }
+        out[i + 2] = carry;
+    }
+}
+
+// Computes the low n+1 limbs of q3 * m into out[0..n+1] (mod B^(n+1)).
+// Products at index i+j >= n+1 vanish mod B^(n+1) and are skipped.
+pub(crate) fn barrett_lower_half(q3: &[u64], m: &[u64], out: &mut [u64]) {
+    let n = m.len();
+    debug_assert_eq!(out.len(), n + 1);
+    if q3.is_empty() {
+        out.fill(0);
+        return;
+    }
+    let x0 = q3[0];
+    if x0 != 0 {
+        let mut carry = 0u64;
+        for (slot, &limb) in out[..n].iter_mut().zip(m) {
+            let (lo, hi) = mul_first(limb, x0, carry);
+            *slot = lo;
+            carry = hi;
+        }
+        out[n] = carry;
+    } else {
+        out.fill(0);
+    }
+    let limit = q3.len().min(n + 1);
+    for (i, &x) in q3[..limit].iter().enumerate().skip(1) {
+        if x == 0 {
+            continue;
+        }
+        let j_len = n + 1 - i;
+        let mut carry = 0u64;
+        for (slot, &limb) in out[i..n + 1].iter_mut().zip(&m[..j_len]) {
+            let (lo, hi) = mac(*slot, limb, x, carry);
+            *slot = lo;
+            carry = hi;
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn mul_8x8(a: [u64; 8], b: [u64; 8]) -> [u64; 16] {
+    let (r0, c) = mul_first(b[0], a[0], 0);
+    let (r1, c) = mul_first(b[1], a[0], c);
+    let (r2, c) = mul_first(b[2], a[0], c);
+    let (r3, c) = mul_first(b[3], a[0], c);
+    let (r4, c) = mul_first(b[4], a[0], c);
+    let (r5, c) = mul_first(b[5], a[0], c);
+    let (r6, c) = mul_first(b[6], a[0], c);
+    let (r7, r8) = mul_first(b[7], a[0], c);
+    let mut out = [r0, r1, r2, r3, r4, r5, r6, r7, r8, 0, 0, 0, 0, 0, 0, 0];
+    for i in 1..8 {
+        let x = a[i];
+        let (lo, c) = mac(out[i], b[0], x, 0);
+        out[i] = lo;
+        let (lo, c) = mac(out[i + 1], b[1], x, c);
+        out[i + 1] = lo;
+        let (lo, c) = mac(out[i + 2], b[2], x, c);
+        out[i + 2] = lo;
+        let (lo, c) = mac(out[i + 3], b[3], x, c);
+        out[i + 3] = lo;
+        let (lo, c) = mac(out[i + 4], b[4], x, c);
+        out[i + 4] = lo;
+        let (lo, c) = mac(out[i + 5], b[5], x, c);
+        out[i + 5] = lo;
+        let (lo, c) = mac(out[i + 6], b[6], x, c);
+        out[i + 6] = lo;
+        let (lo, c) = mac(out[i + 7], b[7], x, c);
+        out[i + 7] = lo;
+        out[i + 8] = c;
+    }
+    out
+}
+
+#[inline(never)]
+pub(crate) fn sqr_8(a: [u64; 8]) -> [u64; 16] {
+    let (r1, c) = mul_first(a[1], a[0], 0);
+    let (r2, c) = mul_first(a[2], a[0], c);
+    let (r3, c) = mul_first(a[3], a[0], c);
+    let (r4, c) = mul_first(a[4], a[0], c);
+    let (r5, c) = mul_first(a[5], a[0], c);
+    let (r6, c) = mul_first(a[6], a[0], c);
+    let (r7, r8) = mul_first(a[7], a[0], c);
+    let (r3, c) = mac(r3, a[2], a[1], 0);
+    let (r4, c) = mac(r4, a[3], a[1], c);
+    let (r5, c) = mac(r5, a[4], a[1], c);
+    let (r6, c) = mac(r6, a[5], a[1], c);
+    let (r7, c) = mac(r7, a[6], a[1], c);
+    let (r8, r9) = mac(r8, a[7], a[1], c);
+    let (r5, c) = mac(r5, a[3], a[2], 0);
+    let (r6, c) = mac(r6, a[4], a[2], c);
+    let (r7, c) = mac(r7, a[5], a[2], c);
+    let (r8, c) = mac(r8, a[6], a[2], c);
+    let (r9, r10) = mac(r9, a[7], a[2], c);
+    let (r7, c) = mac(r7, a[4], a[3], 0);
+    let (r8, c) = mac(r8, a[5], a[3], c);
+    let (r9, c) = mac(r9, a[6], a[3], c);
+    let (r10, r11) = mac(r10, a[7], a[3], c);
+    let (r9, c) = mac(r9, a[5], a[4], 0);
+    let (r10, c) = mac(r10, a[6], a[4], c);
+    let (r11, r12) = mac(r11, a[7], a[4], c);
+    let (r11, c) = mac(r11, a[6], a[5], 0);
+    let (r12, r13) = mac(r12, a[7], a[5], c);
+    let (r13, r14) = mac(r13, a[7], a[6], 0);
+    let r15 = r14 >> 63;
+    let r14 = (r14 << 1) | (r13 >> 63);
+    let r13 = (r13 << 1) | (r12 >> 63);
+    let r12 = (r12 << 1) | (r11 >> 63);
+    let r11 = (r11 << 1) | (r10 >> 63);
+    let r10 = (r10 << 1) | (r9 >> 63);
+    let r9 = (r9 << 1) | (r8 >> 63);
+    let r8 = (r8 << 1) | (r7 >> 63);
+    let r7 = (r7 << 1) | (r6 >> 63);
+    let r6 = (r6 << 1) | (r5 >> 63);
+    let r5 = (r5 << 1) | (r4 >> 63);
+    let r4 = (r4 << 1) | (r3 >> 63);
+    let r3 = (r3 << 1) | (r2 >> 63);
+    let r2 = (r2 << 1) | (r1 >> 63);
+    let r1 = r1 << 1;
+    let mut out = [
+        0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+    ];
+    let mut carry = 0u128;
+    for (pair, &x) in out.chunks_exact_mut(2).zip(&a) {
+        let prod = u128::from(x) * u128::from(x);
+        let lo = u128::from(pair[0]) + u128::from(prod as u64) + carry;
+        pair[0] = lo as u64;
+        let hi = u128::from(pair[1]) + u128::from((prod >> 64) as u64) + (lo >> 64);
+        pair[1] = hi as u64;
+        carry = hi >> 64;
+    }
+    debug_assert_eq!(carry, 0);
+    out
+}
+
+// Specialized 6-limb Barrett reduction for 384-bit moduli without stack zeroing or
+// per-digit quotient stalls; top r6 terms wrap because column 7 vanishes mod B^7.
+#[inline(never)]
+pub(crate) fn barrett_reduce_6(x: &[u64], m: &[u64; 6], mu: &[u64; 7]) -> [u64; 6] {
+    debug_assert!((6..=12).contains(&x.len()));
+    let q = [
+        x[5],
+        x.get(6).copied().unwrap_or(0),
+        x.get(7).copied().unwrap_or(0),
+        x.get(8).copied().unwrap_or(0),
+        x.get(9).copied().unwrap_or(0),
+        x.get(10).copied().unwrap_or(0),
+        x.get(11).copied().unwrap_or(0),
+    ];
+    let (mut o0, c0) = mul_first(mu[5], q[0], 0);
+    let (mut o1, c1) = mul_first(mu[6], q[0], c0);
+    let mut o2 = c1;
+    let (lo, c) = mac(o0, mu[4], q[1], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[5], q[1], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[6], q[1], c);
+    o2 = lo;
+    let mut o3 = c;
+    let (lo, c) = mac(o0, mu[3], q[2], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[4], q[2], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[5], q[2], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[6], q[2], c);
+    o3 = lo;
+    let mut o4 = c;
+    let (lo, c) = mac(o0, mu[2], q[3], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[3], q[3], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[4], q[3], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[5], q[3], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[6], q[3], c);
+    o4 = lo;
+    let mut o5 = c;
+    let (lo, c) = mac(o0, mu[1], q[4], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[2], q[4], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[3], q[4], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[4], q[4], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[5], q[4], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[6], q[4], c);
+    o5 = lo;
+    let mut o6 = c;
+    let (_, c) = mac(o0, mu[0], q[5], 0);
+    let (lo, c) = mac(o1, mu[1], q[5], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[2], q[5], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[3], q[5], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[4], q[5], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[5], q[5], c);
+    o5 = lo;
+    let (lo, c) = mac(o6, mu[6], q[5], c);
+    o6 = lo;
+    let mut o7 = c;
+    let (_, c) = mac(o1, mu[0], q[6], 0);
+    let (lo, c) = mac(o2, mu[1], q[6], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[2], q[6], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[3], q[6], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[4], q[6], c);
+    o5 = lo;
+    let (lo, c) = mac(o6, mu[5], q[6], c);
+    o6 = lo;
+    let (lo, c) = mac(o7, mu[6], q[6], c);
+    o7 = lo;
+    let o8 = c;
+    let a0 = o2;
+    let a1 = o3;
+    let a2 = o4;
+    let a3 = o5;
+    let a4 = o6;
+    let a5 = o7;
+    let a6 = o8;
+    let (r0, c) = mul_first(m[0], a0, 0);
+    let (mut r1, c) = mul_first(m[1], a0, c);
+    let (mut r2, c) = mul_first(m[2], a0, c);
+    let (mut r3, c) = mul_first(m[3], a0, c);
+    let (mut r4, c) = mul_first(m[4], a0, c);
+    let (mut r5, c) = mul_first(m[5], a0, c);
+    let mut r6 = c;
+    let (lo, c) = mac(r1, m[0], a1, 0);
+    r1 = lo;
+    let (lo, c) = mac(r2, m[1], a1, c);
+    r2 = lo;
+    let (lo, c) = mac(r3, m[2], a1, c);
+    r3 = lo;
+    let (lo, c) = mac(r4, m[3], a1, c);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[4], a1, c);
+    r5 = lo;
+    r6 = r6.wrapping_add(m[5].wrapping_mul(a1)).wrapping_add(c);
+    let (lo, c) = mac(r2, m[0], a2, 0);
+    r2 = lo;
+    let (lo, c) = mac(r3, m[1], a2, c);
+    r3 = lo;
+    let (lo, c) = mac(r4, m[2], a2, c);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[3], a2, c);
+    r5 = lo;
+    r6 = r6.wrapping_add(m[4].wrapping_mul(a2)).wrapping_add(c);
+    let (lo, c) = mac(r3, m[0], a3, 0);
+    r3 = lo;
+    let (lo, c) = mac(r4, m[1], a3, c);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[2], a3, c);
+    r5 = lo;
+    r6 = r6.wrapping_add(m[3].wrapping_mul(a3)).wrapping_add(c);
+    let (lo, c) = mac(r4, m[0], a4, 0);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[1], a4, c);
+    r5 = lo;
+    r6 = r6.wrapping_add(m[2].wrapping_mul(a4)).wrapping_add(c);
+    let (lo, c) = mac(r5, m[0], a5, 0);
+    r5 = lo;
+    r6 = r6.wrapping_add(m[1].wrapping_mul(a5)).wrapping_add(c);
+    r6 = r6.wrapping_add(m[0].wrapping_mul(a6));
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+    let x4 = x[4];
+    let x5 = x[5];
+    let x6 = x.get(6).copied().unwrap_or(0);
+    let (d0, b0) = x0.overflowing_sub(r0);
+    let (d1, b1a) = x1.overflowing_sub(r1);
+    let (d1, b1b) = d1.overflowing_sub(u64::from(b0));
+    let (d2, b2a) = x2.overflowing_sub(r2);
+    let (d2, b2b) = d2.overflowing_sub(u64::from(b1a || b1b));
+    let (d3, b3a) = x3.overflowing_sub(r3);
+    let (d3, b3b) = d3.overflowing_sub(u64::from(b2a || b2b));
+    let (d4, b4a) = x4.overflowing_sub(r4);
+    let (d4, b4b) = d4.overflowing_sub(u64::from(b3a || b3b));
+    let (d5, b5a) = x5.overflowing_sub(r5);
+    let (d5, b5b) = d5.overflowing_sub(u64::from(b4a || b4b));
+    let (d6, b6a) = x6.overflowing_sub(r6);
+    let (d6, b6b) = d6.overflowing_sub(u64::from(b5a || b5b));
+    let _ = (b6a, b6b);
+    let mut r = [d0, d1, d2, d3, d4, d5];
+    let mut r6 = d6;
+    while r6 != 0 || (r[5], r[4], r[3], r[2], r[1], r[0]) >= (m[5], m[4], m[3], m[2], m[1], m[0]) {
+        let (d0, b0) = r[0].overflowing_sub(m[0]);
+        let (d1, b1a) = r[1].overflowing_sub(m[1]);
+        let (d1, b1b) = d1.overflowing_sub(u64::from(b0));
+        let (d2, b2a) = r[2].overflowing_sub(m[2]);
+        let (d2, b2b) = d2.overflowing_sub(u64::from(b1a || b1b));
+        let (d3, b3a) = r[3].overflowing_sub(m[3]);
+        let (d3, b3b) = d3.overflowing_sub(u64::from(b2a || b2b));
+        let (d4, b4a) = r[4].overflowing_sub(m[4]);
+        let (d4, b4b) = d4.overflowing_sub(u64::from(b3a || b3b));
+        let (d5, b5a) = r[5].overflowing_sub(m[5]);
+        let (d5, b5b) = d5.overflowing_sub(u64::from(b4a || b4b));
+        r = [d0, d1, d2, d3, d4, d5];
+        r6 = r6.wrapping_sub(u64::from(b5a || b5b));
+    }
+    r
+}
+
+// Specialized 8-limb Barrett reduction for 512-bit moduli without stack zeroing or
+// per-digit quotient stalls; top r8 terms wrap because column 9 vanishes mod B^9.
+#[inline(never)]
+pub(crate) fn barrett_reduce_8(x: &[u64], m: &[u64; 8], mu: &[u64; 9]) -> [u64; 8] {
+    debug_assert!((8..=16).contains(&x.len()));
+    let q = [
+        x[7],
+        x.get(8).copied().unwrap_or(0),
+        x.get(9).copied().unwrap_or(0),
+        x.get(10).copied().unwrap_or(0),
+        x.get(11).copied().unwrap_or(0),
+        x.get(12).copied().unwrap_or(0),
+        x.get(13).copied().unwrap_or(0),
+        x.get(14).copied().unwrap_or(0),
+        x.get(15).copied().unwrap_or(0),
+    ];
+    let (mut o0, c0) = mul_first(mu[7], q[0], 0);
+    let (mut o1, c1) = mul_first(mu[8], q[0], c0);
+    let mut o2 = c1;
+    let (lo, c) = mac(o0, mu[6], q[1], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[7], q[1], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[8], q[1], c);
+    o2 = lo;
+    let mut o3 = c;
+    let (lo, c) = mac(o0, mu[5], q[2], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[6], q[2], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[7], q[2], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[8], q[2], c);
+    o3 = lo;
+    let mut o4 = c;
+    let (lo, c) = mac(o0, mu[4], q[3], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[5], q[3], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[6], q[3], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[7], q[3], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[8], q[3], c);
+    o4 = lo;
+    let mut o5 = c;
+    let (lo, c) = mac(o0, mu[3], q[4], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[4], q[4], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[5], q[4], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[6], q[4], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[7], q[4], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[8], q[4], c);
+    o5 = lo;
+    let mut o6 = c;
+    let (lo, c) = mac(o0, mu[2], q[5], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[3], q[5], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[4], q[5], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[5], q[5], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[6], q[5], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[7], q[5], c);
+    o5 = lo;
+    let (lo, c) = mac(o6, mu[8], q[5], c);
+    o6 = lo;
+    let mut o7 = c;
+    let (lo, c) = mac(o0, mu[1], q[6], 0);
+    o0 = lo;
+    let (lo, c) = mac(o1, mu[2], q[6], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[3], q[6], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[4], q[6], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[5], q[6], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[6], q[6], c);
+    o5 = lo;
+    let (lo, c) = mac(o6, mu[7], q[6], c);
+    o6 = lo;
+    let (lo, c) = mac(o7, mu[8], q[6], c);
+    o7 = lo;
+    let mut o8 = c;
+    let (_, c) = mac(o0, mu[0], q[7], 0);
+    let (lo, c) = mac(o1, mu[1], q[7], c);
+    o1 = lo;
+    let (lo, c) = mac(o2, mu[2], q[7], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[3], q[7], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[4], q[7], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[5], q[7], c);
+    o5 = lo;
+    let (lo, c) = mac(o6, mu[6], q[7], c);
+    o6 = lo;
+    let (lo, c) = mac(o7, mu[7], q[7], c);
+    o7 = lo;
+    let (lo, c) = mac(o8, mu[8], q[7], c);
+    o8 = lo;
+    let mut o9 = c;
+    let (_, c) = mac(o1, mu[0], q[8], 0);
+    let (lo, c) = mac(o2, mu[1], q[8], c);
+    o2 = lo;
+    let (lo, c) = mac(o3, mu[2], q[8], c);
+    o3 = lo;
+    let (lo, c) = mac(o4, mu[3], q[8], c);
+    o4 = lo;
+    let (lo, c) = mac(o5, mu[4], q[8], c);
+    o5 = lo;
+    let (lo, c) = mac(o6, mu[5], q[8], c);
+    o6 = lo;
+    let (lo, c) = mac(o7, mu[6], q[8], c);
+    o7 = lo;
+    let (lo, c) = mac(o8, mu[7], q[8], c);
+    o8 = lo;
+    let (lo, c) = mac(o9, mu[8], q[8], c);
+    o9 = lo;
+    let o10 = c;
+    let a0 = o2;
+    let a1 = o3;
+    let a2 = o4;
+    let a3 = o5;
+    let a4 = o6;
+    let a5 = o7;
+    let a6 = o8;
+    let a7 = o9;
+    let a8 = o10;
+    let (r0, c) = mul_first(m[0], a0, 0);
+    let (mut r1, c) = mul_first(m[1], a0, c);
+    let (mut r2, c) = mul_first(m[2], a0, c);
+    let (mut r3, c) = mul_first(m[3], a0, c);
+    let (mut r4, c) = mul_first(m[4], a0, c);
+    let (mut r5, c) = mul_first(m[5], a0, c);
+    let (mut r6, c) = mul_first(m[6], a0, c);
+    let (mut r7, c) = mul_first(m[7], a0, c);
+    let mut r8 = c;
+    let (lo, c) = mac(r1, m[0], a1, 0);
+    r1 = lo;
+    let (lo, c) = mac(r2, m[1], a1, c);
+    r2 = lo;
+    let (lo, c) = mac(r3, m[2], a1, c);
+    r3 = lo;
+    let (lo, c) = mac(r4, m[3], a1, c);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[4], a1, c);
+    r5 = lo;
+    let (lo, c) = mac(r6, m[5], a1, c);
+    r6 = lo;
+    let (lo, c) = mac(r7, m[6], a1, c);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[7].wrapping_mul(a1)).wrapping_add(c);
+    let (lo, c) = mac(r2, m[0], a2, 0);
+    r2 = lo;
+    let (lo, c) = mac(r3, m[1], a2, c);
+    r3 = lo;
+    let (lo, c) = mac(r4, m[2], a2, c);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[3], a2, c);
+    r5 = lo;
+    let (lo, c) = mac(r6, m[4], a2, c);
+    r6 = lo;
+    let (lo, c) = mac(r7, m[5], a2, c);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[6].wrapping_mul(a2)).wrapping_add(c);
+    let (lo, c) = mac(r3, m[0], a3, 0);
+    r3 = lo;
+    let (lo, c) = mac(r4, m[1], a3, c);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[2], a3, c);
+    r5 = lo;
+    let (lo, c) = mac(r6, m[3], a3, c);
+    r6 = lo;
+    let (lo, c) = mac(r7, m[4], a3, c);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[5].wrapping_mul(a3)).wrapping_add(c);
+    let (lo, c) = mac(r4, m[0], a4, 0);
+    r4 = lo;
+    let (lo, c) = mac(r5, m[1], a4, c);
+    r5 = lo;
+    let (lo, c) = mac(r6, m[2], a4, c);
+    r6 = lo;
+    let (lo, c) = mac(r7, m[3], a4, c);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[4].wrapping_mul(a4)).wrapping_add(c);
+    let (lo, c) = mac(r5, m[0], a5, 0);
+    r5 = lo;
+    let (lo, c) = mac(r6, m[1], a5, c);
+    r6 = lo;
+    let (lo, c) = mac(r7, m[2], a5, c);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[3].wrapping_mul(a5)).wrapping_add(c);
+    let (lo, c) = mac(r6, m[0], a6, 0);
+    r6 = lo;
+    let (lo, c) = mac(r7, m[1], a6, c);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[2].wrapping_mul(a6)).wrapping_add(c);
+    let (lo, c) = mac(r7, m[0], a7, 0);
+    r7 = lo;
+    r8 = r8.wrapping_add(m[1].wrapping_mul(a7)).wrapping_add(c);
+    r8 = r8.wrapping_add(m[0].wrapping_mul(a8));
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+    let x4 = x[4];
+    let x5 = x[5];
+    let x6 = x[6];
+    let x7 = x[7];
+    let x8 = x.get(8).copied().unwrap_or(0);
+    let (d0, b0) = x0.overflowing_sub(r0);
+    let (d1, b1a) = x1.overflowing_sub(r1);
+    let (d1, b1b) = d1.overflowing_sub(u64::from(b0));
+    let (d2, b2a) = x2.overflowing_sub(r2);
+    let (d2, b2b) = d2.overflowing_sub(u64::from(b1a || b1b));
+    let (d3, b3a) = x3.overflowing_sub(r3);
+    let (d3, b3b) = d3.overflowing_sub(u64::from(b2a || b2b));
+    let (d4, b4a) = x4.overflowing_sub(r4);
+    let (d4, b4b) = d4.overflowing_sub(u64::from(b3a || b3b));
+    let (d5, b5a) = x5.overflowing_sub(r5);
+    let (d5, b5b) = d5.overflowing_sub(u64::from(b4a || b4b));
+    let (d6, b6a) = x6.overflowing_sub(r6);
+    let (d6, b6b) = d6.overflowing_sub(u64::from(b5a || b5b));
+    let (d7, b7a) = x7.overflowing_sub(r7);
+    let (d7, b7b) = d7.overflowing_sub(u64::from(b6a || b6b));
+    let (d8, b8a) = x8.overflowing_sub(r8);
+    let (d8, b8b) = d8.overflowing_sub(u64::from(b7a || b7b));
+    let _ = (b8a, b8b);
+    let mut r = [d0, d1, d2, d3, d4, d5, d6, d7];
+    let mut r8 = d8;
+    while r8 != 0
+        || (r[7], r[6], r[5], r[4], r[3], r[2], r[1], r[0])
+            >= (m[7], m[6], m[5], m[4], m[3], m[2], m[1], m[0])
+    {
+        let (d0, b0) = r[0].overflowing_sub(m[0]);
+        let (d1, b1a) = r[1].overflowing_sub(m[1]);
+        let (d1, b1b) = d1.overflowing_sub(u64::from(b0));
+        let (d2, b2a) = r[2].overflowing_sub(m[2]);
+        let (d2, b2b) = d2.overflowing_sub(u64::from(b1a || b1b));
+        let (d3, b3a) = r[3].overflowing_sub(m[3]);
+        let (d3, b3b) = d3.overflowing_sub(u64::from(b2a || b2b));
+        let (d4, b4a) = r[4].overflowing_sub(m[4]);
+        let (d4, b4b) = d4.overflowing_sub(u64::from(b3a || b3b));
+        let (d5, b5a) = r[5].overflowing_sub(m[5]);
+        let (d5, b5b) = d5.overflowing_sub(u64::from(b4a || b4b));
+        let (d6, b6a) = r[6].overflowing_sub(m[6]);
+        let (d6, b6b) = d6.overflowing_sub(u64::from(b5a || b5b));
+        let (d7, b7a) = r[7].overflowing_sub(m[7]);
+        let (d7, b7b) = d7.overflowing_sub(u64::from(b6a || b6b));
+        r = [d0, d1, d2, d3, d4, d5, d6, d7];
+        r8 = r8.wrapping_sub(u64::from(b7a || b7b));
+    }
+    r
+}
