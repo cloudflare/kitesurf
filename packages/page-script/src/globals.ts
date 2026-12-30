@@ -2138,6 +2138,7 @@ export function installGlobals(
     if (built.HTMLElement) globalThis.HTMLElement = built.HTMLElement;
     if (built.Node) globalThis.Node = built.Node;
     if (built.Window) globalThis.Window = built.Window;
+    if (built.Navigator) globalThis.Navigator = built.Navigator;
     if (built.ModelContext) globalThis.ModelContext = built.ModelContext;
     if (built.Tool) Reflect.set(globalThis, "Tool", built.Tool);
     if (built.ToolActivatedEvent)
@@ -4806,7 +4807,7 @@ export function installGlobals(
     }
     try {
       const URLConstructor: any = ksGlobal.URL;
-      if (URLConstructor && typeof URLConstructor.createObjectURL === "function") {
+      if (URLConstructor) {
         // An opaque document's blobs carry its opaque origin, so their URLs serialize as
         // blob:null/<uuid> and no other document can resolve them.
         const blobOrigin = state.documentOrigin === "" ? "null" : state.documentOrigin;

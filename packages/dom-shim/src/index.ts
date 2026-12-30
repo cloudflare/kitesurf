@@ -865,7 +865,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   cache.set(DOCUMENT_ID, document);
   setDocumentImpl(document);
 
-  const { window, Window } = installWindow(document);
+  const { window, Window, Navigator } = installWindow(document);
   Object.setPrototypeOf(Window.prototype, KsEventTarget.prototype);
   installNamedPropertiesObject();
   const startupScan: KsStartupScan = dom.startupScan();
@@ -893,6 +893,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       all: ALL_EVENT_HANDLERS,
     },
     Window,
+    Navigator,
     Event: KsEvent,
     CustomEvent: KsCustomEvent,
     SubmitEvent: KsSubmitEvent,

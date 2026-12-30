@@ -793,7 +793,7 @@ function buildWindow(document: DocumentImpl) {
     },
   };
 
-  const navigator = {
+  const navigatorValues: Record<string, unknown> = {
     userAgent: (opts && typeof opts.userAgent === "string" && opts.userAgent) || "Kitesurf/0.0.1",
     appName: "Kitesurf",
     appVersion: "0.0.1",
@@ -802,11 +802,36 @@ function buildWindow(document: DocumentImpl) {
     languages: ["en-US", "en"],
     onLine: true,
     cookieEnabled: false,
-    sendBeacon(url: string, _data?: string | object | null) {
+    appCodeName: "Mozilla",
+    product: "Gecko",
+    productSub: "20030107",
+    vendor: "Google Inc.",
+    vendorSub: "",
+  };
+  class Navigator {
+    declare userAgent: string;
+  }
+  for (const [name, value] of Object.entries(navigatorValues)) {
+    Object.defineProperty(Navigator.prototype, name, {
+      configurable: true,
+      enumerable: true,
+      get: () => value,
+    });
+  }
+  Object.defineProperty(Navigator.prototype, "sendBeacon", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: function sendBeacon(url: string, _data?: string | object | null) {
       new HistoryURL(url, getCurrentUrl());
       return true;
     },
-  };
+  });
+  Object.defineProperty(Navigator.prototype, Symbol.toStringTag, {
+    value: "Navigator",
+    configurable: true,
+  });
+  const navigator = new Navigator();
 
   const windowLiteral = {
     get navigator() {
@@ -1849,7 +1874,7 @@ function buildWindow(document: DocumentImpl) {
   setWindowObj(windowObj);
   setWindowProxy(window);
 
-  return { window, windowObj, Window };
+  return { window, windowObj, Window, Navigator };
 }
 
 // The HTML named properties object sits between the global and its prototype, the slot Blink's
