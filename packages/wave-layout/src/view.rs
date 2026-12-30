@@ -578,6 +578,12 @@ impl<'a> LayoutView<'a> {
             || matches!(fragment.payload(), FragmentPayload::LineRange { .. })
     }
 
+    /// Counts the changes to the line payloads of the tree, which a reshape bumps.
+    #[inline]
+    pub fn line_epoch(self) -> u32 {
+        self.fragments.line_epoch()
+    }
+
     /// The pseudo-element that generated `piece`'s box or wraps it.
     #[inline]
     pub fn generating_pseudo(self, piece: Piece) -> Option<PseudoSource> {

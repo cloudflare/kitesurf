@@ -298,6 +298,7 @@ struct CachedLines {
     box_id: Option<BoxId>,
     node: Option<NodeId>,
     rect: Option<PhysicalRect>,
+    line_epoch: u32,
     facts: LineFacts,
 }
 
@@ -329,7 +330,7 @@ impl BandClips {
     }
 
     /// Reuse one piece's line geometry across every band query, rebuilding it when the piece
-    /// changes or while its text is evicted.
+    /// changes, its lines are reshaped, or while its text is evicted.
     fn with_line_facts<R>(
         &self,
         view: LayoutView<'_>,
@@ -342,10 +343,15 @@ impl BandClips {
         let box_id = view.box_id(piece);
         let node = view.node(piece);
         let rect = view.border_box(piece).map(|Rounded(rect)| rect);
+        let line_epoch = view.line_epoch();
         {
             let cache = self.line_cache.borrow();
             if let Some(cached) = cache.get(&piece.index()) {
-                if cached.box_id == box_id && cached.node == node && cached.rect == rect {
+                if cached.box_id == box_id
+                    && cached.node == node
+                    && cached.rect == rect
+                    && cached.line_epoch == line_epoch
+                {
                     return visit(Some(&cached.facts));
                 }
             }
@@ -358,6 +364,7 @@ impl BandClips {
                 box_id,
                 node,
                 rect,
+                line_epoch,
                 facts,
             },
         );
