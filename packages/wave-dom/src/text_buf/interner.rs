@@ -73,7 +73,7 @@ pub(super) const EMPTY: u8 = 0x80;
 /// The seven hash bits a control byte keeps for every occupied slot. They come from the low word:
 /// on wasm32 `FxHasher` gives only 32 bits, so the top of the `u64` is zero there.
 #[inline]
-fn h2(hash: u64) -> u8 {
+pub(super) fn h2(hash: u64) -> u8 {
     ((hash as u32) >> 25) as u8
 }
 
