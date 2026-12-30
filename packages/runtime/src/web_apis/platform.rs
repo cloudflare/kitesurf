@@ -9,6 +9,8 @@ use wind::error::{ErrorKind, JsError};
 use wind::heap::ObjectKind;
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
+use wind::builtins::typed_array::view::{view_parts, write_view_bytes};
+use wind::builtins::typed_array_ops::TypedArrayKind;
 use wind::vm::{
     NativeFnPtr, Vm, define_own_property, get_element, get_property, is_callable, set_element,
     set_property,
@@ -1137,24 +1139,58 @@ pub(super) fn crypto_get_random_values(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let target = arg(args, 0);
-    if !target.is_object() {
-        return Err(type_error("getRandomValues requires a typed array"));
-    }
-    let len = array_len(vm, host, target);
-    if len > 65536 {
-        return Err(JsError::new(ErrorKind::RangeError, "QuotaExceededError"));
-    }
-    for i in 0..len {
-        let r = crate::csprng_u64_js()?;
-        let value = (r & 0xFFFF_FFFF) as f64;
-        set_element(
+    let Some(parts) = target.as_object().and_then(|id| view_parts(vm, id)) else {
+        return Err(type_error(
+            "Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.",
+        ));
+    };
+    let Some(kind) = TypedArrayKind::from_code(parts.kind) else {
+        return Err(throw_dom_exception(
             vm,
             host,
-            target,
-            Value::from_i32(i as i32),
-            Value::from_number(value),
-            false,
-        )?;
+            "TypeMismatchError",
+            "Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type 'DataView', which is not an integer array type.",
+        ));
+    };
+    if kind.name().starts_with("Float") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "TypeMismatchError",
+            &format!(
+                "Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type '{}', which is not an integer array type.",
+                kind.name().strip_suffix("Array").unwrap_or(kind.name())
+            ),
+        ));
+    }
+    let byte_len = u64::from(parts.length) * u64::from(kind.elem_size());
+    if byte_len > 65536 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "QuotaExceededError",
+            &format!(
+                "Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length ({byte_len}) exceeds the number of bytes of entropy available via this API (65536)."
+            ),
+        ));
+    }
+    if byte_len == 0 {
+        return Ok(target);
+    }
+    let mut bytes = vec![0u8; byte_len as usize];
+    if !crate::csprng_bytes(&mut bytes) {
+        return Err(JsError::new(
+            ErrorKind::Error,
+            "cryptographic random source unavailable",
+        ));
+    }
+    if !write_view_bytes(vm, target, 0, &bytes) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "write failed",
+        ));
     }
     Ok(target)
 }
@@ -1165,33 +1201,7 @@ pub(super) fn crypto_random_uuid(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let a = crate::csprng_u64_js()?;
-    let b = crate::csprng_u64_js()?;
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&a.to_be_bytes());
-    bytes[8..].copy_from_slice(&b.to_be_bytes());
-    bytes[6] = (bytes[6] & 0x0F) | 0x40;
-    bytes[8] = (bytes[8] & 0x3F) | 0x80;
-    let text = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    );
-    Ok(str_value(vm, &text))
+    Ok(str_value(vm, &crate::csprng_uuid()?))
 }
 
 pub(super) fn install_crypto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {

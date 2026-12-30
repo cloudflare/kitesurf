@@ -87,14 +87,27 @@ pub(crate) fn csprng_u64() -> Option<u64> {
     csprng_bytes(&mut bytes).then(|| u64::from_le_bytes(bytes))
 }
 
-/// Draws a 64-bit security value, reporting a missing CSPRNG as a JS error.
-pub(crate) fn csprng_u64_js() -> Result<u64, JsError> {
-    csprng_u64().ok_or_else(|| {
-        JsError::new(
+pub(crate) fn csprng_uuid() -> Result<String, JsError> {
+    let mut bytes = [0u8; 16];
+    if !csprng_bytes(&mut bytes) {
+        return Err(JsError::new(
             wind::error::ErrorKind::Error,
             "cryptographic random source unavailable",
-        )
-    })
+        ));
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        for nibble in [byte >> 4, byte & 0x0F] {
+            out.push(HEX[nibble as usize] as char);
+        }
+    }
+    Ok(out)
 }
 
 /// Draws the instance hash seed from the platform CSPRNG.
@@ -2272,5 +2285,83 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
             )
             .expect("getContext");
         assert_eq!(result, "null,null");
+    }
+
+    #[test]
+    fn crypto_get_random_values_matches_chrome_typed_array_rules() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var out = [];
+                    var u8 = new Uint8Array(32);
+                    out.push(crypto.getRandomValues(u8) === u8, u8.some(function(b){ return b !== 0; }));
+                    var u16 = new Uint16Array(8);
+                    out.push(crypto.getRandomValues(u16) === u16, u16.some(function(v){ return v !== 0; }));
+                    var big = new BigInt64Array(2);
+                    out.push(crypto.getRandomValues(big) === big, typeof big[0], typeof big[1]);
+                    var zero = new Uint8Array(0); out.push(crypto.getRandomValues(zero) === zero);
+                    var ab = new ArrayBuffer(8);
+                    var detached = new Uint8Array(ab);
+                    ab.transfer();
+                    out.push(detached.length, crypto.getRandomValues(detached) === detached);
+                    function errName(fn) {
+                        try { fn(); return 'none'; } catch (e) { return e.name + ':' + e.code + ':' + (e instanceof DOMException); }
+                    }
+                    out.push(errName(function(){ crypto.getRandomValues(new Float32Array(2)); }));
+                    out.push(errName(function(){ crypto.getRandomValues(new Float64Array(1)); }));
+                    out.push(errName(function(){ crypto.getRandomValues(new DataView(new ArrayBuffer(4))); }));
+                    out.push(errName(function(){ crypto.getRandomValues(new Uint8Array(65537)); }));
+                    out.push(errName(function(){ crypto.getRandomValues(new Uint16Array(32769)); }));
+                    out.push(crypto.getRandomValues(new Uint8Array(65536)).length);
+                    out.push(errName(function(){ crypto.getRandomValues(new Array(4)); }));
+                    out.push(errName(function(){ crypto.getRandomValues({}); }));
+                    return out.join(',');
+                })()"#,
+            )
+            .expect("crypto");
+        assert_eq!(
+            result,
+            "true,true,true,true,true,bigint,bigint,true,0,true,TypeMismatchError:17:true,TypeMismatchError:17:true,TypeMismatchError:17:true,QuotaExceededError:22:true,QuotaExceededError:22:true,65536,TypeError:undefined:false,TypeError:undefined:false"
+        );
+    }
+
+    #[test]
+    fn blob_urls_use_document_origin_and_uuid_v4() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+                    var a = URL.createObjectURL(new Blob(['x']));
+                    var b = URL.createObjectURL(new Blob(['y']));
+                    return [
+                        /^blob:https:\/\/example\.test\//.test(a),
+                        uuid.test(a.slice('blob:https://example.test/'.length)),
+                        a !== b,
+                        uuid.test(crypto.randomUUID())
+                    ].join(',');
+                })()"#,
+            )
+            .expect("blob url");
+        assert_eq!(result, "true,true,true,true");
+        let metrics = engine.load_page("about:blank", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+                    var a = URL.createObjectURL(new Blob(['x']));
+                    return [/^blob:null\//.test(a), uuid.test(a.slice('blob:null/'.length))].join(',');
+                })()"#,
+            )
+            .expect("opaque blob url");
+        assert_eq!(result, "true,true");
     }
 }

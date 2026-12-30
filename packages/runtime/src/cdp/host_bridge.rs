@@ -1450,7 +1450,6 @@ fn cdp_seed_runtime(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpRes
         } else {
             mixed
         };
-        s.random_seed = s.rng_state.wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1;
     }
     if let Some(base) = date_base_ms
         && base.is_finite()

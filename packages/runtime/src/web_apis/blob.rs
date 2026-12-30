@@ -61,6 +61,11 @@ pub(super) fn blob_url_lookup(url: &str) -> Option<(String, Vec<u8>)> {
         .map(|entry| (entry.content_type.clone(), entry.bytes.clone()))
 }
 
+pub(super) fn new_blob_url() -> Result<String, JsError> {
+    let origin = with_state(|s| s.url.origin().ascii_serialization());
+    Ok(format!("blob:{origin}/{}", crate::csprng_uuid()?))
+}
+
 fn blob_create_object_url(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -81,8 +86,7 @@ fn blob_create_object_url(
     }
     let bytes = js_array_to_bytes(vm, host, bytes_val)?;
     let content_type = get_prop_str(vm, host, blob, "type");
-    let random = crate::csprng_u64_js()?;
-    let url = format!("blob:https://kitesurf.invalid/{random:016x}");
+    let url = new_blob_url()?;
     let mut store = blob_url_store();
     store.push(BlobUrlEntry {
         url: url.clone(),
