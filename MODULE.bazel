@@ -157,6 +157,7 @@ cargo_workspaces.patched(
         "stylo_taffy-0.3.0-beta.7":
             "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
         "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+        "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
         "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
         "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
         "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
