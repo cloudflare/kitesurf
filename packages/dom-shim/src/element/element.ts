@@ -2679,16 +2679,18 @@ class Element extends NodeBase implements Idl.Element {
   }
   set scrollTop(v) {
     const htmlId = dom.querySelector("html");
+    const value = Number(v);
+    const y = Number.isFinite(value) ? value : 0;
     if (this._id === htmlId) {
       const cur = scrollOffset();
-      setScrollOffset(cur.x, Number(v) || 0);
+      setScrollOffset(cur.x, y);
       return;
     }
     const info = nodeScrollInfoSafe(this._id);
     if (!info) return;
     if (info.hasBox === false) return;
     if (!info.overflowsY) return;
-    const next = Math.max(0, Math.min(Number(v) || 0, info.scrollHeight));
+    const next = Math.max(0, Math.min(y, info.scrollHeight));
     if (next === info.scrollTop) return;
     let offset: unknown = null;
     try {
@@ -2709,16 +2711,18 @@ class Element extends NodeBase implements Idl.Element {
   }
   set scrollLeft(v) {
     const htmlId = dom.querySelector("html");
+    const value = Number(v);
+    const x = Number.isFinite(value) ? value : 0;
     if (this._id === htmlId) {
       const cur = scrollOffset();
-      setScrollOffset(Number(v) || 0, cur.y);
+      setScrollOffset(x, cur.y);
       return;
     }
     const info = nodeScrollInfoSafe(this._id);
     if (!info) return;
     if (info.hasBox === false) return;
     if (!info.overflowsX) return;
-    const next = Math.max(0, Math.min(Number(v) || 0, info.scrollWidth));
+    const next = Math.max(0, Math.min(x, info.scrollWidth));
     if (next === info.scrollLeft) return;
     let offset: unknown = null;
     try {
