@@ -30,8 +30,10 @@ use super::{CallSite, instance, is_default_derived_ctor};
 mod builtin;
 mod bound;
 mod derived;
+mod field_init;
 pub(super) use bound::construct_bound_slow;
 pub(super) use derived::{DERIVED_CACHE_ENTRIES, DerivedCtorEntry, SuperCtorEntry, SuperFlatPlan};
+pub(super) use field_init::{FIELD_INIT_PLAN_ENTRIES, FieldInitPlan};
 pub(in crate::vm::call) use builtin::alloc_class0_payload;
 pub(in crate::vm::call) use builtin::construct_direct_error;
 pub(crate) use builtin::construct_native_with_shim;
@@ -922,14 +924,25 @@ fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> PackedResume {
         frame.reg_base() as usize,
         frame.reg_end() as usize,
     );
+    let Some(&object) = vm.regs.get(reg_base) else {
+        return PackedResume::NONE;
+    };
+    let probe = field_init::probe_field_init_fast(vm, closure, reg_base, instr_pc, object);
+    if let field_init::FieldInitProbe::Done(resume) = probe {
+        return resume;
+    }
     let Some(target) =
         cached_field_init_target(vm, closure).or_else(|| resolve_field_init_target(vm, closure))
     else {
         return PackedResume::NONE;
     };
-    let Some(&object) = vm.regs.get(reg_base) else {
-        return PackedResume::NONE;
-    };
+    if probe == field_init::FieldInitProbe::Miss {
+        let resume =
+            field_init::advance_field_init_plan(vm, closure, target, reg_base, instr_pc, object);
+        if resume.is_some() {
+            return resume;
+        }
+    }
     if let Some(caller) = vm.frames.get_mut(depth - 1) {
         caller.set_pc_with_upvals_len(instr_pc + 2, super::super::slot::active_upvals_len());
     }

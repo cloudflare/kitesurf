@@ -7,7 +7,10 @@ use alloc::boxed::Box;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkArena, Entry};
 use crate::value::{ChunkId, ObjectId, ShapeId};
-use super::super_call::{DERIVED_CACHE_ENTRIES, DerivedCtorEntry, SuperCtorEntry, SuperFlatPlan};
+use super::super_call::{
+    DERIVED_CACHE_ENTRIES, DerivedCtorEntry, FIELD_INIT_PLAN_ENTRIES, FieldInitPlan,
+    SuperCtorEntry, SuperFlatPlan,
+};
 use super::start::Target;
 
 const LEN: usize = 1024;
@@ -104,6 +107,7 @@ pub(crate) struct CallCache {
     derived_ctors: Option<Box<[DerivedCtorEntry; DERIVED_CACHE_ENTRIES]>>,
     super_ctors: Option<Box<[SuperCtorEntry; DERIVED_CACHE_ENTRIES]>>,
     super_flat: Option<Box<[SuperFlatPlan; DERIVED_CACHE_ENTRIES]>>,
+    field_init_plans: Option<Box<[FieldInitPlan; FIELD_INIT_PLAN_ENTRIES]>>,
 }
 
 impl CallCache {
@@ -117,6 +121,7 @@ impl CallCache {
             derived_ctors: None,
             super_ctors: None,
             super_flat: None,
+            field_init_plans: None,
         }
     }
 
@@ -131,6 +136,7 @@ impl CallCache {
             derived_ctors: None,
             super_ctors: None,
             super_flat: None,
+            field_init_plans: None,
         }
     }
 
@@ -159,6 +165,9 @@ impl CallCache {
         }
         if let Some(supers) = self.super_ctors.as_deref_mut() {
             supers.fill(SuperCtorEntry::EMPTY);
+        }
+        if let Some(plans) = self.field_init_plans.as_deref_mut() {
+            plans.fill(FieldInitPlan::EMPTY);
         }
     }
 
@@ -205,6 +214,16 @@ impl CallCache {
     pub(super) fn super_flat_mut(&mut self) -> &mut [SuperFlatPlan; DERIVED_CACHE_ENTRIES] {
         self.super_flat
             .get_or_insert_with(|| Box::new([SuperFlatPlan::EMPTY; DERIVED_CACHE_ENTRIES]))
+    }
+
+    #[inline(always)]
+    pub(super) fn field_init_plans(&self) -> Option<&[FieldInitPlan; FIELD_INIT_PLAN_ENTRIES]> {
+        self.field_init_plans.as_deref()
+    }
+
+    pub(super) fn field_init_plans_mut(&mut self) -> &mut [FieldInitPlan; FIELD_INIT_PLAN_ENTRIES] {
+        self.field_init_plans
+            .get_or_insert_with(|| Box::new([FieldInitPlan::EMPTY; FIELD_INIT_PLAN_ENTRIES]))
     }
 
     /// Drops derived constructor and `super(...)` entries targeting `proto` on slab growth.

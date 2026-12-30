@@ -55,6 +55,20 @@ pub(crate) enum IterReturn {
 #[derive(Clone, Copy)]
 pub(crate) struct PackedResume(crate::platform::OptPtrPair<Value, u32>);
 
+impl PartialEq for PackedResume {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self
+            .into_option()
+            .map(|resume| (resume.pin.regs, resume.pc));
+        let b = other
+            .into_option()
+            .map(|resume| (resume.pin.regs, resume.pc));
+        a == b
+    }
+}
+
+impl Eq for PackedResume {}
+
 impl PackedResume {
     pub(crate) const NONE: Self = Self(crate::platform::OptPtrPair::NONE);
 
