@@ -30,6 +30,8 @@ enum Kind {
     GridTemplate,
     GridLine,
     GridArea,
+    Background,
+    Font,
 }
 
 fn kind(shorthand: ShorthandId) -> Option<Kind> {
@@ -52,13 +54,17 @@ fn kind(shorthand: ShorthandId) -> Option<Kind> {
         GridTemplate => Kind::GridTemplate,
         GridColumn | GridRow => Kind::GridLine,
         GridArea => Kind::GridArea,
+        Background => Kind::Background,
+        Font => Kind::Font,
         _ => return None,
     })
 }
 
 /// Supported shorthands, largest longhand group first for `css_text`.
 pub(crate) const SUPPORTED_SHORTHANDS: &[ShorthandId] = &[
+    Font,
     Border,
+    Background,
     BorderBlock,
     BorderInline,
     Grid,
@@ -145,7 +151,12 @@ fn common_wide(values: &[&str]) -> Option<&'static str> {
 fn uses_initial_placeholder(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Line | Kind::LinePair | Kind::Border | Kind::BorderImage | Kind::Grid
+        Kind::Line
+            | Kind::LinePair
+            | Kind::Border
+            | Kind::BorderImage
+            | Kind::Grid
+            | Kind::Background
     ) || matches!(kind, Kind::ListStyle | Kind::TextDecoration)
 }
 
@@ -167,6 +178,8 @@ fn serialize(kind: Kind, values: &[&str]) -> Option<String> {
         Kind::GridTemplate => grid_template(values),
         Kind::GridLine => grid_line(values),
         Kind::GridArea => grid_area(values),
+        Kind::Background => background(values),
+        Kind::Font => font(values),
     }
 }
 
@@ -531,6 +544,96 @@ fn grid(values: &[&str]) -> Option<String> {
     }
     let auto = auto_part(auto_rows);
     Some(format!("auto-flow{dense}{auto} / {cols}"))
+}
+
+fn is_default(value: &str, default: &str) -> bool {
+    value == "initial" || value == default
+}
+
+fn background(values: &[&str]) -> Option<String> {
+    let [image, px, py, size, repeat, attach, origin, clip, color] = values else {
+        return None;
+    };
+    if values.iter().any(|value| value.contains(',')) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !is_default(image, "none") {
+        parts.push((*image).to_string());
+    }
+    if !(is_default(px, "0%") && is_default(py, "0%")) {
+        parts.push((*px).to_string());
+        parts.push((*py).to_string());
+    }
+    if !is_default(size, "auto") {
+        parts.push("/".to_string());
+        parts.push((*size).to_string());
+    }
+    if !is_default(repeat, "repeat") {
+        parts.push((*repeat).to_string());
+    }
+    if !is_default(attach, "scroll") {
+        parts.push((*attach).to_string());
+    }
+    if !(is_default(origin, "padding-box") && is_default(clip, "border-box")) {
+        parts.push((*origin).to_string());
+        if clip != origin {
+            parts.push((*clip).to_string());
+        }
+    }
+    if !is_default(color, "transparent") {
+        parts.push((*color).to_string());
+    }
+    if parts.is_empty() {
+        return Some("none".to_string());
+    }
+    Some(parts.join(" "))
+}
+
+fn font(values: &[&str]) -> Option<String> {
+    let [style, caps, ligatures, numeric, east_asian, alternates, size_adjust, language, kerning, optical, features, variations, position, emoji, weight, width, size, line, family] =
+        values
+    else {
+        return None;
+    };
+    let fixed = [
+        (*ligatures, "normal"),
+        (*numeric, "normal"),
+        (*east_asian, "normal"),
+        (*alternates, "normal"),
+        (*size_adjust, "none"),
+        (*language, "normal"),
+        (*kerning, "auto"),
+        (*optical, "auto"),
+        (*features, "normal"),
+        (*variations, "normal"),
+        (*position, "normal"),
+        (*emoji, "normal"),
+    ];
+    if fixed.iter().any(|(value, default)| value != default)
+        || *size == "initial"
+        || *family == "initial"
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (value, default) in [
+        (*style, "normal"),
+        (*caps, "normal"),
+        (*weight, "normal"),
+        (*width, "normal"),
+    ] {
+        if value != default {
+            parts.push(value.to_string());
+        }
+    }
+    parts.push((*size).to_string());
+    if *line != "normal" {
+        parts.push("/".to_string());
+        parts.push((*line).to_string());
+    }
+    parts.push((*family).to_string());
+    Some(parts.join(" "))
 }
 
 #[cfg(test)]

@@ -12,8 +12,8 @@ use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::declaration_value;
 use crate::properties::longhands_for;
 use crate::properties::{
-    expand_shorthand, lookup_property, lookup_shorthand, property_meta, shorthand_name, PropertyId,
-    ShorthandId,
+    expand_shorthand, lookup_property, lookup_shorthand, parse_css_wide, property_meta,
+    shorthand_name, PropertyId, ShorthandId,
 };
 use crate::syntax::fast_scan::is_valid_decl_name;
 use crate::syntax::parse_declaration_list;
@@ -21,7 +21,7 @@ use crate::syntax::tokenizer::{normalize_value, unescape_css};
 use crate::values::attr::validate_calls;
 
 use super::shorthand_text::{shorthand_text, SUPPORTED_SHORTHANDS};
-use super::specified_text::specified_text;
+use super::specified_text::{has_var, specified_text};
 
 /// Canonical longhand id or a case-sensitive custom property name.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,6 +33,7 @@ enum Name {
 impl Name {
     fn text(&self) -> &str {
         match self {
+            Name::Property(PropertyId::FontWidth) => "font-stretch",
             Name::Property(property) => property_meta(*property).name(),
             Name::Custom(custom) => custom.as_str(),
         }
@@ -45,6 +46,7 @@ struct Declaration {
     name: Name,
     value: String,
     important: bool,
+    pending: bool,
 }
 
 enum Target<'a> {
@@ -115,9 +117,13 @@ impl DeclarationBlock {
                 .map(|decl| Cow::Borrowed(decl.value.as_str()));
         }
         if let Some(property) = lookup_property(name) {
-            return self
-                .find_property(property)
-                .map(|decl| Cow::Borrowed(decl.value.as_str()));
+            return self.find_property(property).map(|decl| {
+                if decl.pending {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Borrowed(decl.value.as_str())
+                }
+            });
         }
         self.shorthand_value(lookup_shorthand(name)?)
     }
@@ -201,7 +207,12 @@ impl DeclarationBlock {
                 write_entry(&mut out, shorthand_name(shorthand), &text, decl.important);
                 continue;
             }
-            write_entry(&mut out, decl.name.text(), &decl.value, decl.important);
+            let value = if decl.pending {
+                ""
+            } else {
+                decl.value.as_str()
+            };
+            write_entry(&mut out, decl.name.text(), value, decl.important);
         }
         out
     }
@@ -223,13 +234,18 @@ impl DeclarationBlock {
         let longhands = longhands_for(shorthand);
         let first = self.find_property(*longhands.first()?)?;
         let important = first.important;
+        let mut pending = 0usize;
         let mut values = Vec::with_capacity(longhands.len());
         for &property in longhands {
             let decl = self.find_property(property)?;
             if decl.important != important {
                 return None;
             }
+            pending += usize::from(decl.pending);
             values.push(decl.value.as_str());
+        }
+        if pending != 0 && pending != longhands.len() {
+            return None;
         }
         shorthand_text(shorthand, &values).map(Cow::Owned)
     }
@@ -279,14 +295,14 @@ impl DeclarationBlock {
                     return false;
                 };
                 let name = Name::Custom(custom.to_string());
-                self.store(name, text.into_owned(), important, from_parse)
+                self.store(name, text.into_owned(), important, from_parse, false)
             }
             Target::Property(property) => {
                 if !valid_longhand(property, value, limits) {
                     return false;
                 }
                 let text = specified_text(property, value, limits);
-                self.store(Name::Property(property), text, important, from_parse)
+                self.store(Name::Property(property), text, important, from_parse, false)
             }
             Target::Shorthand(shorthand) => {
                 self.apply_shorthand(shorthand, value, important, limits, from_parse)
@@ -302,6 +318,7 @@ impl DeclarationBlock {
         limits: &StyleLimits,
         from_parse: bool,
     ) -> bool {
+        let pending = has_var(value, limits);
         let Some(mut expanded) = expand_shorthand(shorthand, value, limits) else {
             return false;
         };
@@ -319,22 +336,59 @@ impl DeclarationBlock {
                 .position(|&property| property == decl.property)
                 .unwrap_or(usize::MAX)
         });
+        if shorthand == ShorthandId::Font && parse_css_wide(value).is_some() {
+            const WIDE_ORDER: [PropertyId; 19] = [
+                PropertyId::FontStyle,
+                PropertyId::FontVariantLigatures,
+                PropertyId::FontVariantCaps,
+                PropertyId::FontVariantNumeric,
+                PropertyId::FontVariantEastAsian,
+                PropertyId::FontVariantAlternates,
+                PropertyId::FontVariantPosition,
+                PropertyId::FontVariantEmoji,
+                PropertyId::FontWeight,
+                PropertyId::FontWidth,
+                PropertyId::FontSize,
+                PropertyId::LineHeight,
+                PropertyId::FontFamily,
+                PropertyId::FontOpticalSizing,
+                PropertyId::FontSizeAdjust,
+                PropertyId::FontKerning,
+                PropertyId::FontFeatureSettings,
+                PropertyId::FontVariationSettings,
+                PropertyId::FontLanguageOverride,
+            ];
+            expanded.sort_by_key(|decl| {
+                WIDE_ORDER
+                    .iter()
+                    .position(|&property| property == decl.property)
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let mut changed = false;
         for decl in expanded {
             let name = Name::Property(decl.property);
             let text = specified_text(decl.property, &decl.value, limits);
-            changed |= self.store(name, text, important, from_parse);
+            changed |= self.store(name, text, important, from_parse, pending);
         }
         changed
     }
 
     /// Chrome moves a repeated declaration to the end while it parses. A set keeps the place of
     /// the old value, unless that one was important. Returns whether the block changed.
-    fn store(&mut self, name: Name, value: String, important: bool, from_parse: bool) -> bool {
+    fn store(
+        &mut self,
+        name: Name,
+        value: String,
+        important: bool,
+        from_parse: bool,
+        pending: bool,
+    ) -> bool {
         let mut decl = Declaration {
             name,
             value,
             important,
+            pending,
         };
         if let Some(at) = self.entries.iter().position(|old| old.name == decl.name) {
             let old = &self.entries[at];

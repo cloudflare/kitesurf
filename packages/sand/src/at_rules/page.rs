@@ -426,5 +426,74 @@ fn apply_margin_shorthand(
     }
 }
 
+/// Canonical CSS text of a `size` or `page-orientation` descriptor.
+pub fn descriptor_css(name: &str, value: &str) -> Option<String> {
+    match name {
+        "page-orientation" => {
+            let keyword = value.trim_ascii().to_ascii_lowercase();
+            matches!(keyword.as_str(), "upright" | "rotate-left" | "rotate-right")
+                .then_some(keyword)
+        }
+        "size" => size_css(value),
+        _ => None,
+    }
+}
+
+fn size_css(value: &str) -> Option<String> {
+    let limits = StyleLimits::default();
+    let parts: Vec<String> = value
+        .split_ascii_whitespace()
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        [one] => {
+            if *one == "auto" || size_orientation(one).is_some() {
+                return Some((*one).to_owned());
+            }
+            if let Some(paper) = paper_size(one) {
+                return Some(paper_css(paper).to_owned());
+            }
+            page_length(one, &limits).map(|_| (*one).to_owned())
+        }
+        [a, b] => {
+            if let (Some(paper), Some(orientation)) = (paper_size(a), size_orientation(b)) {
+                return Some(paper_orientation_css(paper, orientation));
+            }
+            if let (Some(paper), Some(orientation)) = (paper_size(b), size_orientation(a)) {
+                return Some(paper_orientation_css(paper, orientation));
+            }
+            if page_length(a, &limits).is_some() && page_length(b, &limits).is_some() {
+                return Some(format!("{a} {b}"));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn paper_css(paper: PaperSize) -> &'static str {
+    match paper {
+        PaperSize::A5 => "a5",
+        PaperSize::A4 => "a4",
+        PaperSize::A3 => "a3",
+        PaperSize::B5 => "b5",
+        PaperSize::B4 => "b4",
+        PaperSize::JisB5 => "jis-b5",
+        PaperSize::JisB4 => "jis-b4",
+        PaperSize::Letter => "letter",
+        PaperSize::Legal => "legal",
+        PaperSize::Ledger => "ledger",
+    }
+}
+
+fn paper_orientation_css(paper: PaperSize, orientation: PageSizeOrientation) -> String {
+    let paper = paper_css(paper);
+    if orientation == PageSizeOrientation::Portrait {
+        paper.to_owned()
+    } else {
+        format!("{paper} landscape")
+    }
+}
 #[cfg(test)]
 mod tests;

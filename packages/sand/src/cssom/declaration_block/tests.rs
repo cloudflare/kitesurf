@@ -289,3 +289,97 @@ fn matches_chrome_159_shorthand_serialization() {
         assert_eq!(block.css_text(), expected_css, "cssText of {css}");
     }
 }
+type DeclCase = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
+const CHROME_DECL_TABLE: &[DeclCase] = &[
+    (
+        "background:red",
+        "background: red;",
+        &[("background", "red"), ("background-color", "red")],
+        "background-image background-position-x background-position-y background-size background-repeat background-attachment background-origin background-clip background-color",
+    ),
+    (
+        "background:initial",
+        "background: initial;",
+        &[("background", "initial"), ("background-color", "initial")],
+        "background-image background-position-x background-position-y background-size background-repeat background-attachment background-origin background-clip background-color",
+    ),
+    (
+        "font:12px serif",
+        "font: 12px serif;",
+        &[("font", "12px serif"), ("font-stretch", "normal")],
+        "font-style font-variant-caps font-variant-ligatures font-variant-numeric font-variant-east-asian font-variant-alternates font-size-adjust font-language-override font-kerning font-optical-sizing font-feature-settings font-variation-settings font-variant-position font-variant-emoji font-weight font-stretch font-size line-height font-family",
+    ),
+    (
+        "font:initial",
+        "font: initial;",
+        &[("font", "initial"), ("font-stretch", "initial")],
+        "font-style font-variant-ligatures font-variant-caps font-variant-numeric font-variant-east-asian font-variant-alternates font-variant-position font-variant-emoji font-weight font-stretch font-size line-height font-family font-optical-sizing font-size-adjust font-kerning font-feature-settings font-variation-settings font-language-override",
+    ),
+    (
+        "font-stretch:condensed",
+        "font-stretch: condensed;",
+        &[("font-stretch", "condensed")],
+        "font-stretch",
+    ),
+    (
+        "width:calc(10px + 2em)",
+        "width: calc(2em + 10px);",
+        &[("width", "calc(2em + 10px)")],
+        "width",
+    ),
+    (
+        "grid-row:1 / 3;grid-column:2 / 4",
+        "grid-area: 1 / 2 / 3 / 4;",
+        &[
+            ("grid-row", "1 / 3"),
+            ("grid-column", "2 / 4"),
+            ("grid-area", "1 / 2 / 3 / 4"),
+        ],
+        "grid-row-start grid-row-end grid-column-start grid-column-end",
+    ),
+    (
+        "grid-area:1 / 2 / 3 / 4",
+        "grid-area: 1 / 2 / 3 / 4;",
+        &[
+            ("grid-row", "1 / 3"),
+            ("grid-column", "2 / 4"),
+            ("grid-area", "1 / 2 / 3 / 4"),
+        ],
+        "grid-row-start grid-column-start grid-row-end grid-column-end",
+    ),
+    (
+        "margin:var(--x)",
+        "margin: var(--x);",
+        &[("margin", "var(--x)"), ("margin-top", "")],
+        "margin-top margin-right margin-bottom margin-left",
+    ),
+    (
+        "margin:var(--x);margin-top:2px",
+        "margin-right: ; margin-bottom: ; margin-left: ; margin-top: 2px;",
+        &[("margin-top", "2px"), ("margin-left", "")],
+        "margin-right margin-bottom margin-left margin-top",
+    ),
+];
+
+#[test]
+fn declaration_table_matches_chrome_159() {
+    let limits = limits();
+    for (css, expected_css, props, expected_items) in CHROME_DECL_TABLE {
+        let block = DeclarationBlock::parse(css, &limits);
+        for (name, expected) in *props {
+            let actual = block.value(name).unwrap_or_default();
+            assert_eq!(actual, *expected, "{name} in {css}");
+        }
+        let items: Vec<&str> = (0..block.len())
+            .map(|index| block.item(index).unwrap_or(""))
+            .collect();
+        assert_eq!(items.join(" "), *expected_items, "items of {css}");
+        assert_eq!(block.css_text(), *expected_css, "cssText of {css}");
+    }
+}

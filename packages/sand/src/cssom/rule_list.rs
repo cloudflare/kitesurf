@@ -6,11 +6,16 @@
 
 use std::fmt::Write;
 
+use crate::at_rules::descriptors::{DescriptorBlock, DescriptorKind};
+use crate::at_rules::page;
+use crate::computed::shapes::{split_tokens, Sep};
+use crate::cssom::declaration_block::DeclarationBlock;
 use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::declaration_value;
 use crate::selectors::parse_selector_list;
-use crate::syntax::tokenizer::{normalize_value, unescape_css};
-use crate::syntax::{parse_stylesheet, AtRule, Rule, StyleRule, Stylesheet};
+use crate::syntax::tokenizer::{normalize_value, tokenize, unescape_css};
+use crate::syntax::{parse_stylesheet, AtRule, Rule, StyleRule, Stylesheet, TokenKind};
+use crate::values::color::serialize::push_f32_css;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -190,7 +195,7 @@ fn block_text(head: &str, declarations: &str, rules: &RuleList) -> String {
     }
     for rule in &rules.0 {
         out.push_str("\n  ");
-        out.push_str(&rule.css_text().replace('\n', "\n  "));
+        out.push_str(&rule.css_text());
     }
     out.push_str("\n}");
     out
@@ -207,7 +212,7 @@ fn at_text(keyword: &str, prelude: &str, block: &RuleBlock) -> String {
             let mut out = format!("{head} {{ \n");
             for rule in &rules.0 {
                 out.push_str("  ");
-                out.push_str(&rule.css_text().replace('\n', "\n  "));
+                out.push_str(&rule.css_text());
                 out.push('\n');
             }
             out.push('}');
@@ -315,26 +320,26 @@ fn convert_style(
     mode: Mode,
 ) -> Option<CssRule> {
     let mut selector = style.selector_span.slice(src).trim().to_owned();
-    if mode == Mode::NestedStyle && !selector.contains('&') {
-        selector = format!("& {selector}");
+    if mode == Mode::NestedStyle {
+        selector = nest_selector(&selector, limits);
     }
     if mode == Mode::Keyframes {
-        selector = keyframe_selector(&selector);
+        selector = keyframe_selector(&selector, limits)?;
     }
     if mode != Mode::Keyframes && parse_selector_list(&selector, limits).is_err() {
         return None;
     }
-    let mut declarations = decl_text(src, sheet, style.decl_start, style.decl_len, limits);
+    let mut raw_decls = raw_decl_text(src, sheet, style.decl_start, style.decl_len);
     let mut nested = RuleList::default();
     for child in &style.nested_rules {
         match child {
             Rule::Style(inner) if inner.selector_span.is_empty() => {
-                let more = decl_text(src, sheet, inner.decl_start, inner.decl_len, limits);
+                let more = raw_decl_text(src, sheet, inner.decl_start, inner.decl_len);
                 if !more.is_empty() {
-                    if !declarations.is_empty() {
-                        declarations.push(' ');
+                    if !raw_decls.is_empty() {
+                        raw_decls.push(' ');
                     }
-                    declarations.push_str(&more);
+                    raw_decls.push_str(&more);
                 }
             }
             Rule::Style(inner) => {
@@ -347,6 +352,11 @@ fn convert_style(
             }
         }
     }
+    let declarations = if raw_decls.is_empty() {
+        String::new()
+    } else {
+        DeclarationBlock::parse(&raw_decls, limits).css_text()
+    };
     let (source_line, source_column) = line_column(src, style.selector_span.start as usize);
     Some(CssRule::Style {
         selector,
@@ -375,17 +385,16 @@ fn convert_at(
             child,
         )))
     };
-    let decl_block = || -> Option<RuleBlock> {
-        at.block_span?;
-        let text = decl_text(src, sheet, at.decl_start, at.decl_len, limits);
-        Some(RuleBlock::Text(text))
-    };
     let name = at.name_span.slice(src).trim().to_owned();
-    let prelude = at.prelude_span.slice(src).trim().to_owned();
+    let raw_prelude = at.prelude_span.slice(src).trim().to_owned();
     let child = if mode == Mode::NestedStyle {
         Mode::NestedStyle
     } else {
         Mode::Nested
+    };
+    let decl = |text: String| -> Option<RuleBlock> {
+        at.block_span?;
+        Some(RuleBlock::Text(text))
     };
     let (kind, block) = match name.to_ascii_lowercase().as_str() {
         "@media" => (Media, rules_block(child)?),
@@ -396,15 +405,50 @@ fn convert_at(
         "@scope" => (Scope, rules_block(child)?),
         "@starting-style" => (StartingStyle, rules_block(child)?),
         "@keyframes" => (Keyframes, rules_block(Mode::Keyframes)?),
-        "@font-face" => (FontFace, decl_block()?),
-        "@page" => (Page, decl_block()?),
-        "@property" => (Property, decl_block()?),
-        "@counter-style" => (CounterStyle, decl_block()?),
+        "@font-face" => (
+            FontFace,
+            decl(descriptor_text(DescriptorKind::FontFace, src, sheet, at))?,
+        ),
+        "@page" => (
+            Page,
+            decl(page_decl_text(
+                src,
+                sheet,
+                at.decl_start,
+                at.decl_len,
+                limits,
+            ))?,
+        ),
+        "@property" => (
+            Property,
+            decl(plain_decl_text(
+                src,
+                sheet,
+                at.decl_start,
+                at.decl_len,
+                limits,
+            ))?,
+        ),
+        "@counter-style" => (
+            CounterStyle,
+            decl(plain_decl_text(
+                src,
+                sheet,
+                at.decl_start,
+                at.decl_len,
+                limits,
+            ))?,
+        ),
         "@namespace" if mode != Mode::Top => return None,
         "@import" if mode != Mode::Top => return None,
         "@namespace" if at.block_span.is_none() => (Namespace, RuleBlock::None),
         "@import" if at.block_span.is_none() => (Import, RuleBlock::None),
         _ => return None,
+    };
+    let prelude = match kind {
+        LayerStatement => normalize_layer_list(&raw_prelude),
+        Media | Container => normalize_query_prelude(&raw_prelude, limits),
+        _ => raw_prelude,
     };
     Some(CssRule::At {
         kind,
@@ -413,7 +457,35 @@ fn convert_at(
     })
 }
 
-fn decl_text(src: &str, sheet: &Stylesheet, start: u32, len: u32, limits: &StyleLimits) -> String {
+fn raw_decl_text(src: &str, sheet: &Stylesheet, start: u32, len: u32) -> String {
+    let raw = sheet.decls.get(start as usize..).unwrap_or(&[]);
+    let raw = &raw[..(len as usize).min(raw.len())];
+    raw.iter()
+        .filter_map(|decl| {
+            let name = unescape_css(decl.name_span.slice(src).trim());
+            let value = decl.value_span.slice(src).trim();
+            if value.is_empty() {
+                return None;
+            }
+            let important = if decl.important { " !important" } else { "" };
+            Some(format!("{name}: {value}{important};"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn descriptor_text(kind: DescriptorKind, src: &str, sheet: &Stylesheet, at: &AtRule) -> String {
+    let raw = raw_decl_text(src, sheet, at.decl_start, at.decl_len);
+    DescriptorBlock::parse(kind, &raw).css_text()
+}
+
+fn plain_decl_text(
+    src: &str,
+    sheet: &Stylesheet,
+    start: u32,
+    len: u32,
+    limits: &StyleLimits,
+) -> String {
     let raw = sheet.decls.get(start as usize..).unwrap_or(&[]);
     let raw = &raw[..(len as usize).min(raw.len())];
     raw.iter()
@@ -432,15 +504,194 @@ fn decl_text(src: &str, sheet: &Stylesheet, start: u32, len: u32, limits: &Style
         .join(" ")
 }
 
-fn keyframe_selector(text: &str) -> String {
-    text.split(',')
-        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
-            "from" => "0%".to_owned(),
-            "to" => "100%".to_owned(),
-            _ => part.trim().to_owned(),
+fn page_decl_text(
+    src: &str,
+    sheet: &Stylesheet,
+    start: u32,
+    len: u32,
+    limits: &StyleLimits,
+) -> String {
+    let raw = sheet.decls.get(start as usize..).unwrap_or(&[]);
+    let raw = &raw[..(len as usize).min(raw.len())];
+    let mut out = String::new();
+    let mut margins = String::new();
+    for decl in raw {
+        let name = unescape_css(decl.name_span.slice(src).trim()).to_ascii_lowercase();
+        let value = decl.value_span.slice(src).trim();
+        let important = if decl.important { " !important" } else { "" };
+        if name == "margin" || name.starts_with("margin-") {
+            if !margins.is_empty() {
+                margins.push(' ');
+            }
+            let _ = write!(margins, "{name}: {value}{important};");
+            continue;
+        }
+        flush_margins(&mut out, &mut margins, limits);
+        if let Some(text) = page::descriptor_css(&name, value) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "{name}: {text}{important};");
+        }
+    }
+    flush_margins(&mut out, &mut margins, limits);
+    out
+}
+
+fn flush_margins(out: &mut String, margins: &mut String, limits: &StyleLimits) {
+    if margins.is_empty() {
+        return;
+    }
+    let text = DeclarationBlock::parse(margins, limits).css_text();
+    margins.clear();
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(&text);
+}
+
+fn nest_selector(selector: &str, limits: &StyleLimits) -> String {
+    let parts: Vec<&str> = split_tokens(selector, Sep::Comma, limits, false)
+        .map(|parts| parts.iter().copied().collect())
+        .unwrap_or_else(|| vec![selector]);
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|part| {
+            let part = part.trim();
+            if has_ampersand(part) {
+                part.to_owned()
+            } else {
+                format!("& {part}")
+            }
         })
+        .collect();
+    parts.join(", ")
+}
+
+fn has_ampersand(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (mut quote, mut i) = (0u8, 0usize);
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quote != 0 {
+            if byte == b'\\' {
+                i += 1;
+            } else if byte == quote {
+                quote = 0;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = byte;
+        } else if byte == b'&' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn normalize_layer_list(text: &str) -> String {
+    text.split(',')
+        .map(str::trim)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn normalize_query_prelude(text: &str, limits: &StyleLimits) -> String {
+    let tokens = tokenize(text, limits);
+    let mut out = String::new();
+    let mut pending = false;
+    let mut index = 0usize;
+    while let Some(token) = tokens.get(index) {
+        index += 1;
+        match token.kind {
+            TokenKind::Whitespace | TokenKind::Eof => pending = true,
+            TokenKind::Colon => {
+                trim_space(&mut out);
+                out.push(':');
+                pending = true;
+            }
+            TokenKind::Comma => {
+                trim_space(&mut out);
+                out.push(',');
+                pending = true;
+            }
+            TokenKind::Delim(ch) if matches!(ch, '<' | '>' | '=') => {
+                trim_space(&mut out);
+                if !out.is_empty() && !out.ends_with('(') {
+                    out.push(' ');
+                }
+                out.push(ch);
+                if ch != '=' {
+                    if let Some(next) = tokens.get(index) {
+                        if next.kind == TokenKind::Delim('=') && next.span.start == token.span.end {
+                            out.push('=');
+                            index += 1;
+                        }
+                    }
+                }
+                pending = true;
+            }
+            TokenKind::LParen => {
+                if pending && !out.is_empty() && !out.ends_with('(') {
+                    out.push(' ');
+                }
+                out.push('(');
+                pending = false;
+            }
+            TokenKind::RParen => {
+                trim_space(&mut out);
+                out.push(')');
+                pending = false;
+            }
+            _ => {
+                if pending && !out.is_empty() && !out.ends_with('(') {
+                    out.push(' ');
+                }
+                out.push_str(token.span.slice(text));
+                pending = false;
+            }
+        }
+    }
+    out
+}
+
+fn trim_space(out: &mut String) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+}
+
+fn keyframe_selector(text: &str, limits: &StyleLimits) -> Option<String> {
+    let parts = split_tokens(text, Sep::Comma, limits, false)?;
+    let mut out = Vec::new();
+    for part in parts.iter() {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if lower == "from" {
+            out.push("0%".to_owned());
+            continue;
+        }
+        if lower == "to" {
+            out.push("100%".to_owned());
+            continue;
+        }
+        let number = part.strip_suffix('%')?;
+        if number.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        let value: f32 = number.parse().ok()?;
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            return None;
+        }
+        let mut text = String::new();
+        push_f32_css(&mut text, value);
+        text.push('%');
+        out.push(text);
+    }
+    (!out.is_empty()).then(|| out.join(", "))
 }
 
 #[cfg(test)]

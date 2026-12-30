@@ -9,7 +9,7 @@ use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::{Component, ComponentKind, Input};
 use crate::properties::ext::value::{serialize_identifier, serialize_string};
 use crate::properties::{property_meta, PropertyId, ValueGrammar};
-use crate::syntax::tokenizer::{unescape_css, with_tokens};
+use crate::syntax::tokenizer::{tokenize, unescape_css, with_tokens};
 use crate::syntax::TokenKind;
 use crate::values::calc::{parse_length_or_pct_tree, CalcLength, EvalContext};
 use crate::values::color::serialize::{push_f32_css, push_i32};
@@ -175,11 +175,23 @@ impl<'a> Writer<'a> {
     }
 
     fn calc_text(&mut self, text: &str) {
+        if let Some(canonical) = specified_math_text(text, self.limits) {
+            self.out.push_str(&canonical);
+            return;
+        }
         let eval = EvalContext::default();
         match parse_length_or_pct_tree(text, &eval, self.limits) {
             Some(CalcLength::Expr(node)) => self.out.push_str(&fmt_calc(&node)),
-            Some(CalcLength::Px(px)) => self.suffix(px, "px"),
-            Some(CalcLength::Pct(pct)) => self.suffix(pct, "%"),
+            Some(CalcLength::Px(px)) => {
+                self.out.push_str("calc(");
+                self.suffix(px, "px");
+                self.out.push(')');
+            }
+            Some(CalcLength::Pct(pct)) => {
+                self.out.push_str("calc(");
+                self.suffix(pct, "%");
+                self.out.push(')');
+            }
             Some(CalcLength::Calc { px, pct }) => {
                 write_calc(px, pct, &mut self.out);
             }
@@ -188,7 +200,106 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn has_var(value: &str, limits: &StyleLimits) -> bool {
+/// Canonical text of calc() with relative units kept as written.
+fn specified_math_text(text: &str, limits: &StyleLimits) -> Option<String> {
+    let open = text.find('(')?;
+    let close = text.strip_suffix(')')?;
+    let name = text.get(..open)?.trim_ascii().to_ascii_lowercase();
+    if name != "calc" {
+        return None;
+    }
+    let inner = close.get(open + 1..)?;
+    let terms = calc_terms(inner, limits)?;
+    Some(format!("calc({})", format_terms(&terms)?))
+}
+
+fn calc_terms(text: &str, limits: &StyleLimits) -> Option<Vec<(f32, String)>> {
+    let mut terms: Vec<(f32, String)> = Vec::new();
+    let (mut sign, mut need_term) = (1.0f32, true);
+    for token in tokenize(text, limits) {
+        match token.kind {
+            TokenKind::Whitespace | TokenKind::Eof => continue,
+            TokenKind::Delim('+') | TokenKind::Delim('-') if !need_term => {
+                sign = if matches!(token.kind, TokenKind::Delim('-')) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                need_term = true;
+                continue;
+            }
+            _ if !need_term => return None,
+            TokenKind::Number { value, .. } => add_term(&mut terms, value * sign, ""),
+            TokenKind::Percentage(value) => add_term(&mut terms, value * sign, "%"),
+            TokenKind::Dimension {
+                value,
+                unit_start,
+                unit_end,
+            } => {
+                let unit = text
+                    .get(unit_start as usize..unit_end as usize)?
+                    .to_ascii_lowercase();
+                add_term(&mut terms, value * sign, &unit);
+            }
+            _ => return None,
+        }
+        sign = 1.0;
+        need_term = false;
+    }
+    (!need_term && !terms.is_empty()).then_some(terms)
+}
+
+fn add_term(terms: &mut Vec<(f32, String)>, value: f32, unit: &str) {
+    if let Some((total, _)) = terms.iter_mut().find(|(_, existing)| existing == unit) {
+        *total += value;
+    } else {
+        terms.push((value, unit.to_owned()));
+    }
+}
+
+fn unit_rank(unit: &str) -> u8 {
+    match unit {
+        "%" => 0,
+        "ch" => 1,
+        "ex" => 2,
+        "cap" => 3,
+        "ic" => 4,
+        "lh" => 5,
+        "em" => 6,
+        "px" => 7,
+        "rem" => 8,
+        "vw" => 9,
+        "vh" => 10,
+        "vmin" => 11,
+        "vmax" => 12,
+        _ => 13,
+    }
+}
+
+fn format_terms(terms: &[(f32, String)]) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&(f32, String)> = terms.iter().collect();
+    sorted.sort_by_key(|(_, unit)| unit_rank(unit));
+    let mut out = String::new();
+    for (index, (value, unit)) in sorted.into_iter().enumerate() {
+        let negative = *value < 0.0;
+        let magnitude = if negative { -*value } else { *value };
+        if index == 0 {
+            if negative {
+                out.push('-');
+            }
+        } else {
+            out.push_str(if negative { " - " } else { " + " });
+        }
+        push_f32_css(&mut out, magnitude);
+        out.push_str(unit);
+    }
+    Some(out)
+}
+
+pub(crate) fn has_var(value: &str, limits: &StyleLimits) -> bool {
     with_tokens(value, limits, |tokens| {
         tokens.iter().any(|token| {
             matches!(token.kind, TokenKind::Function)
