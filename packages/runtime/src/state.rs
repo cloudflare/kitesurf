@@ -999,6 +999,20 @@ pub(crate) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     Some(base64_decode(payload))
 }
 
+fn split_origin_marker(content_type: &str) -> (String, Option<bool>) {
+    let mut parts = content_type.split(';');
+    let base = parts.next().unwrap_or("").trim();
+    // The host appends its marker, so the last one counts and not one that the server sent.
+    let clean = parts
+        .filter_map(|part| part.trim().strip_prefix("ks-origin="))
+        .next_back()
+        .map(|value| value.eq_ignore_ascii_case("clean"));
+    if clean.is_none() {
+        return (content_type.to_owned(), None);
+    }
+    (base.to_owned(), clean)
+}
+
 /// Fetches one subresource's bytes from a data URL, preloaded responses or the fetch hook.
 pub(crate) fn fetch_bytes(
     preloaded: &FxHashMap<String, FetchResponse>,
@@ -1205,12 +1219,27 @@ impl WaveWindState {
         None
     }
 
-    /// Preloads a recorded subresource, copying image/font payloads only when they are retained.
-    pub fn preload_slice(&mut self, url: &str, status: u16, content_type: &str, body: &[u8]) {
-        if self.resources.matches_preloaded(url, content_type, body) {
+    fn record_image_origin(&mut self, url: &str, content_type: &str, clean: Option<bool>) {
+        if !crate::resources::is_image_resource(url, content_type) {
             return;
         }
-        if crate::resources::is_font_resource(url, content_type) && !self.async_fetch_enabled {
+        match clean {
+            Some(clean) => self
+                .resources
+                .image_origin_clean
+                .insert(url.to_owned(), clean),
+            None => self.resources.image_origin_clean.remove(url),
+        };
+    }
+
+    /// Preloads a recorded subresource, copying image/font payloads only when they are retained.
+    pub fn preload_slice(&mut self, url: &str, status: u16, content_type: &str, body: &[u8]) {
+        let (content_type, origin_clean) = split_origin_marker(content_type);
+        self.record_image_origin(url, &content_type, origin_clean);
+        if self.resources.matches_preloaded(url, &content_type, body) {
+            return;
+        }
+        if crate::resources::is_font_resource(url, &content_type) && !self.async_fetch_enabled {
             return;
         }
         let unchanged = self.preloaded_resources.get(url).is_some_and(|r| {
@@ -1219,16 +1248,13 @@ impl WaveWindState {
         if unchanged {
             return;
         }
-        self.insert_preload(
-            url.to_owned(),
-            status,
-            content_type.to_owned(),
-            body.to_vec(),
-        );
+        self.insert_preload(url.to_owned(), status, content_type, body.to_vec());
     }
 
     /// Stores an owned preloaded response, routing images and fonts to the resource store.
     pub fn preload_owned(&mut self, url: String, status: u16, content_type: String, body: Vec<u8>) {
+        let (content_type, origin_clean) = split_origin_marker(&content_type);
+        self.record_image_origin(&url, &content_type, origin_clean);
         self.insert_preload(url, status, content_type, body);
     }
 

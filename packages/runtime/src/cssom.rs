@@ -9,7 +9,7 @@
 mod computed;
 mod extensions;
 mod font_feature_values;
-mod helpers;
+pub(crate) mod helpers;
 mod host_traps;
 mod inline_style;
 mod install;
