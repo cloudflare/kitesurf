@@ -31,6 +31,7 @@ struct StmtPos {
     single: bool,
     allow_annex_b_fn: bool,
     allow_labelled_fn: bool,
+    in_case_clause: bool,
 }
 
 impl StmtPos {
@@ -38,21 +39,31 @@ impl StmtPos {
         single: false,
         allow_annex_b_fn: false,
         allow_labelled_fn: false,
+        in_case_clause: false,
+    };
+    const CASE_CLAUSE: Self = Self {
+        single: false,
+        allow_annex_b_fn: false,
+        allow_labelled_fn: false,
+        in_case_clause: true,
     };
     const SINGLE: Self = Self {
         single: true,
         allow_annex_b_fn: false,
         allow_labelled_fn: false,
+        in_case_clause: false,
     };
     const IF_CLAUSE: Self = Self {
         single: true,
         allow_annex_b_fn: true,
         allow_labelled_fn: false,
+        in_case_clause: false,
     };
     const LABEL_BODY: Self = Self {
         single: true,
         allow_annex_b_fn: true,
         allow_labelled_fn: true,
+        in_case_clause: false,
     };
 }
 
@@ -251,7 +262,7 @@ impl Parser<'_> {
     }
 
     fn parse_ident_statement(&mut self, start: u32, pos: StmtPos) -> Result<StmtId, JsError> {
-        if let Some(stmt) = self.try_parse_using_statement(pos.single)? {
+        if let Some(stmt) = self.try_parse_using_statement(pos.single, pos.in_case_clause)? {
             return Ok(stmt);
         }
         if self.at_contextual("let") && self.let_starts_declaration()? {
@@ -504,7 +515,7 @@ impl Parser<'_> {
                 && !self.at_kw(Kw::Default)
                 && !self.at_eof()
             {
-                consequent.push(self.parse_statement(false)?);
+                consequent.push(self.parse_statement_pos(StmtPos::CASE_CLAUSE)?);
             }
             let range = self.arena.append_stmts(&consequent);
             cases.push(super::ast::SwitchCase {

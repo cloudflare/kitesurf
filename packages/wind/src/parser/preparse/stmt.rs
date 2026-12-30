@@ -455,6 +455,8 @@ impl Parser<'_> {
         }
         let refs_mark = self.lazy_refs_len();
         let mut hlex: SmallVec<[BoundName; 8]> = SmallVec::new();
+        // Defer `using` and `await using` loop heads to the full parser so their contextual
+        // grammar rules and early errors stay in one place, matching `pp_ident_stmt`.
         let mode = if self.at_kw(Kw::Var) {
             if !self.pp_bump(pp) {
                 return false;
@@ -478,6 +480,18 @@ impl Parser<'_> {
                 Some(BindMode::Let)
             } else {
                 None
+            }
+        } else if self.at_contextual("using") {
+            match self.using_starts_declaration(true) {
+                Ok(true) => return false,
+                Ok(false) => None,
+                Err(err) => return pp.fail_false(err),
+            }
+        } else if self.at_contextual("await") {
+            match self.await_using_starts_declaration() {
+                Ok(true) => return false,
+                Ok(false) => None,
+                Err(err) => return pp.fail_false(err),
             }
         } else {
             None
