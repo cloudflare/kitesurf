@@ -604,6 +604,22 @@ fn shared_eval_slots_reuse_freed_indices() {
 }
 
 #[test]
+fn alloc_short_inline_clears_compound_bit_on_reuse() {
+    let mut arena = StringArena::new();
+    let a = StringId(1 + u32::from(b'a'));
+    let b = StringId(1 + u32::from(b'b'));
+    let rope = arena.rope(a, b);
+    let rope_raw = StringArena::raw(rope).expect("dynamic");
+    assert!(arena.compound.contains(rope_raw));
+    arena.dynamic.begin_collection(true, |_, _| {});
+    assert_eq!(arena.sweep(true, drop), 1);
+    let reused = arena.alloc_short_inline(*b"a+b-c\0\0\0\0\0\0\0", 5);
+    assert_eq!(reused, rope);
+    assert_eq!(arena.ascii_text(reused), Some("a+b-c"));
+    assert!(!arena.compound.contains(rope_raw));
+}
+
+#[test]
 fn alloc_short_words_handles_static_short_and_reused_slots() {
     let mut arena = StringArena::new();
     assert_eq!(arena.alloc_short_words(0, 0, 0), StringId::EMPTY);

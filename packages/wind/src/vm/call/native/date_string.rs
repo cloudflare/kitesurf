@@ -135,7 +135,11 @@ pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Valu
         else {
             return Value::EMPTY;
         };
-        if vm.charge_work(work).is_err() {
+        if work > 0 && work <= u64::from(u32::MAX) {
+            if !vm.try_charge_work(work as u32) {
+                return Value::EMPTY;
+            }
+        } else if vm.charge_work(work).is_err() {
             return Value::EMPTY;
         }
         return Value::from_string(result);

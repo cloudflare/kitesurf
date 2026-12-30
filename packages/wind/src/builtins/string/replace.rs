@@ -13,7 +13,7 @@ use super::string_ops;
 use crate::builtins::{R, err, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
-use crate::string::{SHORT_ASCII, StringArena, Text, TextBuilder};
+use crate::string::{JsStringData, SHORT_ASCII, StringArena, Text, TextBuilder};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
@@ -91,19 +91,70 @@ fn flat_latin1(strings: &StringArena, id: StringId) -> Option<&[u8]> {
 }
 
 /// Replaces the first match for flat Latin-1 inputs with no `$` in the replacement.
-/// Short ASCII writes inline; longer outputs allocate exact length once and copy directly.
+/// Short ASCII writes directly into a free arena slot; long outputs route out of line.
+#[inline]
 pub(crate) fn replace_first(
     strings: &mut StringArena,
     [input_id, search, template]: [StringId; 3],
 ) -> Option<(StringId, u64)> {
+    if !search.is_gc_managed()
+        && search.0 != 0
+        && !template.is_gc_managed()
+        && template.0 != 0
+        && let Some(JsStringData::AsciiShort { hi, bytes, .. }) = strings.get(input_id)
+    {
+        let repl = (template.0 - 1) as u8;
+        if repl == DOLLAR as u8 {
+            return None;
+        }
+        let target = (search.0 - 1) as u8;
+        let len = usize::from(*hi >> 4);
+        let mut at = 0usize;
+        while at < len && bytes[at] != target {
+            at += 1;
+        }
+        if at == len {
+            return Some((input_id, len as u64));
+        }
+        if len > strings.max_string_units() as usize {
+            return None;
+        }
+        let work = (len + at + 1) as u64;
+        if len == 1 {
+            return Some((StringId(u32::from(repl) + 1), work));
+        }
+        let mut out = *bytes;
+        out[at] = repl;
+        return Some((strings.alloc_short_inline(out, len as u8), work));
+    }
     let input = flat_latin1(strings, input_id)?;
     let needle = flat_latin1(strings, search)?;
     let with = flat_latin1(strings, template)?;
     if with.contains(&(DOLLAR as u8)) {
         return None;
     }
-    let Some(at) = string_ops::find_bytes(input, needle) else {
-        return Some((input_id, input.len() as u64));
+    let at = if needle.len() == 1 {
+        let target = needle[0];
+        if input.len() < 32 {
+            let mut i = 0usize;
+            while i < input.len() && input[i] != target {
+                i += 1;
+            }
+            if i == input.len() {
+                return Some((input_id, input.len() as u64));
+            }
+            i
+        } else {
+            let Some(at) = string_ops::find_byte(input, target) else {
+                return Some((input_id, input.len() as u64));
+            };
+            at
+        }
+    } else {
+        let Some(at) = string_ops::find_bytes(input, needle) else {
+            return Some((input_id, input.len() as u64));
+        };
+        at
     };
     let tail = at + needle.len();
     let out_len = input.len() - needle.len() + with.len();
@@ -120,8 +171,27 @@ pub(crate) fn replace_first(
         buf[..at].copy_from_slice(&input[..at]);
         buf[at..at + with.len()].copy_from_slice(with);
         buf[at + with.len()..out_len].copy_from_slice(&input[tail..]);
-        return Some((strings.alloc_short_ascii(buf, out_len as u8), work));
+        if out_len == 1 {
+            return Some((StringId(u32::from(buf[0]) + 1), work));
+        }
+        return Some((strings.alloc_short_inline(buf, out_len as u8), work));
     }
+    let result = replace_first_long(strings, input_id, template, at, tail, out_len, both_ascii)?;
+    Some((result, work))
+}
+
+#[inline(never)]
+fn replace_first_long(
+    strings: &mut StringArena,
+    input_id: StringId,
+    template: StringId,
+    at: usize,
+    tail: usize,
+    out_len: usize,
+    both_ascii: bool,
+) -> Option<StringId> {
+    let input = flat_latin1(strings, input_id)?;
+    let with = flat_latin1(strings, template)?;
     let mut out = Vec::new();
     if out.try_reserve_exact(out_len).is_err() {
         return None;
@@ -134,7 +204,7 @@ pub(crate) fn replace_first(
     } else {
         strings.adopt_latin1(out)
     };
-    Some((result, work))
+    Some(result)
 }
 
 /// Replaces every match for flat Latin-1 inputs with no `$` in the replacement.
