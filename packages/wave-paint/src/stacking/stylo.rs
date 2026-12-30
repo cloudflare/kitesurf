@@ -88,6 +88,25 @@ pub(crate) fn compute_style_facts(
     facts
 }
 
+/// How far above or below its ink an element draws, or `None` if a filter carries that further.
+pub(super) fn vertical_reach(cv: &ComputedValues) -> Option<f32> {
+    const BLUR_REACH: f32 = 2.5;
+    let effects = cv.get_effects();
+    if !effects.filter.0.is_empty() {
+        return None;
+    }
+    let outline = crate::style_extract::extract_outline(cv);
+    let mut reach = outline.map_or(0.0, |outline| (outline.offset + outline.width).max(0.0));
+    for shadow in effects.box_shadow.0.iter().filter(|shadow| !shadow.inset) {
+        let own = shadow.base.vertical.px().abs() + shadow.spread.px().max(0.0);
+        reach = reach.max(own + shadow.base.blur.px() * BLUR_REACH);
+    }
+    for shadow in cv.get_inherited_text().text_shadow.0.iter() {
+        reach = reach.max(shadow.vertical.px().abs() + shadow.blur.px() * BLUR_REACH);
+    }
+    Some(reach)
+}
+
 pub(super) fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
     doc.with_computed_style(node, |cv| {
         cv.get_effects().opacity < 1.0 || crate::backgrounds_text::inline_element_has_effects(cv)

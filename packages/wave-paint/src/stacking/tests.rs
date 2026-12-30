@@ -830,6 +830,51 @@ fn outline_reaching_viewport_is_kept() {
 }
 
 #[test]
+fn shadows_far_from_the_viewport_are_not_walked() {
+    use super::child_index::ChildIndex;
+    use super::PlanStyleCache;
+    use wave_layout::view::LayoutView;
+    let visited = |decoration: &str| {
+        let boxes: String = (0..50)
+            .map(|i| i * 100)
+            .map(|top| format!("<p style='position:absolute;top:{top}px;{decoration}'></p>"))
+            .collect();
+        let main = format!("<main style='position:relative'>{boxes}</main>");
+        let (doc, layout, _) = body_plan(&main);
+        let view = LayoutView::for_paint(layout.fragments());
+        let mut cache = PlanStyleCache::default();
+        let styles = crate::box_styles::BoxStyles::new(&doc, None);
+        let index = ChildIndex::build(view, Some(styles), &mut cache);
+        let main = view.piece(fragment_for(&doc, &layout, "main"));
+        let mut visited = 0;
+        index.parents[&main].visit_rev(0.0, 100.0, |_| visited += 1);
+        visited
+    };
+    let plain = visited("margin:0;height:10px");
+    assert_eq!(
+        visited("margin:0;height:10px;box-shadow:0 1px 3px red"),
+        plain
+    );
+    assert_eq!(
+        visited("margin:0;height:10px;box-shadow:0 -205px red"),
+        plain + 2
+    );
+    assert_eq!(
+        visited("margin:0;height:10px;box-shadow:0 0 0 105px red"),
+        plain + 1
+    );
+    assert_eq!(
+        visited("margin:0;height:10px;box-shadow:0 0 42px red"),
+        plain + 1
+    );
+    assert_eq!(
+        visited("margin:0;height:10px;box-shadow:inset 0 -205px red"),
+        plain
+    );
+    assert_eq!(visited("margin:0;height:10px;filter:blur(1px)"), 50);
+}
+
+#[test]
 fn one_screen_page_keeps_small_entry_list() {
     let boxes: String = (0..12)
         .map(|i| {

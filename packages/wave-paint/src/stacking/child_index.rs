@@ -8,7 +8,7 @@ use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use wave_layout::FragmentId;
 use crate::box_styles::BoxStyles;
-use super::stylo::FACT_HAS_OUTLINE;
+use super::stylo::{vertical_reach, FACT_HAS_OUTLINE};
 use super::{
     compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
     PLAN_STYLE_CACHE_ENTRIES,
@@ -261,11 +261,11 @@ impl Frame {
         let transformed = ancestor_transformed || facts.transform.is_some();
         let moving = transformed || facts.is_fixed_position || facts.is_sticky || facts.is_anchored;
         let style = style_facts(walk, id);
-        let reach = style.is_some_and(|f| f & FACT_REACHES_OUT != 0);
-        let outline = if style.is_some_and(|f| f & FACT_HAS_OUTLINE != 0) {
-            outline_reach(walk, id)
+        let reaches = style.is_some_and(|f| f & (FACT_REACHES_OUT | FACT_HAS_OUTLINE) != 0);
+        let reach = if reaches {
+            reach_of(walk, id)
         } else {
-            0.0
+            Some(0.0)
         };
         let Rounded(border) = walk.view.border_box(id)?;
         let ink = walk.view.ink_overflow(id)?;
@@ -276,11 +276,11 @@ impl Frame {
         } else {
             (ink.y, ink.height)
         };
-        let unbounded = moving || reach || !dy.is_finite() || !height.is_finite();
-        let (top, bottom) = if unbounded {
-            (f32::NEG_INFINITY, f32::INFINITY)
-        } else {
-            (y + dy - outline, y + dy + height + outline)
+        let (top, bottom) = match reach {
+            Some(reach) if !moving && (dy + height + reach).is_finite() => {
+                (y + dy - reach, y + dy + height + reach)
+            }
+            _ => (f32::NEG_INFINITY, f32::INFINITY),
         };
         Some(Self {
             id,
@@ -294,17 +294,8 @@ impl Frame {
     }
 }
 
-fn outline_reach(walk: &mut Walk, id: Piece) -> f32 {
-    let Some(styles) = walk.styles else {
-        return 0.0;
-    };
-    styles
-        .with_style(walk.view, id, |cv| {
-            crate::style_extract::extract_outline(cv)
-                .map(|outline| (outline.offset + outline.width).max(0.0))
-                .unwrap_or(0.0)
-        })
-        .unwrap_or(0.0)
+fn reach_of(walk: &Walk, id: Piece) -> Option<f32> {
+    walk.styles?.with_style(walk.view, id, vertical_reach)?
 }
 
 fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {

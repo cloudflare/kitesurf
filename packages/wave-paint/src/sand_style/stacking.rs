@@ -105,7 +105,6 @@ pub fn compute_style_facts(
     if !effects.box_shadows.is_empty()
         || !effects.text_shadows.is_empty()
         || !effects.filters.is_empty()
-        || outline.is_some()
     {
         facts |= FACT_REACHES_OUT;
     }
