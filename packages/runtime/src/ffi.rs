@@ -29,7 +29,7 @@ pub(crate) unsafe fn bytes_mut<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
 /// # Safety
 /// `ptr` must point to `len` readable bytes of valid UTF-8 for the call, or `len` zero.
 pub(crate) unsafe fn text<'a>(ptr: *const u8, len: usize) -> &'a str {
-    std::str::from_utf8(unsafe { bytes(ptr, len) }).unwrap_or("")
+    std::str::from_utf8(unsafe { bytes(ptr, len) }).expect("ffi: text is not valid UTF-8")
 }
 
 /// # Safety
@@ -57,8 +57,8 @@ mod tests {
     fn pointer_length_conversions_check_null_alignment_and_utf8() {
         assert_eq!(unsafe { bytes(std::ptr::null(), 0) }, b"");
         assert_eq!(unsafe { bytes(b"abc".as_ptr(), 3) }, b"abc");
-        let invalid = [0xffu8, 0xfe];
-        assert_eq!(unsafe { text(invalid.as_ptr(), invalid.len()) }, "");
+        assert_eq!(unsafe { text("é".as_ptr(), 2) }, "é");
+        assert!(std::panic::catch_unwind(|| unsafe { text(b"\xff".as_ptr(), 1) }).is_err());
         assert_eq!(unsafe { pair_mut(std::ptr::null_mut()) }, None);
         assert!(std::panic::catch_unwind(|| unsafe { bytes(std::ptr::null(), 1) }).is_err());
     }
