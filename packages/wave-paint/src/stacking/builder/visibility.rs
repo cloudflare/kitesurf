@@ -104,8 +104,55 @@ impl<'a> PlanBuilder<'a> {
         if transformed {
             return true;
         }
-        self.rect_may_paint(id, facts, rect, rect)
-            || self.style_facts(id, state) & FACT_REACHES_OUT != 0
+        if self.rect_may_paint(id, facts, rect, rect) {
+            return true;
+        }
+        let bits = self.style_facts(id, state);
+        bits & FACT_REACHES_OUT != 0 || self.outline_reaches(id, bits, facts, origin, rect)
+    }
+
+    /// Whether the outline around a piece's border can paint into the viewport.
+    pub(super) fn outline_reaches(
+        &mut self,
+        id: Piece,
+        style_bits: u16,
+        facts: PieceFacts,
+        origin: PhysicalPoint,
+        rect: PhysicalRect,
+    ) -> bool {
+        if style_bits & FACT_HAS_OUTLINE == 0 {
+            return false;
+        }
+        let reach = self.outline_reach(id);
+        if reach <= 0.0 {
+            return false;
+        }
+        let border = PhysicalRect {
+            x: origin.x,
+            y: origin.y,
+            width: facts.border.width,
+            height: facts.border.height,
+        };
+        let ink = union_rect(rect, border);
+        let expanded = PhysicalRect {
+            x: ink.x - reach,
+            y: ink.y - reach,
+            width: ink.width + reach * 2.0,
+            height: ink.height + reach * 2.0,
+        };
+        rects_intersect(expanded, self.viewport_clip)
+    }
+
+    fn outline_reach(&self, id: Piece) -> f32 {
+        self.styles
+            .and_then(|styles| {
+                styles.with_style(self.view, id, |cv| {
+                    crate::style_extract::extract_outline(cv)
+                        .map(|outline| (outline.offset + outline.width).max(0.0))
+                        .unwrap_or(0.0)
+                })
+            })
+            .unwrap_or(0.0)
     }
 
     pub(super) fn has_outline(&mut self, id: Piece, state: &mut FragmentState) -> bool {

@@ -156,8 +156,13 @@ impl<'a> PlanBuilder<'a> {
         let visible = transformed
             || match self.visible_rect(child, facts, origin) {
                 Some(rect) => {
-                    self.rect_may_paint(child, facts, rect, rect)
-                        || self.peek_style_facts(child, &mut scratch.state) & FACT_REACHES_OUT != 0
+                    if self.rect_may_paint(child, facts, rect, rect) {
+                        true
+                    } else {
+                        let bits = self.peek_style_facts(child, &mut scratch.state);
+                        bits & FACT_REACHES_OUT != 0
+                            || self.outline_reaches(child, bits, facts, origin, rect)
+                    }
                 }
                 None => false,
             };

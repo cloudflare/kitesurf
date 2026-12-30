@@ -35,7 +35,6 @@ pub(crate) fn compute_style_facts(
     if !effects.box_shadow.0.is_empty()
         || !cv.get_inherited_text().text_shadow.0.is_empty()
         || !effects.filter.0.is_empty()
-        || outline.is_some()
     {
         facts |= FACT_REACHES_OUT;
     }

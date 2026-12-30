@@ -788,3 +788,59 @@ fn repair_matches_full_build_with_nested_and_repeated_stale_pieces() {
     let fresh = ChildIndex::build(view, None, &mut fresh_cache);
     assert_eq!(repaired.parents, fresh.parents);
 }
+
+#[test]
+fn outlined_offscreen_page_keeps_visible_order_and_small_list() {
+    let boxes: String = (0..3000)
+        .map(|i| {
+            let clip = if i % 3 == 0 { ";overflow:hidden" } else { "" };
+            format!("<div style='width:20px;height:20px;outline:1px solid{clip}'></div>")
+        })
+        .collect();
+    let body = format!(
+        "{boxes}<div id=neg style='position:absolute;left:30px;top:30px;width:10px;\
+         height:10px;z-index:-1;background:blue'></div>\
+         <div id=pos style='position:absolute;left:40px;top:40px;width:10px;\
+         height:10px;z-index:2;background:green'></div>"
+    );
+    let (doc, layout, plan) = body_plan(&body);
+    assert!(plan.entries.len() < 100, "entries {}", plan.entries.len());
+    assert!(plan.entries.capacity() <= 256);
+    let neg = fragment_for(&doc, &layout, "#neg");
+    let pos = fragment_for(&doc, &layout, "#pos");
+    let order: Vec<_> = ids(&plan)
+        .into_iter()
+        .filter(|id| *id == neg || *id == pos)
+        .collect();
+    assert_eq!(order, vec![neg, pos]);
+}
+
+#[test]
+fn outline_reaching_viewport_is_kept() {
+    let (doc, layout, plan) = body_plan(
+        "<div id=near style='position:absolute;left:0;top:-14px;width:10px;height:10px;\
+         outline:8px solid'></div>\
+         <div id=far style='position:absolute;left:0;top:-40px;width:10px;height:10px;\
+         outline:8px solid'></div>",
+    );
+    let near = fragment_for(&doc, &layout, "#near");
+    let far = fragment_for(&doc, &layout, "#far");
+    assert!(ids(&plan).contains(&near));
+    assert!(!ids(&plan).contains(&far));
+}
+
+#[test]
+fn one_screen_page_keeps_small_entry_list() {
+    let boxes: String = (0..12)
+        .map(|i| {
+            format!(
+                "<div style='position:absolute;left:{}px;top:{}px;width:8px;height:8px;\
+                 outline:1px solid'></div>",
+                (i % 4) * 20,
+                (i / 4) * 20
+            )
+        })
+        .collect();
+    let (_, _, plan) = body_plan(&boxes);
+    assert!(plan.entries.capacity() <= 128);
+}

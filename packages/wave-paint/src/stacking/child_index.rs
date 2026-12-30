@@ -9,8 +9,8 @@ use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use wave_layout::FragmentId;
 use crate::box_styles::BoxStyles;
 use super::{
-    compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
-    PLAN_STYLE_CACHE_ENTRIES,
+    compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_HAS_OUTLINE,
+    FACT_REACHES_OUT, PLAN_STYLE_CACHE_ENTRIES,
 };
 
 const INDEX_CHILD_THRESHOLD: usize = 4;
@@ -259,7 +259,13 @@ impl Frame {
         let facts = walk.view.facts(id)?;
         let transformed = ancestor_transformed || facts.transform.is_some();
         let moving = transformed || facts.is_fixed_position || facts.is_sticky || facts.is_anchored;
-        let reach = style_facts(walk, id).is_some_and(|f| f & FACT_REACHES_OUT != 0);
+        let style = style_facts(walk, id);
+        let reach = style.is_some_and(|f| f & FACT_REACHES_OUT != 0);
+        let outline = if style.is_some_and(|f| f & FACT_HAS_OUTLINE != 0) {
+            outline_reach(walk, id)
+        } else {
+            0.0
+        };
         let Rounded(border) = walk.view.border_box(id)?;
         let ink = walk.view.ink_overflow(id)?;
         let (dy, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
@@ -273,7 +279,7 @@ impl Frame {
         let (top, bottom) = if unbounded {
             (f32::NEG_INFINITY, f32::INFINITY)
         } else {
-            (y + dy, y + dy + height)
+            (y + dy - outline, y + dy + height + outline)
         };
         Some(Self {
             id,
@@ -285,6 +291,19 @@ impl Frame {
             next: facts.first_child,
         })
     }
+}
+
+fn outline_reach(walk: &mut Walk, id: Piece) -> f32 {
+    let Some(styles) = walk.styles else {
+        return 0.0;
+    };
+    styles
+        .with_style(walk.view, id, |cv| {
+            crate::style_extract::extract_outline(cv)
+                .map(|outline| (outline.offset + outline.width).max(0.0))
+                .unwrap_or(0.0)
+        })
+        .unwrap_or(0.0)
 }
 
 fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {
