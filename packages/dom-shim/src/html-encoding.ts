@@ -174,10 +174,10 @@ const HEAD_TAGS = new Set([
 
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
   const latin1 = new NativeTextDecoder("latin1");
-  const start = latin1.decode(bytes.subarray(0, META_CHARSET_SNIFF_BYTES));
+  const start = decodeText(latin1, bytes.subarray(0, META_CHARSET_SNIFF_BYTES));
   const found = declaredEncoding(start);
   if (found !== undefined || bytes.length <= META_CHARSET_SNIFF_BYTES) return found ?? null;
-  return declaredEncoding(latin1.decode(bytes)) ?? null;
+  return declaredEncoding(decodeText(latin1, bytes)) ?? null;
 }
 
 /**

@@ -1053,12 +1053,9 @@ function buildWindow(document: DocumentImpl) {
         removeProperty(name) {
           readOnlyThrow("removeProperty(" + name + ")");
         },
+        // Chrome and CSSOM return "" for a computed declaration's cssText.
         cssText() {
-          const map = resolve();
-          if (!map) return "";
-          const parts: string[] = [];
-          for (const [k, v] of map) parts.push(k + ": " + v);
-          return parts.join("; ");
+          return "";
         },
         setCssText() {
           readOnlyThrow("cssText");

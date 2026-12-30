@@ -842,6 +842,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setNodePeek((nodeId, epoch) => {
     const cached: NodeBase | undefined = peekMapGet(cache, nodeId);
     if (!cached) return null;
+    if (epoch === undefined) return cached;
     return fastpathPeek(cached, nodeId, epoch);
   });
 

@@ -1097,7 +1097,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
         "MutationObserver.observe: at least one of attributes/childList/characterData must be true",
       );
     }
-    if (!observed && !parsed) return; // Attr target: options validated, no records are delivered.
+    if (targetId === undefined) return; // Attr target: options validated, no records are delivered.
 
     const normalized: NormalizedObserverOptions = {
       attributes,

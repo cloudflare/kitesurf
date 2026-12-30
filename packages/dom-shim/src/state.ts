@@ -525,13 +525,14 @@ export function mintedNode<K extends keyof WrapperByNodeType>(
   // nodeFor chose the class from this nodeType (see WrapperByNodeType).
   return node as WrapperByNodeType[K];
 }
-// nodeFor's cache hit and nothing else (null on a miss), plus its peek info.
-// Pure by contract: the Wind fast path runs it without re-arming, see fastpath.ts.
-let nodePeekFn: ((nodeId: number, epoch: number) => unknown) | null = null;
-export function setNodePeek(fn: (nodeId: number, epoch: number) => unknown): void {
+// nodeFor's cache hit and nothing else (null on a miss), or the Wind fast
+// path's peek info when it passes an epoch. Pure by contract: the fast path
+// runs it without re-arming revalidation, see fastpath.ts.
+let nodePeekFn: ((nodeId: number, epoch?: number) => unknown) | null = null;
+export function setNodePeek(fn: (nodeId: number, epoch?: number) => unknown): void {
   nodePeekFn = fn;
 }
-export function nodePeek(nodeId: number, epoch: number): unknown {
+export function nodePeek(nodeId: number, epoch?: number): unknown {
   return nodePeekFn ? nodePeekFn(nodeId, epoch) : null;
 }
 
