@@ -160,14 +160,20 @@ fn viewport_walk(
     apply_sticky: bool,
     projective: bool,
 ) -> Option<ViewportTransform> {
-    let mut affine = IDENTITY;
-    let mut matrix = mat4_identity();
+    // Plain offsets are added to `pending` until a transform is met, which builds the
+    // affine matrix once; the 4x4 matrix is built only when a perspective step runs.
+    let has_transforms = tree.has_transforms();
+    let root = tree.root();
+    let mut affine: Option<Mat> = None;
+    let mut pending = (0.0f32, 0.0f32);
+    let mut matrix: Option<[f32; 16]> = None;
     let mut current = Some(frag_id);
+    let mut loaded = current.and_then(|id| tree.get(id));
     let mut fixed_below = false;
     let mut sticky = None;
     let mut saw_perspective = false;
     while let Some(id) = current {
-        let fragment = tree.get(id)?;
+        let fragment = loaded?;
         if fragment.is_fixed_position() {
             fixed_below = true;
         }
@@ -181,58 +187,89 @@ fn viewport_walk(
                     rect.width * origin[0],
                     rect.height * origin[1],
                 );
-                matrix = mul_mat4(&step, &matrix);
-            } else if let Some(transform) = tree.transform(id) {
+                let m = matrix.get_or_insert_with(mat4_identity);
+                *m = mul_mat4(&step, m);
+            } else if has_transforms {
+                if let Some(transform) = tree.transform(id) {
+                    let origin = tree.transform_origin_pct(id);
+                    let step =
+                        transform_about(transform, rect.width * origin[0], rect.height * origin[1]);
+                    let m = matrix.get_or_insert_with(mat4_identity);
+                    *m = mul_mat4(&mat4_from_affine(step), m);
+                    let base = affine.get_or_insert_with(|| mat_translate(pending.0, pending.1));
+                    *base = mat_mul(step, *base);
+                }
+            }
+        } else if has_transforms {
+            if let Some(transform) = tree.transform(id) {
                 let origin = tree.transform_origin_pct(id);
+                let rect = fragment.border_rect;
                 let step =
                     transform_about(transform, rect.width * origin[0], rect.height * origin[1]);
-                matrix = mul_mat4(&mat4_from_affine(step), &matrix);
-                affine = mat_mul(step, affine);
+                let base = affine.get_or_insert_with(|| mat_translate(pending.0, pending.1));
+                *base = mat_mul(step, *base);
             }
-        } else if let Some(transform) = tree.transform(id) {
-            let origin = tree.transform_origin_pct(id);
-            let rect = fragment.border_rect;
-            let step = transform_about(transform, rect.width * origin[0], rect.height * origin[1]);
-            affine = mat_mul(step, affine);
         }
         let shift = match scroll {
             Some(scroll) if apply_sticky && is_sticky(fragment) => {
                 next_sticky_shift(tree, id, scroll, &mut sticky)
             }
-            Some(scroll) if apply_sticky => anchor_scroll_shift(tree, id, scroll),
+            Some(scroll) if apply_sticky && fragment.is_anchored() => {
+                anchor_scroll_shift(tree, id, scroll)
+            }
             _ => PhysicalPoint::default(),
         };
         let x = fragment.border_rect.x + shift.x;
         let y = fragment.border_rect.y + shift.y;
         if projective {
-            matrix = mul_mat4(&translate_mat4(x, y, 0.0), &matrix);
+            let m = matrix.get_or_insert_with(mat4_identity);
+            *m = mul_mat4(&translate_mat4(x, y, 0.0), m);
         }
-        affine = mat_mul(mat_translate(x, y), affine);
+        match &mut affine {
+            Some(m) => {
+                m[4] += x;
+                m[5] += y;
+            }
+            None => {
+                pending.0 += x;
+                pending.1 += y;
+            }
+        }
         let mut scroll_step = |scroll_id: FragmentId| {
             let Some(scroll) = scroll else {
                 return;
             };
             let offset = scroll.get(scroll_id);
             if projective {
-                matrix = mul_mat4(&translate_mat4(-offset.x, -offset.y, 0.0), &matrix);
+                let m = matrix.get_or_insert_with(mat4_identity);
+                *m = mul_mat4(&translate_mat4(-offset.x, -offset.y, 0.0), m);
             }
-            affine = mat_mul(mat_translate(-offset.x, -offset.y), affine);
+            match &mut affine {
+                Some(m) => {
+                    m[4] += -offset.x;
+                    m[5] += -offset.y;
+                }
+                None => {
+                    pending.0 += -offset.x;
+                    pending.1 += -offset.y;
+                }
+            }
         };
-        if id == frag_id && tree.root() == Some(id) && !fixed_below {
+        if id == frag_id && root == Some(id) && !fixed_below {
             scroll_step(id);
         }
         current = fragment.parent;
-        if let Some(parent_id) = current {
-            let parent = tree.get(parent_id)?;
-            if (parent.clips_overflow() || tree.root() == Some(parent_id)) && !fixed_below {
+        loaded = current.and_then(|parent_id| tree.get(parent_id));
+        if let (Some(parent_id), Some(parent)) = (current, loaded) {
+            if (parent.clips_overflow() || root == Some(parent_id)) && !fixed_below {
                 scroll_step(parent_id);
             }
         }
     }
     Some(if projective && saw_perspective {
-        ViewportTransform::Projective(matrix)
+        ViewportTransform::Projective(matrix.unwrap_or_else(mat4_identity))
     } else {
-        ViewportTransform::Affine(affine)
+        ViewportTransform::Affine(affine.unwrap_or_else(|| mat_translate(pending.0, pending.1)))
     })
 }
 

@@ -42,6 +42,51 @@ fn absolute_rect_sums_parents_and_subtracts_clipped_scroll() {
 }
 
 #[test]
+fn viewport_walk_adds_plain_offsets_until_a_transform() {
+    let mut tree = FragmentTree::new();
+    let root = add(&mut tree, Some(0), rect(10.0, 20.0, 500.0, 500.0));
+    let mid = add(&mut tree, Some(1), rect(5.0, 7.0, 200.0, 200.0));
+    let child = add(&mut tree, Some(2), rect(3.0, 4.0, 10.0, 10.0));
+    tree.append_child(root, mid);
+    tree.append_child(mid, child);
+    tree.set_root(root);
+    let mut scroll = ScrollState::default();
+    scroll.set(root, point(2.0, 3.0));
+    assert_eq!(
+        fragment_to_viewport(&tree, child, Some(&scroll)),
+        Some([1.0, 0.0, 0.0, 1.0, 16.0, 28.0])
+    );
+    tree.set_transform(mid, Some([1.0, 0.0, 0.0, 1.0, 100.0, 0.0]), [0.0, 0.0]);
+    assert_eq!(
+        fragment_to_viewport(&tree, child, Some(&scroll)),
+        Some([1.0, 0.0, 0.0, 1.0, 116.0, 28.0])
+    );
+    assert_eq!(
+        origin(&tree, child, Some(&scroll)),
+        Some(point(116.0, 28.0))
+    );
+}
+
+#[test]
+fn perspective_identity_keeps_the_affine_rect() {
+    let mut tree = FragmentTree::new();
+    let root = add(&mut tree, Some(0), rect(0.0, 0.0, 500.0, 500.0));
+    let child = add(&mut tree, Some(1), rect(10.0, 20.0, 30.0, 40.0));
+    tree.append_child(root, child);
+    tree.set_root(root);
+    let scroll = ScrollState::default();
+    let affine = absolute_border_rect(&tree, child, &scroll);
+    tree.set_perspective_transform(
+        root,
+        Some([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]),
+        [0.0, 0.0],
+    );
+    assert_eq!(absolute_border_rect(&tree, child, &scroll), affine);
+}
+
+#[test]
 fn sticky_offset_pins_and_clamps_to_containing_block() {
     let mut tree = FragmentTree::new();
     let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
