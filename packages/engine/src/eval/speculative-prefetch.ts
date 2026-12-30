@@ -16,11 +16,14 @@ export function maySpeculate(connectionId: string, url: string): boolean {
   return !filters || !shouldBlock(filters, url, "Script").blocked;
 }
 
+/** Fetches `items` until all have settled, `deadlineMs` has passed or `until` settles. The rest
+ *  is aborted and left out. */
 export async function prefetchBestEffort<T, R>(
   items: readonly T[],
   fetchOne: (item: T, signal: AbortSignal) => Promise<R>,
   deadlineMs = SPECULATIVE_DEADLINE_MS,
   concurrency = SPECULATIVE_CONCURRENCY,
+  until?: Promise<unknown>,
 ): Promise<R[]> {
   const ctrl = new AbortController();
   const settled: R[] = [];
@@ -40,7 +43,7 @@ export async function prefetchBestEffort<T, R>(
     timer = setTimeout(resolve, deadlineMs);
   });
   const lanes = Array.from({ length: Math.min(concurrency, items.length) }, lane);
-  await Promise.race([Promise.all(lanes), deadline]);
+  await Promise.race([Promise.all(lanes), deadline, ...(until ? [until] : [])]);
   clearTimeout(timer);
   ctrl.abort();
   return settled;

@@ -27,7 +27,7 @@ async function loadInserting(
   return title.slice("BAKE:".length);
 }
 
-function probe(mode: "stable" | "volatile" | "gone" | "slow" | "hostile"): {
+function probe(mode: "stable" | "volatile" | "gone" | "slow" | "late" | "hostile"): {
   key: string;
   src: string;
 } {
@@ -61,6 +61,7 @@ async function loadNonced(
   src: string,
   nonce: string,
   policy = "script-src 'nonce-n0nce'",
+  documentMs = 0,
 ): Promise<string> {
   const insert =
     `<script nonce="n0nce">var s = document.createElement("script");` +
@@ -73,7 +74,7 @@ async function loadNonced(
   const doc =
     "https://ks.invalid/__fixtures/policy-doc.html?csp=" +
     encodeURIComponent(policy) +
-    "&body=" +
+    `&ms=${documentMs}&body=` +
     encodeURIComponent(insert);
   await page.goto(doc, { waitUntil: "domcontentloaded", timeout: 30000 });
   const title = await waitForTitle(page, "BAKE:", { prefix: true, timeout: 30000 });
@@ -150,6 +151,26 @@ test("a slow learned script does not hold up the next navigate", async ({ page }
   const started = Date.now();
   await loadInserting(page, "none");
   expect(Date.now() - started).toBeLessThan(3_000);
+}, 90_000);
+
+// The answer comes within the prefetch's time limit. So a page that waited for it would run the
+// script natively, and one that did not runs it as an inserted script, once it has fetched it.
+test("a page does not wait for a learned script that answers late", async ({ page }) => {
+  const { key, src } = probe("late");
+  const inserted = { native: false, runs: 1, hello: "hi", current: src, strict: [true, true] };
+  expect(JSON.parse(await loadInserting(page, src))).toEqual(inserted);
+  expect(JSON.parse(await loadInserting(page, src))).toEqual(inserted);
+  // The first page's fetch, the prefetch that was given up, and the second page's own.
+  expect(await probeHits(page, key)).toBe(3);
+}, 90_000);
+
+// All scripts of this page are inline, so none of its own gives the prefetch any time. A document
+// that took 500 ms says that a script may take as long, and the page waits for it.
+test("a page waits longer for a learned script when its document was slow", async ({ page }) => {
+  const { src } = probe("late");
+  const load = () => loadNonced(page, src, "n0nce", "script-src 'nonce-n0nce'", 500);
+  expect(JSON.parse(await load())).toEqual({ native: false, runs: 1 });
+  expect(JSON.parse(await load())).toEqual({ native: true, runs: 1 });
 }, 90_000);
 
 test("a speculative prefetch is not reported as a page request", async ({ page }) => {
