@@ -543,6 +543,10 @@ export function markWrittenScript(id: number): void {
   writtenScriptIds.add(id);
 }
 
+export function isWrittenScript(id: number): boolean {
+  return writtenScriptIds.has(id);
+}
+
 export function copyScriptStartedFlag(src: LinkishNode, clone: LinkishNode): void {
   let srcId: unknown, cloneId: unknown;
   try {

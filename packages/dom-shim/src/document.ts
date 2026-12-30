@@ -89,6 +89,7 @@ import { bumpMutationSeq } from "./mutations/seq.js";
 import {
   markForceAsyncScript,
   markRuntimeCreatedScript,
+  isWrittenScript,
   markWrittenScript,
 } from "./mutations/observer.js";
 import { addListener, removeListener, dispatchOnKey, reportException } from "./events/dispatch.js";
@@ -1319,6 +1320,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const markup = args.join("");
       if (!markup) return;
       if (this._awaitingDoctype) this._applyWrittenDoctype(markup);
+      if (this._reopened) this._ensureDocumentSkeleton();
       const target = this._resolveWriteInsertionPoint();
       if (!target) return;
       withCustomElementReactions(() => {
@@ -1360,7 +1362,17 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   writeln(...args: Array<Idl.TrustedHTML | string>) {
     this.write(args.join("") + "\n");
   }
-  open() {
+  open(unused1?: string, unused2?: string): Idl.Document;
+  open(url: string, name: string, features: string): unknown | null;
+  open(...args: string[]): unknown {
+    // The three-argument overload is window.open().
+    if (args.length > 2) return window?.open(args[0], args[1], args[2]);
+    if (this.contentType !== "text/html") {
+      throw new DOMException("Only HTML documents support open()", "InvalidStateError");
+    }
+    // Document open steps: a script the parser is running cannot reopen its own document.
+    const script = this.currentScript;
+    if (script && (readyState === "loading" || isWrittenScript(Number(script._id)))) return this;
     this._reopened = true;
     this._awaitingDoctype = true;
     this._writtenDoctype = null;
@@ -1381,10 +1393,22 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     this._doctypeMarker = null;
     this._writeAnchors.clear();
+    this.replaceChildren();
     return this;
+  }
+  // The elements an HTML parser creates for any input, even an empty one.
+  _ensureDocumentSkeleton(): void {
+    if (this.childElementCount > 0) return;
+    const root = this.createElement("html");
+    const body = this.createElement("body");
+    root.append(this.createElement("head"), body);
+    this.appendChild(root);
+    // Adopted style sheets outlive open(), but their mirrors left with the old <body>.
+    ksInternals.documentChildrenReplaced?.(body);
   }
   close() {
     if (!this._reopened) return;
+    this._ensureDocumentSkeleton();
     this._reopened = false;
     this._awaitingDoctype = false;
     getInternalState().documentReopened = true;
