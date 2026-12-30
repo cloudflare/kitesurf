@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use crate::builtins::string::replace::replace_all_plain;
 use crate::heap::{ElementsKind, ObjectKind};
-use crate::string::SHORT_ASCII;
+use crate::string::{SHORT_ASCII, fill_repeated};
 use crate::value::{ShapeId, StringId, Value};
 use crate::vm::Vm;
 
@@ -160,6 +160,9 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
         };
         return Value::from_string(result);
     }
+    if let Some(result) = vm.heap.strings.repeat_latin1_nursery(id, total, is_ascii) {
+        return Value::from_string(result);
+    }
     let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
         return Value::EMPTY;
     };
@@ -211,6 +214,16 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
     let need = target - len;
     let both_ascii = vm.heap.strings.is_ascii(id) && vm.heap.strings.is_ascii(fill_id);
     if target <= SHORT_ASCII {
+        if both_ascii
+            && !fill_id.is_gc_managed()
+            && fill_id.0 != 0
+            && let Some(text) = flat_latin1(&vm.heap.strings, id)
+        {
+            let mut buf = [0u8; SHORT_ASCII];
+            buf[..need].fill((fill_id.0 - 1) as u8);
+            buf[need..target].copy_from_slice(text);
+            return Value::from_string(vm.heap.strings.alloc_short_data(buf, target as u8));
+        }
         let (Some(text), Some(fill)) = (
             flat_latin1(&vm.heap.strings, id),
             flat_latin1(&vm.heap.strings, fill_id),
@@ -225,6 +238,13 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
         } else {
             vm.heap.strings.intern_latin1(&buf[..target])
         };
+        return Value::from_string(result);
+    }
+    if let Some(result) = vm
+        .heap
+        .strings
+        .pad_start_latin1_nursery(id, fill_id, target, both_ascii)
+    {
         return Value::from_string(result);
     }
     let (Some(text), Some(fill)) = (
@@ -289,6 +309,9 @@ fn concat(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) -> Va
     let (Some(a), Some(b)) = (first.as_string(), second.as_string()) else {
         return Value::EMPTY;
     };
+    if let Some(id) = vm.heap.strings.concat3_flat(this_id, a, b) {
+        return Value::from_string(id);
+    }
     let tail_len = vm
         .heap
         .strings
@@ -392,24 +415,6 @@ fn array_at(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {
             }
         }
         ElementsKind::Sparse(_) => Value::EMPTY,
-    }
-}
-
-fn fill_repeated(dst: &mut [u8], pattern: &[u8]) {
-    if pattern.is_empty() {
-        return;
-    }
-    if pattern.len() == 1 {
-        dst.fill(pattern[0]);
-        return;
-    }
-    let first = dst.len().min(pattern.len());
-    dst[..first].copy_from_slice(&pattern[..first]);
-    let mut filled = first;
-    while filled < dst.len() {
-        let take = filled.min(dst.len() - filled);
-        dst.copy_within(..take, filled);
-        filled += take;
     }
 }
 

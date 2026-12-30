@@ -307,6 +307,40 @@ pub(super) fn push_tiny_part<const N: usize>(
     push_tiny_other(out, len, part)
 }
 
+pub(super) fn push_tiny_part_dynamic<const N: usize>(
+    dynamic: &crate::heap::Arena<JsStringData>,
+    out: &mut [u8; N],
+    len: &mut usize,
+    part: Value,
+) -> bool {
+    if let Some(id) = part.as_string() {
+        if !id.is_gc_managed() {
+            if id.0 == 0 {
+                return true;
+            }
+            if *len >= N {
+                return false;
+            }
+            out[*len] = (id.0 - 1) as u8;
+            *len += 1;
+            return true;
+        }
+        let raw = id.0 - super::super::DYNAMIC_ID_OFFSET;
+        let Some(bytes) = dynamic.get_raw(raw).and_then(JsStringData::ascii_bytes) else {
+            return false;
+        };
+        return push_tiny_bytes(out, len, bytes);
+    }
+    if let Some(int) = part.as_i32() {
+        return push_tiny_i32(out, len, int);
+    }
+    if part.is_f64() {
+        let mut buffer = ryu_js::Buffer::new();
+        return push_tiny_bytes(out, len, buffer.format(part.as_f64_unchecked()).as_bytes());
+    }
+    push_tiny_other(out, len, part)
+}
+
 #[cold]
 #[inline(never)]
 fn push_tiny_other<const N: usize>(out: &mut [u8; N], len: &mut usize, part: Value) -> bool {

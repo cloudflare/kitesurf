@@ -938,6 +938,18 @@ impl StringArena {
         if let Some(id) = self.concat_short_ascii(left, right) {
             return Ok(id);
         }
+        if !left.is_gc_managed() && left != StringId::EMPTY {
+            let byte = (left.0 - 1) as u8;
+            if let Some(JsStringData::AsciiShort { hi, bytes, .. }) = self.get(right) {
+                let len = usize::from(*hi >> 4);
+                if len < SHORT {
+                    let mut buf = [0u8; SHORT];
+                    buf[0] = byte;
+                    chunks::copy_up_to_16_raw(&mut buf[1..1 + len], &bytes[..len]);
+                    return Ok(self.finish_short_buf(&buf, len + 1));
+                }
+            }
+        }
         if !right.is_gc_managed() {
             let byte = (right.0 - 1) as u8;
             if !left.is_gc_managed() {
@@ -1004,7 +1016,7 @@ impl StringArena {
     }
 
     #[inline(always)]
-    fn finish_short_buf(&mut self, buf: &[u8; SHORT], total: usize) -> StringId {
+    pub(super) fn finish_short_buf(&mut self, buf: &[u8; SHORT], total: usize) -> StringId {
         if total > super::short_cache::MAX_LEN {
             return self.alloc_short_ascii(*buf, total as u8);
         }
@@ -1106,6 +1118,45 @@ impl StringArena {
     /// Joins the parts of a template directly in an inline buffer when all parts are short
     /// ASCII or integers, falling back to `TextBuilder` otherwise.
     pub(crate) fn short_template(&mut self, parts: &[Value]) -> Option<StringId> {
+        if self.unswept.is_none() {
+            let Self {
+                dynamic, nursery, ..
+            } = self;
+            let slot = nursery.get_or_insert_with(Box::default);
+            if let Some((start, raw_dst)) = slot.reserve_mut(TEMPLATE_INLINE)
+                && let Some(dst) = raw_dst.first_chunk_mut::<TEMPLATE_INLINE>()
+            {
+                let mut len = 0usize;
+                let mut ok = true;
+                for &part in parts {
+                    if !chunks::push_tiny_part_dynamic(dynamic, dst, &mut len, part) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if len == 0 {
+                        return Some(StringId::EMPTY);
+                    }
+                    if len == 1 {
+                        return Some(StringId(u32::from(dst[0]) + 1));
+                    }
+                    if len > SHORT {
+                        slot.commit(len);
+                        return Some(self.alloc_nursery_slice(start, len as u32, true));
+                    }
+                    let mut short_buf = [0u8; SHORT];
+                    chunks::copy_up_to_16_raw(&mut short_buf[..len], &dst[..len]);
+                    return Some(self.alloc_short_data(short_buf, len as u8));
+                }
+            }
+        }
+        self.short_template_fallback(parts)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn short_template_fallback(&mut self, parts: &[Value]) -> Option<StringId> {
         let mut bytes = [0u8; TEMPLATE_INLINE];
         let mut len = 0usize;
         for &part in parts {
@@ -1120,8 +1171,7 @@ impl StringArena {
             return Some(StringId(u32::from(bytes[0]) + 1));
         }
         if len > SHORT {
-            let data = JsStringData::latin1(bytes[..len].to_vec().into_boxed_slice(), true);
-            return Some(self.alloc_data(data));
+            return Some(self.alloc_nursery_or_latin1(&bytes[..len], true));
         }
         JsStringData::short_ascii(&bytes[..len]).map(|data| self.alloc_data(data))
     }

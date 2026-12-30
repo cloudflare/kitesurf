@@ -23,8 +23,8 @@ use super::ascii::SHORT;
 use super::view::{STATIC_TEXT, alloc_shared_slot};
 pub(super) use super::view::{alloc_buffer_slot, free_buffer, free_shared};
 use super::{
-    BUFFER_PARENT, JsStringData, Pending, Piece, STATIC_LAST_ID, SourceText, StringArena,
-    WIDE_PARENT, WideSlice,
+    BUFFER_PARENT, JsStringData, NURSERY_PARENT, Pending, Piece, STATIC_LAST_ID, SourceText,
+    StringArena, WIDE_PARENT, WideSlice,
 };
 
 #[derive(Clone, Copy)]
@@ -243,6 +243,9 @@ impl StringArena {
             JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 *self.buffer_bytes(*start)?.get(index)?
             }
+            JsStringData::Slice {
+                parent, start, len, ..
+            } if *parent == NURSERY_PARENT => *self.nursery_bytes(*start, *len)?.get(index)?,
             JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                 let unit = self.wide_unit(*start, index as u32)?;
                 (unit < 128).then_some(unit as u8)?
@@ -311,6 +314,9 @@ impl StringArena {
             JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 Some(Text::Latin1(self.buffer_bytes(*start)?))
             }
+            JsStringData::Slice {
+                parent, start, len, ..
+            } if *parent == NURSERY_PARENT => Some(Text::Latin1(self.nursery_bytes(*start, *len)?)),
             JsStringData::Slice {
                 parent, start, len, ..
             } if *parent == WIDE_PARENT => Some(Text::Wide(self.wide_slice_view(*start, 0, *len)?)),
@@ -554,6 +560,16 @@ impl StringArena {
                 }
                 JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     return Some(self.buffer_unit(*start, index));
+                }
+                JsStringData::Slice {
+                    parent, start, len, ..
+                } if *parent == NURSERY_PARENT => {
+                    return Some(
+                        self.nursery_bytes(*start, *len)?
+                            .get(index as usize)
+                            .copied()
+                            .map(u16::from),
+                    );
                 }
                 JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                     return Some(self.wide_unit(*start, index));

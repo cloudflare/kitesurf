@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 
 use super::trim::for_arenas;
 use super::{ElementsKind, GRANULE_BYTES, Heap, UpvalueCell};
-use crate::string::{BUFFER_PARENT, JsStringData, StringArena, Text, TextView, VIEW_CACHED_LEN};
+use crate::string::{
+    BUFFER_PARENT, JsStringData, NURSERY_PARENT, StringArena, Text, TextView, VIEW_CACHED_LEN,
+};
 use crate::value::{ElementsId, ObjectId, StringId, UpvalId, Value};
 
 #[cfg(test)]
@@ -174,6 +176,7 @@ fn string_view_room(strings: &StringArena, id: StringId, wide: bool) -> usize {
         JsStringData::Utf16 { .. } => true,
         JsStringData::Slice { parent, .. } if *parent == StringId::EMPTY => !wide,
         JsStringData::Slice { parent, .. } if *parent == BUFFER_PARENT => !wide && data.is_ascii(),
+        JsStringData::Slice { parent, .. } if *parent == NURSERY_PARENT => !wide && data.is_ascii(),
         JsStringData::Slice { parent, .. } if !wide && data.is_ascii() => {
             strings.get(*parent).is_some_and(|p| {
                 matches!(
