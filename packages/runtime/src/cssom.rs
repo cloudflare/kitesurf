@@ -14,7 +14,7 @@ mod host_traps;
 mod inline_style;
 mod install;
 mod rule_methods;
-mod rule_text;
+pub(crate) mod rule_text;
 mod rules;
 mod style_decl;
 mod style_sheet;

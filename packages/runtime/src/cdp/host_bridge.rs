@@ -877,35 +877,25 @@ pub(super) fn cdp_deliver_style_load(
         .get("id")
         .and_then(Json::as_u32)
         .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: id"))?;
+    let request_id = opt_str(params, "requestId").unwrap_or("").to_owned();
     let ok = opt_bool(params, "ok").unwrap_or(false);
     let css = opt_str(params, "css").unwrap_or("").to_owned();
-    let pending = {
+    let readable = opt_bool(params, "readable").unwrap_or(false);
+    let outcome = {
         let mut s = engine.state.borrow_mut();
-        let index = s.pending_style_loads.iter().position(|load| load.id == id);
-        index.map(|i| s.pending_style_loads.remove(i))
-    };
-    let Some(pending) = pending else {
-        return ok_true();
-    };
-    let Some(node) = wave_dom::NodeId::from_raw(pending.node_raw) else {
-        return ok_true();
+        crate::style_gate::deliver_reply(&mut *s, id, &request_id, ok, &css, readable)
     };
     let state = Rc::clone(&engine.state);
     let mut host = WaveWindHost::new(Rc::clone(&state));
     let _guard = StateGuard::enter(&state);
-    let node_live = state.borrow().page.doc.links(node).is_some();
-    if !node_live {
-        return ok_true();
-    }
-    if ok {
-        {
-            let mut s = engine.state.borrow_mut();
-            s.page.doc.add_linked_stylesheet(node, &css, None);
-            s.page.mark_mutated();
+    match outcome {
+        crate::style_gate::StyleOutcome::LinkLoad(node) => {
+            super::runtime::dispatch_node_event(engine, &mut host, node, "load");
         }
-        super::runtime::dispatch_node_event(engine, &mut host, node, "load");
-    } else {
-        super::runtime::dispatch_node_event(engine, &mut host, node, "error");
+        crate::style_gate::StyleOutcome::LinkError(node) => {
+            super::runtime::dispatch_node_event(engine, &mut host, node, "error");
+        }
+        crate::style_gate::StyleOutcome::None => return ok_true(),
     }
     super::runtime::drain_script_jobs(engine, &mut host);
     super::runtime::flush_pending_resources(engine, &mut host);
@@ -1286,9 +1276,19 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         .pending_style_loads
         .iter()
         .map(|load| {
+            let optional = |value: &Option<String>| {
+                value
+                    .as_ref()
+                    .map_or(Json::Null, |text| Json::String(text.clone()))
+            };
             json_obj(vec![
                 ("id", Json::Number(f64::from(load.id))),
+                ("requestId", Json::String(load.request_id.clone())),
+                ("kind", Json::String(load.kind.to_owned())),
                 ("url", Json::String(load.url.clone())),
+                ("corsMode", Json::String(load.cors_mode.to_owned())),
+                ("nonce", optional(&load.nonce)),
+                ("integrity", optional(&load.integrity)),
             ])
         })
         .collect();
@@ -1647,7 +1647,10 @@ fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     s.pending_style_loads.clear();
     s.pending_image_loads.clear();
     s.dispatched_image_loads.clear();
-    s.pending_style_hrefs.clear();
+    s.approved_styles.clear();
+    s.link_styles.clear();
+    s.import_requests.clear();
+    s.style_urls.clear();
     s.handled_style_nodes.clear();
     s.pending_scripts.clear();
     s.pending_links.clear();

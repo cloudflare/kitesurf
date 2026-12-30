@@ -182,6 +182,7 @@ pub fn create_style_sheet(vm: &mut Vm, owner: Option<NodeId>, href: Option<Strin
             owner,
             href,
             disabled: false,
+            readable: true,
             rules: Vec::new(),
         })
     });

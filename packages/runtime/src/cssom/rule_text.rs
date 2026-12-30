@@ -47,7 +47,7 @@ pub(super) fn normalize_css_text(input: &str) -> String {
     out.trim().to_owned()
 }
 
-pub(super) fn split_top_level_rules(css: &str) -> Vec<String> {
+pub(crate) fn split_top_level_rules(css: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
@@ -120,7 +120,7 @@ pub(super) fn rule_prelude(text: &str) -> &str {
     }
 }
 
-pub(super) fn at_keyword(text: &str) -> Option<String> {
+pub(crate) fn at_keyword(text: &str) -> Option<String> {
     let trimmed = text.trim_start();
     if !trimmed.starts_with('@') {
         return None;
@@ -135,7 +135,7 @@ pub(super) fn at_keyword(text: &str) -> Option<String> {
     Some(rest[..end].to_ascii_lowercase())
 }
 
-pub(super) fn after_at_keyword(text: &str) -> &str {
+pub(crate) fn after_at_keyword(text: &str) -> &str {
     let trimmed = text.trim_start();
     if !trimmed.starts_with('@') {
         return "";
@@ -157,7 +157,7 @@ pub(super) fn at_rule_prelude(text: &str) -> String {
     }
 }
 
-pub(super) fn parse_css_url(input: &str) -> Option<String> {
+pub(crate) fn parse_css_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("url(") {
@@ -175,8 +175,22 @@ pub(super) fn parse_css_url(input: &str) -> Option<String> {
         .unwrap_or(inner);
     Some(inner.to_owned())
 }
+pub(crate) fn import_url(text: &str) -> Option<String> {
+    if at_keyword(text).as_deref() != Some("import") {
+        return None;
+    }
+    let rest = after_at_keyword(text).trim_end_matches(';').trim();
+    let raw = if let Some(index) = rest.to_ascii_lowercase().find("url(") {
+        parse_css_url(&rest[index..])
+    } else {
+        rest.split_whitespace()
+            .next()
+            .map(|token| token.trim_matches('"').trim_matches('\'').to_owned())
+    }?;
+    (!raw.is_empty()).then_some(raw)
+}
 
-pub(super) fn parse_namespace_rule(text: &str) -> Option<(Option<String>, String)> {
+pub(crate) fn parse_namespace_rule(text: &str) -> Option<(Option<String>, String)> {
     if at_keyword(text).as_deref() != Some("namespace") {
         return None;
     }

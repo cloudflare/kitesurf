@@ -21,6 +21,7 @@ use super::helpers::{
     arg, arg_str, bool_of, ext_notify_attribute, global_proto, make_plain_object_with_proto,
     opt_str, str_of, str_value, this_node,
 };
+use super::mutation::sync_link_after_attr;
 use super::named_props::sync_named_after_attr;
 
 /// Encode an attribute's namespace URI with its local name for mutation observer records.
@@ -239,6 +240,7 @@ pub(super) fn element_set_attribute(
     if sync_named {
         sync_named_after_attr(vm, host, node);
     }
+    sync_link_after_attr(vm, node, &attr_name);
     Ok(Value::UNDEFINED)
 }
 
@@ -313,6 +315,7 @@ pub(super) fn element_remove_attribute(
         if sync_named {
             sync_named_after_attr(vm, host, node);
         }
+        sync_link_after_attr(vm, node, attr_name);
     }
     Ok(Value::UNDEFINED)
 }
@@ -380,6 +383,7 @@ pub(super) fn element_toggle_attribute(
         if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
             sync_named_after_attr(vm, host, node);
         }
+        sync_link_after_attr(vm, node, &attr_name);
     }
     Ok(if target { Value::TRUE } else { Value::FALSE })
 }

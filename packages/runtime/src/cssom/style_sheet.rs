@@ -236,6 +236,18 @@ fn js_style_sheet_rules_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, host, this)?;
+    let readable = with_state(|s| match s.host_objs.get(h) {
+        Some(HostObjData::StyleSheet { readable, .. }) => *readable,
+        _ => true,
+    });
+    if !readable {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SecurityError",
+            "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules",
+        ));
+    }
     sync_sheet_rule_list(vm, host, h, this)
 }
 

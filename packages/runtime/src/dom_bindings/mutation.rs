@@ -54,18 +54,34 @@ fn special_element_hook(_vm: &Vm, node: NodeId) -> Option<SubtreeHook> {
     })
 }
 
-fn apply_stylesheet_link(_vm: &mut Vm, node: NodeId, href: &str) {
-    let fetched = with_state_mut(|s| s.fetch_resource("GET", href));
-    if let Some(resp) = fetched
-        && resp.status < 400
-        && let Ok(css) = std::str::from_utf8(&resp.body)
-    {
-        with_state_mut(|s| {
-            s.page.doc.add_linked_stylesheet(node, css, None);
-            s.page.mark_mutated();
+fn apply_stylesheet_link(_vm: &mut Vm, node: NodeId, _href: &str) {
+    with_state_mut(|s| {
+        if let Some((css, _)) = crate::style_gate::ensure_link(s, node) {
+            crate::style_gate::apply_link_css(s, node, &css);
             if !s.pending_links.contains(&node) {
                 s.pending_links.push(node);
             }
+        } else {
+            s.page.doc.remove_stylesheet_for_node(node);
+        }
+    });
+}
+
+/// Re-evaluates a connected `<link rel=stylesheet>` after an attribute that affects its load.
+pub(super) fn sync_link_after_attr(vm: &mut Vm, node: NodeId, attr: &str) {
+    if !matches!(
+        attr.to_ascii_lowercase().as_str(),
+        "href" | "rel" | "crossorigin" | "nonce" | "integrity"
+    ) || !with_state(|s| s.page.is_connected(node))
+    {
+        return;
+    }
+    if let Some(href) = stylesheet_link_href(vm, node) {
+        apply_stylesheet_link(vm, node, &href);
+    } else {
+        with_state_mut(|s| {
+            let _ = s.link_styles.remove(&node.raw());
+            s.page.doc.remove_stylesheet_for_node(node);
         });
     }
 }

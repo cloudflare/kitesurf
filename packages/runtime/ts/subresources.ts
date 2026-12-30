@@ -10,7 +10,6 @@ import {
   MAX_MODULE_DEPTH,
   MAX_MODULE_SCRIPTS,
   textDecoder,
-  textEncoder,
 } from "./constants.ts";
 import {
   decodeDataUrl,
@@ -20,15 +19,12 @@ import {
   sendOutbound,
 } from "./http.ts";
 import {
-  absolutizeCssUrls,
   applyFontMetaToContentType,
-  cleanCssCdata,
   decodeHtmlAttr,
   decodeHtmlResponseBytes,
   firstSrcsetUrl,
   insertScriptBeforeBodyClose,
   normalizeImageContentType,
-  scanCssUrls,
   stripXhtmlStyleCdata,
 } from "./html-css-scan.ts";
 import {
@@ -68,7 +64,6 @@ interface ImageAttributes {
 interface PreparedPreloadBody {
   body: Uint8Array;
   contentType: string;
-  cssText: string;
 }
 
 interface PictureScanResult {
@@ -198,10 +193,7 @@ function buildPreloadHeaders(sub: SubresourceSpec): HeaderPair[] {
     headers.push(["x-kitesurf-script-cors", cors]);
   } else {
     headers.push(["x-kitesurf-allow-cross-origin", "1"]);
-    headers.push([
-      sub.kind === "Font" ? "x-kitesurf-font-cors" : "x-kitesurf-image-cors",
-      cors,
-    ]);
+    headers.push([sub.kind === "Font" ? "x-kitesurf-font-cors" : "x-kitesurf-image-cors", cors]);
   }
   return headers;
 }
@@ -229,27 +221,6 @@ async function storeEngineImageRef(
   return true;
 }
 
-function isGzipStylesheet(kind: string, body: Uint8Array): boolean {
-  return (
-    kind === "Stylesheet" &&
-    body.byteLength >= 2 &&
-    body[0] === 0x1f &&
-    body[1] === 0x8b &&
-    typeof DecompressionStream === "function"
-  );
-}
-
-async function gunzipBody(body: Uint8Array): Promise<Uint8Array> {
-  try {
-    const ds = new DecompressionStream("gzip");
-    const blob = new Blob([new Uint8Array(body).buffer]);
-    const stream = blob.stream().pipeThrough(ds);
-    return new Uint8Array(await new Response(stream).arrayBuffer());
-  } catch {
-    return body;
-  }
-}
-
 async function preparePreloadBody(
   sub: SubresourceSpec,
   contentType: string,
@@ -257,7 +228,6 @@ async function preparePreloadBody(
 ): Promise<PreparedPreloadBody | null> {
   let nextType = contentType;
   let nextBody = body;
-  let cssText = "";
   if (sub.kind === "Image") {
     nextType = normalizeImageContentType(sub.url, nextType, nextBody);
     if (nextBody.byteLength === 0) return null;
@@ -265,96 +235,8 @@ async function preparePreloadBody(
   if (sub.kind === "Font") {
     nextType = applyFontMetaToContentType(nextType, sub.fontMeta);
   }
-  if (isGzipStylesheet(sub.kind, nextBody)) nextBody = await gunzipBody(nextBody);
-  if (sub.kind === "Stylesheet" && nextBody.byteLength > 0) {
-    cssText = absolutizeCssUrls(cleanCssCdata(textDecoder.decode(nextBody)), sub.url);
-    nextBody = textEncoder.encode(cssText);
-  }
-  return { body: nextBody, contentType: nextType, cssText };
+  return { body: nextBody, contentType: nextType };
 }
-
-function fontMetaKey(meta: SubresourceSpec["fontMeta"]): string {
-  if (!meta) return "";
-  return `${meta.weight}\u0000${meta.style}`;
-}
-
-function cssSpecKind(kind: string): "Stylesheet" | "Font" | "Image" {
-  if (kind === "stylesheet") return "Stylesheet";
-  if (kind === "font") return "Font";
-  return "Image";
-}
-
-function resolveCssUrl(value: string, baseUrl: string): string {
-  if (/^data:/i.test(value)) {
-    try {
-      return new URL(value).href;
-    } catch {
-      return value;
-    }
-  }
-  try {
-    return new URL(value, baseUrl).href;
-  } catch {
-    return "";
-  }
-}
-
-function scanCssSubresources(baseUrl: string, cssText: string): SubresourceSpec[] {
-  const extra: SubresourceSpec[] = [];
-  const seen = new Set<string>();
-  scanCssUrls(cssText, (kind, rawUrl, fontMeta) => {
-    const value = String(rawUrl ?? "").trim();
-    if (!value) return;
-    const url = resolveCssUrl(value, baseUrl);
-    if (!url) return;
-    if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return;
-    const wireKind = cssSpecKind(kind);
-    const key = `${wireKind}:${url}:${fontMetaKey(fontMeta)}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const child: SubresourceSpec = { url, kind: wireKind };
-    if (fontMeta && (fontMeta.weight || fontMeta.style)) child.fontMeta = fontMeta;
-    extra.push(child);
-  });
-  return extra;
-}
-
-function injectStyleElementFallback(session: SessionHost, cssText: string): void {
-  try {
-    session.wasm.cdp("Runtime.evaluate", {
-      expression:
-        `(function(c){var s=document.createElement('style');` +
-        `s.textContent=c;(document.head||document.documentElement)` +
-        `.appendChild(s);})(${JSON.stringify(cssText)})`,
-      returnByValue: true,
-      awaitPromise: false,
-    });
-  } catch {}
-}
-
-function injectStyleSheet(session: SessionHost, url: string, cssText: string): void {
-  try {
-    session.ksCall("__ks.addStyleSheet", { css: cssText, href: url });
-  } catch {
-    injectStyleElementFallback(session, cssText);
-  }
-}
-
-async function applyStylesheetSideEffects(
-  session: SessionHost,
-  url: string,
-  cssText: string,
-): Promise<void> {
-  if (session.pageLoaded) {
-    injectStyleSheet(session, url, cssText);
-    session.markPaintDirty();
-  }
-  const extra = scanCssSubresources(url, cssText);
-  if (extra.length > 0) {
-    await Promise.all(extra.map((child) => preloadSubresource(session, child)));
-  }
-}
-
 async function preloadResponseBody(
   session: SessionHost,
   sub: SubresourceSpec,
@@ -371,17 +253,15 @@ async function preloadResponseBody(
   if (session.pageLoaded && prepared.body.byteLength > 0 && sub.kind !== "Stylesheet") {
     session.markPaintDirty();
   }
-  if (sub.kind === "Stylesheet" && prepared.cssText) {
-    await applyStylesheetSideEffects(session, sub.url, prepared.cssText);
-  }
   return true;
 }
-
 async function preloadSubresourceInner(
   session: SessionHost,
   sub: SubresourceSpec,
 ): Promise<boolean> {
   if (/^data:/i.test(sub.url)) return preloadDataSubresource(session, sub);
+  // Stylesheets and their @import rules are fetched only by the document gate.
+  if (sub.kind === "Stylesheet") return false;
   try {
     const headers = buildPreloadHeaders(sub);
     const followed = await fetchOutboundResource(session, sub.url, headers, "follow");
@@ -462,10 +342,7 @@ export function readPageBlobText(session: SessionHost, url: string): string | nu
   }
 }
 
-export async function fetchModuleSource(
-  session: SessionHost,
-  url: string,
-): Promise<string | null> {
+export async function fetchModuleSource(session: SessionHost, url: string): Promise<string | null> {
   if (/^data:/i.test(url)) {
     const decoded = decodeDataUrl(url);
     if (!decoded) return null;
@@ -981,9 +858,7 @@ export async function ensureUaFonts(session: SessionHost): Promise<void> {
     ["/fonts/NotoSansSymbols2.shaping.otf", "/fonts/NotoSansSymbols2.ttf"],
   ];
   await Promise.all(
-    faces.map(([shapingPath, rasterPath]) =>
-      preloadUaFont(session, shapingPath, rasterPath),
-    ),
+    faces.map(([shapingPath, rasterPath]) => preloadUaFont(session, shapingPath, rasterPath)),
   );
 }
 
@@ -1088,17 +963,13 @@ function frameGone(session: SessionHost, frameId: string): boolean {
   return session.closed || session.detachedFrames.has(frameId);
 }
 
-export async function installAttachedFrame(
-  session: SessionHost,
-  frame: JsonRecord,
-): Promise<void> {
+export async function installAttachedFrame(session: SessionHost, frame: JsonRecord): Promise<void> {
   const frameId = typeof frame.frameId === "string" ? frame.frameId : "";
   const ownerBackendNodeId =
     typeof frame.ownerBackendNodeId === "number" ? frame.ownerBackendNodeId : -1;
   if (!frameId || ownerBackendNodeId <= 0) return;
   if (frameGone(session, frameId)) return;
-  const initialUrl =
-    typeof frame.url === "string" && frame.url ? frame.url : "about:blank";
+  const initialUrl = typeof frame.url === "string" && frame.url ? frame.url : "about:blank";
   const srcdoc = typeof frame.srcdoc === "string" ? frame.srcdoc : null;
   const documentUrl =
     typeof frame.documentUrl === "string" && frame.documentUrl ? frame.documentUrl : session.url;

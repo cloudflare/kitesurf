@@ -1278,68 +1278,6 @@ fn process_pending_script(
     }
 }
 
-fn link_stylesheet_target(page: &WavePage, base: &Url, node: NodeId) -> Option<String> {
-    let (_, rel) = page.get_attribute(node, &LocalName::from("rel"))?;
-    if !rel
-        .split_ascii_whitespace()
-        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-    {
-        return None;
-    }
-    let (_, href) = page.get_attribute(node, &LocalName::from("href"))?;
-    Some(
-        base.join(href)
-            .ok()
-            .or_else(|| Url::parse(href).ok())
-            .map(|url| url.to_string())
-            .unwrap_or_else(|| href.to_owned()),
-    )
-}
-
-fn queue_unloaded_styles(engine: &mut crate::WaveWindEngine) {
-    let hrefs = {
-        let mut s = engine.state.borrow_mut();
-        std::mem::take(&mut s.pending_style_hrefs)
-    };
-    if hrefs.is_empty() {
-        return;
-    }
-    let candidates = {
-        let s = engine.state.borrow();
-        let root = s.page.document_root();
-        let mut out = Vec::new();
-        for node in s.page.get_elements_by_tag_name(root, "link") {
-            if s.handled_style_nodes.contains(&node.raw()) {
-                continue;
-            }
-            let Some(resolved) = link_stylesheet_target(&s.page, &s.url, node) else {
-                continue;
-            };
-            if hrefs.contains(&resolved) {
-                out.push((node.raw(), resolved));
-            }
-        }
-        out
-    };
-    if candidates.is_empty() {
-        return;
-    }
-    let mut s = engine.state.borrow_mut();
-    for (node_raw, url) in candidates {
-        if !s.handled_style_nodes.insert(node_raw) {
-            continue;
-        }
-        let id = s.next_resource_load_id + 1;
-        s.next_resource_load_id = id;
-        s.pending_style_loads.push(PendingResourceLoad {
-            id,
-            node_raw,
-            url,
-            is_module: false,
-        });
-    }
-}
-
 fn drain_pending_links(engine: &mut crate::WaveWindEngine, host: &mut WaveWindHost) -> bool {
     let links: Vec<NodeId> = {
         let mut s = engine.state.borrow_mut();
@@ -1361,7 +1299,6 @@ fn drain_pending_links(engine: &mut crate::WaveWindEngine, host: &mut WaveWindHo
 pub(super) fn flush_pending_resources(engine: &mut crate::WaveWindEngine, host: &mut WaveWindHost) {
     for _ in 0..MAX_RESOURCE_FLUSH_ROUNDS {
         let had_links = drain_pending_links(engine, host);
-        queue_unloaded_styles(engine);
         let scripts: Vec<NodeId> = {
             let mut s = engine.state.borrow_mut();
             std::mem::take(&mut s.pending_scripts)

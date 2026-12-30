@@ -154,11 +154,8 @@ fn push_linked_sheets(state: &mut WaveWindState, sheets: &mut Vec<Json>) {
         }
     }
     for (node, url) in links {
-        let fetched = state
-            .fetch_resource("GET", &url)
-            .filter(|resp| resp.status < 400);
-        let (text, cors) = match fetched {
-            Some(resp) => (String::from_utf8_lossy(&resp.body).into_owned(), "clean"),
+        let (text, cors) = match crate::style_gate::ensure_link(&mut state, node) {
+            Some((css, _)) => (css, "clean"),
             None => (String::new(), "pending"),
         };
         sheets.push(json_obj(vec![

@@ -801,7 +801,10 @@ pub(super) fn doc_open(
         s.ready_state = "loading";
         s.pending_scripts.clear();
         s.pending_links.clear();
-        s.pending_style_hrefs.clear();
+        s.approved_styles.clear();
+        s.link_styles.clear();
+        s.import_requests.clear();
+        s.style_urls.clear();
         s.pending_style_loads.clear();
         s.handled_style_nodes.clear();
         s.document_reopened = true;
@@ -866,7 +869,10 @@ pub(super) fn doc_write_impl(
             s.ready_state = "loading";
             s.pending_scripts.clear();
             s.pending_links.clear();
-            s.pending_style_hrefs.clear();
+            s.approved_styles.clear();
+            s.link_styles.clear();
+            s.import_requests.clear();
+            s.style_urls.clear();
             s.pending_style_loads.clear();
             s.handled_style_nodes.clear();
         });
@@ -1019,8 +1025,7 @@ fn collect_inline_scripts() -> Vec<(NodeId, String)> {
     })
 }
 
-/// Applies preloaded `<link rel=stylesheet>` sheets in a freshly parsed document and queues
-/// the rest for the host to fetch over `pending_style_loads`.
+/// Applies preloaded `<link rel=stylesheet>` sheets and queues the rest for the document gate.
 fn settle_document_stylesheets() {
     let links = with_state(|s| {
         let root = s.page.document_root();
@@ -1047,20 +1052,15 @@ fn settle_document_stylesheets() {
             })
             .collect::<Vec<_>>()
     });
-    for (node, href) in links {
-        let fetched = with_state_mut(|s| s.fetch_resource("GET", &href));
-        if let Some(resp) = fetched
-            && resp.status < 400
-            && let Ok(css) = std::str::from_utf8(&resp.body)
-        {
-            with_state_mut(|s| {
-                s.page.doc.add_linked_stylesheet(node, css, None);
-                s.page.mark_mutated();
+    for (node, _href) in links {
+        with_state_mut(|s| {
+            if let Some((css, _)) = crate::style_gate::ensure_link(s, node) {
+                crate::style_gate::apply_link_css(s, node, &css);
                 if !s.pending_links.contains(&node) {
                     s.pending_links.push(node);
                 }
-            });
-        }
+            }
+        });
     }
 }
 
@@ -1138,7 +1138,10 @@ pub(super) fn doc_close(
                 s.page.paint = wave_paint::DisplayListBuilder::new();
                 s.pending_scripts.clear();
                 s.pending_links.clear();
-                s.pending_style_hrefs.clear();
+                s.approved_styles.clear();
+                s.link_styles.clear();
+                s.import_requests.clear();
+                s.style_urls.clear();
                 s.pending_style_loads.clear();
                 s.handled_style_nodes.clear();
             });

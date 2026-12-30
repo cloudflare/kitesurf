@@ -24,8 +24,7 @@ use super::helpers::{
 use super::extensions::create_style_sheet_list;
 use super::rule_methods::update_sheet_rule_text;
 use super::rule_text::{
-    after_at_keyword, at_keyword, at_rule_prelude, normalize_css_text, parse_css_url, rule_body,
-    split_top_level_rules,
+    at_keyword, at_rule_prelude, normalize_css_text, rule_body, split_top_level_rules,
 };
 use super::rules::{
     adopted_array_for_scope, node_sheet_key, read_js_array_values, register_adopted_scope,
@@ -353,31 +352,37 @@ pub(super) fn js_import_rule_style_sheet_get(
         return Ok(existing);
     }
     let text = hidden_text(vm, host, obj, "__ks_text");
-    let rest = after_at_keyword(&text);
-    let lower = rest.to_ascii_lowercase();
-    let raw_url = if let Some(index) = lower.find("url(") {
-        parse_css_url(&rest[index..])
-    } else {
-        rest.split_whitespace()
-            .next()
-            .map(|token| token.trim_matches('"').trim_matches('\'').to_owned())
-    };
-    let href = raw_url.map(|raw| {
-        with_state(|s| s.resolve_url(&raw))
-            .map(|url| url.to_string())
+    let parent_sheet = get_hidden_value(vm, host, obj, "__ks_parent_sheet");
+    let base = sheet_handle_from_value(vm, host, parent_sheet).and_then(|h| {
+        with_state(|s| match s.host_objs.get(h) {
+            Some(HostObjData::StyleSheet {
+                href: Some(href), ..
+            }) => Some(href.clone()),
+            _ => None,
+        })
+    });
+    let href = crate::cssom::rule_text::import_url(&text).map(|raw| {
+        base.as_deref()
+            .and_then(|base| crate::style_gate::resolve(base, &raw))
+            .or_else(|| with_state(|s| s.resolve_url(&raw)).map(|url| url.to_string()))
             .unwrap_or(raw)
     });
+    let (css, readable) = match href.as_deref() {
+        Some(url) => with_state_mut(|s| crate::style_gate::import_sheet(s, url)),
+        None => (String::new(), true),
+    };
+    let rules = split_top_level_rules(&css);
     let proto = with_state(|s| s.protos.css_style_sheet);
     let h = with_state_mut(|s| {
         s.host_objs.alloc(HostObjData::StyleSheet {
             owner: None,
             href,
             disabled: false,
-            rules: Vec::new(),
+            readable,
+            rules,
         })
     });
     let sheet = Value::from_object(alloc_host_obj(vm, h, proto));
-    let parent_sheet = get_hidden_value(vm, host, obj, "__ks_parent_sheet");
     registry_set(vm, host, &format!("sheet_parent_{}", h.raw()), parent_sheet);
     install_hidden(vm, host, obj, "__ks_import_sheet", sheet);
     Ok(sheet)
@@ -442,9 +447,9 @@ fn sheet_for_node(
         return value;
     }
     let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
-    let (href, css) = if is_style {
+    let (href, css, readable) = if is_style {
         let css = with_state(|s| s.page.text_content(node));
-        (None, css)
+        (None, css, true)
     } else {
         let href_raw = with_state(|s| {
             s.page
@@ -456,15 +461,8 @@ fn sheet_for_node(
                 .map(|url| url.to_string())
                 .unwrap_or_else(|| raw.to_owned())
         });
-        let css = if let Some(ref url) = resolved {
-            match with_state_mut(|s| s.fetch_resource("GET", url)) {
-                Some(resp) if resp.status < 400 => String::from_utf8_lossy(&resp.body).into_owned(),
-                _ => String::new(),
-            }
-        } else {
-            String::new()
-        };
-        (resolved, css)
+        let (css, readable) = with_state_mut(|s| crate::style_gate::link_sheet(s, node));
+        (resolved, css, readable)
     };
     let rules = split_top_level_rules(&css);
     let proto = with_state(|s| s.protos.css_style_sheet);
@@ -473,6 +471,7 @@ fn sheet_for_node(
             owner: Some(node),
             href,
             disabled,
+            readable,
             rules,
         })
     });

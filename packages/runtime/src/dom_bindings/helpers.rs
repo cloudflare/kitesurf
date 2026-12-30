@@ -508,8 +508,8 @@ pub(super) fn set_attr_raw(vm: &mut Vm, node: NodeId, name: &str, value: &str) {
         Some(value),
         None,
     );
+    super::mutation::sync_link_after_attr(vm, node, name);
 }
-
 pub(super) fn remove_attr_raw(vm: &mut Vm, node: NodeId, name: &str) {
     let local = LocalName::from(name);
     let (removed, old) = with_state_mut(|s| {
@@ -533,6 +533,7 @@ pub(super) fn remove_attr_raw(vm: &mut Vm, node: NodeId, name: &str) {
             None,
             None,
         );
+        super::mutation::sync_link_after_attr(vm, node, name);
     }
 }
 

@@ -66,6 +66,7 @@ import type {
   FlushHostOptions,
   FlushHostResult,
   FollowRedirectsResult,
+  GateStub,
   HeaderPair,
   JsonRecord,
   KeyReply,
@@ -117,6 +118,7 @@ class RenderPort extends RpcTarget {
 export class RetainedPageScriptSession extends RpcTarget implements SessionHost {
   upstream: UpstreamStub | null;
   outbound: OutboundStub | null;
+  gate: GateStub | null;
   stamp: string;
   initScripts: string[];
   userAgent: string;
@@ -187,6 +189,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     const b = boot || {};
     this.upstream = dupStub(open.upstream ?? null);
     this.outbound = dupStub(open.outbound ?? null);
+    this.gate = dupStub(open.gate ?? null);
     this.stamp = stamp || "";
     this.initScripts = Array.isArray(b.initScripts) ? b.initScripts.slice() : [];
     this.userAgent = typeof b.userAgent === "string" ? b.userAgent : "";
@@ -283,7 +286,11 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
       case "deliverWorkerEvent":
         return this.deliverWorkerEvent(params);
       case "evaluate":
-        return evaluate(this, String(params.expression ?? ""), params.opts as JsonRecord | undefined);
+        return evaluate(
+          this,
+          String(params.expression ?? ""),
+          params.opts as JsonRecord | undefined,
+        );
       case "callFunctionOn":
         return callFunctionOn(
           this,
@@ -294,7 +301,11 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
       case "releaseObject":
         return releaseObject(this, String(params.objectId ?? ""));
       case "getProperties":
-        return getProperties(this, String(params.objectId ?? ""), params.opts as JsonRecord | undefined);
+        return getProperties(
+          this,
+          String(params.objectId ?? ""),
+          params.opts as JsonRecord | undefined,
+        );
       case "compileScript":
         return compileScript(
           this,
@@ -303,13 +314,25 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
           params.persistScript as boolean | undefined,
         );
       case "runScript":
-        return runScript(this, String(params.scriptId ?? ""), params.opts as JsonRecord | undefined);
+        return runScript(
+          this,
+          String(params.scriptId ?? ""),
+          params.opts as JsonRecord | undefined,
+        );
       case "queryDom":
         return queryDom(this, String(params.method ?? ""), params.args as JsonRecord | undefined);
       case "dispatchMouseEvent":
-        return dispatchMouseEvent(this, String(params.type ?? ""), params.init as JsonRecord | undefined);
+        return dispatchMouseEvent(
+          this,
+          String(params.type ?? ""),
+          params.init as JsonRecord | undefined,
+        );
       case "dispatchKeyEvent":
-        return dispatchKeyEvent(this, String(params.type ?? ""), params.init as JsonRecord | undefined);
+        return dispatchKeyEvent(
+          this,
+          String(params.type ?? ""),
+          params.init as JsonRecord | undefined,
+        );
       case "insertText":
         return insertText(this, String(params.text ?? ""));
       default:
@@ -768,16 +791,16 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
       this.ksCall("__ks.webStorage", { op: "seed", area: "session", entries: o.sessionStorage });
     }
     if (Array.isArray(o.bindingNames) && o.bindingNames.length > 0) {
-      const names = o.bindingNames.filter((name): name is string => typeof name === "string" && !!name);
+      const names = o.bindingNames.filter(
+        (name): name is string => typeof name === "string" && !!name,
+      );
       if (names.length > 0) this.ksCall("__ks.installBindings", { names });
     }
     if (typeof o.darkColorScheme === "boolean") {
       try {
         this.cdpResult("Emulation.setEmulatedMedia", {
           media: "screen",
-          features: [
-            { name: "prefers-color-scheme", value: o.darkColorScheme ? "dark" : "light" },
-          ],
+          features: [{ name: "prefers-color-scheme", value: o.darkColorScheme ? "dark" : "light" }],
         });
       } catch {}
     }
@@ -868,12 +891,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     this.bufferedSameDocNavs = [];
     this.detachedFrames.clear();
     this.pendingDocumentReopened = false;
-    const metrics = this.wasm.loadPage(
-      docUrl,
-      effectiveHtml,
-      !this.scriptExecutionDisabled,
-      false,
-    );
+    const metrics = this.wasm.loadPage(docUrl, effectiveHtml, !this.scriptExecutionDisabled, false);
     this.pageLoaded = true;
     if (this.loadGatePending) {
       setTimeout(() => {
@@ -991,8 +1009,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
   async deliverWorkerEvent(params?: JsonRecord): Promise<JsonRecord> {
     const p = params || {};
     const workerId = Number(p.workerId) || 0;
-    const kind =
-      typeof p.type === "string" ? p.type : typeof p.kind === "string" ? p.kind : "";
+    const kind = typeof p.type === "string" ? p.type : typeof p.kind === "string" ? p.kind : "";
     const payload: JsonRecord = { workerId, kind };
     if (kind === "message") {
       let dataJson = "null";
@@ -1041,7 +1058,7 @@ export class RetainedPageScriptSession extends RpcTarget implements SessionHost 
     } catch {}
     this.closePageSockets();
     this.cryptoKeys.clear();
-    for (const stub of [this.upstream, this.outbound]) {
+    for (const stub of [this.upstream, this.outbound, this.gate]) {
       try {
         stub?.[Symbol.dispose]?.();
       } catch {}

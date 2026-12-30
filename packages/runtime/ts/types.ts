@@ -5,6 +5,7 @@
 // Shared strict TypeScript types across the runtime loaded-worker.
 
 import type { RpcTarget } from "cloudflare:workers";
+import type { GateReply, GateRequest } from "@kitesurf/jsrpc-types/page-script";
 
 export type HeaderPair = [string, string];
 
@@ -118,6 +119,12 @@ export interface OutboundSession {
   outbound: OutboundFetch | null;
 }
 
+export interface GateStub {
+  request(request: GateRequest): Promise<GateReply>;
+  dup?(): GateStub;
+  [Symbol.dispose]?(): void;
+}
+
 export interface FollowRedirectsResult {
   response: Response;
   url: string;
@@ -193,6 +200,7 @@ export interface FlushHostResult {
 export interface SessionInit {
   upstream?: UpstreamStub | null;
   outbound?: OutboundStub | null;
+  gate?: GateStub | null;
 }
 
 export interface SessionBoot {
@@ -203,6 +211,7 @@ export interface SessionBoot {
 
 export interface SessionHost extends OutboundSession, CryptoKeySession {
   upstream: UpstreamStub | null;
+  gate: GateStub | null;
   stamp: string;
   initScripts: string[];
   userAgent: string;
@@ -301,7 +310,9 @@ export interface SessionHost extends OutboundSession, CryptoKeySession {
   installIframeContent(params: JsonRecord): Promise<JsonRecord>;
   iframeInstallsSettled(): Promise<JsonRecord>;
   releaseDeferredLoadInner(): Promise<boolean>;
-  fetchFrameDocument(url: string): Promise<{ html: string; finalUrl: string; status: number } | null>;
+  fetchFrameDocument(
+    url: string,
+  ): Promise<{ html: string; finalUrl: string; status: number } | null>;
   installAttachedFrame(frame: JsonRecord): Promise<void>;
   trackBackgroundPreload(promise: Promise<unknown>): void;
   trackBackgroundScriptLoad(item: JsonRecord): boolean;

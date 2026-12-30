@@ -772,3 +772,172 @@ fn pump_timers_fires_due_timeouts_without_advancing_far() {
     let fired = engine.eval_js("window.__fired").expect("eval fired");
     assert_eq!(fired, "true");
 }
+
+const LINK_PAGE: &str = r#"<!doctype html><html><body><p id="p" class="x b">t</p><script>
+window.__loads = 0; window.__errors = 0;
+var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/site.css';
+l.onload = function(){ window.__loads++; }; l.onerror = function(){ window.__errors++; };
+document.head.appendChild(l);
+</script></body></html>"#;
+
+fn style_loads(engine: &mut WaveWindEngine) -> Vec<Json> {
+    let response = call(engine, "__ks.drainHostEvents", "{}");
+    match result_of(&response).get("pendingStyleLoads") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected pendingStyleLoads: {other:?}"),
+    }
+}
+
+fn deliver_style(engine: &mut WaveWindEngine, load: &Json, ok: bool, css: &str, readable: bool) {
+    let params = json_obj(vec![
+        ("id", load.get("id").cloned().unwrap_or(Json::Null)),
+        (
+            "requestId",
+            load.get("requestId").cloned().unwrap_or(Json::Null),
+        ),
+        ("ok", Json::Bool(ok)),
+        ("css", Json::String(css.to_owned())),
+        ("readable", Json::Bool(readable)),
+    ])
+    .to_json_string();
+    let response = call(engine, "__ks.deliverStyleLoad", &params);
+    assert!(
+        response.get("error").is_none(),
+        "deliverStyleLoad failed: {response:?}"
+    );
+}
+
+fn link_engine() -> WaveWindEngine {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let metrics = engine.load_page("https://example.test/", LINK_PAGE, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+    engine
+}
+
+#[test]
+fn style_link_waits_for_the_gate_and_applies_approved_css() {
+    let mut engine = link_engine();
+    let loads = style_loads(&mut engine);
+    assert_eq!(loads.len(), 1);
+    let load = &loads[0];
+    assert_eq!(node_str(load, "kind"), "style-link");
+    assert_eq!(node_str(load, "url"), "https://example.test/site.css");
+    assert_eq!(node_str(load, "corsMode"), "no-cors");
+    deliver_style(&mut engine, load, true, ".x { color: rgb(1, 2, 3); }", true);
+    let out = engine
+        .eval_js(
+            "window.__loads + ',' + window.__errors + ',' + \
+             getComputedStyle(document.getElementById('p')).color + ',' + \
+             document.styleSheets[0].cssRules.length",
+        )
+        .expect("eval");
+    assert_eq!(out, "1,0,rgb(1, 2, 3),1");
+}
+
+#[test]
+fn style_link_refusal_fires_error_once_and_is_not_requested_again() {
+    let mut engine = link_engine();
+    let loads = style_loads(&mut engine);
+    let load = &loads[0];
+    deliver_style(&mut engine, load, false, "", false);
+    let out = engine
+        .eval_js("window.__loads + ',' + window.__errors")
+        .expect("eval");
+    assert_eq!(out, "0,1");
+    assert!(
+        style_loads(&mut engine).is_empty(),
+        "refused link queued again"
+    );
+}
+
+#[test]
+fn unreadable_style_sheet_throws_security_error_on_css_rules() {
+    let mut engine = link_engine();
+    let loads = style_loads(&mut engine);
+    deliver_style(
+        &mut engine,
+        &loads[0],
+        true,
+        ".x { color: rgb(4, 5, 6); }",
+        false,
+    );
+    let out = engine
+        .eval_js(
+            "(function(){var name='none';try{document.styleSheets[0].cssRules;}catch(e){name=e.name;}\
+             return name + ',' + getComputedStyle(document.getElementById('p')).color;})()",
+        )
+        .expect("eval");
+    assert_eq!(out, "SecurityError,rgb(4, 5, 6)");
+}
+
+#[test]
+fn css_imports_load_two_levels_and_skip_cycles() {
+    let mut engine = link_engine();
+    let loads = style_loads(&mut engine);
+    deliver_style(
+        &mut engine,
+        &loads[0],
+        true,
+        "@import \"/a.css\"; .root { color: rgb(1, 0, 0); }",
+        true,
+    );
+    let loads = style_loads(&mut engine);
+    assert_eq!(loads.len(), 1);
+    assert_eq!(node_str(&loads[0], "kind"), "style-import");
+    assert_eq!(node_str(&loads[0], "url"), "https://example.test/a.css");
+    deliver_style(
+        &mut engine,
+        &loads[0],
+        true,
+        "@import \"/b.css\"; @import \"/site.css\"; .a { color: rgb(0, 1, 0); }",
+        true,
+    );
+    let loads = style_loads(&mut engine);
+    assert_eq!(loads.len(), 1);
+    assert_eq!(node_str(&loads[0], "url"), "https://example.test/b.css");
+    deliver_style(
+        &mut engine,
+        &loads[0],
+        true,
+        ".b { color: rgb(0, 0, 1); }",
+        true,
+    );
+    assert!(style_loads(&mut engine).is_empty(), "import cycle queued");
+    let out = engine
+        .eval_js(
+            "getComputedStyle(document.getElementById('p')).color + ',' + \
+             document.styleSheets[0].cssRules.length + ',' + \
+             document.styleSheets[0].cssRules[0].styleSheet.cssRules.length",
+        )
+        .expect("eval");
+    assert_eq!(out, "rgb(0, 0, 1),2,3");
+}
+
+#[test]
+fn changed_link_href_ignores_the_old_reply() {
+    let mut engine = link_engine();
+    let mut old_loads = style_loads(&mut engine);
+    let old = old_loads.remove(0);
+    engine
+        .eval_js("document.querySelector('link').href = '/new.css'; 'ok'")
+        .expect("href");
+    let loads = style_loads(&mut engine);
+    assert_eq!(loads.len(), 1);
+    assert_eq!(node_str(&loads[0], "url"), "https://example.test/new.css");
+    deliver_style(&mut engine, &old, true, ".x { color: rgb(9, 9, 9); }", true);
+    let before = engine
+        .eval_js("window.__loads + ',' + window.__errors")
+        .expect("eval");
+    assert_eq!(before, "0,0");
+    deliver_style(
+        &mut engine,
+        &loads[0],
+        true,
+        ".x { color: rgb(7, 8, 9); }",
+        true,
+    );
+    let after = engine
+        .eval_js("window.__loads + ',' + getComputedStyle(document.getElementById('p')).color")
+        .expect("eval");
+    assert_eq!(after, "1,rgb(7, 8, 9)");
+}

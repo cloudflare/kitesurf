@@ -316,7 +316,9 @@ pub(super) fn doc_style_sheets(
     for node in styles {
         let css = with_state(|s| s.page.text_content(node));
         let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
-        items.push(style_sheet_object(vm, host, node, None, &css, disabled));
+        items.push(style_sheet_object(
+            vm, host, node, None, &css, disabled, true,
+        ));
     }
     let links = with_state(|s| s.page.get_elements_by_tag_name(root, "link"));
     for node in links {
@@ -332,16 +334,15 @@ pub(super) fn doc_style_sheets(
                 .map(|u| u.to_string())
                 .unwrap_or(raw)
         });
-        let css = if let Some(ref url) = href {
-            match with_state_mut(|s| s.fetch_resource("GET", url)) {
-                Some(resp) if resp.status < 400 => String::from_utf8_lossy(&resp.body).into_owned(),
-                _ => String::new(),
-            }
+        let (css, readable) = if href.is_some() {
+            with_state_mut(|s| crate::style_gate::link_sheet(s, node))
         } else {
-            String::new()
+            (String::new(), true)
         };
         let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
-        items.push(style_sheet_object(vm, host, node, href, &css, disabled));
+        items.push(style_sheet_object(
+            vm, host, node, href, &css, disabled, readable,
+        ));
     }
     Ok(make_js_array(vm, host, &items, None))
 }

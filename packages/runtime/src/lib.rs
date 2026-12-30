@@ -17,6 +17,7 @@ pub mod idl;
 pub mod observers;
 pub mod resources;
 pub mod state;
+pub mod style_gate;
 pub mod strings;
 pub mod traits;
 pub mod web_apis;
@@ -706,7 +707,10 @@ impl WaveWindEngine {
             s.pending_style_loads = Vec::new();
             s.pending_image_loads = Vec::new();
             s.dispatched_image_loads = Default::default();
-            s.pending_style_hrefs = Vec::new();
+            s.approved_styles = Default::default();
+            s.link_styles = Default::default();
+            s.import_requests = Default::default();
+            s.style_urls = Default::default();
             s.handled_style_nodes = Default::default();
             s.same_doc_navigations = Vec::new();
             s.pending_history_traversals = Vec::new();
@@ -786,20 +790,13 @@ impl WaveWindEngine {
             }
         }
 
-        // Load linked `<link rel="stylesheet" href="...">` stylesheets from preloaded resources.
+        // Queue or apply linked `<link rel="stylesheet" href="...">` stylesheets.
         let linked_styles = self.collect_linked_stylesheets();
-        for (node, href) in linked_styles {
-            let fetched = self
-                .state
-                .borrow_mut()
-                .take_script_or_stylesheet("GET", &href);
-            if let Some(resp) = fetched
-                && resp.status < 400
-                && let Ok(css) = std::str::from_utf8(&resp.body)
-            {
-                let mut s = self.state.borrow_mut();
-                s.page.doc.add_linked_stylesheet(node, css, None);
-                s.page.mark_mutated();
+        for (node, _href) in linked_styles {
+            let css =
+                with_state_mut(|s| crate::style_gate::ensure_link(s, node).map(|(css, _)| css));
+            if let Some(css) = css {
+                with_state_mut(|s| crate::style_gate::apply_link_css(s, node, &css));
             }
         }
 

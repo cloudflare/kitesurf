@@ -376,6 +376,7 @@ pub enum HostObjData {
         owner: Option<NodeId>,
         href: Option<String>,
         disabled: bool,
+        readable: bool,
         rules: Vec<String>,
     },
     /// `localStorage` (`is_session = false`) or `sessionStorage` (`true`).
@@ -602,9 +603,8 @@ impl TimerQueue {
 /// Large JS/CSS bodies are released after one script/stylesheet fetch so the allocator can reuse
 /// their pages; smaller entries stay cached for repeat reads.
 const ONE_SHOT_RESOURCE_BYTES: usize = 32 * 1024;
-/// Maximum retained console lines and stylesheet hrefs so a chatty page cannot grow unbounded.
+/// Maximum retained console lines so a chatty page cannot grow unbounded.
 const MAX_CONSOLE_ENTRIES: usize = 1024;
-const MAX_PENDING_STYLE_HREFS: usize = 512;
 
 /// Returns true when a preloaded resource is a JS or CSS asset that one-shot loaders can release.
 fn is_script_or_style(content_type: &str, url: &str) -> bool {
@@ -659,13 +659,40 @@ pub struct PendingCrypto {
     pub emitted: bool,
 }
 
-/// One dynamic `<script src>` or `<link rel=stylesheet>` awaiting host delivery.
+/// One dynamic `<script src>` awaiting host delivery.
 #[derive(Clone, Debug)]
 pub struct PendingResourceLoad {
     pub id: u32,
     pub node_raw: u32,
     pub url: String,
     pub is_module: bool,
+}
+
+/// One `<link rel=stylesheet>` or CSS `@import` awaiting the document gate's reply.
+#[derive(Clone, Debug)]
+pub struct PendingStyleLoad {
+    pub id: u32,
+    pub request_id: String,
+    pub node_raw: u32,
+    pub url: String,
+    pub kind: &'static str,
+    pub nonce: Option<String>,
+    pub integrity: Option<String>,
+    pub cors_mode: &'static str,
+}
+
+/// Approved stylesheet bytes, kept for the gate request that asked.
+#[derive(Clone, Debug)]
+pub struct ApprovedStyle {
+    pub css: String,
+    pub readable: bool,
+}
+
+/// Request state for one `<link rel=stylesheet>` node.
+#[derive(Clone, Debug, Default)]
+pub struct LinkStyle {
+    pub request_id: Option<String>,
+    pub url: String,
 }
 
 /// One in-flight async `XMLHttpRequest` waiting for the host to call `__ks.deliverXhr`.
@@ -939,16 +966,21 @@ pub struct WaveWindState {
     pub pending_links: Vec<NodeId>,
     /// Dynamic external scripts awaiting host fetch and delivery.
     pub pending_script_loads: Vec<PendingResourceLoad>,
-    /// Dynamic stylesheets awaiting host fetch and delivery.
-    pub pending_style_loads: Vec<PendingResourceLoad>,
+    /// Stylesheets awaiting the document gate's reply.
+    pub pending_style_loads: Vec<PendingStyleLoad>,
     /// Dynamic `<img src>` elements (including detached ones) awaiting host fetch and delivery.
     pub pending_image_loads: Vec<PendingResourceLoad>,
     /// Ids of `pending_image_loads` already emitted to the host, so drains do not repeat them.
     pub dispatched_image_loads: FxHashSet<u32>,
     /// Monotonic id source for pending script and style loads.
     pub next_resource_load_id: u32,
-    /// Dynamic stylesheet hrefs whose local resource lookup missed.
-    pub pending_style_hrefs: Vec<String>,
+    /// Approved stylesheet bodies keyed by the request id that asked for them.
+    pub approved_styles: FxHashMap<String, ApprovedStyle>,
+    /// Per-link request state keyed by node raw id.
+    pub link_styles: FxHashMap<u32, LinkStyle>,
+    /// Import request id keyed by resolved URL, and every stylesheet URL already asked.
+    pub import_requests: FxHashMap<String, String>,
+    pub style_urls: FxHashSet<String>,
     /// Stylesheet link nodes already queued for load or already loaded.
     pub handled_style_nodes: FxHashSet<u32>,
     /// Set when `document.open`/`document.close` replaces the document, so the host replays load.
@@ -1102,7 +1134,10 @@ impl WaveWindState {
             pending_image_loads: Vec::new(),
             dispatched_image_loads: FxHashSet::default(),
             next_resource_load_id: 0,
-            pending_style_hrefs: Vec::new(),
+            approved_styles: Default::default(),
+            link_styles: Default::default(),
+            import_requests: Default::default(),
+            style_urls: Default::default(),
             handled_style_nodes: FxHashSet::default(),
             document_reopened: false,
             deferred_dom_ready: false,
@@ -1195,16 +1230,8 @@ impl WaveWindState {
         {
             return Some(response);
         }
-        if self.async_fetch_enabled
-            && method == "GET"
-            && self.pending_style_hrefs.len() < MAX_PENDING_STYLE_HREFS
-            && !self.pending_style_hrefs.contains(&resolved)
-        {
-            self.pending_style_hrefs.push(resolved);
-        }
         None
     }
-
     /// Preloads a recorded subresource, copying image/font payloads only when they are retained.
     pub fn preload_slice(&mut self, url: &str, status: u16, content_type: &str, body: &[u8]) {
         if self.resources.matches_preloaded(url, content_type, body) {

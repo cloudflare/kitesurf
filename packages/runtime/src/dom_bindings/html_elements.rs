@@ -37,34 +37,7 @@ use super::iframe::{
 use super::named_props::sync_named_after_attr;
 
 pub(super) fn split_css_rules(css: &str) -> Vec<String> {
-    let mut rules = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (idx, ch) in css.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth <= 0 {
-                    let end = idx + ch.len_utf8();
-                    let rule = css[start..end].trim();
-                    if !rule.is_empty() {
-                        rules.push(rule.to_owned());
-                    }
-                    start = end;
-                    depth = 0;
-                }
-            }
-            _ => {}
-        }
-    }
-    if start < css.len() {
-        let rest = css[start..].trim();
-        if !rest.is_empty() {
-            rules.push(rest.to_owned());
-        }
-    }
-    rules
+    crate::cssom::rule_text::split_top_level_rules(css)
 }
 
 pub(super) fn style_sheet_object(
@@ -74,6 +47,7 @@ pub(super) fn style_sheet_object(
     href: Option<String>,
     css: &str,
     disabled: bool,
+    readable: bool,
 ) -> Value {
     let rules = split_css_rules(css);
     let (handle, proto) = with_state_mut(|s| {
@@ -81,6 +55,7 @@ pub(super) fn style_sheet_object(
             owner: Some(node),
             href,
             disabled,
+            readable,
             rules,
         });
         (handle, s.protos.css_style_sheet)
@@ -101,9 +76,9 @@ pub(super) fn style_sheet_for(
         return cached;
     }
     let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
-    let (href, css) = if is_style {
+    let (href, css, readable) = if is_style {
         let css = with_state(|s| s.page.text_content(node));
-        (None, css)
+        (None, css, true)
     } else {
         let href = attr_string(vm, node, "href");
         let resolved = href.as_deref().map(|raw| {
@@ -111,17 +86,10 @@ pub(super) fn style_sheet_for(
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| raw.to_owned())
         });
-        let css = if let Some(ref url) = resolved {
-            match with_state_mut(|s| s.fetch_resource("GET", url)) {
-                Some(resp) if resp.status < 400 => String::from_utf8_lossy(&resp.body).into_owned(),
-                _ => String::new(),
-            }
-        } else {
-            String::new()
-        };
-        (resolved, css)
+        let (css, readable) = with_state_mut(|s| crate::style_gate::link_sheet(s, node));
+        (resolved, css, readable)
     };
-    let sheet = style_sheet_object(vm, host, node, href, &css, disabled);
+    let sheet = style_sheet_object(vm, host, node, href, &css, disabled, readable);
     set_internal(vm, host, this, "__ks_sheet", sheet);
     sheet
 }
