@@ -35,7 +35,7 @@ use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{extract_box_style, BoxStyle, FontFamilyEntry};
 use wave_layout::view::{LayoutView, Rounded};
-use wave_layout::LayoutEngine;
+use wave_layout::{FragmentId, LayoutEngine};
 use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
@@ -489,6 +489,10 @@ pub struct WaveDoc {
     pub paint: DisplayListBuilder,
     /// Paint style facts and child bounds reused across frames until styles or layout change.
     pub(crate) plan_style_cache: Option<wave_paint::stacking::PlanStyleCache>,
+    /// Restyled nodes whose paint facts must be computed again on the next frame.
+    pub(crate) paint_restyled: Vec<NodeId>,
+    /// Restyled nodes whose paint reach changed, so the child index bands are stale.
+    pub(crate) paint_reach_stale: Vec<NodeId>,
     pub images: FxHashMap<NodeId, CoreImageData>,
     /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
     /// must not matter whether an `<img>` or a CSS image asked for the URL first.
@@ -768,6 +772,8 @@ impl WaveDoc {
             layout: LayoutEngine::new(),
             paint: DisplayListBuilder::new(),
             plan_style_cache: None,
+            paint_restyled: Vec::new(),
+            paint_reach_stale: Vec::new(),
             images: FxHashMap::default(),
             image_cache: FxHashMap::default(),
             opaque_image_urls: FxHashSet::default(),
@@ -1180,6 +1186,8 @@ impl WaveDoc {
     /// Drop the paint cache after any change to styles, boxes, or the viewport.
     pub(crate) fn clear_plan_style_cache(&mut self) {
         self.plan_style_cache = None;
+        self.paint_restyled.clear();
+        self.paint_reach_stale.clear();
     }
 
     /// Record that `node` shows other pixels in the same box, such as a canvas that a script drew
@@ -1249,7 +1257,6 @@ impl WaveDoc {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     #[allow(clippy::drop_non_drop)]
     fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
-        self.clear_plan_style_cache();
         self.last_resolve_now = now;
         self.dom.settle_child_lists();
         let had_font_invalidation = self.pending_font_invalidation;
@@ -1356,6 +1363,9 @@ impl WaveDoc {
         let mut effects_need_layout = false;
         let mut paints_outside_boxes = false;
         let mut moves = !svgs.repainted.is_empty();
+        let mut paint_restyled = Vec::new();
+        let mut paint_reach_stale = Vec::new();
+        let mut paint_index_stale = false;
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
         let mut compared = NodeBits::default();
@@ -1408,6 +1418,12 @@ impl WaveDoc {
                 drop(data);
                 continue;
             };
+            if !std::ptr::eq(old, new) {
+                paint_restyled.push(id);
+                if wave_paint::stacking::paint_reach_changed(old, new) {
+                    paint_reach_stale.push(id);
+                }
+            }
             let pseudo = if no_pseudos {
                 PseudoChange::None
             } else {
@@ -1422,6 +1438,9 @@ impl WaveDoc {
                     .max()
                     .unwrap_or(PseudoChange::None)
             };
+            if pseudo != PseudoChange::None {
+                paint_index_stale = true;
+            }
             // The button in a file input and the icon of a select have no stored style that could
             // tell what changed, and the size of the control follows from them.
             if pseudo == PseudoChange::Layout || unstored_part {
@@ -1447,6 +1466,9 @@ impl WaveDoc {
             } = style_change(old, new);
             if self.layout.is_resized_by_paint(id, old, new) {
                 effect = RestyleEffect::Layout;
+            }
+            if effect != RestyleEffect::None {
+                paint_index_stale = true;
             }
             drop(data);
             match effect {
@@ -1487,6 +1509,7 @@ impl WaveDoc {
             }
         }
         for &(id, marker_damage) in self.dom.restyled_markers() {
+            paint_index_stale = true;
             changed_nodes.push(id);
             if marker_damage.contains(Damage::LAYOUT) {
                 layout_style_changed = true;
@@ -1603,6 +1626,12 @@ impl WaveDoc {
                 .iter()
                 .chain(&post_layout_dirty)
                 .any(|&id| is_form_control(&self.dom, id));
+        if self.restyled.needs_layout || layout_changed || construct || paint_index_stale {
+            self.clear_plan_style_cache();
+        } else {
+            self.paint_restyled.extend(paint_restyled);
+            self.paint_reach_stale.extend(paint_reach_stale);
+        }
         self.last_resolve_changed_nodes.extend(changed_nodes);
         self.last_resolve_paint_nodes.extend(paint_nodes);
         self.last_resolve_ink_nodes.extend(ink_nodes);
@@ -1617,7 +1646,6 @@ impl WaveDoc {
     /// Like `resolve_style_only`, for readers that can do without the pictures or the sizes of
     /// the inline SVGs that changed.
     pub(crate) fn flush_style(&mut self, now: f64, update: SvgUpdate) -> bool {
-        self.clear_plan_style_cache();
         self.handle_messages();
         if self.has_pending_critical_resources() || self.dom.node_count() <= 1 {
             // The layout can go on without new styles, and takes the marks of the changed texts.
@@ -1636,7 +1664,6 @@ impl WaveDoc {
     /// the last layout if none of them can change it.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
-        self.clear_plan_style_cache();
         let restyled = std::mem::take(&mut self.restyled);
         // Styles that wait for a render-blocking sheet are no work for a layout, and a pass on each
         // read would find nothing to do. Their damage has to come back, because the resolution that
@@ -1659,6 +1686,7 @@ impl WaveDoc {
             self.enqueue_visible_lazy_images();
             return;
         }
+        self.clear_plan_style_cache();
         for node in restyled.faded {
             self.dom.mark_layout_dirty(node);
         }
@@ -4139,9 +4167,13 @@ impl WaveDoc {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
         if let Some(cache) = cache.as_deref_mut().filter(|_| !is_page_part) {
             let stale = self.layout.take_paint_stale();
+            let restyled = std::mem::take(&mut self.paint_restyled);
+            let reach = std::mem::take(&mut self.paint_reach_stale);
             let provider = WaveResourceProvider { doc: self };
             let styles = wave_paint::box_styles::BoxStyles::new(&self.dom, Some(&provider));
             let view = LayoutView::for_paint(self.layout.fragments());
+            cache.forget_nodes(view, &restyled);
+            let stale = extend_paint_stale(view, stale, &reach);
             cache.repair(view, Some(styles), stale);
         }
         let viewport = self.dom.viewport();
@@ -4190,6 +4222,24 @@ impl WaveDoc {
         }
         self.paint = builder;
     }
+}
+
+/// Add the fragments of the nodes whose paint reach changed to the stale list, or drop the
+/// whole paint index when too many fragments changed at once.
+fn extend_paint_stale(
+    view: LayoutView<'_>,
+    stale: Option<Vec<FragmentId>>,
+    reach: &[NodeId],
+) -> Option<Vec<FragmentId>> {
+    let Some(mut list) = stale else {
+        return None;
+    };
+    for &node in reach {
+        list.extend(view.own_pieces(node).map(FragmentId::from));
+        list.extend(view.inline_pieces(node).map(FragmentId::from));
+    }
+    const MAX_PAINT_STALE: usize = 256;
+    (list.len() <= MAX_PAINT_STALE).then_some(list)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
