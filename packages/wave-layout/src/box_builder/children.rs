@@ -10,7 +10,7 @@ use wave_text::fonts::FontRegistry;
 
 use super::{list_attrs, Builder};
 use crate::box_tree::splice::Counters;
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::BoxTree;
 use crate::BoxId;
 
 pub(crate) struct NewChildren {
@@ -57,7 +57,7 @@ pub(crate) fn build_children(
         builder.ordinals.go_on_in(list, number);
     }
     for &node in nodes {
-        builder.build_node(node, block.style_id, BoxKind::Block);
+        builder.build_node(node, block.style_id, block.kind);
     }
     let children = std::mem::take(&mut builder.child_stack);
     let children = builder.wrap_orphan_table_children(children, block.style_id, block.kind);
