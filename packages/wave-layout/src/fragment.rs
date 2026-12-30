@@ -974,6 +974,7 @@ pub(crate) struct FreedBlock {
 /// one of them, so the tree pays for a single map of them and not one map for each kind.
 #[derive(Debug, Default)]
 struct FragmentExtras {
+    fixed_cb: bool,
     perspective: Option<FragmentPerspective>,
     /// Baseline records a subgrid hands to the grid that holds its shared tracks.
     subgrid_baselines: Option<Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
@@ -989,7 +990,8 @@ struct FragmentExtras {
 
 impl FragmentExtras {
     fn is_empty(&self) -> bool {
-        self.perspective.is_none()
+        !self.fixed_cb
+            && self.perspective.is_none()
             && self.subgrid_baselines.is_none()
             && self.ruby_extents.is_none()
             && self.field_text.is_none()
@@ -1532,6 +1534,21 @@ impl FragmentTree {
 
     pub(crate) fn perspective_transform(&self, id: FragmentId) -> Option<FragmentPerspective> {
         self.extras_of(id).and_then(|record| record.perspective)
+    }
+
+    pub(crate) fn fixed_cb(&self, id: FragmentId) -> bool {
+        self.extras_of(id).is_some_and(|record| record.fixed_cb)
+    }
+
+    pub fn set_fixed_cb(&mut self, id: FragmentId, value: bool) {
+        if value {
+            self.extras_entry(id).fixed_cb = true;
+        } else if let Some(record) = self.extras.get_mut(&id) {
+            record.fixed_cb = false;
+            if record.is_empty() {
+                self.extras.remove(&id);
+            }
+        }
     }
 
     pub fn set_fixed_position(&mut self, id: FragmentId, value: bool) {

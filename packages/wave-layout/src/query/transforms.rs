@@ -322,6 +322,55 @@ pub(super) fn fragment_to_viewport_for_rect(
     }
 }
 
+/// Maps a viewport point into a fragment's local space, inverting the projection bounding rects use.
+pub(crate) fn viewport_to_local(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+    x: f32,
+    y: f32,
+) -> Option<(f32, f32)> {
+    let (lx, ly) = match fragment_to_viewport_for_rect(tree, frag_id, scroll)? {
+        RectTransform::Affine(matrix) => {
+            let inv = mat_invert(matrix)?;
+            mat_apply(inv, x, y)
+        }
+        RectTransform::Projective(matrix) => {
+            let inv = homography_inverse(&matrix)?;
+            let w = inv[6] * f64::from(x) + inv[7] * f64::from(y) + inv[8];
+            if w == 0.0 || !w.is_finite() {
+                return None;
+            }
+            let lx = (inv[0] * f64::from(x) + inv[1] * f64::from(y) + inv[2]) / w;
+            let ly = (inv[3] * f64::from(x) + inv[4] * f64::from(y) + inv[5]) / w;
+            (lx as f32, ly as f32)
+        }
+    };
+    (lx.is_finite() && ly.is_finite()).then_some((lx, ly))
+}
+
+fn homography_inverse(m: &[f32; 16]) -> Option<[f64; 9]> {
+    let [a, b, c, d, e, f, g, h, i] =
+        [m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]].map(f64::from);
+    let det2 = |x: f64, y: f64, z: f64, w: f64| x * w - y * z;
+    let det = a * det2(e, f, h, i) - b * det2(d, f, g, i) + c * det2(d, e, g, h);
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inv = [
+        det2(e, f, h, i),
+        det2(c, b, i, h),
+        det2(b, c, e, f),
+        det2(f, d, i, g),
+        det2(a, c, g, i),
+        det2(c, a, f, d),
+        det2(d, e, g, h),
+        det2(b, a, h, g),
+        det2(a, b, d, e),
+    ];
+    Some(inv.map(|value| value / det))
+}
+
 pub(super) fn transform_client_rect(
     tree: &FragmentTree,
     frag_id: FragmentId,

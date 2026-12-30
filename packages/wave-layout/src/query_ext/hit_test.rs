@@ -10,8 +10,8 @@ use wave_dom::NodeId;
 use crate::fragment::{Fragment, FragmentTree, LineItem};
 use crate::geometry::PhysicalPoint;
 use crate::query::{
-    collect_stacking_order, fragment_to_viewport, mat_apply, mat_invert,
-    point_in_clipping_ancestors, rect, rect_contains, HitTestResult, ScrollState, StackingWalk,
+    collect_stacking_order, point_in_clipping_ancestors, rect, rect_contains, viewport_to_local,
+    HitTestResult, ScrollState, StackingWalk,
 };
 use crate::FragmentId;
 
@@ -127,9 +127,7 @@ fn hits_in_fragment(
     if fragment.visibility_hidden() || fragment.pointer_events_none() {
         return None;
     }
-    let matrix = fragment_to_viewport(tree, frag_id, Some(scroll))?;
-    let inv = mat_invert(matrix)?;
-    let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
+    let (lx, ly) = viewport_to_local(tree, frag_id, Some(scroll), hit_point.x, hit_point.y)?;
     let local_point = crate::query::point(lx, ly);
     let own = crate::query::own_line_scroll(tree, frag_id, scroll);
     let line_point = crate::query::point(lx + own.x, ly + own.y);

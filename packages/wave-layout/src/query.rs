@@ -29,8 +29,8 @@ pub(crate) use text_rects::Run;
 pub use text_rects::RunText;
 pub(crate) use transforms::{
     fragment_to_viewport, lines_to_viewport, mat_apply, mat_invert, mat_mul, mat_translate, origin,
-    own_line_scroll, raw_fragment_to_viewport, transform_about, transform_local_rect, Mat,
-    IDENTITY,
+    own_line_scroll, raw_fragment_to_viewport, transform_about, transform_local_rect,
+    viewport_to_local, Mat, IDENTITY,
 };
 use sticky::is_sticky;
 use transforms::{fragment_to_viewport_for_rect, transform_client_rect, RectTransform};
@@ -609,11 +609,13 @@ pub(crate) fn point_in_clipping_ancestors(
             break;
         }
         let ancestor_fixed = is_fixed(ancestor);
-        if fixed_skip && tree.transform(id).is_some() {
+        if fixed_skip && tree.fixed_cb(id) {
             fixed_skip = false;
         }
         if ancestor.clips_overflow() && !fixed_skip {
-            let Some(matrix) = fragment_to_viewport(tree, id, Some(scroll)) else {
+            let Some((lx, ly)) =
+                viewport_to_local(tree, id, Some(scroll), hit_point.x, hit_point.y)
+            else {
                 return false;
             };
             let border = ancestor.border(tree);
@@ -623,10 +625,6 @@ pub(crate) fn point_in_clipping_ancestors(
                 width: (ancestor.border_rect.width - border.left - border.right).max(0.0),
                 height: (ancestor.border_rect.height - border.top - border.bottom).max(0.0),
             };
-            let Some(inv) = mat_invert(matrix) else {
-                return false;
-            };
-            let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
             if !rect_contains(local_padding, point(lx, ly)) {
                 return false;
             }

@@ -1439,10 +1439,12 @@ pub(super) fn continue_box(
         .clips_overflow(fragment.clips_overflow())
         .fixed_position(fragment.is_fixed_position())
         .inline_level(fragment.is_inline_level());
+    let fixed_cb = tree.fixed_cb(id);
     let next = tree.alloc_fragment(init);
     tree.set_visibility_hidden(next, fragment.visibility_hidden());
     tree.set_pointer_events_none(next, fragment.pointer_events_none());
     tree.set_offset_root(next, fragment.offset_root());
+    tree.set_fixed_cb(next, fixed_cb);
     tree.set_is_body(next, fragment.is_body());
     tree.set_table_part(next, fragment.is_table_part());
     if let Some(transform) = tree.transform(id) {
