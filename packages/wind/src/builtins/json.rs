@@ -745,6 +745,29 @@ pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, secon
     }
 }
 
+/// Parses `text` as `JSON.parse` does, without reading the global `JSON`.
+pub fn json_parse_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    text: &str,
+) -> Result<Value, crate::error::JsError> {
+    let source = sval(vm, text);
+    vm.with_rooted([source], |vm| {
+        parse_native(vm, host, Value::UNDEFINED, &[source])
+    })
+}
+
+/// Serializes `value` as one-argument `JSON.stringify` does, without reading the global `JSON`.
+pub fn json_stringify_one(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Value, crate::error::JsError> {
+    vm.with_rooted([value], |vm| {
+        stringify_native(vm, host, Value::UNDEFINED, &[value])
+    })
+}
+
 /// Installs the `JSON` namespace and its methods into the realm.
 #[optimize(size)]
 #[inline(never)]

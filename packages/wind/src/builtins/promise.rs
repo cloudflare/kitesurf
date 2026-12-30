@@ -43,6 +43,29 @@ pub(crate) fn call_shortcut(
     }
 }
 
+/// `PromiseResolve(%Promise%, value)`, without reading the global `Promise`.
+pub fn promise_resolve_intrinsic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Value, crate::error::JsError> {
+    vm.with_rooted([value], |vm| reactions::resolve_intrinsic(vm, host, value))
+}
+
+/// `PromiseReject(%Promise%, reason)`, without reading the global `Promise`.
+pub fn promise_reject_intrinsic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    reason: Value,
+) -> Result<Value, crate::error::JsError> {
+    let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
+    vm.with_rooted([reason], |vm| {
+        let capability = protocol::new_capability(vm, host, ctor)?;
+        protocol::settle_target(vm, host, capability.target, Err(reason))?;
+        Ok(capability.promise)
+    })
+}
+
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};
 use crate::realm::{Intrinsics, PromiseIntrinsics};

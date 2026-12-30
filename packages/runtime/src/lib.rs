@@ -1863,6 +1863,7 @@ mod tests {
     use super::*;
 
     mod gc_roots;
+    mod native_builtins;
     mod script_gate;
 
     #[test]

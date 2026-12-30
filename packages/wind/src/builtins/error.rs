@@ -181,6 +181,26 @@ error_ctor!(syntax_error_ctor, "SyntaxError");
 error_ctor!(eval_error_ctor, "EvalError");
 error_ctor!(uri_error_ctor, "URIError");
 
+/// Creates a native error object of `kind` with `message`, without reading the global.
+pub fn error_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    kind: ErrorKind,
+    message: &str,
+) -> Result<Value, crate::error::JsError> {
+    let (label, func) = match kind {
+        ErrorKind::TypeError => ("TypeError", type_error_ctor as NativeFnPtr),
+        ErrorKind::RangeError => ("RangeError", range_error_ctor as NativeFnPtr),
+        ErrorKind::ReferenceError => ("ReferenceError", reference_error_ctor as NativeFnPtr),
+        ErrorKind::SyntaxError => ("SyntaxError", syntax_error_ctor as NativeFnPtr),
+        ErrorKind::EvalError => ("EvalError", eval_error_ctor as NativeFnPtr),
+        ErrorKind::UriError => ("URIError", uri_error_ctor as NativeFnPtr),
+        _ => ("Error", error_ctor as NativeFnPtr),
+    };
+    let message = sval(vm, message);
+    build(vm, host, Value::UNDEFINED, &[message], label, func)
+}
+
 #[optimize(size)]
 fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     let not_iterable = || err(ErrorKind::TypeError, "AggregateError errors is not iterable");
@@ -371,7 +391,7 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     });
 }
 }
-pub use imp::install_error_builtins;
+pub use imp::{error_value, install_error_builtins};
 pub(crate) use imp::is_error_object;
 
 #[cfg(test)]

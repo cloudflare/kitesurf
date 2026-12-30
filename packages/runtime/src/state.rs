@@ -1574,6 +1574,56 @@ impl HostHooks<Vm> for WaveWindHost {
 // Wind prototype / property / array construction helpers
 // ---------------------------------------------------------------------------
 
+/// The realm's prototype for a constructor name, or `None` when it is not a built-in.
+pub fn intrinsic_proto(vm: &Vm, name: &str) -> Option<Option<ObjectId>> {
+    let i = &vm.intrinsics;
+    let proto = match name {
+        "Object" => i.object_proto,
+        "Function" => i.function_proto,
+        "Array" => i.array_proto,
+        "Date" => i.date_proto,
+        "String" => i.string_proto,
+        "Number" => i.number_proto,
+        "Symbol" => i.symbol_proto,
+        "Boolean" => i.boolean_proto,
+        "Error" => i.error_proto,
+        "TypeError" => i.type_error_proto,
+        "RangeError" => i.range_error_proto,
+        "ReferenceError" => i.reference_error_proto,
+        "SyntaxError" => i.syntax_error_proto,
+        "EvalError" => i.eval_error_proto,
+        "URIError" => i.uri_error_proto,
+        "RegExp" => i.regexp_proto,
+        "BigInt" => i.bigint_proto,
+        "ArrayBuffer" => i.array_buffer_proto,
+        "SharedArrayBuffer" => i.shared_array_buffer_proto,
+        "Uint8Array" => i.uint8_array_proto,
+        "Uint32Array" => i.uint32_array_proto,
+        "Int32Array" => i.int32_array_proto,
+        "Float64Array" => i.float64_array_proto,
+        "DataView" => i.data_view_proto,
+        "Map" => i.map_proto,
+        "Set" => i.set_proto,
+        "WeakMap" => i.weak_map_proto,
+        "WeakSet" => i.weak_set_proto,
+        "Promise" => i.promise.proto,
+        "AggregateError" => i.promise.aggregate_error_proto,
+        "DOMException" => with_state(|s| s.protos.dom_exception),
+        "MessagePort" => with_state(|s| s.protos.message_port),
+        "Response" => with_state(|s| s.protos.response),
+        "Request" => with_state(|s| s.protos.request),
+        "Headers" => with_state(|s| s.protos.headers),
+        "URL" => with_state(|s| s.protos.url),
+        "URLSearchParams" => with_state(|s| s.protos.url_search_params),
+        "AbortSignal" => with_state(|s| s.protos.abort_signal),
+        "AbortController" => with_state(|s| s.protos.abort_controller),
+        "EventTarget" => with_state(|s| s.protos.event_target),
+        "Event" => with_state(|s| s.protos.event),
+        _ => return None,
+    };
+    Some(proto)
+}
+
 /// Creates a prototype object inheriting from `parent_proto` (or `Object.prototype`).
 pub fn make_proto(vm: &mut Vm, parent_proto: Option<ObjectId>) -> ObjectId {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);

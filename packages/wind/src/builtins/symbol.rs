@@ -79,6 +79,14 @@ const WELL_KNOWN: &[(&str, SymbolId, &str)] = &[
     ("asyncDispose", SYMBOL_ASYNC_DISPOSE, "Symbol.asyncDispose"),
 ];
 
+/// Returns the well-known symbol named `name`, e.g. `"iterator"`, without reading the global.
+pub fn well_known_symbol_value(name: &str) -> Option<Value> {
+    WELL_KNOWN
+        .iter()
+        .find(|(key, _, _)| *key == name)
+        .map(|(_, id, _)| Value::from_symbol(*id))
+}
+
 const REGISTRY_KEY: &str = "\u{0}ks_symbol_registry";
 
 #[optimize(size)]

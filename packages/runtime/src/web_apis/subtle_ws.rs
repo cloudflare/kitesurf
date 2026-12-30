@@ -647,12 +647,13 @@ fn decode_crypto_error(
             "The operation failed.".to_owned(),
         )
     };
-    if name == "TypeError"
-        && let Ok(ctor) = get_global_prop(vm, host, "TypeError")
-        && ctor.is_object()
-    {
-        let message_value = str_value(vm, &message);
-        return vm.construct_value_with_target(host, ctor, &[message_value], ctor);
+    if name == "TypeError" {
+        return wind::builtins::error::error_value(
+            vm,
+            host,
+            wind::error::ErrorKind::TypeError,
+            &message,
+        );
     }
     make_dom_exception(vm, host, &name, &message)
 }

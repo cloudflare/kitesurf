@@ -295,6 +295,25 @@ pub(crate) fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: V
     host.host_is_array(vm, header.host_handle())
 }
 
+/// ECMA-262 `IsArray`, without consulting the global `Array`.
+pub fn is_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<bool, crate::error::JsError> {
+    is_array_value(vm, host, value)
+}
+
+/// `Array.prototype.push` with one item, without consulting the global `Array`.
+pub fn array_push_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    item: Value,
+) -> Result<Value, crate::error::JsError> {
+    vm.with_rooted([this, item], |vm| array_push(vm, host, this, &[item]))
+}
+
 fn proxy_target(vm: &Vm, value: Value) -> R<Option<ObjectId>> {
     let Some(mut id) = value.as_object() else {
         return Ok(None);
