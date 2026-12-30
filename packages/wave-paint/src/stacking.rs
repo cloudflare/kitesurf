@@ -27,6 +27,7 @@ pub use plan::{ClipInfo, PaintEntry, PaintPhase, ScopeMarker, ScopeMarkerKind, S
 pub use style_cache::PlanStyleCache;
 pub(crate) use rect::{intersect_rect, rects_intersect, union_rect};
 pub(crate) use stylo::compute_style_facts;
+pub use stylo::paint_reach_changed;
 
 use builder::sticky_offset_for;
 use builder::PlanBuilder;

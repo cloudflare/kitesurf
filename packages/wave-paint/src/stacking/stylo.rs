@@ -125,6 +125,21 @@ pub(super) fn vertical_reach(cv: &ComputedValues) -> Option<f32> {
     Some(reach)
 }
 
+/// Whether a restyle changes how far a box's paint reaches, so the paint index bands are stale.
+pub fn paint_reach_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
+    let old_text = old.get_inherited_text();
+    let new_text = new.get_inherited_text();
+    let shadows_differ =
+        !std::ptr::eq(old_text, new_text) && old_text.text_shadow.0 != new_text.text_shadow.0;
+    let effects_differ = !std::ptr::eq(old.get_effects(), new.get_effects());
+    let outline_differs = !std::ptr::eq(old.get_outline(), new.get_outline());
+    if !effects_differ && !outline_differs && !shadows_differ {
+        return false;
+    }
+    compute_reach_facts(old) != compute_reach_facts(new)
+        || vertical_reach(old) != vertical_reach(new)
+}
+
 pub(super) fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
     doc.with_computed_style(node, |cv| {
         cv.get_effects().opacity < 1.0 || crate::backgrounds_text::inline_element_has_effects(cv)
