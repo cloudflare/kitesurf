@@ -471,7 +471,9 @@ fn find_string<const REV: bool>(
 ) -> i32 {
     let target_bits = target.to_bits();
     let target_len = strings.len(target_id);
-    let target_hash = strings.get(target_id).map_or(0, |data| data.stored_hash());
+    let target_data = strings.get(target_id);
+    let target_hash = target_data.map_or(0, |data| data.stored_hash());
+    let target_short = target_data.and_then(|data| data.short_words());
     let target_text = strings.text(target_id);
     let slots = strings.dynamic.slots_slice();
     let matches = |value: Value| -> bool {
@@ -483,15 +485,22 @@ fn find_string<const REV: bool>(
         };
         let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
         if let Some(Some(data)) = slots.get(raw) {
-            return data.len() == target_len
-                && string_matches_data(
-                    strings,
-                    data,
-                    other_id,
-                    target_id,
-                    target_hash,
-                    target_text,
-                );
+            if data.len() != target_len {
+                return false;
+            }
+            if let Some((tw0, tw1, tlen)) = target_short
+                && let Some((ow0, ow1, olen)) = data.short_words()
+            {
+                return ow0 == tw0 && ow1 == tw1 && olen == tlen;
+            }
+            return string_matches_data(
+                strings,
+                data,
+                other_id,
+                target_id,
+                target_hash,
+                target_text,
+            );
         }
         target_len <= 1 && static_string_matches(strings, other_id, target_id, target_len)
     };

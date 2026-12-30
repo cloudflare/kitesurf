@@ -278,3 +278,48 @@ fn packed_values_shortcut_matches_mixed_boxes_and_holes_across_chunks() {
     );
     vm.exit_roots(base);
 }
+
+#[test]
+fn dense_string_search_handles_short_ascii_targets() {
+    let source = r#"(() => {
+        const cat = (a, b) => a + b;
+        const items = Array.from({ length: 32 }, (_, i) => cat("item", String(i)));
+        const checks = [
+            items.includes("item0"),
+            items.includes("item31"),
+            items.indexOf("item17") === 17,
+            items.lastIndexOf("item17") === 17,
+            items.includes(cat("item", "3")),
+        ];
+        const mixed = [cat("ite", "m5"), "item6".slice(0), cat("item", "8")];
+        checks.push(mixed.indexOf("item5") === 0);
+        return checks.every(Boolean);
+    })()"#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "true");
+}
+
+#[test]
+fn dense_string_search_matches_short_ascii_against_latin1_and_rope() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let base = vm.enter_roots();
+    let target = vm.heap.strings.intern_ascii(b"item5");
+    let copy = vm.heap.strings.intern_ascii(b"item5");
+    let latin1 = vm.heap.strings.intern_latin1(b"it\xe9m5");
+    let left = vm.heap.strings.intern_latin1(b"item");
+    let right = vm.heap.strings.intern_latin1(b"5");
+    let rope = vm.heap.strings.rope(left, right);
+    for id in [target, copy, latin1, rope] {
+        vm.root_temp(Value::from_string(id));
+    }
+    let values = [latin1, copy, rope].map(Value::from_string).to_vec();
+    let array = packed_array(vm, values);
+    vm.root_temp(array);
+    let wanted = Value::from_string(target);
+    assert_eq!(
+        search_shortcut_fwd(vm, array, wanted, IndexEqMode::StrictEq),
+        Value::from_i32(1)
+    );
+    assert_eq!(search_shortcut_rev(vm, array, wanted), Value::from_i32(2));
+    vm.exit_roots(base);
+}
