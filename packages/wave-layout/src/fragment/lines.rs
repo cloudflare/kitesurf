@@ -141,15 +141,13 @@ impl FragmentTree {
             }
         }
     }
-    pub fn push_lines(&mut self, lines: impl IntoIterator<Item = LineBox>) -> (u32, u32) {
-        let before = self.lines.len();
-        let mut lines = lines.into_iter();
-        let hint = lines.size_hint().0;
-        let start = self
-            .lines
-            .push_span_with(hint, |out| out.extend(&mut lines))
-            .0;
-        (start, u32_len(self.lines.len() - before))
+    pub fn push_lines<I>(&mut self, lines: I) -> (u32, u32)
+    where
+        I: IntoIterator<Item = LineBox, IntoIter: ExactSizeIterator>,
+    {
+        let lines = lines.into_iter();
+        self.lines
+            .push_span_with(lines.len(), |out| out.extend(lines))
     }
     pub fn lines_for(&self, frag: &Fragment) -> &[LineBox] {
         match frag.payload() {

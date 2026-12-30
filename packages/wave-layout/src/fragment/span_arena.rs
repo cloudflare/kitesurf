@@ -38,12 +38,8 @@ impl<T> Default for SpanArena<T> {
 
 impl<T> SpanArena<T> {
     const CHUNK_LEN: usize = {
-        let raw = TARGET_BYTES / size_of::<T>().max(1);
-        if raw <= 1 {
-            1
-        } else {
-            1 << (usize::BITS - 1 - raw.leading_zeros())
-        }
+        let fits = TARGET_BYTES / size_of::<T>();
+        1 << (usize::BITS - 1 - fits.leading_zeros())
     };
 
     pub(crate) fn len(&self) -> usize {
