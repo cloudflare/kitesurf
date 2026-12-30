@@ -234,6 +234,7 @@ impl StringArena {
             max_total_bytes: 0,
             buffers: Vec::new(),
             buffer_free: Vec::new(),
+            nursery: None,
             wide: None,
             last_indexed_rope: (StringId::EMPTY, 0),
             tail_unique: (StringId::EMPTY, 0),
@@ -280,6 +281,7 @@ impl StringArena {
     #[inline(never)]
     #[optimize(size)]
     pub(crate) fn begin_sweep(&mut self, min_work: usize, mut outlived: impl FnMut(SourceText)) {
+        self.evacuate_nursery(true);
         self.clear_dead_caches();
         if !self.shared.is_empty() || !self.buffers.is_empty() || self.wide.is_some() {
             self.sweep_shared(true, &mut outlived);
@@ -396,6 +398,19 @@ impl StringArena {
                         Stored::Latin1(slice)
                     }
                 }),
+            JsStringData::Slice {
+                parent, start, len, ..
+            } if *parent == super::NURSERY_PARENT => self
+                .nursery_bytes(*start, *len)
+                .and_then(|bytes| bytes.get(range))
+                .map(|slice| {
+                    if data.is_ascii() {
+                        debug_assert!(slice.is_ascii());
+                        Stored::Ascii(AsciiSlice(slice))
+                    } else {
+                        Stored::Latin1(slice)
+                    }
+                }),
             JsStringData::Utf16 { units, .. } => units.get(range).map(Stored::Utf16),
             JsStringData::Slice { parent, start, .. } if *parent == super::WIDE_PARENT => {
                 self.wide_slice_view(*start, offset, len).map(Stored::Wide)
@@ -406,7 +421,7 @@ impl StringArena {
     }
 
     /// Fast path for slicing a flat string into a slice view or inline short ASCII copy.
-    /// Returns `None` for ropes, nested slices, full-string slices, or larger copies.
+    /// Returns `None` for ropes, nested slices, and copies that need the general path.
     #[inline(always)]
     pub(super) fn fast_flat_slice(
         &mut self,
@@ -423,23 +438,25 @@ impl StringArena {
             return None;
         }
         let clamped = len.min(parent_len - start);
-        let small = !matches!(data, JsStringData::Utf16 { .. })
-            && parent_len > 64
-            && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
-        if !small && !(start == 0 && clamped == parent_len) {
-            let ascii = data.is_ascii();
-            let wide = data.is_wide_flag();
-            let slice = JsStringData::slice(parent, start, clamped, ascii, wide);
-            return Some(self.alloc_data(slice));
+        if start == 0 && clamped == parent_len {
+            return Some(parent);
         }
-        if small
-            && clamped > 1
+        if clamped > 1
             && clamped as usize <= ascii::SHORT
             && let Some(bytes) = data.ascii_bytes()
             && let Some(bytes) = bytes.get(start as usize..start as usize + clamped as usize)
             && let Some(short) = JsStringData::short_ascii(bytes)
         {
             return Some(self.alloc_data(short));
+        }
+        let small = !matches!(data, JsStringData::Utf16 { .. })
+            && parent_len > 64
+            && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+        if !small {
+            let ascii = data.is_ascii();
+            let wide = data.is_wide_flag();
+            let slice = JsStringData::slice(parent, start, clamped, ascii, wide);
+            return Some(self.alloc_data(slice));
         }
         None
     }
@@ -456,7 +473,16 @@ impl StringArena {
                 &STATIC_LATIN1[raw - 1..raw]
             });
         }
-        self.get(id).and_then(JsStringData::ascii_bytes)
+        let data = self.get(id)?;
+        if let JsStringData::Slice {
+            parent, start, len, ..
+        } = data
+            && *parent == super::NURSERY_PARENT
+            && data.is_ascii()
+        {
+            return self.nursery_bytes(*start, *len);
+        }
+        data.ascii_bytes()
     }
 
     /// Slices `start..end` of `input`, reusing static ASCII ids and `short_cache` entries.
@@ -524,6 +550,14 @@ impl StringArena {
             debug_assert!(bytes.is_ascii());
             return core::str::from_utf8(bytes).ok();
         }
+        if parent == super::NURSERY_PARENT {
+            if !ascii {
+                return None;
+            }
+            let bytes = self.nursery_bytes(start, len)?.get(..len as usize)?;
+            debug_assert!(bytes.is_ascii());
+            return core::str::from_utf8(bytes).ok();
+        }
         let end = (start as usize).checked_add(len as usize)?;
         let range = start as usize..end;
         match self.get(parent)? {
@@ -541,6 +575,16 @@ impl StringArena {
                 ..
             } if *root == super::BUFFER_PARENT && ascii => {
                 let bytes = self.buffer_bytes(*slot)?.get(range)?;
+                debug_assert!(bytes.is_ascii());
+                core::str::from_utf8(bytes).ok()
+            }
+            JsStringData::Slice {
+                parent: root,
+                start: slot,
+                len: nlen,
+                ..
+            } if *root == super::NURSERY_PARENT && ascii => {
+                let bytes = self.nursery_bytes(*slot, *nlen)?.get(range)?;
                 debug_assert!(bytes.is_ascii());
                 core::str::from_utf8(bytes).ok()
             }
@@ -600,6 +644,14 @@ impl StringArena {
             debug_assert!(bytes.is_ascii());
             return Some(AsciiSlice(bytes));
         }
+        if parent == super::NURSERY_PARENT {
+            if !ascii {
+                return None;
+            }
+            let bytes = self.nursery_bytes(start, len)?.get(..len as usize)?;
+            debug_assert!(bytes.is_ascii());
+            return Some(AsciiSlice(bytes));
+        }
         let end = (start as usize).checked_add(len as usize)?;
         let range = start as usize..end;
         match self.get(parent)? {
@@ -622,6 +674,16 @@ impl StringArena {
                 ..
             } if *root == super::BUFFER_PARENT && ascii => {
                 let bytes = self.buffer_bytes(*slot)?.get(range)?;
+                debug_assert!(bytes.is_ascii());
+                Some(AsciiSlice(bytes))
+            }
+            JsStringData::Slice {
+                parent: root,
+                start: slot,
+                len: nlen,
+                ..
+            } if *root == super::NURSERY_PARENT && ascii => {
+                let bytes = self.nursery_bytes(*slot, *nlen)?.get(range)?;
                 debug_assert!(bytes.is_ascii());
                 Some(AsciiSlice(bytes))
             }

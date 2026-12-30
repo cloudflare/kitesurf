@@ -83,6 +83,16 @@ pub(super) fn fast_step(
             let val = pin.reg(usize::from(payload as u8));
             (!val.is_object() && !val.is_symbol()).then_some(2)
         }
+        ExtOp::ToPropertyKey => {
+            let val = pin.reg(usize::from(payload as u8));
+            let pass = val.is_string() || ((payload >> 8) as u8 == 0 && val.is_symbol());
+            if pass {
+                pin.set_reg(usize::from(decode_bx(word) as u8), val);
+                Some(2)
+            } else {
+                None
+            }
+        }
         ExtOp::TemplateConcat => {
             let base = vm.top_reg_base();
             iter::short_template(vm, base, payload as u8, (payload >> 8) as u8)

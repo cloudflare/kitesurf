@@ -27,11 +27,13 @@ mod ascii;
 mod build;
 mod key;
 mod literal;
+mod nursery;
 mod short_cache;
 mod text;
 mod text_places;
 mod view;
 mod wide;
+pub(crate) use nursery::{NURSERY_PARENT, fill_repeated};
 pub(crate) use wide::{WIDE_PARENT, WideSlice};
 pub(crate) use text_places::{MAX_CACHED_SHAPE, MISSING_OFFSET};
 #[cfg(test)]
@@ -134,6 +136,7 @@ pub struct StringArena {
     /// sweeps keep inlining; roots address slots here via `Slice { BUFFER_PARENT }`.
     pub(super) buffers: Vec<Option<Vec<u8>>>,
     pub(super) buffer_free: Vec<u32>,
+    pub(super) nursery: Option<Box<nursery::StringNursery>>,
     pub(super) wide: Option<Box<wide::WideStore>>,
     view: view::ViewCache,
     /// The string of each literal by the hash of its text. It keeps no string alive, so an id
@@ -184,6 +187,7 @@ impl StringArena {
             shared: view::SharedSlots::default(),
             buffers: Vec::new(),
             buffer_free: Vec::new(),
+            nursery: None,
             wide: None,
             view: view::ViewCache::default(),
             literals: FxHashMap::default(),
@@ -276,7 +280,7 @@ impl StringArena {
     }
 
     #[inline]
-    fn id_from_raw(raw: u32) -> StringId {
+    pub(super) fn id_from_raw(raw: u32) -> StringId {
         StringId(raw + DYNAMIC_ID_OFFSET)
     }
 
@@ -293,7 +297,7 @@ impl StringArena {
     }
 
     #[inline(always)]
-    fn set_compound_bit(&mut self, raw: u32, has_children: bool) {
+    pub(super) fn set_compound_bit(&mut self, raw: u32, has_children: bool) {
         if let Some(word) = self.compound.word_mut(raw) {
             let bit = 1u64 << (raw & 63);
             let prev = *word;
@@ -627,6 +631,9 @@ impl StringArena {
                 JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     self.buffer_slice(*start, begin, end)
                 }
+                JsStringData::Slice {
+                    parent, start, len, ..
+                } if *parent == NURSERY_PARENT => self.nursery_slice(*start, *len, begin, end),
                 JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                     self.wide_slice(*start, begin, end)
                 }
@@ -832,6 +839,11 @@ impl StringArena {
                 JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     self.append_buffer(&mut out, *start, 0, u32::MAX);
                 }
+                JsStringData::Slice {
+                    parent, start, len, ..
+                } if *parent == NURSERY_PARENT => {
+                    self.append_nursery(&mut out, *start, *len, 0, u32::MAX);
+                }
                 JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                     self.append_wide(&mut out, *start, 0, u32::MAX);
                 }
@@ -884,6 +896,14 @@ impl StringArena {
                 ..
             }) if *parent == BUFFER_PARENT => {
                 self.append_buffer(out, *slot, start, len);
+            }
+            Some(JsStringData::Slice {
+                parent,
+                start: slot,
+                len: nlen,
+                ..
+            }) if *parent == NURSERY_PARENT => {
+                self.append_nursery(out, *slot, *nlen, start, len);
             }
             Some(JsStringData::Utf16 { units, .. }) => {
                 out.extend_from_slice(clip(units, start, len))
@@ -956,6 +976,9 @@ impl StringArena {
             Some(JsStringData::Slice { parent, start, .. }) if *parent == BUFFER_PARENT => {
                 self.buffer_bytes(*start)
             }
+            Some(JsStringData::Slice {
+                parent, start, len, ..
+            }) if *parent == NURSERY_PARENT => self.nursery_bytes(*start, *len),
             _ => None,
         })
     }
@@ -982,6 +1005,11 @@ impl StringArena {
             }
             JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 hash_latin1_seeded(seed, self.buffer_bytes(*start).unwrap_or(&[]))
+            }
+            JsStringData::Slice {
+                parent, start, len, ..
+            } if *parent == NURSERY_PARENT => {
+                hash_latin1_seeded(seed, self.nursery_bytes(*start, *len).unwrap_or(&[]))
             }
             JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                 self.wide_hash_seeded(seed, *start)
@@ -1031,6 +1059,11 @@ impl StringArena {
         let known = data.known_hash_with_seed(seed);
         if known != 0 {
             return Some(known);
+        }
+        let nursery_slice =
+            matches!(data, JsStringData::Slice { parent, .. } if *parent == NURSERY_PARENT);
+        if nursery_slice {
+            return self.promote_nursery_with_hash(id, seed);
         }
         let (hash, store) = self.flat_hash(seed, data)?;
         if store
@@ -1128,6 +1161,7 @@ impl StringArena {
     }
 
     pub(crate) fn sweep(&mut self, full: bool, mut outlived: impl FnMut(SourceText)) -> usize {
+        self.evacuate_nursery(full);
         let freed = if self.shared.is_empty() && self.buffers.is_empty() && self.wide.is_none() {
             self.dynamic.sweep(full, drop)
         } else {

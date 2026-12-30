@@ -332,10 +332,7 @@ fn tiny_templates_match_general_path_around_short_boundary() {
     let exact = arena.short_template(&exact_parts).expect("exact");
     assert_eq!(arena.len(exact), 14);
     assert!(arena.is_ascii(exact));
-    assert_eq!(
-        arena.get(exact).and_then(JsStringData::ascii_bytes),
-        Some(&b"<123456789012>"[..])
-    );
+    assert_eq!(arena.ascii_bytes(exact), Some(&b"<123456789012>"[..]));
     let overflow_close = Value::from_string(arena.intern_latin1(b"123>"));
     let overflow_parts = [open, Value::from_i32(1234567890), overflow_close];
     let overflow = arena.short_template(&overflow_parts).expect("overflow");
@@ -346,10 +343,7 @@ fn tiny_templates_match_general_path_around_short_boundary() {
         .short_template(&[open, Value::from_i32(i32::MIN), min_close])
         .expect("i32::MIN tiny");
     assert!(arena.is_ascii(min_id));
-    assert_eq!(
-        arena.get(min_id).and_then(JsStringData::ascii_bytes),
-        Some(&b"<-2147483648>"[..])
-    );
+    assert_eq!(arena.ascii_bytes(min_id), Some(&b"<-2147483648>"[..]));
     let ascii = arena.intern_latin1(b"slice text");
     let slice = arena.slice(ascii, 0, 5);
     let rope = arena.rope(slice, ascii);
@@ -996,4 +990,244 @@ fn short_template_inline_boundary_and_js_conversion_order() {
     })()"#;
     let want = "TypeError|a,a|317|A-0-1.5-NaN-\u{3b1}-\u{1f600}-";
     assert_eq!(crate::eval_fresh(source).as_deref(), Ok(want));
+}
+
+#[test]
+fn short_template_nursery_mixed_parts_and_evacuation() {
+    fn keep_all(arena: &mut StringArena, id: StringId) {
+        let children = arena.settle(id).map(JsStringData::children);
+        if let Some(children) = children {
+            for child in children.into_iter().flatten() {
+                keep_all(arena, child);
+            }
+        }
+    }
+    fn template_len(arena: &mut StringArena, len: usize) -> Option<StringId> {
+        if len == 0 {
+            return arena.short_template(&[]);
+        }
+        let text: String = (0..len)
+            .map(|index| char::from(b'a' + (index % 26) as u8))
+            .collect();
+        let part = Value::from_string(arena.intern_str(&text));
+        arena.short_template(&[part])
+    }
+    let mut arena = StringArena::new();
+    for len in [0usize, 1, 12, 13, 28, 64, 65, 256] {
+        let id = template_len(&mut arena, len).expect("template");
+        let expected: String = (0..len)
+            .map(|index| char::from(b'a' + (index % 26) as u8))
+            .collect();
+        assert_eq!(arena.to_rust_string_lossy(id), expected, "len {len}");
+        assert!(arena.is_ascii(id), "len {len}");
+        assert_eq!(
+            arena.ascii_bytes(id),
+            Some(expected.as_bytes()),
+            "len {len}"
+        );
+        if (13..=64).contains(&len) {
+            assert!(
+                matches!(
+                    arena.get(id),
+                    Some(JsStringData::Slice { parent, .. })
+                        if *parent == crate::string::NURSERY_PARENT
+                ),
+                "len {len}"
+            );
+        }
+    }
+    assert_eq!(template_len(&mut arena, 257), None);
+    let base = template_len(&mut arena, 28).expect("base");
+    let base_text = arena.to_rust_string_lossy(base);
+    let prefix = Value::from_string(arena.intern_str("pre"));
+    let second = arena
+        .short_template(&[Value::from_string(base), prefix])
+        .expect("second template");
+    assert_eq!(
+        arena.to_rust_string_lossy(second),
+        format!("{base_text}pre")
+    );
+    let sliced = arena.slice(base, 2, 10);
+    assert_eq!(arena.to_rust_string_lossy(sliced), &base_text[2..12]);
+    let view = arena.slice_view(base, 3, 8);
+    assert_eq!(arena.to_rust_string_lossy(view), &base_text[3..11]);
+    let rope = arena.rope(base, sliced);
+    let rope_text = format!("{base_text}{}", &base_text[2..12]);
+    assert_eq!(arena.to_rust_string_lossy(rope), rope_text);
+    let prefix_id = prefix.as_string().expect("prefix");
+    arena.remember_key(base, crate::atom::Atom(900));
+    let survivors = [base, second, sliced, view, rope, prefix_id];
+    arena.dynamic.begin_collection(false, |_, _| {});
+    for &id in &survivors {
+        keep_all(&mut arena, id);
+    }
+    arena.sweep(false, drop);
+    assert!(matches!(arena.get(base), Some(JsStringData::Latin1 { .. })));
+    assert!(matches!(
+        arena.get(second),
+        Some(JsStringData::Latin1 { .. })
+    ));
+    assert_eq!(arena.to_rust_string_lossy(base), base_text);
+    assert!(arena.is_ascii(base));
+    assert_eq!(arena.key_atom(base), Some(crate::atom::Atom(900)));
+    assert_eq!(
+        arena.to_rust_string_lossy(second),
+        format!("{base_text}pre")
+    );
+    assert_eq!(arena.to_rust_string_lossy(sliced), &base_text[2..12]);
+    assert_eq!(arena.to_rust_string_lossy(view), &base_text[3..11]);
+    assert_eq!(arena.to_rust_string_lossy(rope), rope_text);
+    let fresh = template_len(&mut arena, 28).expect("fresh");
+    let fresh_text = arena.to_rust_string_lossy(fresh);
+    let survivors = [base, second, sliced, view, rope, prefix_id, fresh];
+    arena.dynamic.begin_collection(true, |_, _| {});
+    for &id in &survivors {
+        keep_all(&mut arena, id);
+    }
+    arena.sweep(true, drop);
+    assert!(arena.nursery.is_none());
+    assert_eq!(arena.to_rust_string_lossy(base), base_text);
+    assert_eq!(arena.to_rust_string_lossy(fresh), fresh_text);
+    assert_eq!(arena.to_rust_string_lossy(sliced), &base_text[2..12]);
+    assert_eq!(arena.to_rust_string_lossy(rope), rope_text);
+    let mut incremental = StringArena::new();
+    let inc = template_len(&mut incremental, 28).expect("incremental");
+    let inc_text = incremental.to_rust_string_lossy(inc);
+    incremental.remember_key(inc, crate::atom::Atom(901));
+    incremental.dynamic.begin_collection(true, |_, _| {});
+    keep_all(&mut incremental, inc);
+    incremental.begin_sweep(0, drop);
+    let _ = incremental.sweep_some(usize::MAX);
+    assert!(incremental.nursery.is_none());
+    assert!(matches!(
+        incremental.get(inc),
+        Some(JsStringData::Latin1 { .. })
+    ));
+    assert_eq!(incremental.to_rust_string_lossy(inc), inc_text);
+    assert!(incremental.is_ascii(inc));
+    assert_eq!(incremental.key_atom(inc), Some(crate::atom::Atom(901)));
+}
+
+#[test]
+fn nursery_rollover_and_hash_promotion_for_switch_and_keys() {
+    let mut arena = StringArena::new();
+    let pattern = arena.intern_latin1(b"ab");
+    let mut ids = Vec::new();
+    for _ in 0..600 {
+        let id = arena
+            .repeat_latin1_nursery(pattern, 32, true)
+            .expect("nursery repeat");
+        assert!(matches!(
+            arena.get(id),
+            Some(JsStringData::Slice { parent, .. })
+                if *parent == crate::string::NURSERY_PARENT
+        ));
+        ids.push(id);
+    }
+    assert!(ids.iter().any(|&id| matches!(
+        arena.get(id),
+        Some(JsStringData::Slice { start, .. }) if *start >= (1 << 14)
+    )));
+    let expected = b"abababababababababababababababab";
+    for &id in &ids {
+        assert_eq!(arena.ascii_bytes(id), Some(&expected[..]));
+    }
+    arena.dynamic.begin_collection(false, |_, _| {});
+    for &id in &ids {
+        let _ = arena.settle(id);
+    }
+    arena.sweep(false, drop);
+    for &id in &ids {
+        assert!(matches!(arena.get(id), Some(JsStringData::Latin1 { .. })));
+        assert_eq!(arena.ascii_bytes(id), Some(&expected[..]));
+    }
+    let c = StringId(1 + u32::from(b'c'));
+    let hash_id = arena
+        .repeat_latin1_nursery(c, 64, true)
+        .expect("nursery 64");
+    assert!(matches!(
+        arena.get(hash_id),
+        Some(JsStringData::Slice { parent, .. })
+            if *parent == crate::string::NURSERY_PARENT
+    ));
+    let hash = arena.hash_of(hash_id);
+    assert_ne!(arena.known_hash(hash_id), 0);
+    assert_eq!(arena.known_hash(hash_id), hash);
+    let text = "c".repeat(64);
+    let other = arena.intern_str(&text);
+    assert_eq!(hash, arena.hash_of(other));
+    assert!(matches!(
+        arena.get(hash_id),
+        Some(JsStringData::Latin1 { .. })
+    ));
+    let source = r#"(() => {
+        const k64 = "c".repeat(64);
+        const t = `prefix-${"x".repeat(20)}`;
+        let sw = "no";
+        switch (k64) { case "c".repeat(64): sw = "yes"; break; }
+        const map = new Map([[k64, 7], [t, 9]]);
+        const obj = { [k64]: 11, [t]: 13 };
+        return [
+            sw,
+            map.get("c".repeat(64)),
+            map.get("prefix-" + "x".repeat(20)),
+            obj["c".repeat(64)],
+            obj["prefix-" + "x".repeat(20)],
+            k64 === "c".repeat(64),
+            k64 == "c".repeat(64),
+            "a".repeat(64) < k64,
+            k64.charAt(63),
+            k64.charCodeAt(63),
+            k64.slice(1, 4),
+            /x{20}/.exec(t)[0].length,
+        ].join("|");
+    })()"#;
+    let want = "yes|7|9|11|13|true|true|true|c|99|ccc|20";
+    assert_eq!(crate::eval_fresh(source).as_deref(), Ok(want));
+    let mut engine = crate::Engine::new().expect("engine");
+    let setup = r#"var k64 = "c".repeat(64);
+        var t = `prefix-${"x".repeat(20)}`;
+        var map = new Map([[k64, 7], [t, 9]]);
+        var obj = { [k64]: 11, [t]: 13 };
+        function checks() {
+            let sw = "no";
+            switch (k64) { case "c".repeat(64): sw = "yes"; break; }
+            return [sw, map.get("c".repeat(64)), map.get("prefix-" + "x".repeat(20)),
+                obj["c".repeat(64)], obj["prefix-" + "x".repeat(20)],
+                k64 === "c".repeat(64), k64 == "c".repeat(64),
+                "a".repeat(64) < k64, k64.charAt(63), k64.charCodeAt(63),
+                k64.slice(1, 4), /x{20}/.exec(t)[0].length].join("|");
+        }"#;
+    engine.eval_script(setup).expect("setup");
+    assert_eq!(engine.eval_script("checks()").expect("before"), want);
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("checks()").expect("after young"), want);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("checks()").expect("after full"), want);
+}
+
+#[test]
+fn fast_flat_slice_and_left_static_concat_preserve_semantics() {
+    let mut arena = StringArena::new();
+    let alpha = arena.intern_str("alpha");
+    let cut = arena.slice(alpha, 1, 4);
+    assert_eq!(arena.to_rust_string_lossy(cut), "lpha");
+    assert!(matches!(
+        arena.get(cut),
+        Some(JsStringData::AsciiShort { .. })
+    ));
+    let head = StringId(1 + u32::from(b'A'));
+    let joined = arena.concat(head, cut).expect("static left concat");
+    assert_eq!(arena.to_rust_string_lossy(joined), "Alpha");
+    let source = r#"(() => {
+        const cases = ["alpha", "\u00e9cole", "\u03b1\u03b2\u03b3", "\u{1F600}a", ""];
+        return cases.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).as_deref(),
+        Ok("Alpha|\u{c9}cole|\u{391}\u{3b2}\u{3b3}|\u{1F600}a|")
+    );
 }

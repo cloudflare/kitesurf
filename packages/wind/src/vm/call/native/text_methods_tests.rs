@@ -367,3 +367,134 @@ fn text_methods_respect_fuel_without_double_charging() {
         assert_eq!(spend(short), spend(full), "{short}");
     }
 }
+
+#[test]
+fn repeat_pad_start_concat_and_template_nursery_edge_cases() {
+    use alloc::format;
+
+    let repeat_source = r##"(() => {
+        const tagErr = (f) => { try { f(); return "F"; } catch (e) { return e.name; } };
+        const rep = [
+            ["a".repeat(32).length, "a".repeat(32).slice(0, 2), "a".repeat(32).slice(-2)],
+            ["ab".repeat(16).length, "ab".repeat(16).slice(0, 4), "ab".repeat(16).slice(-4)],
+            ["ab".repeat(17).length, "ab".repeat(17).slice(0, 4), "ab".repeat(17).slice(-4)],
+            ["ab".repeat(128).length, "ab".repeat(128).slice(0, 4), "ab".repeat(128).slice(-4)],
+            ["abc".repeat(20).length, "abc".repeat(20).slice(0, 6), "abc".repeat(20).slice(-6)],
+            ["hello".repeat(10).length, "hello".repeat(10).slice(0, 5), "hello".repeat(10).slice(-5)],
+            ["\u00e9".repeat(20).length, "\u00e9".repeat(20).slice(0, 2), "\u00e9".repeat(20).slice(-2)],
+            ["\u{1F600}".repeat(20).length, "\u{1F600}".repeat(20).charCodeAt(0), "\u{1F600}".repeat(20).charCodeAt(39)],
+            ["xxabxx".slice(2, 4).repeat(16).length, "xxabxx".slice(2, 4).repeat(16).slice(0, 4), "xxabxx".slice(2, 4).repeat(16).slice(-4)],
+            ["ab".repeat(16).repeat(2).length, "ab".repeat(16).repeat(2).slice(0, 4), "ab".repeat(16).repeat(2).slice(-4)],
+            "ab".repeat(0),
+            "ab".repeat(1),
+            tagErr(() => "a".repeat(-1)),
+            tagErr(() => "a".repeat(0x20000000)),
+        ];
+        return rep.map(v => Array.isArray(v) ? v.join(",") : v).join(";");
+    })()"##;
+    assert_eq!(
+        eval_fresh(repeat_source).expect("repeat cases"),
+        "32,aa,aa;32,abab,abab;34,abab,abab;256,abab,abab;60,abcabc,abcabc;50,hello,hello;20,\u{e9}\u{e9},\u{e9}\u{e9};40,55357,56832;32,abab,abab;64,abab,abab;;ab;RangeError;RangeError"
+    );
+
+    let pad_source = r##"(() => {
+        const pad = [
+            "7".padStart(4, "0"),
+            "7".padStart(12, "0").length,
+            "7".padStart(13, "0").length,
+            "7".padStart(32, "0").length,
+            "7".padStart(256, "0").length,
+            "7".padStart(257, "0").length,
+            "7".padStart(257, "0").slice(0, 2),
+            "7".padStart(257, "0").slice(-2),
+            "x".padStart(10, "ab"),
+            "x".padStart(16, "abc"),
+            "x".padStart(20, "\u00e9").length,
+            "x".padStart(20, "\u00e9").slice(0, 2),
+            "x".padStart(20, "\u00e9").slice(-2),
+            "x".padStart(20, "\u{1F600}").length,
+            "x".padStart(20, "\u{1F600}").charCodeAt(0),
+            "x".padStart(20, "\u{1F600}").charCodeAt(1),
+            "x".padStart(20, "\u{1F600}").charCodeAt(18),
+            "x".padStart(20, "\u{1F600}").charCodeAt(19),
+            "x".padStart(10, ""),
+            "x".padStart(10, undefined).length,
+            "x".padStart(10, undefined).charCodeAt(0),
+            "x".padStart(10, undefined).charCodeAt(9),
+            "".padStart(1, "0"),
+        ];
+        return pad.join("|");
+    })()"##;
+    assert_eq!(
+        eval_fresh(pad_source).expect("padStart cases"),
+        "0007|12|13|32|256|257|00|07|ababababax|abcabcabcabcabcx|20|\u{e9}\u{e9}|\u{e9}x|20|55357|56832|55357|120|x|10|32|120|0"
+    );
+
+    let concat_source = r##"(() => {
+        const log = [];
+        const a = { toString() { log.push("a"); return "A"; } };
+        const b = { toString() { log.push("b"); return "B"; } };
+        const c = { toString() { log.push("c"); return "C"; } };
+        const long = "x".repeat(40).concat("a", "b");
+        return [
+            "a".concat(),
+            "a".concat("b"),
+            "a".concat("b", "c"),
+            "a".concat("b", "c", "d"),
+            long.length,
+            long.slice(0, 2),
+            long.slice(-2),
+            "caf\u00e9".concat("!", "\u03b1"),
+            "x".concat(a, b, c),
+            log.join(","),
+        ].join("|");
+    })()"##;
+    assert_eq!(
+        eval_fresh(concat_source).expect("concat cases"),
+        "a|ab|abc|abcd|42|xx|ab|caf\u{e9}!\u{3b1}|xABC|a,b,c"
+    );
+
+    let template_source = r##"(() => {
+        const log = [];
+        const a = { toString() { log.push("a"); return "A"; } };
+        const b = { toString() { log.push("b"); return "B"; } };
+        const c = { toString() { log.push("c"); return "C"; } };
+        const str = `${"pre"}-${1}-${true}-${null}-${undefined}-${"x".repeat(20)}`;
+        const order = `${a.toString()}${b.toString()}${c.toString()}`;
+        let err = "";
+        try { `${a.toString()}-${Symbol("s")}`; } catch (e) { err = e.name; }
+        return [str.slice(0, 26), str.slice(26).length, str.slice(26, 30), order, err, log.join(",")].join("|");
+    })()"##;
+    assert_eq!(
+        eval_fresh(template_source).expect("template cases"),
+        "pre-1-true-null-undefined-|20|xxxx|ABC|TypeError|a,b,c,a"
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script("var kept = [];").expect("setup");
+    for chunk in 0..11 {
+        let start = chunk * 5000;
+        let end = start + 5000;
+        let source = format!(
+            "for (let i = {start}; i < {end}; i++) {{ const s = `p-${{'x'.repeat(20)}}-${{i}}`; if (i % 1000 === 0) kept.push(s); }}"
+        );
+        engine.eval_script(&source).expect("chunk");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        if chunk % 3 == 2 {
+            engine
+                .realm_mut()
+                .vm
+                .collect_garbage(&mut crate::DefaultHost);
+        }
+    }
+    let check = r#"(() => {
+        if (kept.length !== 55) return "bad length " + kept.length;
+        for (let k = 0; k < kept.length; k++) {
+            const i = k * 1000;
+            if (kept[k] !== `p-${"x".repeat(20)}-${i}`) return "bad " + k;
+        }
+        return "ok";
+    })()"#;
+    assert_eq!(engine.eval_script(check).expect("check"), "ok");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}

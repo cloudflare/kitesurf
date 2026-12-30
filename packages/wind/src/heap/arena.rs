@@ -866,6 +866,47 @@ impl<T: BufferBytes> Arena<T> {
         reused.iter().copied().chain(added)
     }
 
+    /// Visits every live candidate slot before `sweep` clears dead ones.
+    /// Lets `StringArena` promote surviving nursery slices in place before resetting chunks.
+    pub(crate) fn evacuate_live_candidates(&mut self, full: bool, mut visit: impl FnMut(&mut T)) {
+        if !full {
+            for &raw in &self.meta.free[self.meta.unused..] {
+                if self.meta.clean.contains(raw)
+                    && let Some(value) = self.slots.get_mut(raw as usize).and_then(Option::as_mut)
+                {
+                    visit(value);
+                }
+            }
+        }
+        let start = if full { 1 } else { self.meta.swept_len };
+        let end = self.slots.len();
+        if start >= end {
+            return;
+        }
+        let first_word = start >> 6;
+        let last_word = (end - 1) >> 6;
+        let words = self.meta.clean.words();
+        let limit = (last_word + 1).min(words.len());
+        for (offset, &word) in words[first_word..limit].iter().enumerate() {
+            let w = first_word + offset;
+            let mut bits = word;
+            if w == first_word {
+                bits &= !0u64 << (start & 63);
+            }
+            if w == last_word && (end & 63) != 0 {
+                bits &= (1u64 << (end & 63)) - 1;
+            }
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                let raw = (w as u32) * 64 + bit;
+                if let Some(value) = self.slots.get_mut(raw as usize).and_then(Option::as_mut) {
+                    visit(value);
+                }
+            }
+        }
+    }
+
     /// Frees the slots that the collection did not reach, hands their values to `freed` and
     /// returns how many there were.
     #[inline(never)]

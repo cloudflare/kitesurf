@@ -144,6 +144,17 @@ impl JsStringData {
     }
 
     #[inline]
+    pub(super) fn latin1_with_header(hi: u8, lo: u16, bytes: Box<[u8]>) -> Self {
+        debug_assert_eq!(hi & FLAG_WIDE, 0);
+        Self::Latin1 {
+            hi,
+            lo,
+            hash: 0,
+            bytes,
+        }
+    }
+
+    #[inline]
     pub(super) fn utf16(units: Box<[u16]>) -> Self {
         Self::Utf16 {
             hi: ATOM_HI_MASK,
