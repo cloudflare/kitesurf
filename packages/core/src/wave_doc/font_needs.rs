@@ -339,16 +339,21 @@ impl<'a> Reader<'a> {
         super::FONT_TEXT_READS.set(super::FONT_TEXT_READS.get() + 1);
         let has_pending = !self.pending.is_empty();
         let mut is_on_hold = false;
-        if self.needs.chars.covers_ascii_text() && text.is_ascii() && is_ascii_text(text.as_bytes())
-        {
+        let bytes = text.as_bytes();
+        if self.needs.chars.covers_ascii_text() && is_ascii_text(bytes) {
             return;
         }
-        if text.is_ascii() {
-            // A page is nearly all ASCII: one pass builds the bits, then only new ones are checked.
-            let mut bits = [0u64; 2];
-            for &byte in text.as_bytes() {
-                bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+        // A page is nearly all ASCII: one pass builds the bits, then only new ones are checked.
+        let mut bits = [0u64; 2];
+        let mut all_ascii = true;
+        for &byte in bytes {
+            if byte >= 0x80 {
+                all_ascii = false;
+                break;
             }
+            bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+        }
+        if all_ascii {
             let fresh = self.needs.chars.add_ascii_bits(bits);
             if has_pending {
                 is_on_hold = self.holds_any(fresh);
@@ -408,9 +413,7 @@ fn is_ascii_text(bytes: &[u8]) -> bool {
     let high = 0x8080_8080_8080_8080u64;
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
-        let mut buffer = [0u8; 8];
-        buffer.copy_from_slice(chunk);
-        let word = u64::from_le_bytes(buffer);
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
         let below_space = word.wrapping_sub(0x2020_2020_2020_2020) & high != 0;
         let is_delete = word.wrapping_add(0x0101_0101_0101_0101) & high != 0;
         if word & high != 0 || below_space || is_delete {
