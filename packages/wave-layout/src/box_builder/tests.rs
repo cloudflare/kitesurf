@@ -1326,6 +1326,53 @@ fn nested_rtl_spans_keep_their_visual_order() {
 }
 
 #[test]
+fn white_space_between_blocks_makes_no_boxes() {
+    let with_spaces = |space: &str| {
+        let mut html = String::from("<div id=\"host\">");
+        for _ in 0..100 {
+            html.push_str("<p></p>");
+            html.push_str(space);
+        }
+        html.push_str("</div>");
+        html
+    };
+    let spaced = parse_resolved(&with_spaces(" "));
+    let tree = build_box_tree(&spaced);
+    let host = box_for(&tree, &spaced, "host");
+    assert_eq!(tree.children(host).count(), 100);
+    assert!(tree
+        .children(host)
+        .all(|id| tree.get(id).is_some_and(|b| b.kind == BoxKind::Block)));
+    let plain = parse_resolved(&with_spaces(""));
+    assert_eq!(tree.len(), build_box_tree(&plain).len());
+}
+
+#[test]
+fn pre_wrap_and_pre_line_keep_the_space_between_blocks() {
+    for style in ["white-space:pre-wrap", "white-space:pre-line"] {
+        let doc = parse_resolved(&format!(
+            "<div id=\"host\" style=\"{style}\"><p></p> <p></p></div>"
+        ));
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        let has_space = tree.children(host).any(|id| {
+            tree.children(id)
+                .any(|child| tree.text(child, &doc) == Some(" "))
+        });
+        assert!(has_space, "{style}");
+    }
+    let doc =
+        parse_resolved("<div id=\"host\" style=\"white-space:pre-line\"><p></p>\n<p></p></div>");
+    let tree = build_box_tree(&doc);
+    let host = box_for(&tree, &doc, "host");
+    let has_newline = tree.children(host).any(|id| {
+        tree.children(id)
+            .any(|child| tree.text(child, &doc) == Some("\n"))
+    });
+    assert!(has_newline, "pre-line keeps a newline");
+}
+
+#[test]
 fn a_block_deep_in_nested_inlines_keeps_the_boxes() {
     let mut html = String::from("<div id=a>");
     for _ in 0..12 {

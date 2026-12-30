@@ -343,6 +343,11 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 return None;
             } else if dirty {
                 let sid = computed_style_id(tree, doc, nid);
+                if sid.is_some_and(|sid| {
+                    tree.style_by_id(style_id).white_space != tree.style_by_id(sid).white_space
+                }) {
+                    return None;
+                }
                 // Each piece of a split element has its own edges, and edges decide which pieces
                 // and lines exist at all. A piece with the element's own style is unchanged.
                 if tree.is_split_inline(nid) && sid != Some(style_id) {

@@ -274,24 +274,13 @@ impl Builder<'_> {
             return false;
         }
         let ws = self.tree.style_by_id(node.style_id).white_space;
-        if !ws.collapses_spaces() {
-            return false;
-        }
         let Some(node_id) = node.node_id else {
             return false;
         };
         let Some(text) = self.doc.text(node_id) else {
             return false;
         };
-        if text.is_empty() {
-            return false;
-        }
-        if ws.preserves_newlines() {
-            text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | 0x0C))
-        } else {
-            text.bytes()
-                .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
-        }
+        super::collapsible_whitespace_text(text, ws)
     }
 
     pub(super) fn is_orphan_table_internal(&self, id: BoxId) -> bool {

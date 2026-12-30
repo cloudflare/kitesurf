@@ -731,6 +731,10 @@ impl Builder<'_> {
         {
             return;
         }
+        let white_space = self.tree.style_by_id(style).white_space;
+        if self.skips_whitespace_box(node, text, white_space) {
+            return;
+        }
         let text_style = self.text_style_for(style);
         if self.split_first_letter(node, text, text_style) {
             return;
@@ -739,6 +743,38 @@ impl Builder<'_> {
             .tree
             .alloc_box(BoxNode::new(BoxKind::Text, Some(node), text_style));
         self.child_stack.push(id);
+    }
+
+    /// Whether white space text between blocks makes no box, as in Blitz and Chrome.
+    fn skips_whitespace_box(&self, node: NodeId, text: &str, ws: WhiteSpaceMode) -> bool {
+        if !collapsible_whitespace_text(text, ws) {
+            return false;
+        }
+        let prev = self.doc.prev_sibling(node);
+        let next = self.doc.links(node).and_then(|links| links.next_sibling);
+        match (prev, next) {
+            (None, None) => false,
+            (Some(id), None) | (None, Some(id)) => self.sibling_is_block(id),
+            (Some(prev), Some(next)) => self.sibling_is_block(prev) && self.sibling_is_block(next),
+        }
+    }
+
+    fn sibling_is_block(&self, id: NodeId) -> bool {
+        if self.doc.element(id).is_none() {
+            return false;
+        }
+        self.doc
+            .with_computed_style(id, |cv| {
+                let style = crate::style_extract::extract_box_style(cv);
+                if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+                    || matches!(style.display, DisplayMode::None | DisplayMode::Contents)
+                {
+                    return false;
+                }
+                let kind = BoxKind::from_display(style.display).unwrap_or(BoxKind::Block);
+                style.float != FloatSide::None || !is_inline_level_box(kind, style.display)
+            })
+            .unwrap_or(false)
     }
 
     fn build_element(&mut self, node: NodeId, parent_kind: BoxKind, style: Option<StyleId>) {
@@ -1340,6 +1376,18 @@ impl Builder<'_> {
 
     fn box_kind(&self, id: BoxId) -> Option<BoxKind> {
         self.tree.get(id).map(|node| node.kind)
+    }
+}
+
+fn collapsible_whitespace_text(text: &str, ws: WhiteSpaceMode) -> bool {
+    if text.is_empty() || !ws.collapses_spaces() {
+        return false;
+    }
+    if ws.preserves_newlines() {
+        text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | 0x0C))
+    } else {
+        text.bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
     }
 }
 

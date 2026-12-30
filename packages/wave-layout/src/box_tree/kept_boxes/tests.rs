@@ -936,6 +936,56 @@ fn a_space_in_a_structural_parent_matches_a_fresh_page() {
 }
 
 #[test]
+fn white_space_between_blocks_matches_a_fresh_layout() {
+    let html = "<div id='host'><p>a</p> <p>b</p></div>";
+    let mut page = Page::new("", html);
+    let host = page.only("#host");
+    let space = direct_text(&page.doc, host);
+    assert!(page
+        .engine
+        .text_rects(&page.doc, &page.text, space, 0..1)
+        .is_empty());
+    assert!(page.doc.set_text(space, "x"));
+    page.layout();
+    page.assert_same_as_fresh("space becomes text");
+    assert!(page.doc.set_text(space, " "));
+    page.layout();
+    page.assert_same_as_fresh("text becomes space");
+}
+
+#[test]
+fn white_space_change_on_a_parent_matches_a_fresh_layout() {
+    let html = "<div id='host'><p>a</p> <p>b</p></div>";
+    let mut page = Page::new("", html);
+    let host = page.only("#host");
+    let space = direct_text(&page.doc, host);
+    page.set_attr(host, "style", "white-space:pre-wrap");
+    page.layout();
+    page.assert_same_as_fresh("pre-wrap keeps the space");
+    assert!(!page
+        .engine
+        .text_rects(&page.doc, &page.text, space, 0..1)
+        .is_empty());
+    page.set_attr(host, "style", "white-space:normal");
+    page.layout();
+    page.assert_same_as_fresh("normal drops the space");
+    assert!(page
+        .engine
+        .text_rects(&page.doc, &page.text, space, 0..1)
+        .is_empty());
+}
+
+#[test]
+fn removing_a_block_lets_its_space_join_inline_content() {
+    let html = "<div id='host'><p>a</p> <p>b</p><span>c</span></div>";
+    let mut page = Page::new("", html);
+    let second = page.select("#host > p")[1];
+    page.doc.remove_node(second);
+    page.layout();
+    page.assert_same_as_fresh("space before inline content");
+}
+
+#[test]
 fn a_space_directly_in_the_body_matches_a_fresh_page() {
     let rows = "<p>row</p>".repeat(100);
     let mut page = Page::new("", &format!("<div>a</div> <div>b</div>{rows}"));
