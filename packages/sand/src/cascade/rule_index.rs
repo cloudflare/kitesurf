@@ -1022,6 +1022,159 @@ impl RuleIndex {
         true
     }
 
+    pub fn insert_rule(
+        &mut self,
+        slot: u16,
+        position: usize,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        if has_global_at_rule(css)
+            || !self
+                .sheets
+                .get(slot as usize)
+                .is_some_and(|sheet| sheet.active)
+        {
+            return false;
+        }
+        let old_len = self.sheets[slot as usize].rule_orders.len();
+        if position > old_len {
+            return false;
+        }
+        self.parse_into(slot, css, media, limits, None, Context::default());
+        let bases = std::mem::take(&mut self.sheets[slot as usize].rule_orders);
+        if bases.len() == old_len {
+            self.sheets[slot as usize].rule_orders = bases;
+            return false;
+        }
+        let new_bases = bases[old_len..].to_vec();
+        let mut order_seq = bases[..old_len].to_vec();
+        order_seq.splice(position..position, new_bases.iter().copied());
+        let mut all_old = bases[..old_len].to_vec();
+        all_old.extend_from_slice(&new_bases);
+        let mut positions = vec![0usize; all_old.len()];
+        for (pos, &base) in order_seq.iter().enumerate() {
+            if let Ok(old) = all_old.binary_search(&base) {
+                positions[old] = pos;
+            }
+        }
+        let mut rows = Vec::new();
+        for (idx, meta) in self.rule_meta.iter().enumerate() {
+            if meta.raw_decl_sheet != slot {
+                continue;
+            }
+            let old = all_old
+                .partition_point(|&base| base <= meta.source_order)
+                .saturating_sub(1);
+            rows.push((positions[old], meta.source_order, idx));
+        }
+        rows.sort_unstable_by_key(|&(pos, order, _)| (pos, order));
+        let mut next_order = 0u32;
+        let mut last_pos = usize::MAX;
+        let mut new_orders = vec![0u32; order_seq.len()];
+        for (pos, _, idx) in rows {
+            if pos != last_pos {
+                if let Some(entry) = new_orders.get_mut(pos) {
+                    *entry = next_order;
+                }
+                last_pos = pos;
+            }
+            self.rule_meta[idx].source_order = next_order;
+            next_order = next_order.wrapping_add(1);
+        }
+        self.sheets[slot as usize].rule_orders = new_orders;
+        self.source_order = self.source_order.max(next_order);
+        true
+    }
+
+    pub fn delete_rule(&mut self, slot: u16, position: usize) -> bool {
+        let Some(sheet) = self.sheets.get(slot as usize) else {
+            return false;
+        };
+        if !sheet.active || position >= sheet.rule_orders.len() {
+            return false;
+        }
+        let base = sheet.rule_orders[position];
+        let next = sheet
+            .rule_orders
+            .get(position + 1)
+            .copied()
+            .unwrap_or(u32::MAX);
+        let mut start = 0u32;
+        let mut hit_runs = Vec::new();
+        let mut layered = false;
+        for (run_idx, run) in self.runs.iter().enumerate() {
+            let end = run.end[compact::RULES];
+            if run.slot == slot && !run.removed {
+                let mut hit = false;
+                for idx in start..end {
+                    let meta = &self.rule_meta[idx as usize];
+                    let order = meta.source_order;
+                    if order >= base && order < next {
+                        hit = true;
+                        layered |= meta.layer != NO_LAYER;
+                    }
+                }
+                if hit {
+                    hit_runs.push(run_idx);
+                }
+            }
+            start = end;
+        }
+        if hit_runs.is_empty() || layered {
+            return false;
+        }
+        for idx in hit_runs {
+            self.runs[idx].removed = true;
+        }
+        self.sheets[slot as usize].rule_orders.remove(position);
+        true
+    }
+
+    pub fn replace_rule(
+        &mut self,
+        slot: u16,
+        position: usize,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        if has_global_at_rule(css) || !self.delete_rule(slot, position) {
+            return false;
+        }
+        self.insert_rule(slot, position, css, media, limits)
+    }
+
+    pub fn replace_sheet(
+        &mut self,
+        slot: u16,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        let Some(sheet) = self.sheets.get(slot as usize) else {
+            return false;
+        };
+        if !sheet.active {
+            return false;
+        }
+        let (origin, owner) = (sheet.origin, sheet.owner);
+        for run in &mut self.runs {
+            if run.slot == slot && !run.removed {
+                run.removed = true;
+            }
+        }
+        self.sheets[slot as usize] = SheetState {
+            origin,
+            owner,
+            active: true,
+            ..SheetState::default()
+        };
+        self.parse_into(slot, css, media, limits, None, Context::default());
+        true
+    }
+
     pub fn publish(&mut self) {
         self.publish_with(None);
     }
@@ -1151,7 +1304,6 @@ impl RuleIndex {
             }
         }
         builder.end_parse();
-        self.end_run(slot);
     }
 
     fn compact_ancestor_masks(&mut self) {
@@ -1168,7 +1320,8 @@ impl RuleIndex {
 
     fn publish_with(&mut self, presence: Option<&DocPresence>) {
         self.assign_sheet_ranks();
-        if !self.removed_slots.is_empty() {
+        let any_removed_runs = self.runs.iter().any(|run| run.removed);
+        if !self.removed_slots.is_empty() || any_removed_runs {
             self.compact_removed();
             self.compact_ancestor_masks();
         }
@@ -2631,6 +2784,7 @@ pub(crate) struct SheetState {
     decl_attr_names: Vec<String>,
     has_sibling_func: bool,
     active: bool,
+    rule_orders: Vec<u32>,
 }
 
 enum ParsedScopeList {
@@ -3087,7 +3241,6 @@ impl Builder<'_, '_> {
         self.reserve_sheet(src.len());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
-        let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
         let cached = if is_default_ua {
             default_ua_rules(limits)
         } else {
@@ -3095,11 +3248,11 @@ impl Builder<'_, '_> {
         };
         if let Some(rules) = cached {
             for rule in rules {
-                self.add_fast_rule_checked(rule, src, &ctx, 0);
+                self.add_top_level_rule(rule, src, &ctx);
             }
         } else {
             scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
-                self.add_fast_rule_checked(&rule, src, &ctx, 0);
+                self.add_top_level_rule(&rule, src, &ctx);
             });
         }
     }
@@ -3122,11 +3275,22 @@ impl Builder<'_, '_> {
         for chunk in chunks {
             let rules = keep_staged_rules(chunk.rules, &chunk.text, 0, &mut keep_at);
             for rule in &rules {
-                self.add_fast_rule_checked(rule, &chunk.text, &ctx, 0);
+                self.add_top_level_rule(rule, &chunk.text, &ctx);
             }
         }
     }
 
+    fn add_top_level_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {
+        let base = self.source_order;
+        let before = self.index.rules.len();
+        self.add_fast_rule_checked(rule, src, ctx, 0);
+        self.index.end_run(self.sheet_slot);
+        if self.index.rules.len() > before {
+            if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+                sheet.rule_orders.push(base);
+            }
+        }
+    }
     /// Reserves per-sheet index storage up front, capped to avoid over-allocation.
     fn reserve_sheet(&mut self, src_len: usize) {
         if src_len < 16 {
@@ -5559,6 +5723,26 @@ fn scan_child_parts(
         len += text.len();
     }
     (len, has_amp)
+}
+
+fn has_global_at_rule(css: &str) -> bool {
+    let mut rest = css;
+    while let Some(at) = rest.find('@') {
+        let tail = &rest[at + 1..];
+        let len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        let name = &tail[..len];
+        let allowed = ["media", "supports", "container", "scope"]
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed));
+        if !allowed {
+            return true;
+        }
+        rest = &tail[len..];
+    }
+    false
 }
 
 fn split_commas(s: &str) -> Vec<&str> {

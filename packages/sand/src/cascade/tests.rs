@@ -6039,6 +6039,159 @@ fn appending_a_sheet_does_not_reparse_earlier_sheets() {
     );
 }
 
+#[test]
+fn incremental_rule_edits_match_fresh_builds() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let p = element(&mut dom, root, "p", &[]);
+    let div = element(&mut dom, root, "div", &[("class", "box")]);
+    let nodes = [p, div];
+    let media = DefaultMediaEnv::default();
+    let fonts = DefaultFontMetrics;
+    let config = SandConfig::default();
+    let check = |index: &RuleIndex, css: &str, label: &str| {
+        let resolved = resolve_document_with_index(&dom, index, &media, &fonts, &config);
+        let fresh_index = build_rule_index("", &[css], &media, &config.limits);
+        let fresh = resolve_document_with_index(&dom, &fresh_index, &media, &fonts, &config);
+        assert_eq!(
+            style_signature(&resolved, &nodes),
+            style_signature(&fresh, &nodes),
+            "{label}"
+        );
+    };
+    let mut rules = vec![
+        "p { color: rgb(1, 0, 0); }".to_owned(),
+        "p { color: rgb(2, 0, 0); }".to_owned(),
+        ".box { color: rgb(0, 1, 0); }".to_owned(),
+    ];
+    let mut index = RuleIndex::default();
+    let slot = index
+        .append_sheet(
+            &rules.join(" "),
+            Origin::Author,
+            None,
+            &media,
+            &config.limits,
+        )
+        .unwrap();
+    index.publish();
+    let middle = "p { color: rgb(3, 0, 0); }";
+    assert!(index.insert_rule(slot, 1, middle, &media, &config.limits));
+    rules.insert(1, middle.to_owned());
+    index.publish();
+    check(&index, &rules.join(" "), "middle insert");
+    assert!(index.delete_rule(slot, 1));
+    rules.remove(1);
+    index.publish();
+    check(&index, &rules.join(" "), "delete");
+    let media_rule = "@media (min-width: 1px) { p { color: rgb(4, 0, 0); } }";
+    assert!(index.replace_rule(slot, 0, media_rule, &media, &config.limits));
+    rules[0] = media_rule.to_owned();
+    index.publish();
+    check(&index, &rules.join(" "), "media rule");
+    let mut seed = 0x1234_5678u32;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for step in 0..50 {
+        if rules.len() > 2 && rand() % 3 == 0 {
+            let pos = (rand() as usize) % rules.len();
+            assert!(index.delete_rule(slot, pos), "delete {step}");
+            rules.remove(pos);
+        } else {
+            let pos = (rand() as usize) % (rules.len() + 1);
+            let color = (rand() % 200) + 1;
+            let text = format!("p {{ color: rgb({color}, 0, 0); }}");
+            assert!(
+                index.insert_rule(slot, pos, &text, &media, &config.limits),
+                "insert {step}"
+            );
+            rules.insert(pos, text);
+        }
+        index.publish();
+        check(&index, &rules.join(" "), &format!("random {step}"));
+    }
+}
+
+#[test]
+fn sheet_replace_keeps_other_sheets_and_layer_order() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let p = element(&mut dom, root, "p", &[]);
+    let media = DefaultMediaEnv::default();
+    let fonts = DefaultFontMetrics;
+    let config = SandConfig::default();
+    let mut index = RuleIndex::default();
+    let first = index
+        .append_sheet(
+            "@layer base { p { color: rgb(1, 0, 0); } }",
+            Origin::Author,
+            None,
+            &media,
+            &config.limits,
+        )
+        .unwrap();
+    let second = "@layer theme { p { color: rgb(0, 1, 0); } }";
+    index
+        .append_sheet(second, Origin::Author, None, &media, &config.limits)
+        .unwrap();
+    index.publish();
+    let replacement = "@layer theme, base; @layer base { p { color: rgb(2, 0, 0); } }";
+    assert!(index.replace_sheet(first, replacement, &media, &config.limits));
+    index.publish();
+    let resolved = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+    let fresh_index = build_rule_index("", &[replacement, second], &media, &config.limits);
+    let fresh = resolve_document_with_index(&dom, &fresh_index, &media, &fonts, &config);
+    assert_eq!(
+        style_signature(&resolved, &[p]),
+        style_signature(&fresh, &[p])
+    );
+    assert_eq!(index.rules_for_tag("p").len(), 2);
+    assert!(!index.insert_rule(
+        first,
+        0,
+        "@layer extra { p { color: red; } }",
+        &media,
+        &config.limits
+    ));
+}
+
+#[test]
+fn inserting_one_rule_in_a_large_sheet_indexes_one_rule() {
+    let media = DefaultMediaEnv::default();
+    let limits = StyleLimits::default();
+    let css = (0..1000)
+        .map(|i| format!(".c{i} {{ color: red; }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut index = RuleIndex::default();
+    let slot = index
+        .append_sheet(&css, Origin::Author, None, &media, &limits)
+        .unwrap();
+    index.publish();
+    let before = index.rules.len();
+    crate::test_support::reset_work();
+    assert!(index.insert_rule(slot, 500, ".x { color: blue; }", &media, &limits));
+    index.publish();
+    let inserted = crate::test_support::work();
+    crate::test_support::reset_work();
+    let mut single = RuleIndex::default();
+    single
+        .append_sheet(".x { color: blue; }", Origin::Author, None, &media, &limits)
+        .unwrap();
+    single.publish();
+    let alone = crate::test_support::work();
+    assert!(
+        inserted <= alone * 2 + 64,
+        "insert work {inserted} vs alone {alone}"
+    );
+    assert_eq!(index.rules.len(), before + 1);
+    assert_eq!(index.rules_for_class("x").len(), 1);
+}
+
 fn style_color(styles: &DocumentStyles, id: StyleId) -> Rgba8 {
     let boxed = styles.pool.get(id);
     styles

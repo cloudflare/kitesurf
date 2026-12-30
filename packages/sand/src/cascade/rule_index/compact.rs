@@ -9,9 +9,9 @@ use crate::cssom::container::CompiledContainerQuery;
 use crate::properties::PropertyId;
 
 /// Lengths of the lists that a parse appends to, indexed by the constants below.
-type Lengths = [u32; 7];
+pub(super) type Lengths = [u32; 7];
 
-const RULES: usize = 0;
+pub(super) const RULES: usize = 0;
 const DECLS: usize = 1;
 const DECL_TEXT: usize = 2;
 const CUSTOM_NAMES: usize = 3;
@@ -22,8 +22,9 @@ const CONTAINERS: usize = 6;
 /// One parse of (part of) a sheet: it added one contiguous run to every list.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Run {
-    slot: u16,
-    end: Lengths,
+    pub(super) slot: u16,
+    pub(super) removed: bool,
+    pub(super) end: Lengths,
 }
 
 /// A run, and how far each of its lists moves down.
@@ -101,7 +102,11 @@ impl RuleIndex {
 
     pub(super) fn end_run(&mut self, slot: u16) {
         let end = self.lengths();
-        self.runs.push(Run { slot, end });
+        self.runs.push(Run {
+            slot,
+            removed: false,
+            end,
+        });
     }
 
     /// Frees the rules, text and layers of removed sheets, then the slots of those sheets.
@@ -109,7 +114,7 @@ impl RuleIndex {
         let (mut start, mut shift) = (Lengths::default(), Lengths::default());
         let mut moves = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
-            let keep = self.is_active_sheet(run.slot);
+            let keep = self.is_active_sheet(run.slot) && !run.removed;
             let end = run.end;
             moves.push(Move { keep, end, shift });
             for list in 0..end.len() {
