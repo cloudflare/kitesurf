@@ -1076,3 +1076,286 @@ fn string_primitive_names_reserve_exact_capacity() {
     assert_eq!(data.len(), 100001);
     assert_eq!(data.capacity(), 100001);
 }
+
+#[test]
+fn object_freeze_shortcut_and_cached_shape_match_builtin() {
+    assert_eq!(
+        run(r#"(() => {
+                const sym = Symbol("s");
+                const vals = [42, -0, "abc", null, undefined, true, false, sym, 7n];
+                const same = vals.every((v) => Object.is(Object.freeze(v), v));
+                return [Object.freeze() === undefined, same, Object.is(Object.freeze(-0), -0), Object.freeze(7n) === 7n].join("|");
+            })()"#),
+        "true|true|true|true"
+    );
+
+    assert_eq!(
+        run(r#"(() => {
+                const out = [];
+                const empty = Object.freeze({});
+                out.push(Object.isFrozen(empty), Object.isSealed(empty), Object.isExtensible(empty));
+                const obj = Object.freeze({ a: 1, b: 2 });
+                const da = Object.getOwnPropertyDescriptor(obj, "a");
+                out.push(Object.isFrozen(obj), Object.isSealed(obj), !Object.isExtensible(obj),
+                    da.value, da.writable, da.configurable);
+                const strictErr = [];
+                try { (function() { "use strict"; obj.a = 9; })(); strictErr.push("no"); }
+                catch (e) { strictErr.push(e.name); }
+                try { (function() { "use strict"; obj.c = 3; })(); strictErr.push("no"); }
+                catch (e) { strictErr.push(e.name); }
+                try { (function() { "use strict"; delete obj.a; })(); strictErr.push("no"); }
+                catch (e) { strictErr.push(e.name); }
+                out.push(strictErr.join(","));
+                (function() { obj.a = 9; obj.c = 3; delete obj.a; })();
+                out.push(obj.a, "c" in obj, "a" in obj);
+                const many = {};
+                for (let i = 0; i < 12; i++) many["k" + i] = i;
+                Object.freeze(many);
+                const dm = Object.getOwnPropertyDescriptor(many, "k11");
+                out.push(Object.isFrozen(many), dm.writable, dm.configurable, many.k11);
+                const key = Symbol("k");
+                const symObj = Object.freeze({ [key]: 7, a: 1 });
+                const ds = Object.getOwnPropertyDescriptor(symObj, key);
+                out.push(symObj[key], ds.writable, ds.configurable);
+                let gets = 0;
+                const acc = Object.freeze({ get x() { gets++; return 5; } });
+                const dx = Object.getOwnPropertyDescriptor(acc, "x");
+                out.push(acc.x, gets, typeof dx.get, dx.set === undefined, dx.configurable,
+                    dx.writable === undefined);
+                const twice = Object.freeze(Object.freeze({ a: 1, b: 2 }));
+                const dt = Object.getOwnPropertyDescriptor(twice, "a");
+                out.push(Object.isFrozen(twice), dt.writable, dt.configurable, twice.a);
+                return out.join("|");
+            })()"#),
+        "true|true|false|true|true|true|1|false|false|TypeError,TypeError,TypeError|\
+         1|false|true|true|false|false|11|7|false|false|5|1|function|true|false|true|\
+         true|false|false|1"
+    );
+
+    assert_eq!(
+        run(r#"(() => {
+                class C {
+                    #x = 1;
+                    a = 2;
+                    bump() { this.#x += 1; return this.#x; }
+                }
+                const c = Object.freeze(new C());
+                const d = Object.getOwnPropertyDescriptor(c, "a");
+                const out = [Object.isFrozen(c), d.writable, d.configurable, c.bump(), c.bump()];
+                let err = "";
+                try { (function() { "use strict"; c.a = 5; })(); } catch (e) { err = e.name; }
+                out.push(c.a, err);
+                return out.join("|");
+            })()"#),
+        "true|false|false|2|3|2|TypeError"
+    );
+
+    assert_eq!(
+        run(r#"(() => {
+                const proto = { x: 1 };
+                const child = Object.create(proto);
+                let s = 0;
+                for (let i = 0; i < 100; i++) { s += child.x; child.y = i; }
+                delete child.y;
+                Object.freeze(proto);
+                let err = "";
+                try { (function() { "use strict"; child.x = 2; })(); } catch (e) { err = e.name; }
+                return [child.x, err, Object.isFrozen(proto),
+                    Object.getOwnPropertyDescriptor(proto, "x").writable, s].join("|");
+            })()"#),
+        "1|TypeError|true|false|100"
+    );
+
+    assert_eq!(
+        run(r#"(() => {
+                const out = [];
+                const order = [];
+                const target = { a: 1 };
+                const proxy = new Proxy(target, {
+                    preventExtensions(t) { order.push("prevent"); Object.preventExtensions(t); return true; },
+                    ownKeys(t) { order.push("keys"); return Reflect.ownKeys(t); },
+                    getOwnPropertyDescriptor(t, k) { order.push("desc:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+                    defineProperty(t, k, d) { order.push("define:" + String(k)); return Reflect.defineProperty(t, k, d); },
+                });
+                Object.freeze(proxy);
+                out.push(order.join(","), Object.isFrozen(proxy));
+                const badProxy = new Proxy({}, { preventExtensions() { return false; } });
+                let err = "";
+                try { Object.freeze(badProxy); } catch (e) { err = e.name; }
+                out.push(err);
+                const arr = Object.freeze([1, 2]);
+                const dl = Object.getOwnPropertyDescriptor(arr, "length");
+                const d0 = Object.getOwnPropertyDescriptor(arr, "0");
+                out.push(Object.isFrozen(arr), dl.writable, arr.length, arr[0],
+                    d0.writable, d0.configurable);
+                let taErr = "";
+                try { Object.freeze(new Int32Array(2)); } catch (e) { taErr = e.name; }
+                const emptyTa = new Int32Array(0);
+                Object.freeze(emptyTa);
+                out.push(taErr, Object.isExtensible(emptyTa), Object.isFrozen(emptyTa));
+                const re = /a/;
+                re.lastIndex = 5;
+                Object.freeze(re);
+                const dli = Object.getOwnPropertyDescriptor(re, "lastIndex");
+                out.push(dli.writable, dli.configurable, re.lastIndex);
+                function argsFn(a) {
+                    Object.freeze(arguments);
+                    return [Object.isFrozen(arguments), arguments[0],
+                        Object.getOwnPropertyDescriptor(arguments, "0").writable].join(":");
+                }
+                out.push(argsFn(7));
+                function f(a, b) {}
+                Object.freeze(f);
+                const fl = Object.getOwnPropertyDescriptor(f, "length");
+                const fn = Object.getOwnPropertyDescriptor(f, "name");
+                const fp = Object.getOwnPropertyDescriptor(f, "prototype");
+                out.push(Object.isFrozen(f), fl.writable, fl.configurable, fn.writable,
+                    fn.configurable, f.length, f.name, fp.writable);
+                const bs = new String("ab");
+                Object.freeze(bs);
+                const b0 = Object.getOwnPropertyDescriptor(bs, "0");
+                const b1 = Object.getOwnPropertyDescriptor(bs, "1");
+                out.push(Object.isFrozen(bs), b0.value, b0.writable, b0.configurable,
+                    b1.value, b1.writable, b1.configurable);
+                const idx = Object.freeze({ 0: "a", a: 1 });
+                const di = Object.getOwnPropertyDescriptor(idx, "0");
+                out.push(Object.isFrozen(idx), idx[0], di.writable, di.configurable, idx.a);
+                const d = { a: 1, b: 2 };
+                delete d.a;
+                Object.freeze(d);
+                const db = Object.getOwnPropertyDescriptor(d, "b");
+                out.push(Object.isFrozen(d), d.b, db.writable, db.configurable, "a" in d);
+                return out.join("|");
+            })()"#),
+        "prevent,keys,desc:a,define:a|true|TypeError|true|false|2|1|false|false|\
+         TypeError|false|true|false|false|5|true:7:false|true|false|false|false|false|\
+         2|f|false|true|a|false|false|b|false|false|true|a|false|false|1|true|2|false|false|false"
+    );
+
+    assert_eq!(
+        run(r#"(() => {
+                const original = Object.freeze;
+                let seen = 0;
+                Object.freeze = (x) => { seen++; return "over"; };
+                const a = Object.freeze({ a: 1 });
+                Object.freeze = original;
+                const b = Object.freeze({ a: 1 });
+                return [a, seen, b.a, Object.isFrozen(b), Object.freeze === original].join("|");
+            })()"#),
+        "over|1|1|true|true"
+    );
+
+    let mut global = crate::Engine::new().expect("engine");
+    assert_eq!(
+        global
+            .eval_script("Object.freeze(globalThis) === globalThis")
+            .expect("freeze global"),
+        "true"
+    );
+    assert_eq!(
+        global
+            .eval_script("Object.isFrozen(globalThis) + '|' + Object.isExtensible(globalThis)")
+            .expect("global state"),
+        "true|false"
+    );
+
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function spin(n) { let s = 0; for (let i = 0; i < n; i++) { \
+                 Object.freeze({ a: i, b: 2 }); Object.freeze({}); \
+                 Object.freeze(42); Object.freeze(); s += i; } return s; }",
+            )
+            .expect("setup");
+        assert_eq!(engine.eval_script("spin(4)").expect("warm"), "6");
+        let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "28");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall),
+            before
+        );
+    }
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var a = { x: 1, y: 2 }, b = { x: 3, y: 4 };")
+        .expect("objects");
+    let a = engine
+        .eval_value("a")
+        .expect("a")
+        .as_object()
+        .expect("object");
+    let b = engine
+        .eval_value("b")
+        .expect("b")
+        .as_object()
+        .expect("object");
+    let (shape_a, shape_b) = {
+        let vm = &engine.realm().vm;
+        (vm.heap.header(a).shape, vm.heap.header(b).shape)
+    };
+    assert_eq!(shape_a, shape_b);
+    assert!(shape_a.is_dynamic());
+    let (frozen, before_len, again, after_len) = {
+        let vm = &mut engine.realm_mut().vm;
+        let frozen = vm.heap.shapes.frozen_shape(shape_a).expect("frozen shape");
+        let before = vm.heap.shapes.len();
+        let again = vm.heap.shapes.frozen_shape(shape_b).expect("cached shape");
+        let after = vm.heap.shapes.len();
+        (frozen, before, again, after)
+    };
+    assert_eq!(frozen, again);
+    assert_eq!(before_len, after_len);
+    assert_eq!(
+        engine
+            .realm_mut()
+            .vm
+            .heap
+            .shapes
+            .frozen_shape(crate::value::ShapeId::EMPTY),
+        Some(crate::value::ShapeId::EMPTY)
+    );
+    let mut clone = engine.realm().vm.heap.shapes.clone();
+    assert_eq!(clone.frozen_shape(shape_a), Some(frozen));
+    assert_eq!(clone.frozen_shape(shape_b), Some(frozen));
+    engine
+        .eval_script("Object.freeze(a); Object.freeze(b);")
+        .expect("freeze");
+    assert_eq!(engine.realm().vm.heap.header(a).shape, frozen);
+    assert_eq!(engine.realm().vm.heap.header(b).shape, frozen);
+
+    let mut gc_engine = crate::Engine::new().expect("engine");
+    gc_engine
+        .eval_script(
+            "var f = Object.freeze({ s: 'young' + '1', o: { v: 2 }, a: [3] }); \
+             function check() { \
+                 const ds = Object.getOwnPropertyDescriptor(f, 's'); \
+                 const dobj = Object.getOwnPropertyDescriptor(f, 'o'); \
+                 return [f.s, f.o.v, f.a[0], Object.isFrozen(f), ds.writable, \
+                     ds.configurable, dobj.writable, dobj.configurable].join('|'); \
+             }",
+        )
+        .expect("setup");
+    let expected = gc_engine.eval_script("check()").expect("before");
+    assert_eq!(expected, "young1|2|3|true|false|false|false|false");
+    gc_engine
+        .realm_mut()
+        .vm
+        .collect_young(&mut crate::DefaultHost);
+    gc_engine.realm_mut().vm.heap.complete_sweep();
+    assert_eq!(
+        gc_engine.eval_script("check()").expect("after young"),
+        expected
+    );
+    gc_engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    gc_engine.realm_mut().vm.heap.complete_sweep();
+    assert_eq!(
+        gc_engine.eval_script("check()").expect("after full"),
+        expected
+    );
+    assert!(gc_engine.realm().vm.heap.miscounted().is_empty());
+}
