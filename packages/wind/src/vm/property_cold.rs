@@ -538,7 +538,7 @@ fn get_on_object_with(
         && super::ic::typed_length_fill(vm, id)
     {
         crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
-        let length = typed_view(vm, id).map_or(0, |view| view.length);
+        let length = crate::builtins::typed_array::view::live_typed_length(vm, id);
         return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
     }
     Ok(Some((None, header.proto)))

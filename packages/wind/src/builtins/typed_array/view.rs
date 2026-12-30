@@ -52,7 +52,10 @@ pub(super) const AB_IMMUTABLE: u16 = 1 << 13;
 pub use super::external::*;
 use super::bytes::{alloc_ta_from_bytes, copy_bytes, load_element};
 pub(super) use super::external::{external_buffer_call, external_typed_call};
-pub(crate) use super::external::{external_atomic_read, external_atomic_write, sync_view_buffer};
+pub(crate) use super::external::{
+    external_atomic_read, external_atomic_write, is_external_view, live_typed_length,
+    sync_view_buffer,
+};
 
 /// Resolved receiver metadata for a TypedArray prototype method.
 pub(crate) struct ResolvedView {

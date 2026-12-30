@@ -90,6 +90,34 @@ pub fn external_view_handle(vm: &Vm, id: ObjectId) -> Option<HostHandle> {
     vm.heap.external.view(payload).map(|view| view.handle)
 }
 
+/// Returns true when a view is backed by a host-managed ArrayBuffer.
+/// Inline caches use this to keep external views on the host-synced path.
+pub(crate) fn is_external_view(vm: &Vm, id: ObjectId) -> bool {
+    if !vm.heap.external.has_host_objects() {
+        return false;
+    }
+    let Some((_, view)) = view_slot(vm, id) else {
+        return false;
+    };
+    view.buffer
+        .is_some_and(|buffer| external_buffer_handle(vm, buffer).is_some())
+}
+
+/// Returns the synced element length of a TypedArray, or 0 if detached or out of bounds.
+/// Callers with host access must call `sync_view_buffer` first for external buffers.
+pub(crate) fn live_typed_length(vm: &Vm, id: ObjectId) -> u32 {
+    let Some((_, view)) = view_slot(vm, id) else {
+        return 0;
+    };
+    if vm.heap.header(id).flags & VIEW_OOB != 0 {
+        return 0;
+    }
+    let detached = view
+        .buffer
+        .is_some_and(|buf| buffer_ref(vm, buf).is_ok_and(ArrayBufferData::is_detached));
+    if detached { 0 } else { view.length }
+}
+
 /// Refreshes a buffer's cached length and detach state from V8.
 pub fn sync_external_buffer(vm: &mut Vm, host: HostRef<'_>, id: ObjectId) {
     let Some(handle) = external_buffer_handle(vm, id) else {

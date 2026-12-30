@@ -264,10 +264,14 @@ fn describe_get(
     if atom == Atom::LENGTH
         && header.shape == ShapeId::EMPTY
         && property::is_integer_indexed(vm, id)
-        && super::ic::typed_length_fill(vm, id)
     {
-        let aux = pack_kind(IcKind::TypedLength);
-        return Some(make_entry(header.shape, 0, aux));
+        if crate::builtins::typed_array::view::is_external_view(vm, id) {
+            return None;
+        }
+        if super::ic::typed_length_fill(vm, id) {
+            let aux = pack_kind(IcKind::TypedLength);
+            return Some(make_entry(header.shape, 0, aux));
+        }
     }
     if header.shape == ShapeId::DICT {
         if !dict_cache_allows(header.kind.as_u8()) {
