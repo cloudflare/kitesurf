@@ -35,10 +35,10 @@ impl FragmentTree {
         src: &FragmentTree,
         src_id: FragmentId,
     ) -> Option<(FragmentId, Vec<(FragmentId, FragmentId)>)> {
-        let mut mapping = Vec::new();
+        let mut mapping = FragmentMapping::default();
         let root = self.copy_node_from(src, src_id, &mut mapping)?;
-        self.copy_inline_extra_mappings(src, &mapping);
-        for (old, new) in &mapping {
+        self.copy_inline_extra_mappings(src, &mapping.pairs);
+        for (old, new) in &mapping.pairs {
             if let Some(&gap) = src.inline_bottom_gaps.get(*old) {
                 self.inline_bottom_gaps.insert(*new, gap);
             }
@@ -49,8 +49,8 @@ impl FragmentTree {
                 self.extras_entry(*new).ruby_extents = Some(extents);
             }
         }
-        self.copy_left_behind(src, &mapping);
-        Some((root, mapping))
+        self.copy_left_behind(src, &mapping.pairs);
+        Some((root, mapping.pairs))
     }
 
     /// Copy what each of the boxes left to those around it, so that the next layout can reuse any
@@ -187,7 +187,7 @@ impl FragmentTree {
         &mut self,
         src: &FragmentTree,
         src_id: FragmentId,
-        mapping: &mut Vec<(FragmentId, FragmentId)>,
+        mapping: &mut FragmentMapping,
     ) -> Option<FragmentId> {
         #[cfg(test)]
         crate::fragment_visits::copy();
@@ -232,7 +232,11 @@ impl FragmentTree {
             }
         }
         let split_node = src.split_block_node(src_id);
-        mapping.push((src_id, new_id));
+        if let Some(&(last, _)) = mapping.pairs.last() {
+            mapping.unsorted |= last >= src_id;
+            mapping.sparse |= last.index() + 1 != src_id.index();
+        }
+        mapping.pairs.push((src_id, new_id));
         if let Some(rare) = rare {
             self.put_copied_rare(src, new_id, rare);
         }
@@ -258,7 +262,7 @@ impl FragmentTree {
         src_id: FragmentId,
         new_id: FragmentId,
         payload: FragmentPayload,
-        mapping: &[(FragmentId, FragmentId)],
+        mapping: &FragmentMapping,
     ) {
         match payload {
             FragmentPayload::None => {}
@@ -342,7 +346,13 @@ impl FragmentTree {
                 let is_floated_letter = src
                     .get(src_id)
                     .is_some_and(|f| f.is_float() && f.node_id.is_none());
+                // Every line repeats its text run and inline decorations, so keep each node once.
+                let mut seen: SmallVec<[NodeId; 4]> = SmallVec::new();
                 for node in nodes {
+                    if seen.last() == Some(&node) || seen.contains(&node) {
+                        continue;
+                    }
+                    seen.push(node);
                     let is_extra = src
                         .inline_node_extra
                         .get(&node)
@@ -368,7 +378,7 @@ impl FragmentTree {
         src: &FragmentTree,
         item: &LineItem,
         atoms: &FxHashMap<FragmentId, FragmentId>,
-        mapping: &[(FragmentId, FragmentId)],
+        mapping: &FragmentMapping,
         nodes: &mut SmallVec<[NodeId; 4]>,
     ) -> LineItem {
         let mut item = item.clone();
@@ -406,8 +416,25 @@ impl FragmentTree {
     }
 }
 
-fn map_fragment(mapping: &[(FragmentId, FragmentId)], id: FragmentId) -> Option<FragmentId> {
-    mapping
+/// The pairs of one copy, with how their old ids are ordered so lookups can skip the scan.
+#[derive(Default)]
+struct FragmentMapping {
+    pairs: Vec<(FragmentId, FragmentId)>,
+    unsorted: bool,
+    sparse: bool,
+}
+
+fn map_fragment(mapping: &FragmentMapping, id: FragmentId) -> Option<FragmentId> {
+    let pairs = &mapping.pairs;
+    if !mapping.sparse {
+        let offset = id.index().checked_sub(pairs.first()?.0.index())? as usize;
+        return (pairs.get(offset)?.0 == id).then_some(pairs[offset].1);
+    }
+    if !mapping.unsorted {
+        let found = pairs.binary_search_by_key(&id, |(old, _)| *old).ok()?;
+        return Some(pairs[found].1);
+    }
+    pairs
         .iter()
         .find(|(old, _)| *old == id)
         .map(|(_, new)| *new)

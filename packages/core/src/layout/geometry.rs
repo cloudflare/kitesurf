@@ -341,7 +341,7 @@ fn collect_evicted_pieces(
             evicted.push(FragmentId::from(piece));
         }
     }
-    for piece in view.inline_pieces(node) {
+    for piece in view.inline_pieces(node).map(|piece| text_piece(view, piece)) {
         *has_inline = true;
         if view.is_evicted_inline(piece) {
             evicted.push(FragmentId::from(piece));

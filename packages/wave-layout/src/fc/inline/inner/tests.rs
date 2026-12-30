@@ -3952,8 +3952,8 @@ fn nested_inline_containing_blocks_carry_to_absolute_descendants() {
     let (doc, engine) = layout_document(
         "<!doctype html><style>body{margin:0}</style><div id='root' style='margin-left:30px;width:200px'>\
          <span id='outer' style='position:relative;left:5px'>a<span id='inner' style='position:relative;left:10px'>b\
-         <span style='display:contents'><i id='abs' style='position:absolute;width:4px;height:4px'></i></span></span></span>\
-         <span id='filtered' style='filter:opacity(0.5)'>c<i id='fabs' style='position:absolute;width:4px;height:4px'></i></span></div>",
+         <span style='display:contents'><i id='abs' style='position:absolute;left:0;width:4px;height:4px'></i></span></span></span>\
+         <span id='filtered' style='filter:opacity(0.5)'>c<i id='fabs' style='position:absolute;left:0;width:4px;height:4px'></i></span></div>",
     );
     let rect = |id: &str| engine.bounding_client_rect(query(&doc, id)).expect("rect");
     let (outer, inner, abs) = (rect("#outer"), rect("#inner"), rect("#abs"));
