@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::builtins::array::{makes_plain_arrays, present_at, value_at};
-use crate::builtins::{charge_dense_growth, elements_from_owned};
+use crate::builtins::charge_dense_growth;
 use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, Heap, ObjectKind};
@@ -776,7 +776,13 @@ fn judge_fast(
             None
         }
         Method::ARRAY_FROM => {
-            store_array_from(&mut vm.heap, result, pos as u32, value);
+            let result_raw = (state(vm, window)[END].to_bits() >> 16) as u32;
+            let index = pos as u32;
+            if !vm.heap.elements.push_round_i32(result_raw, index, value)
+                && !vm.heap.elements.store_round_other(result_raw, index, value)
+            {
+                store_map_slow(vm, window, result, index, end, value);
+            }
             None
         }
         Method::FILTER => {
@@ -980,13 +986,21 @@ fn finish_round_store(vm: &mut Vm, reg_base: u32, item: Value) -> bool {
     true
 }
 
+/// Handles first-element, non-`i32`, inline, and promoted `Array.from` stores via the cached id.
+/// Three-argument tail call keeps `step_special_slot` free of spills on both native and Wasm.
 #[inline(never)]
-fn store_array_from(heap: &mut Heap, list: Value, index: u32, value: Value) {
-    if let Some(elements) = list.as_object().and_then(|id| heap.elements_of(id)) {
-        let _ = heap
-            .elements
-            .store_round_other(elements.raw(), index, value);
+fn finish_array_from_store(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+    let window = reg_base as usize - STATE;
+    let regs = state(vm, window);
+    let packed = regs[METHOD].to_bits();
+    let result_raw = (regs[END].to_bits() >> 16) as u32;
+    let result = regs[RESULT];
+    let index = next_pos_of(packed) - 2;
+    if vm.heap.elements.store_round_other(result_raw, index, value) {
+        return true;
     }
+    store_map_slow(vm, window, result, index, end_of(packed), value);
+    true
 }
 
 /// Lazily allocates a map result buffer matching the first callback output and caches its id.
@@ -1052,7 +1066,13 @@ fn store_map_slow(vm: &mut Vm, window: usize, list: Value, index: u32, end: u32,
     let mut header = vm.heap.header(id);
     header.elements = Some(elements);
     vm.heap.set_header(id, &header);
-    set_result_elem_raw(vm, window, elements.raw());
+    let regs = state(vm, window);
+    if regs[METHOD].to_bits() & FLAG_ARRAY_FROM != 0 {
+        regs[END] = pack_params_epoch(params_of(regs[END]), elements.raw());
+    } else {
+        let src_raw = ((regs[POSITION].to_bits() >> 24) as u32) & ELEM_ID_MASK;
+        regs[POSITION] = pack_elems(elements.raw(), src_raw);
+    }
 }
 
 #[cold]
@@ -1378,14 +1398,6 @@ fn pack(vm: &mut Vm, list: Value, method: Method, end: u32) {
                     _ => return,
                 }
                 *slot = ElementsKind::PackedValues(out);
-            });
-        }
-        ElementsKind::PackedValues(_) if method == Method::ARRAY_FROM => {
-            vm.heap.elements.with_mut(elements, |slot| {
-                if let ElementsKind::PackedValues(values) = slot {
-                    let values = core::mem::take(values);
-                    *slot = elements_from_owned(values);
-                }
             });
         }
         _ => {}
