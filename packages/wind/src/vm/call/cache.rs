@@ -9,7 +9,7 @@ use crate::compiler::bytecode::{ChunkArena, Entry};
 use crate::value::{ChunkId, ObjectId, ShapeId};
 use super::super_call::{
     DERIVED_CACHE_ENTRIES, DerivedCtorEntry, FIELD_INIT_PLAN_ENTRIES, FieldInitPlan,
-    SuperCtorEntry, SuperFlatPlan,
+    NEW_TARGET_CACHE_ENTRIES, SuperCtorEntry, SuperFlatPlan,
 };
 use super::start::Target;
 
@@ -102,12 +102,15 @@ pub(crate) enum MethodSlotState {
 /// Holds raw chunk pointers; `chunks.evictions()` invalidates it and clones start empty.
 pub(crate) struct CallCache {
     code_epoch: u32,
+    #[cfg(not(feature = "gc_zeal"))]
+    has_init_only_ctors: bool,
     entries: Option<Box<[CallEntry; LEN]>>,
     methods: Option<Box<[MethodEntry; METHOD_LEN]>>,
     derived_ctors: Option<Box<[DerivedCtorEntry; DERIVED_CACHE_ENTRIES]>>,
     super_ctors: Option<Box<[SuperCtorEntry; DERIVED_CACHE_ENTRIES]>>,
     super_flat: Option<Box<[SuperFlatPlan; DERIVED_CACHE_ENTRIES]>>,
     field_init_plans: Option<Box<[FieldInitPlan; FIELD_INIT_PLAN_ENTRIES]>>,
+    new_target_trivial: Option<Box<[u64; NEW_TARGET_CACHE_ENTRIES]>>,
 }
 
 impl CallCache {
@@ -116,12 +119,15 @@ impl CallCache {
     pub(crate) fn new() -> Self {
         Self {
             code_epoch: 0,
+            #[cfg(not(feature = "gc_zeal"))]
+            has_init_only_ctors: false,
             entries: Some(Box::new([CallEntry::EMPTY; LEN])),
             methods: None,
             derived_ctors: None,
             super_ctors: None,
             super_flat: None,
             field_init_plans: None,
+            new_target_trivial: None,
         }
     }
 
@@ -131,12 +137,15 @@ impl CallCache {
     pub(crate) fn empty_placeholder() -> Self {
         Self {
             code_epoch: 0,
+            #[cfg(not(feature = "gc_zeal"))]
+            has_init_only_ctors: false,
             entries: None,
             methods: None,
             derived_ctors: None,
             super_ctors: None,
             super_flat: None,
             field_init_plans: None,
+            new_target_trivial: None,
         }
     }
 
@@ -168,6 +177,13 @@ impl CallCache {
         }
         if let Some(plans) = self.field_init_plans.as_deref_mut() {
             plans.fill(FieldInitPlan::EMPTY);
+        }
+        if let Some(trivial) = self.new_target_trivial.as_deref_mut() {
+            trivial.fill(0);
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            self.has_init_only_ctors = false;
         }
     }
 
@@ -224,6 +240,28 @@ impl CallCache {
     pub(super) fn field_init_plans_mut(&mut self) -> &mut [FieldInitPlan; FIELD_INIT_PLAN_ENTRIES] {
         self.field_init_plans
             .get_or_insert_with(|| Box::new([FieldInitPlan::EMPTY; FIELD_INIT_PLAN_ENTRIES]))
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn has_init_only_ctors(&self) -> bool {
+        self.has_init_only_ctors
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn note_init_only_ctor(&mut self) {
+        self.has_init_only_ctors = true;
+    }
+
+    #[inline(always)]
+    pub(super) fn new_target_trivial(&self) -> Option<&[u64; NEW_TARGET_CACHE_ENTRIES]> {
+        self.new_target_trivial.as_deref()
+    }
+
+    pub(super) fn new_target_trivial_mut(&mut self) -> &mut [u64; NEW_TARGET_CACHE_ENTRIES] {
+        self.new_target_trivial
+            .get_or_insert_with(|| Box::new([0; NEW_TARGET_CACHE_ENTRIES]))
     }
 
     /// Drops derived constructor and `super(...)` entries targeting `proto` on slab growth.

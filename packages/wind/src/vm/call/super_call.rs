@@ -33,7 +33,7 @@ mod derived;
 mod field_init;
 pub(super) use bound::construct_bound_slow;
 pub(super) use derived::{DERIVED_CACHE_ENTRIES, DerivedCtorEntry, SuperCtorEntry, SuperFlatPlan};
-pub(super) use field_init::{FIELD_INIT_PLAN_ENTRIES, FieldInitPlan};
+pub(super) use field_init::{FIELD_INIT_PLAN_ENTRIES, FieldInitPlan, NEW_TARGET_CACHE_ENTRIES};
 pub(in crate::vm::call) use builtin::alloc_class0_payload;
 pub(in crate::vm::call) use builtin::construct_direct_error;
 pub(crate) use builtin::construct_native_with_shim;
@@ -193,9 +193,17 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
         let proto = Value(proto_bits).as_object();
         let target = if slot_class & (CTOR_FLAT_BIT | CTOR_TRIVIAL_BIT) == 0 {
-            match ctor_cache_target(vm, cache_slot) {
-                Some(parts) => Some(parts),
-                None => return PackedResume::NONE,
+            let Some((chunk, entry, body, code, upvals, upvals_len)) =
+                ctor_cache_target(vm, cache_slot)
+            else {
+                return PackedResume::NONE;
+            };
+            if entry.has(Entry::NEEDS_NEW_TARGET)
+                && field_init::is_trivial_new_target_ctor(vm, cache_slot, chunk)
+            {
+                None
+            } else {
+                Some((chunk, entry, body, code, upvals, upvals_len))
             }
         } else if slot_class & CTOR_FLAT_BIT != 0 {
             if let Some(inst) = try_construct_flat_slot(vm, cache_slot, class, proto, base, argc) {
@@ -218,6 +226,12 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
             return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
         };
         store_reg(vm, base, Value::from_object(inst));
+        #[cfg(not(feature = "gc_zeal"))]
+        if vm.call_cache.has_init_only_ctors()
+            && field_init::try_finish_init_only_ctor(vm, callee, Value::from_object(inst))
+        {
+            return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
+        }
         if let Some(caller) = vm.frames.get_mut(depth - 1) {
             caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
         }
@@ -439,6 +453,9 @@ pub(super) fn reflect_construct_packed(
             let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
             #[cfg(feature = "gc_zeal")]
             let inst = vm.alloc_ordinary_empty(class, proto);
+            if slot_class & CTOR_TRIVIAL_BIT != 0 {
+                return Value::from_object(inst).to_bits();
+            }
             let Some((chunk, entry, body, code, upvals, upvals_len)) =
                 ctor_cache_target(vm, cache_slot)
             else {
