@@ -878,19 +878,18 @@ impl ConstraintSpace {
         space.set_content_sized(None);
         Some(Box::new((style, space)))
     }
-    /// These constraints without those that only say where the box is. They do not change how its
-    /// text is laid out, and text in many places can share the rest. The available block size
-    /// stays: a box in the text that runs down the page ends its lines there.
+    /// The form in which the tests compare spaces: `share` keeps only this one.
+    #[cfg(test)]
     pub(crate) fn without_position(&self) -> Self {
         self.normalized(false)
     }
-    /// These constraints as far as the size of a box can depend on them. That is what the caches of
-    /// sizes and layouts have in their keys.
+    #[cfg(test)]
     pub(crate) fn without_place(&self) -> Self {
         self.normalized(true)
     }
-    /// A copy with the position fields normalized. `place` keeps the band, extent and strut flag
-    /// that sizes still depend on, as `without_place` does.
+    /// A copy without what only says where the box is, which does not change how its text is laid
+    /// out. `place` keeps the band, extent and strut flag that sizes still depend on. The available
+    /// block size stays: a box in the text that runs down the page ends its lines there.
     fn normalized(&self, place: bool) -> Self {
         let mut space = self.clone();
         space.top_strut = self.normalized_top_strut(place);

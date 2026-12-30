@@ -114,7 +114,7 @@ fn chunked_map_renames_entries_and_frees_the_old_chunks() {
         2 => Some(fragment_id(1)),
         256 => None,
         300 => Some(fragment_id(300)),
-        index => Some(fragment_id(2)),
+        _ => Some(fragment_id(2)),
     });
     assert_eq!(map.len(), 3);
     assert_eq!(map.chunk_count(), 2);

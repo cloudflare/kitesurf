@@ -132,8 +132,10 @@ pub(crate) fn damage_area(
 /// Whether the box of `node` alone is too much of the screen for a partial frame. Nothing else that
 /// changes with it matters then, so there is no need to look for it.
 pub(crate) fn fills_screen(doc: &WaveDoc, node: NodeId) -> bool {
+    // Only the box counts here, so no glyph is read.
+    let mut glyphs = FxHashMap::default();
     doc.layout.with_view(&doc.dom, |view| {
-        let mut walk = InkWalk::new(doc, view, &[]);
+        let mut walk = InkWalk::new(doc, view, &[], &mut glyphs);
         view.own_pieces(node)
             .any(|piece| walk.add_own_box(piece).is_none())
     })
