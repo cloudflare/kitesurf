@@ -44,7 +44,8 @@ fn jump_target(body: &ChunkBody, pc: usize) -> Option<usize> {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp => ((body.code[pc + 1] << 8) as i32 >> 8) + 2,
+        | Opcode::CmpPrimJmp
+        | Opcode::InstanceOfJmp => ((body.code[pc + 1] << 8) as i32 >> 8) + 2,
         Opcode::StepLtJmp => i32::from(decode_imm8(word)),
         _ => return None,
     };
