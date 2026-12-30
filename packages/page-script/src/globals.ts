@@ -3307,7 +3307,6 @@ export function installGlobals(
             upgradeIfDefined(element);
           }
         },
-        polyfillWrapFlushCallback() {},
       };
     }
     installIdleCallbackGlobals();

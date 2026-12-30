@@ -227,6 +227,33 @@ test("a classic script sees elements that an earlier script defined", async ({ p
   expect(await page.evaluate("window.__log")).toEqual(["before:function", "after:function"]);
 });
 
+test("the ES5 adapter upgrades an existing custom element", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><body><x-es5></x-es5>
+      <script>
+        if (!window.customElements.polyfillWrapFlushCallback) {
+          const Native = HTMLElement;
+          window.HTMLElement = function () {
+            return Reflect.construct(Native, [], this.constructor);
+          };
+          HTMLElement.prototype = Native.prototype;
+          HTMLElement.prototype.constructor = HTMLElement;
+          Object.setPrototypeOf(HTMLElement, Native);
+        }
+      </script>
+      <script>
+        function X() { return HTMLElement.call(this) || this; }
+        X.prototype = Object.create(HTMLElement.prototype);
+        X.prototype.constructor = X;
+        Object.setPrototypeOf(X, HTMLElement);
+        X.prototype.connectedCallback = function () { this.textContent = "ok"; };
+        customElements.define("x-es5", X);
+      </script>`,
+  );
+  expect(await page.evaluate(() => document.querySelector("x-es5")?.textContent)).toBe("ok");
+});
+
 test("define() in a module script lets connected callbacks start I/O", async ({ page }) => {
   await setContent(
     page,
