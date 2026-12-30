@@ -312,6 +312,7 @@ define_const_opcode_stub!(const_opcode_cmp_jmp, Opcode::CmpJmp);
 define_const_opcode_stub!(const_opcode_cmp_imm_jmp, Opcode::CmpImmJmp);
 define_const_opcode_stub!(const_opcode_cmp_prim_jmp, Opcode::CmpPrimJmp);
 define_const_opcode_stub!(const_opcode_cmp_const_jmp, Opcode::CmpConstJmp);
+define_const_opcode_stub!(const_opcode_instance_of_jmp, Opcode::InstanceOfJmp);
 
 fn stub_ext_nop(raw: u8) -> Option<ExtOp> {
     kani::assert(raw == ExtOp::Nop as u8, "ext stub mismatch");

@@ -71,7 +71,7 @@ fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
     let cases: [(&str, &[Opcode]); 5] = [
         ("s += i & 1", &[BitAndImm, Add]),
         ("s += o.get(i)", &[Mov, Mov, CallMethodIc, Add]),
-        ("if (o instanceof p) s++", &[Ext, JmpIfFalse, UpdateNumeric]),
+        ("if (o instanceof p) s++", &[InstanceOfJmp, UpdateNumeric]),
         (
             "if (typeof o[i % 3] === 'object') s++",
             &[BinaryConst, GetElem, CmpPrimJmp, UpdateNumeric],

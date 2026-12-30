@@ -462,7 +462,7 @@ fn verify_split_handles_63_64_and_512_word_boundaries_and_damage() {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Filled from the assertion message when the verifier changes on purpose.
-const EXPECTED_VERIFY_HASH: u64 = 0xc40a_8c74_1dfc_8e6e;
+const EXPECTED_VERIFY_HASH: u64 = 0x904c_b56b_fc5e_731a;
 const MAX_REGS: u16 = 4;
 
 // Operand words above the opcode byte: register, index and jump boundaries.

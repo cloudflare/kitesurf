@@ -12,9 +12,11 @@ use crate::builtins::symbol::SYMBOL_HAS_INSTANCE;
 use crate::compiler::bytecode::entry::TrivialTag;
 use crate::compiler::bytecode::{Entry, Opcode, RETURN_UNDEFINED, decode_a, decode_bx, decode_op};
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, ShapeId, TAG_OBJECT, Value};
 
 use super::Vm;
+use super::dispatch_cold::CompareVerdict;
 use super::call::{PairPtr, Target, closure_flags, fast_prototype};
 use super::call_cold::BOUND_CHUNK_FLAG;
 use super::property::read_own_slot;
@@ -33,7 +35,6 @@ const RESOLVED_FALSE: u32 = u32::MAX;
 const RESOLVED_MISS: u32 = u32::MAX - 1;
 const ENTRY_DICT_BIT: u32 = 1 << 31;
 const CTOR_DICT_BIT: u32 = 1 << 31;
-const ENTRY_OVERFLOW_BIT: u32 = 1 << 30;
 const CTOR_OVERFLOW_BIT: u32 = 1 << 22;
 pub(super) const CTOR_KIND_NATIVE_BASE: u8 = 5;
 pub(super) const CTOR_KIND_ARRAY: u8 = 5;
@@ -46,7 +47,7 @@ pub(super) const CTOR_TRIVIAL_BIT: u32 = 1 << 21;
 pub(super) const CTOR_FLAT_BIT: u32 = 1 << 20;
 
 /// Cached constructor layout for plain `instanceof` without setting `FLAG_IS_PROTO` on it.
-/// Dynamic shapes read the inline slot; dict constructors check `DictObject::layout_epoch`.
+/// Non-dict entries guard `g0[1] >> 32` in `dict_layout` and precompute `proto_granule`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct InstanceOfEntry {
@@ -54,7 +55,7 @@ struct InstanceOfEntry {
     word0: u64,
     epoch_aux: u64,
     dict_layout: u32,
-    _pad: u32,
+    proto_granule: u32,
 }
 
 impl InstanceOfEntry {
@@ -63,7 +64,7 @@ impl InstanceOfEntry {
         word0: 0,
         epoch_aux: 0,
         dict_layout: 0,
-        _pad: 0,
+        proto_granule: 0,
     };
 }
 
@@ -597,6 +598,93 @@ pub(super) fn cache_builtin_ctor_entry(
     };
 }
 
+/// Checks cached non-dict constructors for primitive or 1-2 hop chains inside `run_u32`.
+/// Misses, dict constructors, proxies, hosts, and deeper chains return `None` for the slow path.
+#[inline(always)]
+pub(super) fn instance_of_inline(vm: &Vm, value: Value, constructor: Value) -> Option<bool> {
+    let key = constructor.0 ^ TAG_OBJECT;
+    let slot = instance_of_slot(key);
+    let entry = &vm.constructor_shapes.instance_of[slot];
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
+    let epoch_aux = entry.epoch_aux;
+    if entry.key != key || (epoch_aux >> 32) as u32 != epoch {
+        return None;
+    }
+    let aux = epoch_aux as u32;
+    if aux & ENTRY_DICT_BIT != 0 {
+        return None;
+    }
+    let cells = vm.heap.cells.as_slice();
+    let g0 = cells.get(key as usize)?;
+    if g0[0] != entry.word0 || (g0[1] >> 32) as u32 != entry.dict_layout {
+        return None;
+    }
+    if !value.is_object() {
+        return Some(false);
+    }
+    let proto_cell = cells.get(entry.proto_granule as usize)?;
+    let proto_val = Value(proto_cell[(aux & 1) as usize]);
+    if !proto_val.is_object() {
+        return None;
+    }
+    let proto = proto_val.0 as u32;
+    if proto == 0 {
+        return None;
+    }
+    let pair = cells
+        .get(value.0 as u32 as usize..)
+        .and_then(|s| s.first_chunk::<2>())?;
+    let kind = ((pair[1][1] >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Host as u8 || kind == ObjectKind::Proxy as u8 {
+        return None;
+    }
+    let next = (pair[0][0] >> 32) as u32;
+    if next == proto {
+        return Some(true);
+    }
+    if next == 0 {
+        return Some(false);
+    }
+    let pair = cells
+        .get(next as usize..)
+        .and_then(|s| s.first_chunk::<2>())?;
+    let kind = ((pair[1][1] >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Host as u8 || kind == ObjectKind::Proxy as u8 {
+        return None;
+    }
+    let next = (pair[0][0] >> 32) as u32;
+    if next == proto {
+        return Some(true);
+    }
+    if next == 0 {
+        return Some(false);
+    }
+    None
+}
+
+/// Cold fallback for `InstanceOfJmp` when `instance_of_inline` misses or needs page code.
+/// Keeps cache refill, deep prototype walks, and `JsError` paths out of `run_u32`.
+#[cold]
+#[inline(never)]
+pub(super) fn instance_of_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> CompareVerdict {
+    if let Some(result) = instance_of_function(vm, left, right) {
+        return CompareVerdict::Bool(result);
+    }
+    match super::ops::instance_of(vm, host, left, right) {
+        Ok(result) => CompareVerdict::Bool(result),
+        Err(error) => match super::exception::raise_error(vm, pc, error) {
+            super::OpResult::Caught => CompareVerdict::Caught,
+            _ => CompareVerdict::Unhandled,
+        },
+    }
+}
+
 /// Answers `value instanceof constructor`, or returns `None` when that could run code of the
 /// page or throw. Nothing has been observable until then, so the full check can start over.
 #[inline(never)]
@@ -640,31 +728,17 @@ fn cached_prototype(
     if g0[0] != entry.word0 {
         return RESOLVED_MISS;
     }
-    if aux & (ENTRY_DICT_BIT | ENTRY_OVERFLOW_BIT) == 0 {
+    if aux & ENTRY_DICT_BIT == 0 {
+        if (g0[1] >> 32) as u32 != entry.dict_layout {
+            return RESOLVED_MISS;
+        }
         if !value.is_object() {
             return RESOLVED_FALSE;
         }
-        let word_granule = id_raw + 2 + ((aux >> 1) as usize);
-        let Some(cell) = cells.get(word_granule) else {
+        let Some(cell) = cells.get(entry.proto_granule as usize) else {
             return RESOLVED_MISS;
         };
         return Value(cell[(aux & 1) as usize])
-            .as_object()
-            .map_or(RESOLVED_SLOW, ObjectId::raw);
-    }
-    if aux & ENTRY_OVERFLOW_BIT != 0 {
-        if !value.is_object() {
-            return RESOLVED_FALSE;
-        }
-        let buf_aux = (g0[1] >> 32) as u32;
-        let ov = (aux & 0xFFFF) as usize;
-        let Some(cell) = (buf_aux != 0)
-            .then(|| cells.get((buf_aux >> 4) as usize + (ov >> 1)))
-            .flatten()
-        else {
-            return RESOLVED_MISS;
-        };
-        return Value(cell[ov & 1])
             .as_object()
             .map_or(RESOLVED_SLOW, ObjectId::raw);
     }
@@ -733,7 +807,7 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
     {
         return RESOLVED_SLOW;
     }
-    let (prototype, cache_aux, dict_layout) = if header.shape == ShapeId::DICT {
+    let (prototype, cache_aux, dict_layout, proto_granule) = if header.shape == ShapeId::DICT {
         let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
             return RESOLVED_SLOW;
         };
@@ -744,20 +818,27 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
         if entry.flags.is_accessor() || dict.contains_key(HANDLER) {
             return RESOLVED_SLOW;
         }
-        let aux = (pos < ENTRY_OVERFLOW_BIT as usize).then_some(ENTRY_DICT_BIT | pos as u32);
-        (entry.value, aux, dict.layout_epoch())
+        let aux = (pos < ENTRY_DICT_BIT as usize).then_some(ENTRY_DICT_BIT | pos as u32);
+        (entry.value, aux, dict.layout_epoch(), 0)
     } else {
         let Some(prop_slot) = prototype_slot_of(vm, header.shape) else {
             return RESOLVED_SLOW;
         };
         let proto_val = read_own_slot(vm, id, header, prop_slot);
         let inline_cap = u16::from(header.inline_cap);
-        let aux = if prop_slot < inline_cap {
-            Some(u32::from(prop_slot))
+        let buf_aux = header.aux;
+        let (aux, proto_granule) = if prop_slot < inline_cap {
+            (
+                Some(u32::from(prop_slot)),
+                id.raw().wrapping_add(2 + u32::from(prop_slot >> 1)),
+            )
+        } else if buf_aux != 0 {
+            let ov = u32::from(prop_slot - inline_cap);
+            (Some(ov), (buf_aux >> 4).wrapping_add(ov >> 1))
         } else {
-            Some(ENTRY_OVERFLOW_BIT | u32::from(prop_slot - inline_cap))
+            (None, 0)
         };
-        (proto_val, aux, 0)
+        (proto_val, aux, buf_aux, proto_granule)
     };
     // Nothing can replace `Function.prototype[Symbol.hasInstance]`, but a parent class can
     // define its own at any time.
@@ -788,7 +869,7 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
             word0,
             epoch_aux: (u64::from(epoch) << 32) | u64::from(aux),
             dict_layout,
-            _pad: 0,
+            proto_granule,
         };
     }
     let Some(proto_id) = prototype.as_object() else {
