@@ -5,13 +5,15 @@
 import { describe, expect, it } from "vitest";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
 import { PAGE_SCRIPT_SOURCE } from "@kitesurf/page-script";
+import coreWasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import {
   addRuntimeStaticPageModules,
   addStaticPageModules,
   pageScriptRuntime,
 } from "../src/eval/page-script.ts";
 
-const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+// workerd compiles no wasm at run time, so the tests use the module that the engine imports.
+const wasm = coreWasmModule;
 
 describe("KITESURF_RUNTIME switch", () => {
   it("is off by default and accepts wind", () => {
@@ -26,7 +28,6 @@ describe("KITESURF_RUNTIME switch", () => {
 
   it("throws when the runtime bundle or wasm is missing", () => {
     const modules: WorkerLoaderWorkerCode["modules"] = {};
-    const wasm: WebAssembly.Module = Reflect.construct(WebAssembly.Module, [EMPTY_WASM]);
     expect(() => addRuntimeStaticPageModules(modules, null, wasm)).toThrow(/runtime bundle/);
     expect(() => addRuntimeStaticPageModules(modules, "page", null)).toThrow(/runtime wasm/);
     expect(modules["page.js"]).toBeUndefined();
@@ -34,7 +35,6 @@ describe("KITESURF_RUNTIME switch", () => {
 
   it("loads the runtime bundle and wasm instead of the V8 page script", () => {
     const modules: WorkerLoaderWorkerCode["modules"] = {};
-    const wasm: WebAssembly.Module = Reflect.construct(WebAssembly.Module, [EMPTY_WASM]);
     addRuntimeStaticPageModules(modules, "runtime page", wasm);
     expect(modules["page.js"]).toBe("runtime page");
     expect(modules["runtime.wasm"]).toEqual({ wasm });

@@ -76,7 +76,7 @@ fn face_families(registry: &FontRegistry) -> FxHashMap<String, Vec<(bool, f32, u
 fn font_families_json(registry: &FontRegistry) -> String {
     let summaries = registry.families_summary();
     let faces_by_family = face_families(registry);
-    let mut resolved: Vec<Option<&Vec<(bool, f32, u32)>>> = Vec::with_capacity(summaries.len());
+    let mut resolved = Vec::with_capacity(summaries.len());
     for summary in &summaries {
         let key = summary.name.to_ascii_lowercase();
         let info = faces_by_family.get(&key).or_else(|| {
