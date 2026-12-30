@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 7Eshaan <224400586+7Eshaan@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:51:25 +0530
+Subject: [PATCH] Keep non-<svg> SVG image data across fonts_upgraded
+
+BaseDocument::fonts_upgraded() reset element special_data to SpecialElementData::None on every element with svg_image_data(). That matched <img src="*.svg"> and SVG <image>/<feImage> elements in addition to inline <svg> snapshots. Unlike inline <svg>, those elements are not rebuilt by construct_svg_element on ALL_DAMAGE, so late font registration permanently wiped their decoded SVG and made them paint blank (and made HTML <img> report naturalWidth 0).
+
+Restrict svg_roots to elements whose local name is `svg`, matching construct.rs and damage.rs. Text inside external SVG images is not re-resolved because raw SVG bytes are not retained after decode; that is out of scope here.
+---
+ src/document.rs | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 39c0dc1..bf182bf 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -5912,14 +5912,16 @@ impl BaseDocument {
+         #[cfg(feature = "svg")]
+         crate::util::clear_svg_tree_cache();
+         self.restyle_font_relative_units();
++        // Only inline `<svg>` roots rebuild their snapshot in `construct_svg_element`;
++        // `<img src="*.svg">` and SVG `<image>`/`<feImage>` also store `ImageData::Svg`
++        // and would be wiped permanently if cleared here.
+         let svg_roots: Vec<NodeId> = self
+             .nodes
+             .iter()
+             .filter_map(|(id, node)| {
+-                let has_svg_snapshot = node
+-                    .element_data()
+-                    .and_then(|el| el.svg_image_data())
+-                    .is_some();
++                let has_svg_snapshot = node.element_data().is_some_and(|el| {
++                    el.name.local == local_name!("svg") && el.svg_image_data().is_some()
++                });
+                 has_svg_snapshot.then_some(id)
+             })
+             .collect();
