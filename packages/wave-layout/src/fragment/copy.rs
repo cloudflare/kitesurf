@@ -234,7 +234,7 @@ impl FragmentTree {
         let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));
         if let Some(rare) = rare {
-            self.put_rare(new_id, rare);
+            self.put_copied_rare(src, new_id, rare);
         }
         let mut child = source.first_child;
         let mut last = None;

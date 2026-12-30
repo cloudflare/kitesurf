@@ -60,7 +60,7 @@ const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(std::mem::size_of::<FragmentGlyph>() == 20);
-const _: () = assert!(std::mem::size_of::<FragmentRare>() <= 80);
+const _: () = assert!(std::mem::size_of::<FragmentRare>() == 36);
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FragmentGlyph {
     pub glyph_id: u32,
@@ -227,6 +227,7 @@ pub enum FragmentPayload {
     Columns(u32),
 }
 pub const NO_RARE: u32 = u32::MAX;
+pub const NO_EDGES: u32 = u32::MAX;
 const FLAG_STACKING_CONTEXT: u32 = 1 << 0;
 const FLAG_POSITIONED: u32 = 1 << 1;
 const FLAG_FLOAT: u32 = 1 << 2;
@@ -295,15 +296,32 @@ pub struct FragmentPerspective {
     pub origin_pct: [f32; 2],
 }
 
-/// Cold fragment fields stored out of line so `Fragment` fits one cache line.
+/// Edge sets shared by the fragments of a tree, named by the four-byte id in a record.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FragmentRare {
+pub(crate) struct RareEdges {
     pub padding: PhysicalEdges,
     pub border: PhysicalEdges,
     pub margin: PhysicalEdges,
+}
+
+/// Cold fragment fields stored out of line so `Fragment` fits one cache line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragmentRare {
+    pub edges: u32,
     pub ink_overflow: PhysicalRect,
     pub scroll_overflow: PhysicalSize,
     pub z_index: Option<i32>,
+}
+
+impl Default for FragmentRare {
+    fn default() -> Self {
+        Self {
+            edges: NO_EDGES,
+            ink_overflow: PhysicalRect::default(),
+            scroll_overflow: PhysicalSize::default(),
+            z_index: None,
+        }
+    }
 }
 
 /// Hot fragment data packed into an exact 60-byte record.
@@ -662,19 +680,25 @@ impl Fragment {
     #[inline]
     pub fn padding(&self, tree: &FragmentTree) -> PhysicalEdges {
         self.rare(tree)
-            .map_or_else(PhysicalEdges::default, |rare| rare.padding)
+            .map_or_else(PhysicalEdges::default, |record| {
+                tree.edge_set(record.edges).padding
+            })
     }
 
     #[inline]
     pub fn border(&self, tree: &FragmentTree) -> PhysicalEdges {
         self.rare(tree)
-            .map_or_else(PhysicalEdges::default, |rare| rare.border)
+            .map_or_else(PhysicalEdges::default, |record| {
+                tree.edge_set(record.edges).border
+            })
     }
 
     #[inline]
     pub fn margin(&self, tree: &FragmentTree) -> PhysicalEdges {
         self.rare(tree)
-            .map_or_else(PhysicalEdges::default, |rare| rare.margin)
+            .map_or_else(PhysicalEdges::default, |record| {
+                tree.edge_set(record.edges).margin
+            })
     }
 
     #[inline]
@@ -967,6 +991,12 @@ pub struct FragmentTree {
     rare_changed: Option<(u32, FragmentId)>,
     /// The hash of the record stored last, which its neighbors usually share.
     rare_last: Option<u64>,
+    /// Unique edge sets named by the rare records of this tree.
+    edges: Vec<RareEdges>,
+    /// The latest edge record of each hash of it. A collision only costs a second record.
+    edge_index: FxHashMap<u64, u32>,
+    /// The last source and new edge ids that a copy mapped, as neighbors often share a set.
+    edge_copy: Option<(u32, u32)>,
     lines: SpanArena<LineBox>,
     line_items: SpanArena<LineItem>,
     shaped_glyphs: SpanArena<FragmentGlyph>,
@@ -1059,7 +1089,9 @@ impl FragmentTree {
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
     pub fn shrink_to_fit(&mut self) {
         trim(&mut self.rare);
+        trim(&mut self.edges);
         self.rare_index.shrink_to_fit();
+        self.edge_index.shrink_to_fit();
         self.lines.shrink_to_fit();
         self.line_items.shrink_to_fit();
         self.shaped_glyphs.shrink_to_fit();
@@ -1077,7 +1109,6 @@ impl FragmentTree {
     /// and growing in steps would move and hash each part of it several times.
     pub(crate) fn reserve_like(&mut self, other: &Self) {
         let room = |len: usize| len + len / 8;
-        self.rare.reserve(room(other.rare.len()));
         self.alloc_order.reserve(room(other.len()));
         self.node_fragments.reserve(other.node_fragments.len());
     }
@@ -1117,10 +1148,13 @@ impl FragmentTree {
         if needs_rare {
             // An overflow that is only the size of the box would make every record a different one.
             // Nothing reads it, as the flags say that the box has none of its own.
-            let rare = FragmentRare {
+            let edges = self.intern_edges(RareEdges {
                 padding: init.padding,
                 border: init.border,
                 margin: init.margin,
+            });
+            let rare = FragmentRare {
+                edges,
                 ink_overflow: if custom_ink {
                     ink
                 } else {
@@ -1189,26 +1223,39 @@ impl FragmentTree {
         if self.get(id).map(|fragment| fragment.padding(self)) == Some(padding) {
             return;
         }
-        if let Some(rare) = self.own_rare(id) {
-            rare.padding = padding;
-        }
+        self.change_edges(id, |edges| edges.padding = padding);
     }
 
     pub fn set_border(&mut self, id: FragmentId, border: PhysicalEdges) {
         if self.get(id).map(|fragment| fragment.border(self)) == Some(border) {
             return;
         }
-        if let Some(rare) = self.own_rare(id) {
-            rare.border = border;
-        }
+        self.change_edges(id, |edges| edges.border = border);
     }
 
     pub fn set_margin(&mut self, id: FragmentId, margin: PhysicalEdges) {
         if self.get(id).map(|fragment| fragment.margin(self)) == Some(margin) {
             return;
         }
-        if let Some(rare) = self.own_rare(id) {
-            rare.margin = margin;
+        self.change_edges(id, |edges| edges.margin = margin);
+    }
+
+    /// The edge set of `id`, or None when the fragment is gone.
+    fn edges_of(&self, id: FragmentId) -> Option<RareEdges> {
+        let fragment = self.get(id)?;
+        let id = fragment.rare(self).map_or(NO_EDGES, |record| record.edges);
+        Some(self.edge_set(id))
+    }
+
+    /// Change one part of the edge set, and share the new set when another fragment has it.
+    fn change_edges(&mut self, id: FragmentId, change: impl FnOnce(&mut RareEdges)) {
+        let Some(mut edges) = self.edges_of(id) else {
+            return;
+        };
+        change(&mut edges);
+        let edges = self.intern_edges(edges);
+        if let Some(record) = self.own_rare(id) {
+            record.edges = edges;
         }
     }
 
@@ -2204,6 +2251,7 @@ impl FragmentTree {
 pub struct FragmentMark {
     alloc_order: usize,
     rare: usize,
+    edges: usize,
     lines: usize,
     line_items: usize,
     glyphs: usize,

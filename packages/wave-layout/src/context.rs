@@ -933,8 +933,7 @@ impl ConstraintSpace {
             used_inline: _, used_block: _, keep_inline_band: _, definite_block,
             stretch_collapses, quirk_pct_block, pct_block_from_cell, empties_scrollers,
             orthogonal, ignore_preferred_inline, keep_inline_extent: _, grown_box,
-            content_sized, fragmentainer_offset: _, subgrid_cols, subgrid_rows, subgrid_gaps,
-            rare: _,
+            content_sized, fragmentainer_offset: _, rare: _,
         } = self;
         u64::from(*writing_mode as u8) | u64::from(*cb_writing_mode as u8) << 8
             | u64::from(*direction as u8) << 16 | u64::from(*definite_block) << 24
@@ -943,8 +942,9 @@ impl ConstraintSpace {
             | u64::from(*pct_block_from_cell) << 29 | u64::from(*empties_scrollers) << 30
             | u64::from(*ignore_preferred_inline) << 31 | u64::from(stretch_collapses.0) << 32
             | u64::from(stretch_collapses.1) << 33 | u64::from(content_sized.is_some()) << 34
-            | u64::from(grown_box.is_some()) << 35 | u64::from(subgrid_cols.is_some()) << 36
-            | u64::from(subgrid_rows.is_some()) << 37 | u64::from(subgrid_gaps.is_some()) << 38
+            | u64::from(grown_box.is_some()) << 35 | u64::from(self.subgrid_cols.is_some()) << 36
+            | u64::from(self.subgrid_rows.is_some()) << 37
+            | u64::from(self.subgrid_gaps.is_some()) << 38
     }
     /// The fragmentainer offset of `without_position`: only a paginating box needs it.
     fn normalized_offset(&self) -> f32 {

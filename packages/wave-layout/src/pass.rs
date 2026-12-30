@@ -565,18 +565,19 @@ impl LayoutEngine {
 
     /// Point the cached layouts at the copies that this pass made of their fragments. A probe may
     /// have dropped its copy, and the id can belong to another box by now.
-    fn follow_copies(&mut self, old: &FragmentTree, copied: Vec<(FragmentId, FragmentId)>) {
+    fn follow_copies(&mut self, old: &FragmentTree, mut copied: Vec<(FragmentId, FragmentId)>) {
         let box_in = |tree: &FragmentTree, id| tree.get(id).map(|fragment| fragment.box_id);
-        let highest = copied.iter().map(|&(from, _)| from.index()).max();
-        let mut copies = vec![None; highest.map_or(0, |index| index as usize + 1)];
-        for (from, to) in copied {
-            #[cfg(test)]
+        #[cfg(test)]
+        for _ in &copied {
             crate::fragment_visits::visit();
-            if box_in(old, from) == box_in(&self.fragments, to) {
-                copies[from.index() as usize] = Some(to);
-            }
         }
-        let copy_of = |id: FragmentId| copies.get(id.index() as usize).copied().flatten();
+        copied.retain(|&(from, to)| box_in(old, from) == box_in(&self.fragments, to));
+        copied.sort_unstable_by_key(|&(from, to)| (from.index(), to.index()));
+        let copy_of = |id: FragmentId| {
+            let index = copied.partition_point(|&(from, _)| from.index() <= id.index());
+            let (from, to) = copied.get(index.checked_sub(1)?).copied()?;
+            (from == id).then_some(to)
+        };
         self.cache.finish_pass(copy_of);
         self.fragments.keep_copied_layouts(old, copy_of);
     }

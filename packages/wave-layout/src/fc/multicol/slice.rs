@@ -449,7 +449,7 @@ fn is_monolithic(kind: BoxKind, style: &BoxStyle) -> bool {
 }
 
 /// Sort one list of break positions and drop the ones within `EPS` of their neighbour.
-fn sort_positions(values: &mut [f32], dedup: bool) {
+fn sort_positions(values: &mut Vec<f32>, dedup: bool) {
     if values.len() < 2 {
         return;
     }

@@ -172,6 +172,7 @@ impl FragmentTree {
         FragmentMark {
             alloc_order: self.alloc_order.len(),
             rare: self.rare.len(),
+            edges: self.edges.len(),
             lines: self.lines.len(),
             line_items: self.line_items.len(),
             glyphs: self.shaped_glyphs.len(),
@@ -237,6 +238,7 @@ impl FragmentTree {
                 self.rare_index.remove(&hash);
             }
         }
+        self.rollback_edges(mark.edges);
         self.rare_changed = self
             .rare_changed
             .filter(|&(slot, _)| (slot as usize) < mark.rare);

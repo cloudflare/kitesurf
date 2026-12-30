@@ -543,7 +543,7 @@ fn rare_constraints_keep_hash_and_equality_and_isolate_clones() {
     let mut right = base.clone();
     right.set_trim_start(true);
     assert_eq!(left, right);
-    assert_eq!(left.shared_hash(), right.shared_hash());
+    assert_eq!(left.shared_hash(false), right.shared_hash(false));
     assert_eq!(left.cache_key(7), right.cache_key(7));
     assert_eq!(left.constraint_hash(), right.constraint_hash());
 
@@ -560,15 +560,15 @@ fn rare_constraints_keep_hash_and_equality_and_isolate_clones() {
         other.rare.as_ref().unwrap()
     ));
     assert_ne!(left, other);
-    assert_ne!(left.shared_hash(), other.shared_hash());
+    assert_ne!(left.shared_hash(false), other.shared_hash(false));
 
     assert_ne!(base, left);
-    assert_ne!(base.shared_hash(), left.shared_hash());
+    assert_ne!(base.shared_hash(false), left.shared_hash(false));
     assert_ne!(base.cache_key(0), left.cache_key(0));
     left.set_trim_start(false);
     assert!(left.rare.is_none());
     assert_eq!(left, base);
-    assert_eq!(left.shared_hash(), base.shared_hash());
+    assert_eq!(left.shared_hash(false), base.shared_hash(false));
     assert_eq!(left.cache_key(0), base.cache_key(0));
 }
 
@@ -590,7 +590,7 @@ fn rare_part_holding_only_defaults_matches_no_rare_part() {
     let mut with_defaults = base.clone();
     with_defaults.rare = Some(Rc::new(super::ConstraintSpaceRare::DEFAULT));
     assert_eq!(base, with_defaults);
-    assert_eq!(base.shared_hash(), with_defaults.shared_hash());
+    assert_eq!(base.shared_hash(false), with_defaults.shared_hash(false));
     assert_eq!(base.constraint_hash(), with_defaults.constraint_hash());
     assert_eq!(base.cache_key(9), with_defaults.cache_key(9));
     assert_eq!(

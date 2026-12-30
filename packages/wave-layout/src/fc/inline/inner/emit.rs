@@ -1360,7 +1360,8 @@ mod tests {
                 Step::End(x0, x1) => {
                     absorb_span_extents_top(&mut spans, x0, x1);
                     if let Some(span) = spans.pop() {
-                        fold_span_extents_up(&mut spans, spans.len(), span.min_x, span.max_x);
+                        let index = spans.len();
+                        fold_span_extents_up(&mut spans, index, span.min_x, span.max_x);
                         closed.push((span.min_x, span.max_x));
                     }
                 }
