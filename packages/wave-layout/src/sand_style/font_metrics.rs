@@ -58,6 +58,7 @@ fn map_generic_family(generic: SandGenericFamily) -> GenericFamily {
         G::Cursive => GenericFamily::Cursive,
         G::Fantasy => GenericFamily::Fantasy,
         G::SystemUi => GenericFamily::SystemUi,
+        G::Emoji => GenericFamily::Emoji,
     }
 }
 

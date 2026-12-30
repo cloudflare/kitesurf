@@ -232,7 +232,20 @@ fn value_has_word(value: Option<&ExtValue>, word: &str) -> bool {
 
 /// How the text of an element treats its white space, without extracting its whole style.
 pub fn text_white_space(pool: &StylePool, style: StyleId) -> WhiteSpaceMode {
-    map_white_space(pool.get(style).white_space)
+    sand_white_space(pool.get(style))
+}
+
+fn sand_white_space(b: &sc::ComputedBox) -> WhiteSpaceMode {
+    let collapse = sc::WhiteSpaceCollapse::from_flags(b.flags);
+    if collapse != sc::WhiteSpaceCollapse::PreserveSpaces {
+        return map_white_space(b.white_space);
+    }
+    let wrap = sc::TextWrapMode::from_flags(b.flags);
+    if wrap == sc::TextWrapMode::Nowrap {
+        WhiteSpaceMode::Nowrap
+    } else {
+        WhiteSpaceMode::Normal
+    }
 }
 
 fn map_font_families(
@@ -438,7 +451,7 @@ pub(crate) fn fill(
     out.font_weight = b.font_weight;
     out.font_style = map_font_style(b.font_style);
     out.text_align = map_text_align(b.text_align);
-    let white_space = map_white_space(b.white_space);
+    let white_space = sand_white_space(b);
     out.white_space = white_space;
     out.text_wrap = map_text_wrap(b.text_wrap);
     let (word_break, overflow_wrap) = map_word_break_wrap(b);

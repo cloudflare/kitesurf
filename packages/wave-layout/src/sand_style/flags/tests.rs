@@ -28,7 +28,7 @@ fn flags_match_stylo() {
         let style = styles.style_for(node.index() as usize);
         let look = doc.style_has_page_look(&cv);
         let actual = style_has_page_look(&styles.pool, style);
-        assert!(actual == look, "{css} {body}");
+        assert!(actual == look, "{css} {body}: sand={actual} stylo={look}");
         assert!(has_page_look(&styles, node) == doc.has_page_look(node));
         let expected = crate::fc::inline::has_native_look(&doc, node);
         assert!(has_native_look(&doc, node, &styles) == expected);

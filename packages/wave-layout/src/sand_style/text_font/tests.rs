@@ -25,7 +25,7 @@ fn text_reads_match_stylo() {
         let style = styles.style_for(node.index() as usize);
         let expected = stylo_ws(&cv);
         let actual = text_white_space(&styles.pool, style);
-        assert!(actual == expected, "{decl}");
+        assert!(actual == expected, "{decl}: sand={actual:?} stylo={expected:?}");
     }
     let families = [
         "",
