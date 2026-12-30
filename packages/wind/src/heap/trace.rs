@@ -14,7 +14,7 @@ use super::arena::{Arena, BufferBytes};
 use super::header::FLAG_INLINE_RESOLVING;
 use super::parts::clip;
 use super::{
-    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
     FLAG_SHARED_ELEMENTS, FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData,
     NativeSlots, ObjHeader, ObjectKind, PromiseData, ProxyData, SetData, StackTraceData,
     SymbolData, TypedArrayData, UpvalListId, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
@@ -724,11 +724,18 @@ impl Heap {
         weak_sets.begin_collection(full, |raw, _| work.weak_sets.push(raw));
         weak_refs.begin_collection(full, |raw, _| work.weak_refs.push(raw));
         let objects = core::mem::take(written);
-        // These lost their flag to a write and get it back if they are alive.
-        // None of them is new.
-        *became_old = -(objects.len() as i64);
+        *became_old = 0;
         pages.needed = pages.needed.max(*live_bytes + buffers.bytes);
         if full {
+            // Written old objects are not young; restore `FLAG_CLEAN` before marking so dead
+            // written objects do not undercount surviving young objects in `enough_young_died`.
+            for id in objects {
+                if let Some(cell) = cells.get_mut(id.raw() as usize + 1)
+                    && cell[1] & (0xFF << 16) != 0
+                {
+                    cell[1] |= u64::from(FLAG_CLEAN);
+                }
+            }
             marks.clear();
             return Vec::new();
         }

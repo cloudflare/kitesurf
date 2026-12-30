@@ -6,6 +6,7 @@
 //! does not ask, because it alternates between the two.
 
 use alloc::format;
+use alloc::vec::Vec;
 
 use super::GcStats;
 use crate::builtins::typed_array::view::alloc_external_buffer;
@@ -242,4 +243,50 @@ fn promoted_dead_buffers_trigger_full_collection_below_object_full_at() {
     assert_eq!(value, Value::from_i32(2 * 1024 * 1024));
     assert!(vm.heap.buffer_bytes() <= 12 * 1024 * 1024);
     assert!(vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn written_old_objects_that_die_do_not_count_as_young_deaths() {
+    let mut heap = disappointed();
+    let count = heap.roots.len();
+    let written: Vec<ObjectId> = heap.roots.values()[count - 1000..]
+        .iter()
+        .map(|value| value.as_object().expect("object"))
+        .collect();
+    for id in written {
+        assert!(heap.set_inline(id, 0, Value::TRUE));
+    }
+    heap.roots.truncate(count - 1000);
+    keep(&mut heap, 1000);
+    let stats = collect(&mut heap);
+    assert_eq!(stats.objects_freed, 1000);
+    assert_eq!(heap.became_old, 1000);
+    assert!(heap.wants_full_collection());
+}
+
+#[test]
+fn mixed_written_old_deaths_and_survivors_keep_young_accounting_exact() {
+    let mut heap = disappointed();
+    let count = heap.roots.len();
+    let written: Vec<ObjectId> = heap.roots.values()[count - 1000..]
+        .iter()
+        .map(|value| value.as_object().expect("object"))
+        .collect();
+    for id in written {
+        assert!(heap.set_inline(id, 0, Value::TRUE));
+    }
+    heap.roots.truncate(count - 500);
+    keep(&mut heap, 300);
+    waste(&mut heap, 100);
+    let stats = collect(&mut heap);
+    assert_eq!(stats.objects_freed, 600);
+    assert_eq!(heap.became_old, 300);
+    assert!(heap.wants_full_collection());
+    let survivor = heap.roots.values()[count - 501]
+        .as_object()
+        .expect("object");
+    let young = object(&mut heap);
+    assert!(heap.set_inline(survivor, 0, Value::from_object(young)));
+    collect_young(&mut heap);
+    assert!(heap.is_live(young));
 }

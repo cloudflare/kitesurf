@@ -513,15 +513,14 @@ impl Heap {
         true
     }
 
-    /// Most objects that a full collection reaches have the flag already. Writing it again would
-    /// send every cell of a large heap back to memory.
+    /// Restores `FLAG_CLEAN` on a written old object revisited by a young collection.
+    /// Leaves `became_old` unchanged because `begin_collection` starts that counter at zero.
     #[inline]
     pub(crate) fn mark_clean(&mut self, id: ObjectId) {
         if let Some(cell) = self.cells.get_mut(id.raw() as usize + 1)
             && cell[1] & u64::from(FLAG_CLEAN) == 0
         {
             cell[1] |= u64::from(FLAG_CLEAN);
-            self.became_old += 1;
         }
     }
 

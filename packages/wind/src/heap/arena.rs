@@ -129,6 +129,7 @@ pub(super) struct ArenaMeta {
     // Handed-out free slots, copied here by `prepare_sweep` so a sweep does not allocate.
     scratch: Vec<u32>,
     pub(super) unused: usize,
+    pub(super) swept: bool,
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
     // to nothing young. While a collection runs, these are the slots that it has seen.
@@ -151,6 +152,7 @@ impl ArenaMeta {
             free: Vec::new(),
             scratch: Vec::new(),
             unused: 0,
+            swept: false,
             swept_len: 1,
             clean: BitSet::default(),
             written: Vec::new(),
@@ -196,11 +198,16 @@ impl ArenaMeta {
     }
 
     /// Takes a slot's bytes out of the total and returns the slot to the free list.
+    /// Swept arenas preserve handed-out records behind `unused` for the next young sweep.
     #[inline]
     pub(super) fn release_slot(&mut self, raw: u32, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);
         self.clean.remove(raw);
         if self.free.len() > self.unused {
+            if self.swept {
+                self.release_slot_preserving_young(raw);
+                return;
+            }
             self.free.truncate(self.unused);
         }
         if self.free.len() < self.free.capacity() {
@@ -225,6 +232,7 @@ impl ArenaMeta {
 
     #[inline(never)]
     fn prepare_sweep(&mut self, full: bool) {
+        self.swept = true;
         self.scratch.clear();
         if full {
             self.free.clear();
@@ -761,8 +769,8 @@ impl<T: BufferBytes> Arena<T> {
         &self.meta.parts
     }
 
-    /// Frees a slot that an object owns. Slots that several can share are left to `sweep`,
-    /// which is why this may forget what has been handed out since the last one.
+    /// Frees a slot directly and returns it to the free list.
+    /// Swept arenas keep handed-out records behind `unused` so the next young sweep visits them.
     #[inline(always)]
     pub fn free_raw(&mut self, raw: u32) -> Option<T> {
         let value = self.slots.get_mut(raw as usize)?.take()?;
@@ -862,8 +870,10 @@ impl<T: BufferBytes> Arena<T> {
         } else {
             (&self.meta.free[self.meta.unused..], self.meta.swept_len)
         };
-        let added = added as u32..self.slots_len();
-        reused.iter().copied().chain(added)
+        let swept_len = added as u32;
+        let reused = reused.iter().copied().filter(move |&raw| raw < swept_len);
+        let added = (swept_len..self.slots_len()).filter(move |&raw| self.get_raw(raw).is_some());
+        reused.chain(added)
     }
 
     /// Frees the slots that the collection did not reach, hands their values to `freed` and
@@ -887,8 +897,10 @@ impl<T: BufferBytes> Arena<T> {
                 if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
                     *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
                     freed(value);
+                    free.push(raw);
+                } else if full {
+                    free.push(raw);
                 }
-                free.push(raw);
             };
             ArenaMeta::sweep_candidates(clean, swept_len, scratch.as_slice(), len, full, release);
         }
@@ -1025,3 +1037,6 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.clean.contains(raw) || self.meta.written.contains(&raw)
     }
 }
+
+#[cfg(test)]
+mod tests;

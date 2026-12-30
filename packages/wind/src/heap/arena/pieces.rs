@@ -4,7 +4,7 @@
 
 use core::ops::Range;
 use alloc::vec::Vec;
-use super::{Arena, BufferBytes};
+use super::{Arena, ArenaMeta, BufferBytes};
 use crate::heap::bits::{BitSet, take_highest};
 pub(crate) const PIECE: usize = 4096;
 #[derive(Clone, Debug)]
@@ -18,6 +18,7 @@ pub(crate) struct ArenaSweep {
 impl<T: BufferBytes> Arena<T> {
     #[optimize(size)]
     pub(crate) fn start_sweep(&mut self) -> ArenaSweep {
+        self.meta.swept = true;
         let len = self.slots.len();
         let free_pending = self.meta.unused;
         self.meta.free.clear();
@@ -122,5 +123,29 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.finish_trim(len);
         young.retain(|&raw| (raw as usize) < len && self.slots[raw as usize].is_some());
         self.meta.free.extend(young);
+    }
+}
+
+impl ArenaMeta {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn release_slot_preserving_young(&mut self, raw: u32) {
+        // Drop `raw` from the handed-out tail if present so it is neither duplicated
+        // in `free` nor revisited as a live young-sweep candidate.
+        if let Some(pos) = self.free[self.unused..]
+            .iter()
+            .position(|&slot| slot == raw)
+        {
+            self.free.swap_remove(self.unused + pos);
+        }
+        let at = self.unused;
+        if at < self.free.len() {
+            let moved = self.free[at];
+            self.free[at] = raw;
+            self.free.push(moved);
+        } else {
+            self.free.push(raw);
+        }
+        self.unused = at + 1;
     }
 }
