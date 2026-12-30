@@ -199,3 +199,50 @@ fn empty_group_reports_its_transformed_position() {
         "sibling",
     );
 }
+
+#[test]
+fn zero_sized_svg_descendants_report_their_shapes() {
+    let dom = DomHandle::new(
+        r##"<!DOCTYPE html><style>html,body{margin:0}svg{display:block}</style>
+        <svg id="z" style="width:0;height:0" viewBox="0 0 24 24" font-family="Ahem" font-size="10">
+          <path id="zp" d="M2 2h20v20H2z"/>
+          <g id="zg" transform="translate(10,5)">
+            <rect id="zr" x="2" y="4" width="8" height="6" stroke="red" stroke-width="6"/>
+          </g>
+          <text id="zt" x="1" y="10">ab</text>
+          <use id="zu" href="#zr" x="10"/>
+          <g id="ze" transform="translate(3,4)"></g>
+          <rect id="zh" x="1" y="1" width="5" height="5" style="display:none"/>
+        </svg>"##,
+        "https://test.example/",
+    );
+    super::form_control_baseline::deliver_ahem(&dom);
+    dom.resolve_layout();
+    assert_rect(rect_of(&dom, "#zp"), (2.0, 2.0, 20.0, 20.0), "path");
+    assert_rect(rect_of(&dom, "#zg"), (12.0, 9.0, 8.0, 6.0), "g");
+    assert_rect(rect_of(&dom, "#zr"), (12.0, 9.0, 8.0, 6.0), "rect");
+    assert_rect(rect_of(&dom, "#zt"), (1.0, 2.0, 20.0, 10.0), "text");
+    assert_rect(rect_of(&dom, "#zu"), (12.0, 4.0, 8.0, 6.0), "use");
+    assert_rect(rect_of(&dom, "#ze"), (3.0, 4.0, 0.0, 0.0), "empty g");
+    let (hx, hy, hw, hh) = rect_of(&dom, "#zh");
+    assert!(
+        hx == 0.0 && hy == 0.0 && hw <= 0.0 && hh <= 0.0,
+        "hidden rect: {hx},{hy},{hw}x{hh}"
+    );
+    let client = |selector: &str| -> Vec<(f32, f32, f32, f32)> {
+        let id = dom.query_selector(selector).expect("query parses") as u32;
+        let node = dom.resolve_node_id(id).expect("live element");
+        let mut doc = dom.doc_for_test().borrow_mut();
+        crate::layout::client_rects::element_rects(&mut doc, node)
+            .into_iter()
+            .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+            .collect()
+    };
+    let rects = client("#zr");
+    assert_eq!(rects.len(), 1, "one client rect");
+    assert_rect(rects[0], (12.0, 9.0, 8.0, 6.0), "client rect");
+    assert!(
+        client("#zh").is_empty(),
+        "hidden element has no client rect"
+    );
+}

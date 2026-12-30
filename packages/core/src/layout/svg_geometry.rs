@@ -527,6 +527,42 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The document-space box of `node` inside an inline SVG, read from the elements themselves.
+/// It is the fallback for a shape whose snapshot has no box, such as one in a zero-sized viewport.
+pub(crate) fn document_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
+    let element = doc.element(node)?;
+    if !element.ns().is_svg() || !has_rendered_box_chain(&doc.dom, node) {
+        return None;
+    }
+    let root = inline_svg_root(&doc.dom, node)?;
+    if root == node {
+        return None;
+    }
+    let placement = Placement::of(doc, root)?;
+    if placement.size.width > 0.0 && placement.size.height > 0.0 {
+        return None;
+    }
+    let mut reader = Reader {
+        doc,
+        root: Some(root),
+        placement: Some(placement),
+        is_stale: false,
+        wants_layout: Cell::new(false),
+        has_references: false,
+        depth: 0,
+        measured: Measured {
+            size: placement.size,
+            scale: 1.0,
+            ..Measured::default()
+        },
+        path: Rc::default(),
+    };
+    reader.measured.scale = reader.scale(root);
+    let bounds = reader.bounds(node).unwrap_or(Rect::ZERO);
+    let matrix = reader.matrix(node, true);
+    Some(matrix.transform_rect_bbox(bounds))
+}
+
 /// Read `node` with what is known of its SVG, and keep what the read adds to that. The result
 /// asks for a layout, after which the caller has to read again.
 #[inline(never)]
