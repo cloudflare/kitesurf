@@ -7,18 +7,20 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use markup5ever::local_name;
+use rustc_hash::FxHashMap;
 use sand::animation_set::AnimationSet;
 use sand::cascade::changes::{Reach, Restyled};
 use sand::cascade::{resolve_env, DocumentStyles};
 use sand::computed::{StyleId, StylePool};
 use sand::dom::{DefaultFontMetrics, ElementState as SandState, NodeId as SandNodeId};
 use sand::limits::StyleLimits;
-use sand::properties::{longhands, property_meta, PropertyId};
+use sand::properties::{property_meta, PropertyId};
 use sand::selectors::invalidation::{Change as SandChange, DirtyMark};
-use sand::selectors::{
-    matches_selector_list, MatchContext, PseudoElement as SandPseudo, SelectorList,
-};
+use sand::selectors::{matches_selector_list, MatchContext, PseudoElement as SandPseudo, SelectorList};
 
 use crate::linked_rules::SheetSource;
 use crate::sand_dom::{collect_author_sheets, SandDom};
@@ -31,6 +33,7 @@ pub struct SandStyles {
     styles: DocumentStyles,
     sheets: SandSheets,
     marks: Vec<(SandNodeId, Reach)>,
+    released: Vec<(SandNodeId, usize)>,
     last_report: Vec<Restyled>,
     animations: AnimationSet,
     last_viewport: Option<Viewport>,
@@ -61,6 +64,7 @@ impl SandStyles {
             styles: DocumentStyles::default(),
             sheets,
             marks: Vec::new(),
+            released: Vec::new(),
             last_report: Vec::new(),
             animations: AnimationSet::default(),
             last_viewport: Some(doc.viewport()),
@@ -71,7 +75,7 @@ impl SandStyles {
 
     /// Marks one element alone or its whole subtree for the next resolve.
     pub fn mark(&mut self, node: WaveNodeId, reach: Reach) {
-        merge_mark(&mut self.marks, SandNodeId(node.index()), reach);
+        self.marks.push((SandNodeId(node.index()), reach));
     }
 
     /// Notes a class change, with the names before and after it.
@@ -131,7 +135,7 @@ impl SandStyles {
                 DirtyMark::SelfOnly => Reach::SelfOnly,
                 DirtyMark::Subtree => Reach::Subtree,
             };
-            merge_mark(marks, id, reach);
+            marks.push((id, reach));
         });
     }
 
@@ -225,7 +229,7 @@ impl SandStyles {
                         .iter()
                         .any(|list| matches_selector_list(&dom, sand, list, &ctx))
                 {
-                    merge_mark(&mut self.marks, sand, Reach::SelfOnly);
+                    self.marks.push((sand, Reach::SelfOnly));
                 }
                 stack.push(node);
             }
@@ -235,7 +239,7 @@ impl SandStyles {
     /// Notes that layout measured new sizes for these query containers.
     pub fn note_container_sizes_changed(&mut self, changed: &[WaveNodeId]) {
         for &node in changed {
-            merge_mark(&mut self.marks, SandNodeId(node.index()), Reach::Subtree);
+            self.marks.push((SandNodeId(node.index()), Reach::Subtree));
         }
     }
 
@@ -251,11 +255,11 @@ impl SandStyles {
         let sheet_full = self.sheets.publish();
         if resized && self.styled_once {
             for node in crate::sand_media::invalidate_viewport_unit_styles(doc, &self.styles) {
-                merge_mark(&mut self.marks, SandNodeId(node.index()), Reach::SelfOnly);
+                self.marks.push((SandNodeId(node.index()), Reach::SelfOnly));
             }
         }
         let full = !self.styled_once || sheet_full || self.full;
-        let mut marked = std::mem::take(&mut self.marks);
+        let mut marked = self.take_marks();
         if full {
             marked.clear();
             if let Some(root) = doc.document_element() {
@@ -276,29 +280,74 @@ impl SandStyles {
         self.last_report = report;
         self.full = false;
         self.styled_once = true;
-        self.update_animations(now);
+        self.update_animations(doc, now);
     }
 
-    fn update_animations(&mut self, now: f64) {
-        let pool = &self.styles.pool;
+    fn update_animations(&mut self, doc: &Document, now: f64) {
+        let styles = &self.styles;
+        let pool = &styles.pool;
+        let sheets = &self.sheets;
         let animations = &mut self.animations;
-        for entry in &self.last_report {
-            let key = (entry.node, entry.pseudo);
-            let values = pool.ext_style(pool.get(entry.new).ext);
+        let update_css = |animations: &mut AnimationSet, key, values| {
+            let scope =
+                WaveNodeId::from_index(key.0.as_usize() as u32).unwrap_or_else(|| doc.root());
             animations.update_css_animations(
                 key,
                 values,
                 pool,
-                |_| None::<&sand::cssom::animation::KeyframesRule>,
+                |name| sheets.keyframes_rule(doc, name, scope),
                 now,
             );
-            let old = property_values(pool, entry.old);
-            let new = property_values(pool, entry.new);
-            let old_refs: Vec<(PropertyId, &str)> =
-                old.iter().map(|(id, value)| (*id, value.as_str())).collect();
-            let new_refs: Vec<(PropertyId, &str)> =
-                new.iter().map(|(id, value)| (*id, value.as_str())).collect();
+        };
+        for entry in &self.last_report {
+            if entry.old == entry.new {
+                continue;
+            }
+            let key = (entry.node, entry.pseudo);
+            let values = pool.ext_style(pool.get(entry.new).ext);
+            update_css(animations, key, values);
+            if entry.old == StyleId::INITIAL {
+                continue;
+            }
+            let Some(targets) = animations.transition_update(key, values, pool, now) else {
+                continue;
+            };
+            let mut old_values = Vec::new();
+            let mut new_values = Vec::new();
+            for id in targets {
+                let name = property_meta(id).name();
+                let (Some(old_text), Some(new_text)) = (
+                    serialize_property(pool, entry.old, name),
+                    serialize_property(pool, entry.new, name),
+                ) else {
+                    continue;
+                };
+                old_values.push((id, old_text));
+                new_values.push((id, new_text));
+            }
+            let old_refs: Vec<_> = old_values
+                .iter()
+                .map(|(id, value)| (*id, value.as_str()))
+                .collect();
+            let new_refs: Vec<_> = new_values
+                .iter()
+                .map(|(id, value)| (*id, value.as_str()))
+                .collect();
             animations.update_transitions(key, &old_refs, &new_refs, values, pool, now);
+        }
+        for key in animations
+            .animations()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+        {
+            let Some(style) = (match key.1 {
+                None => Some(styles.style_for(key.0.as_usize())),
+                Some(pseudo) => styles.pseudo_style_for(key.0.as_usize(), pseudo),
+            }) else {
+                continue;
+            };
+            let values = pool.ext_style(pool.get(style).ext);
+            update_css(animations, key, values);
         }
     }
 
@@ -334,7 +383,29 @@ impl SandStyles {
         let id = SandNodeId(node.index());
         self.styles.release_node(node.index() as usize);
         self.animations.remove_node(id);
-        self.marks.retain(|&(marked, _)| marked != id);
+        self.released.push((id, self.marks.len()));
+    }
+
+    fn take_marks(&mut self) -> Vec<(SandNodeId, Reach)> {
+        let marks = std::mem::take(&mut self.marks);
+        let released = std::mem::take(&mut self.released);
+        let mut latest: FxHashMap<SandNodeId, usize> = FxHashMap::default();
+        for (id, at) in released {
+            note(1);
+            latest.insert(id, at);
+        }
+        let mut merged: FxHashMap<SandNodeId, Reach> = FxHashMap::default();
+        for (index, (id, reach)) in marks.into_iter().enumerate() {
+            note(1);
+            if latest.get(&id).is_some_and(|&at| index < at) {
+                continue;
+            }
+            let slot = merged.entry(id).or_insert(reach);
+            if reach == Reach::Subtree {
+                *slot = Reach::Subtree;
+            }
+        }
+        merged.into_iter().collect()
     }
 
     /// The pending marks, for tests and callers that inspect the set.
@@ -350,11 +421,10 @@ impl SandStyles {
 
 fn sheet_spec<'a>(doc: &'a Document, node: WaveNodeId, css: Arc<str>) -> SheetSpec<'a> {
     let shadow = doc.containing_shadow_root_id(node);
-    let (owner, tree) =
-        match shadow.and_then(|id| doc.shadow_root_data(id).map(|d| (id, d.host))) {
-            Some((shadow_root, host)) => (Some(shadow_root), SheetTree::Shadow(host)),
-            None => (None, SheetTree::Document),
-        };
+    let (owner, tree) = match shadow.and_then(|id| doc.shadow_root_data(id).map(|d| (id, d.host))) {
+        Some((shadow_root, host)) => (Some(shadow_root), SheetTree::Shadow(host)),
+        None => (None, SheetTree::Document),
+    };
     let spec = SheetSpec {
         css,
         owner,
@@ -370,23 +440,19 @@ fn media_attr(doc: &Document, node: WaveNodeId) -> Option<&str> {
         .filter(|text| !text.trim().is_empty())
 }
 
-fn property_values(pool: &StylePool, style: StyleId) -> Vec<(PropertyId, String)> {
-    longhands()
-        .filter_map(|id| {
-            let value = pool.serialize_property(style, property_meta(id).name())?;
-            Some((id, value))
-        })
-        .collect()
+fn serialize_property(pool: &StylePool, style: StyleId, name: &str) -> Option<String> {
+    note(0);
+    pool.serialize_property(style, name)
 }
 
-fn merge_mark(marks: &mut Vec<(SandNodeId, Reach)>, node: SandNodeId, reach: Reach) {
-    if let Some((_, existing)) = marks.iter_mut().find(|(id, _)| *id == node) {
-        if reach == Reach::Subtree {
-            *existing = Reach::Subtree;
-        }
-        return;
-    }
-    marks.push((node, reach));
+#[cfg(test)]
+thread_local! {
+    static COUNTERS: [Cell<usize>; 2] = const { [Cell::new(0), Cell::new(0)] };
+}
+
+fn note(_counter: usize) {
+    #[cfg(test)]
+    COUNTERS.with(|counts| counts[_counter].set(counts[_counter].get() + 1));
 }
 
 #[cfg(test)]

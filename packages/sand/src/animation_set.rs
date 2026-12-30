@@ -130,10 +130,15 @@ impl AnimationSet {
         keyframes: impl Fn(&str) -> Option<&'a KeyframesRule>,
         now: f64,
     ) {
-        let specs = css_specs(values, pool);
-        if specs.is_empty() && !self.entries.contains_key(&key) {
+        let names = computed(values, pool, PropertyId::AnimationName);
+        let running = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| !entry.animations.is_empty());
+        if !running && !items(&names).iter().any(|value| name_text(value).is_some()) {
             return;
         }
+        let specs = css_specs(values, pool);
         let entry = self.entries.entry(key).or_default();
         let (mut old, mut scripts): (Vec<_>, Vec<_>) = entry
             .animations
@@ -144,10 +149,17 @@ impl AnimationSet {
             let found = old
                 .iter()
                 .position(|a| a.name == spec.name && a.occurrence == spec.occurrence);
+            let rule = keyframes(&spec.name);
             let mut animation = match found {
-                Some(index) => old.remove(index),
+                Some(index) => {
+                    let mut animation = old.remove(index);
+                    if let Some(rule) = rule {
+                        animation.frames = resolve_stops(&rule.stops);
+                    }
+                    animation
+                }
                 None => {
-                    let Some(rule) = keyframes(&spec.name) else {
+                    let Some(rule) = rule else {
                         continue;
                     };
                     let hold = spec.paused.then_some(0.0);
@@ -286,6 +298,48 @@ impl AnimationSet {
 
     pub fn remove_node(&mut self, node: NodeId) {
         self.entries.retain(|key, _| key.0 != node);
+    }
+
+    pub fn transition_update(
+        &self,
+        key: ElementKey,
+        values: &ExtStyle,
+        pool: &StylePool,
+        now: f64,
+    ) -> Option<Vec<PropertyId>> {
+        let running = self.entries.get(&key).is_some_and(|entry| {
+            entry
+                .transitions
+                .iter()
+                .any(|t| t.phase(now) != TransitionPhase::Finished)
+        });
+        let property = computed(values, pool, PropertyId::TransitionProperty);
+        let durations = computed(values, pool, PropertyId::TransitionDuration);
+        let delays = computed(values, pool, PropertyId::TransitionDelay);
+        let active = keyword(&property) != "none"
+            && (0..items(&property).len()).any(|index| {
+                let duration = time_ms(pick(&durations, index)).unwrap_or(0.0).max(0.0);
+                duration + time_ms(pick(&delays, index)).unwrap_or(0.0) > 0.0
+            });
+        if !running && !active {
+            return None;
+        }
+        let mut targets = Vec::new();
+        for value in items(&property) {
+            let name = keyword(value);
+            if name == "all" {
+                for id in crate::properties::longhands() {
+                    if transition_matches(value, id) {
+                        targets.push(id);
+                    }
+                }
+            } else if let Some((_, longhands)) = shorthand_longhands(name) {
+                targets.extend_from_slice(longhands);
+            } else if let Some(id) = lookup_property(name).filter(|id| *id != PropertyId::Custom) {
+                targets.push(id);
+            }
+        }
+        Some(targets)
     }
 
     pub fn animations(&self) -> impl Iterator<Item = (ElementKey, &Animation)> {

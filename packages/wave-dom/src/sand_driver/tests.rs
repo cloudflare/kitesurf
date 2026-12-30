@@ -314,7 +314,10 @@ fn changed_style_restyles_only_matches() {
     assert!(report.iter().any(|r| r.node == SandNodeId(a_n.index())));
     for id in ["b", "c"] {
         let node = by_id(&doc_n, id);
-        assert!(!report.iter().any(|r| r.node == SandNodeId(node.index())), "{id}");
+        assert!(
+            !report.iter().any(|r| r.node == SandNodeId(node.index())),
+            "{id}"
+        );
     }
     assert_same(&doc_s, &doc_n, &sand, "a", &["color"]);
     assert_same(&doc_s, &doc_n, &sand, "b", &["color"]);
@@ -429,4 +432,145 @@ fn lazy_pseudo_style_resolves_on_demand() {
         sand.styles.pool.serialize_property(sand_style, "color"),
         Some(stylo_color)
     );
+}
+
+#[test]
+fn elements_without_transitions_serialize_nothing() {
+    let mut html = String::from("<style>span{color:red}</style>");
+    for index in 0..2000 {
+        html.push_str(&format!("<span id=n{index}></span>"));
+    }
+    let doc = Document::from_html(&html);
+    COUNTERS.with(|counts| counts[0].set(0));
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let count = COUNTERS.with(|counts| counts[0].get());
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn transition_starts_only_named_property_and_not_on_first_style() {
+    let html = "<style>#t{opacity:0.5;color:blue;transition:opacity 1s linear}\
+        #t.hot{opacity:1;color:red}</style><div id=t></div>";
+    let (mut doc_s, mut doc_n, mut sand) = both(html);
+    assert_eq!(sand.animations.transitions().count(), 0);
+    let (t_s, t_n) = (by_id(&doc_s, "t"), by_id(&doc_n, "t"));
+    set_class(&mut doc_s, t_s, "hot");
+    set_class(&mut doc_n, t_n, "hot");
+    sand.note_class_change(&doc_n, t_n, None, Some("hot"));
+    doc_s.resolve_styles();
+    sand.resolve(&doc_n, 0.0);
+    let key = SandNodeId(t_n.index());
+    let properties: Vec<PropertyId> = sand
+        .animations
+        .transitions()
+        .filter(|((node, _), _)| *node == key)
+        .map(|(_, transition)| transition.property)
+        .collect();
+    assert_eq!(properties, vec![PropertyId::Opacity]);
+}
+
+#[test]
+fn many_marks_and_releases_merge_linearly() {
+    let mut html = String::from("<style>span{color:red}</style><div id=root>");
+    for index in 0..2000 {
+        html.push_str(&format!("<span id=n{index}></span>"));
+    }
+    html.push_str("</div>");
+    let doc = Document::from_html(&html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    COUNTERS.with(|counts| counts[1].set(0));
+    let nodes: Vec<WaveNodeId> = (0..2000)
+        .map(|index| by_id(&doc, &format!("n{index}")))
+        .collect();
+    for &node in &nodes {
+        sand.mark(node, Reach::SelfOnly);
+    }
+    for &node in &nodes {
+        sand.release_node(node);
+    }
+    sand.resolve(&doc, 0.0);
+    let steps = COUNTERS.with(|counts| counts[1].get());
+    assert!(steps <= 20_000, "merge steps {steps}");
+    assert!(sand.pending_marks().is_empty());
+}
+
+#[test]
+fn released_id_reused_in_same_pass_is_styled() {
+    let html = "<style>.hit{color:red}</style><div id=p></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let parent = by_id(&doc, "p");
+    let old = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    doc.append_child(parent, old);
+    sand.note_child_inserted(&doc, parent, old);
+    sand.resolve(&doc, 0.0);
+    doc.remove_node(old);
+    sand.release_node(old);
+    let new = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    assert_eq!(new.index(), old.index());
+    set_class(&mut doc, new, "hit");
+    doc.append_child(parent, new);
+    sand.mark(new, Reach::SelfOnly);
+    sand.resolve(&doc, 0.0);
+    assert_eq!(
+        sand_prop(&sand, new, "color"),
+        Some("rgb(255, 0, 0)".to_owned())
+    );
+}
+
+fn animated_opacity(sand: &SandStyles, key: SandNodeId) -> Option<String> {
+    let samples = sand.animations.sample(500.0, |_, _| Some("0.5"));
+    let sample = samples.iter().find(|sample| sample.key.0 == key)?;
+    sample
+        .animations
+        .iter()
+        .find(|(property, _)| *property == PropertyId::Opacity)
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn keyframes_animation_runs_and_follows_rule_changes() {
+    let html = "<style id=s>@keyframes k{from{opacity:0}to{opacity:1}}\
+        #t{animation:k 1s linear}</style><div id=t></div>";
+    let mut doc = Document::from_html(html);
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let t = by_id(&doc, "t");
+    let key = SandNodeId(t.index());
+    assert_eq!(animated_opacity(&sand, key), Some("0.5".to_owned()));
+    let style = by_id(&doc, "s");
+    doc.set_inner_html(
+        style,
+        "@keyframes k{from{opacity:0}to{opacity:0.2}} #t{animation:k 1s linear}",
+    );
+    sand.note_style_changed(&doc, style);
+    sand.resolve(&doc, 0.0);
+    assert_eq!(animated_opacity(&sand, key), Some("0.1".to_owned()));
+}
+
+#[test]
+fn shadow_tree_uses_its_own_keyframes() {
+    let html = "<!doctype html><html><head><style>@keyframes k{from{opacity:0.2}\
+        to{opacity:0.2}}</style></head><body><div id=host></div></body></html>";
+    let mut doc = Document::from_html(html);
+    let host = by_id(&doc, "host");
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow");
+    doc.set_inner_html(
+        shadow,
+        "<style>@keyframes k{from{opacity:0}to{opacity:1}} #t{animation:k 1s linear}</style>\
+            <div id=t></div>",
+    );
+    let mut sand = SandStyles::new(&doc);
+    sand.resolve(&doc, 0.0);
+    let t = doc
+        .query_selector(shadow, "#t")
+        .expect("selector")
+        .expect("t");
+    let key = SandNodeId(t.index());
+    assert_eq!(animated_opacity(&sand, key), Some("0.5".to_owned()));
 }
