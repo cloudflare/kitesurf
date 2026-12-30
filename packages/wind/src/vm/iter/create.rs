@@ -15,7 +15,12 @@ use crate::compiler::bytecode::ChunkFlags;
 use crate::heap::FLAG_CTOR;
 use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INLINE_THIS};
 
-fn plain_proto_for(vm: &mut Vm, closure: ObjectId, shared: ObjectId) -> Option<ObjectId> {
+#[inline(always)]
+pub(super) fn plain_proto_for(
+    vm: &mut Vm,
+    closure: ObjectId,
+    shared: ObjectId,
+) -> Option<ObjectId> {
     let proto = crate::vm::instance_of::constructor_prototype(vm, closure)??;
     (vm.heap.proto_of(proto) == Some(shared)).then_some(proto)
 }
@@ -158,6 +163,103 @@ fn finish_call_generator(
     true
 }
 
+/// Pushes a plain sync generator directly when the next instruction is `YieldStar` on its
+/// return slot, skipping generator allocation and outer `store` unless the callee suspends.
+#[allow(clippy::too_many_arguments)]
+fn try_push_yield_star(
+    vm: &mut Vm,
+    callee: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+    flags: ChunkFlags,
+    site: crate::vm::call::CallSite,
+) -> bool {
+    let Some(caller) = vm.frames.last().copied() else {
+        return false;
+    };
+    if !resume::runs_in_loop(caller) || caller.is_wide() {
+        return false;
+    }
+    let limit = caller
+        .call_depth(vm.heap.call_limit())
+        .min(crate::vm::frame::MAX_CALL_DEPTH);
+    if vm.frames.len() >= limit {
+        return false;
+    }
+    let yield_reg = {
+        let Some(caller_body) = vm
+            .chunks
+            .get(caller.chunk())
+            .and_then(|entry| entry.as_resident())
+        else {
+            return false;
+        };
+        let next_pc = site.resume_pc as usize;
+        let Some(&[header, ext_payload]) = caller_body.code.get(next_pc..next_pc + 2) else {
+            return false;
+        };
+        if crate::compiler::bytecode::decode_op(header) != crate::compiler::bytecode::Opcode::Ext
+            || crate::compiler::bytecode::decode_a(header)
+                != crate::compiler::bytecode::ExtOp::YieldStar as u8
+            || (ext_payload as u8) != site.a
+        {
+            return false;
+        }
+        crate::compiler::bytecode::decode_bx(header)
+    };
+    if yield_reg & !0x01FF != 0 {
+        return false;
+    }
+    let base = site.window() + 1;
+    if base + 1 + usize::from(site.argc) > vm.regs.len() {
+        return false;
+    }
+    if !builtin::generator_is_intact(vm) || vm.intrinsics.generator.next.is_none() {
+        return false;
+    }
+    let Some(gen_proto) = vm.intrinsics.generator.proto else {
+        return false;
+    };
+    let Some(proto) = plain_proto_for(vm, callee, gen_proto) else {
+        return false;
+    };
+    if proto != gen_proto {
+        let ph = vm.heap.header(proto);
+        if ph.kind != ObjectKind::Ordinary || ph.shape != ShapeId::EMPTY {
+            return false;
+        }
+    }
+    let mut this = vm.regs[base];
+    if !flags.has(ChunkFlags::STRICT | ChunkFlags::ARROW) && !this.is_object() {
+        if !this.is_nullish() {
+            return false;
+        }
+        let Some(global) = vm.global_object else {
+            return false;
+        };
+        this = Value::from_object(global);
+    }
+    if vm.parked_gen.is_some() {
+        resume::spill_parked(vm);
+    }
+    let collects = caller.flags() & crate::vm::frame::FRAME_COLLECTS;
+    let ret_dst = yield_reg | crate::vm::frame::DELEGATE_UNSTORED;
+    crate::vm::call::push_yield_star_inline(
+        vm,
+        callee,
+        index,
+        chunk,
+        marks,
+        base,
+        site.argc,
+        site.resume_pc + 2,
+        ret_dst,
+        collects,
+        this,
+    )
+}
+
 /// Starts a plain generator or async function directly from the caller's register window.
 /// Everything unusual returns `None` so the general call path handles it unchanged.
 #[inline(never)]
@@ -184,6 +286,16 @@ pub(crate) fn try_call_special(
     if flags.has(ChunkFlags::GENERATOR) {
         if body.body_start() != 0 {
             return None;
+        }
+        if !flags.has(
+            ChunkFlags::ASYNC
+                | ChunkFlags::BOUND
+                | ChunkFlags::NEEDS_ARGUMENTS
+                | ChunkFlags::HAS_DYNAMIC_ENV,
+        ) && body.handlers().is_empty()
+            && try_push_yield_star(vm, callee, payload as u32, chunk, word as u16, flags, site)
+        {
+            return Some(crate::vm::indexed_ops::Ran::Caught);
         }
         let done = finish_call_generator(vm, callee, site.window(), site.argc, flags);
         return done.then_some(crate::vm::indexed_ops::Ran::Done);
