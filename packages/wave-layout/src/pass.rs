@@ -317,6 +317,9 @@ impl LayoutEngine {
             self.forget_layouts_around_sticky_boxes();
         }
         if needs_boxes {
+            if !self.details_keep && self.has_laid_out {
+                self.details_opened.clear();
+            }
             reuse_allowed = self.rebuild_boxes(
                 doc,
                 text,
@@ -494,7 +497,7 @@ impl LayoutEngine {
             &self.auto_skipped,
             &self.auto_sizes,
             &self.auto_materialized,
-            self.details_opened,
+            &self.details_opened,
         );
         self.auto_skipped_applied = self.auto_skipped.clone();
         self.auto_pending = false;

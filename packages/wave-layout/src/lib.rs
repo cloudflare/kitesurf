@@ -181,8 +181,9 @@ pub struct LayoutEngine {
     auto_materialized: FxHashSet<NodeId>,
     /// Whether the boxes must be rebuilt for `auto_materialized`.
     auto_boxes_dirty: bool,
-    /// Whether the boxes lay out the content of closed `<details>` after a geometry read.
-    details_opened: bool,
+    /// Closed `<details>` elements whose content the boxes lay out after a geometry read.
+    details_opened: FxHashSet<NodeId>,
+    details_keep: bool,
     /// Whether `auto_skipped` differs from `auto_skipped_applied`.
     auto_pending: bool,
     /// Reusable buffer for `compute_auto_skipped`.

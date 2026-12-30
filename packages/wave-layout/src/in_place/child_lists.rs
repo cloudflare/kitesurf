@@ -219,8 +219,12 @@ pub(crate) fn is_plain_parent(doc: &Document, node: NodeId) -> bool {
     })
 }
 
-fn is_hidden(doc: &Document, node: NodeId, details_opened: bool) -> bool {
-    if !details_opened && crate::box_builder::in_closed_details_content(doc, node) {
+fn is_hidden(doc: &Document, node: NodeId, details_opened: &FxHashSet<NodeId>) -> bool {
+    let unopened = |id: &NodeId| !details_opened.contains(id);
+    if crate::box_builder::closed_details_ancestors(doc, node)
+        .iter()
+        .any(unopened)
+    {
         return true;
     }
     let parent = |&node: &NodeId| flat_parent(doc, node);
@@ -262,7 +266,7 @@ impl LayoutEngine {
                 ChildPlace::New { first, last }
                     if !edits.rebuilt.contains(&first) && !edits.rebuilt.contains(&last)
             );
-            if is_done || is_hidden(doc, change.parent, self.details_opened) {
+            if is_done || is_hidden(doc, change.parent, &self.details_opened) {
                 continue;
             }
             if has_far_rules && has_pseudo_around(doc, change.parent) {

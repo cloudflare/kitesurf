@@ -251,14 +251,27 @@ fn display_none_omits_subtree_and_contents_hoists_children() {
     assert_eq!(child_kinds(&tree, wrapper), [BoxKind::Inline]);
 }
 
+fn all_closed_details(doc: &Document) -> FxHashSet<NodeId> {
+    let mut opened = FxHashSet::default();
+    let mut stack = vec![doc.root()];
+    while let Some(node) = stack.pop() {
+        if is_closed_details(doc, node) {
+            opened.insert(node);
+        }
+        for_each_flat_child(doc, node, |child| stack.push(child));
+    }
+    opened
+}
+
 fn build_opened_details(doc: &Document) -> BoxTree {
+    let opened = all_closed_details(doc);
     build_box_tree_with_skips(
         doc,
         None,
         &Default::default(),
         &Default::default(),
         &Default::default(),
-        true,
+        &opened,
     )
 }
 
@@ -266,7 +279,9 @@ fn laid_out_with_details(html: &str, opened: bool) -> (Document, crate::LayoutEn
     let doc = parse_resolved(html);
     let mut text = wave_text::TextContext::new();
     let mut engine = crate::LayoutEngine::new();
-    engine.details_opened = opened;
+    if opened {
+        engine.details_opened = all_closed_details(&doc);
+    }
     engine.layout_document(&doc, &mut text);
     (doc, engine)
 }
@@ -1227,7 +1242,7 @@ fn the_first_summary_of_a_closed_details_lays_out_without_opening() {
         12.0
     );
     assert!(!engine.ensure_skipped_descendant_laid_out(&mut doc, &mut text, summary));
-    assert!(!engine.details_opened);
+    assert!(engine.details_opened.is_empty());
 }
 
 /// Controls: an open `<details>` builds its content, opening the attribute shows it after the

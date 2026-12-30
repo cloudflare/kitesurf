@@ -6,11 +6,11 @@
 
 use rustc_hash::FxHashSet;
 
-use wave_dom::flat_tree::for_each_flat_child;
+use wave_dom::flat_tree::{for_each_flat_child, light_children};
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
-use crate::box_builder::{build_children, element_box_style};
+use crate::box_builder::{build_children, element_box_style, NewChildren};
 use crate::fragment::FragmentTree;
 use crate::in_place::is_plain_parent;
 use crate::query::ScrollState;
@@ -187,6 +187,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         node: NodeId,
     ) -> bool {
+        self.details_keep = true;
         let opened_details = self.open_closed_details_content(doc, text, node);
         let mut opened = FxHashSet::default();
         // A skipped box in another one is only known once that one is laid out.
@@ -216,27 +217,101 @@ impl LayoutEngine {
             }
         }
         let opened_late = self.open_closed_details_content(doc, text, node);
+        self.details_keep = false;
         opened_details || opened_late || !opened.is_empty()
     }
 
-    /// Lay out every closed `<details>` when `node` is in content that the boxes left out.
+    /// Lay out the closed `<details>` around `node` that the boxes left out.
     fn open_closed_details_content(
         &mut self,
         doc: &mut Document,
         text: &mut TextContext,
         node: NodeId,
     ) -> bool {
-        let is_missing = self.boxes.skipped_details
-            && !self.details_opened
-            && self.fragments.fragments_for_node(node).is_empty()
-            && crate::box_builder::in_closed_details_content(doc, node);
-        if !is_missing {
+        if !self.boxes.skipped_details || !self.fragments.fragments_for_node(node).is_empty() {
             return false;
         }
-        self.details_opened = true;
-        self.auto_boxes_dirty = true;
-        self.layout_pass(doc, text, true);
-        true
+        let ancestors = crate::box_builder::closed_details_ancestors(doc, node);
+        let first = self.details_opened.is_empty();
+        let mut failed = false;
+        for details in ancestors.into_iter().rev() {
+            if !self.details_opened.contains(&details) {
+                self.details_opened.insert(details);
+                self.boxes.details_opened = self.details_opened.clone();
+            }
+            if self.auto_box_of(details).is_some()
+                && !self.open_details_in_place(doc, text, details)
+            {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            let all = doc.query_selector_all(doc.root(), "details");
+            self.details_opened.extend(all.unwrap_or_default());
+            self.auto_boxes_dirty = true;
+            self.layout_pass(doc, text, true);
+            return true;
+        }
+        first && !self.details_opened.is_empty()
+    }
+
+    fn open_details_in_place(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        node: NodeId,
+    ) -> bool {
+        let box_id = self
+            .auto_box_of(node)
+            .filter(|&id| self.boxes.get(id).is_some_and(|b| b.kind == BoxKind::Block));
+        let Some(box_id) = box_id else {
+            return false;
+        };
+        let Some(wrapper) = self.boxes.children(box_id).find(|&id| {
+            self.boxes.get(id).is_some_and(|b| b.node_id.is_none())
+                && self.boxes.style(id).is_some_and(|s| s.skips_contents())
+        }) else {
+            return false;
+        };
+        let wrapper_node = self.boxes.get(wrapper);
+        if wrapper_node.is_some_and(|b| b.first_child.is_some()) {
+            return true;
+        }
+        if !self.has_laid_out
+            || self.round_grid.is_some()
+            || self.boxes.uses_anchors()
+            || doc.has_unplaced_change()
+            || doc.may_have_pseudo_rules(&style::selector_parser::PseudoElement::FirstLetter)
+            || doc.may_have_pseudo_rules(&style::selector_parser::PseudoElement::FirstLine)
+        {
+            return false;
+        }
+        self.boxes.details_opened = self.details_opened.clone();
+        let summary = light_children(doc, node)
+            .find(|&child| doc.html_tag(child).is_some_and(|tag| &**tag == "summary"));
+        let nodes: Vec<NodeId> = light_children(doc, node)
+            .filter(|&child| Some(child) != summary)
+            .collect();
+        let fonts = Some(&text.fonts);
+        let new = build_children(&mut self.boxes, doc, fonts, wrapper, &nodes, None);
+        let fit = new.filter(|new| self.built_children_fit(wrapper, new));
+        let Some(new) = fit else {
+            return false;
+        };
+        self.boxes.replace_between(wrapper, None, None, &new.boxes);
+        self.lay_out_auto_box(doc, text, node)
+    }
+
+    fn built_children_fit(&self, block: BoxId, new: &NewChildren) -> bool {
+        let changed = self.boxes.changed_by_boxes(&new.boxes);
+        !new.reads_outside
+            && !new.has_loose_items
+            && !new.has_loose_numbers
+            && !self.boxes.counters().are_read(changed)
+            && !self.boxes.has_ruby()
+            && !self.boxes.has_split_inlines()
+            && self.auto_children_fit(block, &new.boxes)
     }
 
     /// Mark the skipped box around `node` to be laid out. A box in `opened` is not marked again.
@@ -321,21 +396,12 @@ impl LayoutEngine {
         self.boxes.set_auto_skipped(self.auto_skipped.clone());
         self.boxes
             .set_auto_materialized(self.auto_materialized.clone());
-        self.boxes.details_opened = self.details_opened;
+        self.boxes.details_opened = self.details_opened.clone();
         let mut nodes = Vec::new();
         for_each_flat_child(doc, node, |child| nodes.push(child));
         let fonts = Some(&text.fonts);
         let new = build_children(&mut self.boxes, doc, fonts, box_id, &nodes, None);
-        let fit = new.filter(|new| {
-            let changed = self.boxes.changed_by_boxes(&new.boxes);
-            !new.reads_outside
-                && !new.has_loose_items
-                && !new.has_loose_numbers
-                && !self.boxes.counters().are_read(changed)
-                && !self.boxes.has_ruby()
-                && !self.boxes.has_split_inlines()
-                && self.auto_children_fit(box_id, &new.boxes)
-        });
+        let fit = new.filter(|new| self.built_children_fit(box_id, new));
         let Some(new) = fit else {
             self.restore_auto_skips(&added_skipped, &added_applied);
             return false;

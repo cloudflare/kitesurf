@@ -353,6 +353,133 @@ fn a_read_opens_one_auto_section_without_rebuilding_boxes() {
 }
 
 #[test]
+fn a_read_in_closed_details_matches_chrome_and_keeps_the_page_place() {
+    let css = "body{width:600px;margin:0} summary{height:20px} #inner{height:40px}";
+    let body = "<details id=d><summary id=s>s</summary><div id=inner></div></details>\
+        <div id=after style='height:5px'></div>";
+    let mut page = Page::new(css, body);
+    let scroll_height = |page: &Page| {
+        page.engine
+            .scroll_metrics(page.node("body"))
+            .map(|m| m.scroll_height)
+    };
+    let before = (
+        page.rect("#d").map(|r| r.height),
+        page.rect("#after").map(|r| r.y),
+        scroll_height(&page),
+    );
+    let summary = page.rect("#s").expect("summary");
+    let inner = page.read_rect("#inner").expect("inner");
+    let bottom = summary.y + summary.height;
+    assert_eq!(
+        (inner.x, inner.y, inner.width, inner.height),
+        (0.0, bottom, 600.0, 40.0)
+    );
+    assert_eq!(page.rect("#s"), Some(summary));
+    assert_eq!(page.rect("#d").map(|r| r.height), before.0);
+    assert_eq!(page.rect("#after").map(|r| r.y), before.1);
+    assert_eq!(scroll_height(&page), before.2);
+}
+
+#[test]
+fn a_read_in_closed_details_builds_boxes_for_only_one_details() {
+    let body: String = (0..50)
+        .map(|i| {
+            format!(
+                "<details><summary>s{i}</summary>\
+                 <p id=p{i} style='height:20px'>x</p></details>"
+            )
+        })
+        .collect();
+    let mut page = Page::new("body{margin:0} p{margin:0}", &body);
+    let before = page.engine.boxes().len();
+    reset_work();
+    assert_eq!(page.read_rect("#p25").map(|r| r.height), Some(20.0));
+    let (builds, laid_out) = work();
+    assert_eq!(builds, 0);
+    assert!(laid_out < 20, "laid out {laid_out}");
+    assert!(page.engine.boxes().len() - before < 20);
+    assert_eq!(page.rect("#p24"), None);
+}
+
+#[test]
+fn a_text_edit_after_a_details_read_lays_out_no_other_details_content() {
+    let body: String = (0..20)
+        .map(|i| {
+            format!(
+                "<details><summary>s{i}</summary>\
+                 <p id=p{i} style='height:20px'>x</p></details>"
+            )
+        })
+        .collect::<String>()
+        + "<p id=edit>text</p>";
+    let mut page = Page::new("body{margin:0} p{margin:0}", &body);
+    assert_eq!(page.read_rect("#p10").map(|r| r.height), Some(20.0));
+    let edit = page.node("#edit");
+    let text = page
+        .doc
+        .children(edit)
+        .into_iter()
+        .find(|&child| page.doc.text(child).is_some())
+        .expect("text");
+    reset_work();
+    assert!(page.doc.set_text(text, "changed"));
+    page.doc.resolve_styles();
+    page.lay_out_again();
+    let (builds, laid_out) = work();
+    assert_eq!(builds, 0);
+    assert!(laid_out < 20, "laid out {laid_out}");
+    assert_eq!(page.rect("#p9"), None);
+}
+
+#[test]
+fn a_read_in_nested_closed_details_keeps_summaries_and_sizes() {
+    let css = "body{margin:0} summary{height:20px} #deep{height:30px}";
+    let body = "<details id=outer><summary id=so>o</summary>\
+        <details id=inner><summary id=si>i</summary><p id=deep></p></details></details>";
+    let mut page = Page::new(css, body);
+    let outer = page.rect("#outer").map(|r| r.height);
+    assert_eq!(outer, Some(20.0));
+    assert_eq!(page.read_rect("#deep").map(|r| r.height), Some(30.0));
+    assert_eq!(page.rect("#outer").map(|r| r.height), outer);
+    assert_eq!(page.rect("#inner").map(|r| r.height), Some(20.0));
+    assert!(page.rect("#so").is_some());
+    assert!(page.rect("#si").is_some());
+}
+
+#[test]
+fn a_details_opened_by_attribute_after_a_read_shows_its_content() {
+    let css = "body{margin:0} summary{height:20px} #inner{height:40px}";
+    let body = "<details id=d><summary>s</summary><div id=inner></div></details>";
+    let mut page = Page::new(css, body);
+    assert_eq!(page.read_rect("#inner").map(|r| r.height), Some(40.0));
+    let details = page.node("#d");
+    assert!(page.doc.set_attr(
+        details,
+        LocalName::from("open"),
+        NamespaceId::None,
+        None,
+        ""
+    ));
+    page.doc.resolve_styles();
+    page.lay_out_again();
+    assert_eq!(page.rect("#inner").map(|r| r.height), Some(40.0));
+    assert_eq!(page.rect("#d").map(|r| r.height), Some(60.0));
+}
+
+#[test]
+fn a_read_in_closed_details_inside_a_skipped_auto_box() {
+    let css = "section{content-visibility:auto;contain-intrinsic-size:0 100px;\
+        position:absolute;top:2000px;width:300px} summary{height:20px} #inner{height:40px}";
+    let body = "<section id=s><details id=d><summary>s</summary>\
+        <div id=inner></div></details></section>";
+    let mut page = Page::new(css, body);
+    let inner = page.read_rect("#inner").expect("inner");
+    assert_eq!((inner.width, inner.height), (300.0, 40.0));
+    assert_eq!(page.rect("#d").map(|r| r.height), Some(20.0));
+}
+
+#[test]
 fn reads_in_nested_auto_boxes_and_negative_controls_match_the_old_path() {
     let nested = "<section id=outer><section id=inner><h2>h</h2><p>a</p>\
         <p id=target>c</p></section></section>";
