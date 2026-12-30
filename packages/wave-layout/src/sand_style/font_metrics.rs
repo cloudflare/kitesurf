@@ -15,10 +15,18 @@ pub use sand::dom::{FontMetrics, FontRelativeMetrics, FontRequest};
 pub use sand::properties::ext::fonts::{font_size_adjust_value, SizeAdjustMetric};
 use wave_text::fonts::{FontId, FontRegistry, FontStyle, GenericFamily};
 
+#[derive(Clone, Copy)]
+struct CachedMetrics {
+    metrics: FontRelativeMetrics,
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+}
+
 #[derive(Default)]
 struct MetricsCache {
     identity: Option<(usize, u32)>,
-    by_id: HashMap<FontId, FontRelativeMetrics>,
+    by_id: HashMap<FontId, CachedMetrics>,
 }
 
 thread_local! {
@@ -92,7 +100,18 @@ fn relative_metrics(registry: &FontRegistry, font: FontRequest<'_>) -> FontRelat
     let Some(id) = registry.resolve(&refs, generic, weight, style, Some('0')) else {
         return FontRelativeMetrics::default();
     };
-    cached_metrics(registry, id).unwrap_or_default()
+    let Some(cached) = cached_metrics(registry, id) else {
+        return FontRelativeMetrics::default();
+    };
+    let mut metrics = cached.metrics;
+    let size = font.size;
+    if size.is_finite() && size > 0.0 {
+        // Chrome rounds ascent, descent and line gap to whole pixels at the used size.
+        let round = |ratio: f32| (ratio * size).round();
+        metrics.line_height =
+            (round(cached.ascent) + round(cached.descent) + round(cached.line_gap)) / size;
+    }
+    metrics
 }
 
 /// Ratio of the first available font's metric to the em, for `metric`.
@@ -127,7 +146,7 @@ pub fn metric_ratio(
     }
 }
 
-fn cached_metrics(registry: &FontRegistry, id: FontId) -> Option<FontRelativeMetrics> {
+fn cached_metrics(registry: &FontRegistry, id: FontId) -> Option<CachedMetrics> {
     let identity = (
         registry as *const FontRegistry as usize,
         registry.generation(),
@@ -145,14 +164,19 @@ fn cached_metrics(registry: &FontRegistry, id: FontId) -> Option<FontRelativeMet
     }
     let metrics = registry.metrics(id, 1.0)?;
     let fallback = FontRelativeMetrics::default();
-    let entry = FontRelativeMetrics {
-        ch: registry.char_advance_per_em(id, '0').unwrap_or(fallback.ch),
-        ex: metrics.x_height,
-        cap: metrics.cap_height,
-        ic: registry
-            .char_advance_per_em(id, '水')
-            .unwrap_or(fallback.ic),
-        line_height: metrics.ascent + metrics.descent + metrics.line_gap,
+    let entry = CachedMetrics {
+        metrics: FontRelativeMetrics {
+            ch: registry.char_advance_per_em(id, '0').unwrap_or(fallback.ch),
+            ex: metrics.x_height,
+            cap: metrics.cap_height,
+            ic: registry
+                .char_advance_per_em(id, '水')
+                .unwrap_or(fallback.ic),
+            line_height: metrics.ascent + metrics.descent + metrics.line_gap,
+        },
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        line_gap: metrics.line_gap,
     };
     CACHE.with(|cache| {
         cache.borrow_mut().by_id.insert(id, entry);
