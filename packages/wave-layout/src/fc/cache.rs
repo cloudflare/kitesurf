@@ -283,7 +283,14 @@ impl<'a> LayoutCtx<'a> {
         let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
             && space.keeps_inline_block(space.abs_block_y, entry.height)
             && has_evicted_in_band(prev, prev_id, space);
+        let shaped_out_of_band = entry.flags & CACHE_FLAG_SHAPED != 0
+            && prev.evicted_layout(prev_id).is_some()
+            && prev.get(prev_id).is_some_and(|fragment| {
+                matches!(fragment.payload(), FragmentPayload::LineRange { .. })
+                    && !space.keeps_inline_block(space.abs_block_y, fragment.border_rect.height)
+            });
         if evicted_in_band
+            || shaped_out_of_band
             || !is_as_laid_out(prev, prev_id, &entry)
             || !self.can_replay(prev, prev_id, entry.flags)
         {
@@ -350,6 +357,36 @@ pub(super) fn is_as_laid_out(
         && !fragment.has_moved_content()
         && is_close(fragment.border_rect.width, entry.width)
         && is_close(fragment.border_rect.height, entry.height)
+}
+
+/// Whether text with lines in `root` is now where text loses them. A box that moved out of the
+/// band must be laid out again so its lines are dropped, as a fresh layout would.
+pub(super) fn has_shaped_out_of_band(
+    prev: &FragmentTree,
+    root: FragmentId,
+    space: &ConstraintSpace,
+) -> bool {
+    if space.writing_mode.is_vertical() {
+        return true;
+    }
+    let mut stack = vec![(root, space.abs_block_y)];
+    while let Some((id, y)) = stack.pop() {
+        let Some(fragment) = prev.get(id) else {
+            continue;
+        };
+        let can_lose_lines = prev.evicted_layout(id).is_some();
+        if can_lose_lines
+            && matches!(fragment.payload(), FragmentPayload::LineRange { .. })
+            && !space.keeps_inline_block(y, fragment.border_rect.height)
+        {
+            return true;
+        }
+        stack.extend(
+            prev.children(id)
+                .filter_map(|child| Some((child, y + prev.get(child)?.border_rect.y))),
+        );
+    }
+    false
 }
 
 /// Whether text without lines in `root` is now where text keeps them. A tall box or a scroller
