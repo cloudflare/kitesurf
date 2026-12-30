@@ -1116,6 +1116,7 @@ impl Document {
         }
         drop(guard);
         self.full_restyle_needed = true;
+        self.note_sand_sheets_changed();
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }

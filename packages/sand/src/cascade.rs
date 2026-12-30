@@ -4034,14 +4034,31 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let has_attr = self.matched_reads_attr() || inline_attr;
         self.cache.winners.clear();
         let mut page_look = false;
+        let mut gated: Vec<(u32, u16)> = Vec::new();
+        let parent_base = PSEUDO
+            || appearance_is_base(dom, pool, parent_style, dom.parent(node));
         let mut pos = 0;
         while pos < match_count {
             let Some(&(idx, hops)) = self.cache.matched.get(pos) else {
                 break;
             };
             pos += 1;
+            let is_gated = !parent_base
+                && index
+                    .rule_meta
+                    .get(idx as usize)
+                    .is_some_and(|meta| meta.is_appearance_base());
+            if is_gated {
+                gated.push((idx, hops));
+            } else {
+                self.push_rule_winners(index, idx as usize, hops, &mut page_look);
+            }
+        }
+        let gated_start = self.cache.winners.len();
+        for (idx, hops) in gated {
             self.push_rule_winners(index, idx as usize, hops, &mut page_look);
         }
+        let gated_end = self.cache.winners.len();
         if PSEUDO && self.cache.winners.is_empty() {
             return None;
         }
@@ -4123,26 +4140,38 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .any(|entry| entry.property == PropertyId::BackgroundColor);
             self.pseudo_sets = PseudoSets { color, background };
         }
-        let resolved = apply_declarations_with_scratch(
-            parent_style,
-            parent_facts,
-            &mut self.cache.winners,
-            &sources,
-            env,
-            limits,
-            &index.properties,
-            pool,
-            &mut self.cache.cold_apply,
-            CustomNames {
-                eager: &index.custom_names,
-                lazy: &self.cache.lazy_custom_names,
-                eager_arena: &index.decl_arena,
-                lazy_arena: &self.cache.decl_arena,
-            },
-            &mut self.cache.custom_atoms,
-            &self.metrics_used,
-            page_look,
-        );
+        // `@appearance-base` rules apply only once the element's own appearance is known.
+        let mut tail = (gated_end > gated_start)
+            .then(|| self.cache.winners.drain(gated_start..gated_end).collect::<Vec<_>>());
+        let mut resolved;
+        loop {
+            resolved = apply_declarations_with_scratch(
+                parent_style,
+                parent_facts,
+                &mut self.cache.winners,
+                &sources,
+                env,
+                limits,
+                &index.properties,
+                pool,
+                &mut self.cache.cold_apply,
+                CustomNames {
+                    eager: &index.custom_names,
+                    lazy: &self.cache.lazy_custom_names,
+                    eager_arena: &index.decl_arena,
+                    lazy_arena: &self.cache.decl_arena,
+                },
+                &mut self.cache.custom_atoms,
+                &self.metrics_used,
+                page_look,
+            );
+            match tail.take() {
+                Some(entries) if appearance_is_base(dom, pool, resolved, Some(node)) => {
+                    self.cache.winners.extend(entries);
+                }
+                _ => break,
+            }
+        }
         if inline_overflow {
             self.rollback_inline_arena(saved_names, saved_arena);
         }
@@ -4600,6 +4629,36 @@ struct CacheCaps {
     equiv: usize,
     post: usize,
     pseudo: usize,
+}
+
+/// Whether a style has `appearance: base` or `base-select`, enabling `@appearance-base` rules.
+fn appearance_is_base<D: DomView>(
+    dom: &D,
+    pool: &StylePool,
+    style: StyleId,
+    node: Option<NodeId>,
+) -> bool {
+    let ext = pool.get(style).ext;
+    match pool.ext_value(ext, PropertyId::Appearance) {
+        Some(crate::properties::ext::ExtValue::Keyword("base")) => true,
+        Some(crate::properties::ext::ExtValue::Keyword("base-select")) => {
+            node.is_none_or(|node| !is_listbox_select(dom, node))
+        }
+        _ => false,
+    }
+}
+
+/// A select that shows its options in a box, which keeps its own look under base appearance.
+fn is_listbox_select<D: DomView>(dom: &D, node: NodeId) -> bool {
+    if dom.tag_name(node) != Some("select") {
+        return false;
+    }
+    if dom.attr_value(node, "multiple").is_some() {
+        return true;
+    }
+    dom.attr_value(node, "size")
+        .and_then(|size| size.trim().parse::<u32>().ok())
+        .is_some_and(|size| size > 1)
 }
 
 fn sized(simple: bool, small: usize, large: usize) -> usize {

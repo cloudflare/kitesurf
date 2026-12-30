@@ -43,7 +43,7 @@ pub(crate) const MIN_ZOOM: f32 = 1e-6;
 pub(crate) const MAX_ZOOM: f32 = 1e6;
 
 /// Chrome clamps computed lengths to this magnitude; larger values overflow layout math.
-pub(crate) const MAX_LENGTH_PX: f32 = 33_554_428.0;
+pub(crate) const MAX_LENGTH_PX: f32 = 33_554_432.0;
 
 /// Chrome caps `font-size` here, both before and after zoom applies.
 pub(crate) const MAX_FONT_SIZE_PX: f32 = 10_000.0;
