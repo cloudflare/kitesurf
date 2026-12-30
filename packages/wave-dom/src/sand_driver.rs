@@ -471,14 +471,17 @@ impl SandStyles {
             .map(|probed| probed.style)
     }
 
-    /// The pseudo style of `node`, reading eager ones and probing the rest on request.
+    /// The pseudo style of `node`, reading stored box pseudos and probing the rest on request.
     pub fn probe_pseudo_style(
         &mut self,
         doc: &Document,
         node: WaveNodeId,
         pseudo: SandPseudo,
     ) -> Option<ProbedPseudo> {
-        if pseudo.is_eager() {
+        if matches!(
+            pseudo,
+            SandPseudo::Before | SandPseudo::After | SandPseudo::Marker
+        ) {
             let style = self
                 .styles
                 .pseudo_style_for(node.index() as usize, pseudo)?;

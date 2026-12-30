@@ -7,17 +7,14 @@
 use rustc_hash::FxHashMap;
 use sand::cascade::DocumentStyles;
 use sand::computed::{DisplayMode, StyleId};
-use sand::dom::NodeId as SandNodeId;
 use sand::selectors::PseudoElement as SandPseudo;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::LineItem;
 use wave_layout::geometry::PhysicalRect;
-use wave_layout::sand_style::box_inputs::PseudoResolver;
 use wave_layout::BoxId;
 
 use super::backgrounds::has_background_clip_text;
-use super::box_styles::pseudo_source_style;
 use super::effects::extract_inline_effect_spec;
 use super::host_geometry::font_families;
 use super::inline_text::{
@@ -209,24 +206,59 @@ pub fn inline_ancestor_opacity(
     running.clamp(0.0, 1.0)
 }
 
-/// The pseudo-element behind generated text or a first letter.
-pub fn resolve_generated_text<D: sand::dom::DomView>(
+/// Whether `element` has a background layer clipped to its text.
+pub fn element_has_text_clip(
+    styles: &DocumentStyles,
+    element: NodeId,
+    cache: &mut FxHashMap<NodeId, bool>,
+) -> bool {
+    if let Some(&found) = cache.get(&element) {
+        return found;
+    }
+    let style = styles.style_for(element.index() as usize);
+    let found = has_background_clip_text(&styles.pool, style);
+    cache.insert(element, found);
+    found
+}
+
+/// Whether the text of `item` may need a text-clipped background.
+pub fn text_clip_may_apply(
     ctx: &LinePaintContext<'_>,
-    resolver: &mut PseudoResolver<'_, D>,
+    styles: &DocumentStyles,
+    item: &LineItem,
+    generated: Option<&GeneratedText>,
+    cache: &mut FxHashMap<NodeId, bool>,
+) -> bool {
+    let Some(doc) = ctx.doc else {
+        return false;
+    };
+    if generated
+        .and_then(|text| text.style)
+        .is_some_and(|style| has_background_clip_text(&styles.pool, style))
+    {
+        return true;
+    }
+    let LineItem::TextRun { node_id, .. } = item else {
+        return false;
+    };
+    let Some(owner) = node_id.or(ctx.frag_node) else {
+        return false;
+    };
+    resolve_box_element(doc, owner)
+        .is_some_and(|element| element_has_text_clip(styles, element, cache))
+}
+
+/// The pseudo-element behind generated text, resolved from the document's stored styles.
+fn resolve_generated_text(
+    ctx: &LinePaintContext<'_>,
+    doc: &Document,
     frag_box_id: Option<BoxId>,
     box_id: BoxId,
 ) -> Option<GeneratedText> {
     let provider = ctx.provider?;
     let source = provider.generating_pseudo(box_id)?;
-    ctx.doc?;
     let pseudo = source.sand_pseudo();
-    let style = match pseudo {
-        Some(SandPseudo::Before | SandPseudo::After | SandPseudo::Marker) => {
-            pseudo_source_style(resolver.styles, source)
-        }
-        Some(pseudo) => resolver.probe(source.origin, pseudo),
-        None => None,
-    };
+    let style = super::box_styles::pseudo_style_of_source(doc, source);
     Some(GeneratedText {
         origin: source.origin,
         style,
@@ -237,10 +269,10 @@ pub fn resolve_generated_text<D: sand::dom::DomView>(
     })
 }
 
-/// Resolve the pseudo-element behind `item`, keeping the last one in `last`.
-pub fn generated_text_for<'a, D: sand::dom::DomView>(
+/// Resolve the pseudo-element behind `item` from the document, keeping the last one in `last`.
+pub(crate) fn generated_text_for<'a>(
     ctx: &LinePaintContext<'_>,
-    resolver: &mut PseudoResolver<'_, D>,
+    doc: &Document,
     frag_box_id: Option<BoxId>,
     item: &LineItem,
     last: &'a mut Option<(BoxId, Option<GeneratedText>)>,
@@ -258,27 +290,27 @@ pub fn generated_text_for<'a, D: sand::dom::DomView>(
     if last.as_ref().is_none_or(|(id, _)| *id != box_id) {
         *last = Some((
             box_id,
-            resolve_generated_text(ctx, resolver, frag_box_id, box_id),
+            resolve_generated_text(ctx, doc, frag_box_id, box_id),
         ));
     }
     last.as_ref()?.1.as_ref()
 }
 
-fn is_inline_element(styles: &DocumentStyles, node: NodeId) -> bool {
-    let pool = &styles.pool;
+fn is_inline_element(doc: &Document, node: NodeId) -> bool {
+    let styles = doc.styles();
     let style = styles.style_for(node.index() as usize);
+    let pool = &styles.pool;
     pool.get(style).display == DisplayMode::Contents || is_inline_level_style(pool, style)
 }
 
 /// Restyle `pseudo` of `origin` through the inline ancestors of `element`.
-pub fn first_line_run_style<D: sand::dom::DomView>(
-    resolver: &mut PseudoResolver<'_, D>,
+fn first_line_run_style(
     doc: &Document,
     element: NodeId,
     origin: NodeId,
     pseudo: StyleId,
 ) -> StyleId {
-    if element == origin || !is_inline_element(resolver.styles, element) {
+    if element == origin || !is_inline_element(doc, element) {
         return pseudo;
     }
     let mut chain = Vec::new();
@@ -288,29 +320,25 @@ pub fn first_line_run_style<D: sand::dom::DomView>(
             return pseudo;
         };
         chain.push(current);
-        if parent == origin || !is_inline_element(resolver.styles, parent) {
+        if parent == origin || !is_inline_element(doc, parent) {
             break;
         }
         current = parent;
     }
     let mut parent_style = pseudo;
     for &node in chain.iter().rev() {
-        parent_style = resolver.styles.style_with_parent(
-            resolver.dom,
-            resolver.index,
-            SandNodeId(node.index()),
-            parent_style,
-            resolver.env,
-            resolver.limits,
-        );
+        let Some(style) = doc.style_id_with_parent(node, parent_style) else {
+            return pseudo;
+        };
+        parent_style = style;
     }
     parent_style
 }
 
-/// The resolved paint style of a text run in `item`.
-pub(crate) fn resolve_text_run_style<D: sand::dom::DomView>(
+/// The resolved paint style of a text run in `item`, from the document's Sand styles.
+pub(crate) fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
-    resolver: &mut PseudoResolver<'_, D>,
+    doc: Option<&Document>,
     generated: Option<&GeneratedText>,
     item: &LineItem,
 ) -> Option<ResolvedTextRunStyle> {
@@ -330,23 +358,22 @@ pub(crate) fn resolve_text_run_style<D: sand::dom::DomView>(
     else {
         return Some(base(false, bt::fallback_decorations(ctx.decoration)));
     };
-    let rtl = node_id.is_some_and(|id| {
-        ctx.doc.is_some_and(|doc| {
+    let rtl = doc.is_some_and(|doc| {
+        node_id.is_some_and(|id| {
             resolve_box_element(doc, id).is_some_and(|element| {
-                let styles = &*resolver.styles;
-                let style = styles.style_for(element.index() as usize);
-                rtl_override(&styles.pool, style)
+                let styles = doc.styles();
+                rtl_override(&styles.pool, styles.style_for(element.index() as usize))
             })
         })
     });
     let fallback = |decorations| base(rtl, decorations);
-    let Some(doc) = ctx.doc else {
+    let Some(doc) = doc else {
         if ctx.fragment_hidden {
             return None;
         }
         return Some(fallback(bt::fallback_decorations(ctx.decoration)));
     };
-    if node_id.is_none() && generated.is_none() && ctx.fragment_hidden {
+    if ctx.fragment_hidden && node_id.is_none() && generated.is_none() {
         return None;
     }
     let origin = generated.map(|text| text.origin);
@@ -359,11 +386,11 @@ pub(crate) fn resolve_text_run_style<D: sand::dom::DomView>(
     let pseudo_style = match generated {
         Some(text) if text.is_first_line => text
             .style
-            .map(|pseudo| first_line_run_style(resolver, doc, element, text.origin, pseudo)),
+            .map(|pseudo| first_line_run_style(doc, element, text.origin, pseudo)),
         Some(text) => text.style,
         None => None,
     };
-    let styles = &*resolver.styles;
+    let styles = doc.styles();
     let pool = &styles.pool;
     let style = pseudo_style.unwrap_or_else(|| styles.style_for(element.index() as usize));
     let families = font_families(pool, style);
@@ -419,48 +446,6 @@ pub(crate) fn resolve_text_run_style<D: sand::dom::DomView>(
         glyph_style,
         rtl_override: rtl,
     })
-}
-
-/// Whether `element` has a background layer clipped to its text.
-pub fn element_has_text_clip(
-    styles: &DocumentStyles,
-    element: NodeId,
-    cache: &mut FxHashMap<NodeId, bool>,
-) -> bool {
-    if let Some(&found) = cache.get(&element) {
-        return found;
-    }
-    let style = styles.style_for(element.index() as usize);
-    let found = has_background_clip_text(&styles.pool, style);
-    cache.insert(element, found);
-    found
-}
-
-/// Whether the text of `item` may need a text-clipped background.
-pub fn text_clip_may_apply(
-    ctx: &LinePaintContext<'_>,
-    styles: &DocumentStyles,
-    item: &LineItem,
-    generated: Option<&GeneratedText>,
-    cache: &mut FxHashMap<NodeId, bool>,
-) -> bool {
-    let Some(doc) = ctx.doc else {
-        return false;
-    };
-    if generated
-        .and_then(|text| text.style)
-        .is_some_and(|style| has_background_clip_text(&styles.pool, style))
-    {
-        return true;
-    }
-    let LineItem::TextRun { node_id, .. } = item else {
-        return false;
-    };
-    let Some(owner) = node_id.or(ctx.frag_node) else {
-        return false;
-    };
-    resolve_box_element(doc, owner)
-        .is_some_and(|element| element_has_text_clip(styles, element, cache))
 }
 
 #[cfg(test)]

@@ -10,7 +10,9 @@ use super::decorations::{
 };
 use super::form_control::positive_or;
 use super::line_box::{vertical_baseline_x, LinePaintContext};
-use super::stylo::{text_clip_background, text_clip_may_apply, GeneratedText};
+use crate::sand_style::text_clip::{text_clip_background, GeneratedText};
+use crate::sand_style::text_runs::text_clip_may_apply;
+use sand::cascade::DocumentStyles;
 use crate::rect;
 use crate::selected_text::{split_selected, SourceText};
 use crate::{
@@ -54,6 +56,7 @@ pub(super) fn snap_glyph_x(x: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_text_run<S: PaintSink>(
     sink: &mut S,
+    styles: Option<&DocumentStyles>,
     view: LayoutView,
     fragment: Piece,
     frag_node: Option<NodeId>,
@@ -212,20 +215,23 @@ pub(super) fn paint_text_run<S: PaintSink>(
     sink.set_glyph_run_style(Some(style.glyph_style));
     let wants_hint = sink.wants_text_run_hint();
     let text_hint = text.filter(|_| wants_hint).and_then(SourceText::text);
-    let bg = text_clip_may_apply(ctx, item, generated, clip_text_cache)
-        .then(|| {
-            text_clip_background(
-                ctx,
-                view,
-                fragment,
-                frag_node,
-                decorations,
-                line,
-                item,
-                generated,
-            )
-        })
-        .flatten();
+    let bg = styles.and_then(|styles| {
+        text_clip_may_apply(ctx, styles, item, generated, clip_text_cache)
+            .then(|| {
+                text_clip_background(
+                    ctx,
+                    styles,
+                    view,
+                    fragment,
+                    frag_node,
+                    decorations,
+                    line,
+                    item,
+                    generated,
+                )
+            })
+            .flatten()
+    });
     if let Some(bg) = bg {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
         paint_backgrounds(

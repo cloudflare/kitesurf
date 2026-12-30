@@ -4,28 +4,25 @@
 
 //! Style reads and inline painting that go through a Stylo computed style.
 
-use super::backgrounds::paint_backgrounds;
 use super::decorations::{
     fallback_decorations, is_html_table_element, DecorationList, DecorationRun, DecorationStyle,
 };
-use super::inline_box::{inline_piece_total, inline_shadow_clip, InlinePiece, InlinePieceEdges};
+use super::inline_box::{InlinePiece, InlinePieceEdges};
 use super::line_box::{
-    decoration_target, inline_effect_specs, line_bounds, paint_with_inline_effects, text_run_rect,
-    InlineEffectStep, LineCullCache, LineInlineCache, LinePaintContext, LINE_CULL_SHADOW_REACH,
+    inline_effect_specs, line_bounds, text_run_rect, InlineEffectStep, LineCullCache,
+    LineInlineCache, LinePaintContext,
 };
 use super::text_clip::{TextClipBackground, TextClipBoxes};
 use super::text_run::ResolvedTextRunStyle;
 use crate::borders_shadows::CornerRadius;
-use crate::box_styles::PseudoBox;
-use crate::effects_replaced::{extract_mask_spec, EffectLayerSpec};
+use crate::effects_replaced::EffectLayerSpec;
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
-    extract_background_layers_with_viewport, extract_border_spec_with_radii,
-    extract_inline_effect_spec, extract_text_decoration, extract_text_shadows, has_background,
+    extract_inline_effect_spec, extract_text_decoration, extract_text_shadows,
     has_background_clip_text, resolve_box_element, resolve_color, resolve_element_node,
     text_run_font,
 };
-use crate::{ClipShape, GlyphRunStyle, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8};
+use crate::{GlyphRunStyle, PaintResourceProvider, Rgba8};
 use rustc_hash::FxHashMap;
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
@@ -50,6 +47,7 @@ fn decoration_style(kind: style::values::computed::TextDecorationStyle) -> Decor
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_effects_filter(cv: &ComputedValues) -> bool {
     let effects = cv.get_effects();
     !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
@@ -61,32 +59,8 @@ pub(crate) fn inline_chain_has_filter(
     start: NodeId,
     cache: &mut LineCullCache,
 ) -> Option<bool> {
-    if let Some(&has) = cache.filters.get(&start) {
-        return Some(has);
-    }
-    let mut current = Some(start);
-    let mut has = false;
-    while let Some(id) = current {
-        if Some(id) == ctx.frag_node {
-            break;
-        }
-        let (inline_level, filter) = doc.with_computed_style(id, |cv| {
-            if cv.get_box().display.is_contents() {
-                return (true, false);
-            }
-            if !is_inline_level_style(cv) {
-                return (false, false);
-            }
-            (true, has_effects_filter(cv))
-        })?;
-        has |= filter;
-        if !inline_level {
-            break;
-        }
-        current = flat_parent(doc, id);
-    }
-    cache.filters.insert(start, has);
-    Some(has)
+    let styles = doc.styles();
+    crate::sand_style::text_runs::inline_chain_has_filter(ctx, doc, &styles, start, cache)
 }
 
 pub(crate) fn compute_run_cull_reach(
@@ -97,36 +71,16 @@ pub(crate) fn compute_run_cull_reach(
     font_size_px: f32,
     cache: &mut LineCullCache,
 ) -> Option<f32> {
-    let pseudo = generated_by.and_then(|box_id| {
-        let source = ctx.provider?.generating_pseudo(box_id)?;
-        Some((source.origin, source.style(doc)))
-    });
-    let start = node_id
-        .or_else(|| pseudo.as_ref().map(|(origin, _)| *origin))
-        .or(ctx.frag_node)?;
-    let pseudo_style = pseudo.as_ref().and_then(|(_, style)| style.clone());
-    if pseudo_style.as_deref().is_some_and(has_effects_filter) {
-        return None;
-    }
-    let element = resolve_element_node(doc, start)?;
-    if inline_chain_has_filter(ctx, doc, element, cache)? {
-        return None;
-    }
-    let reach_for = |cv: &ComputedValues| {
-        let mut reach = 0.0_f32;
-        for shadow in extract_text_shadows(cv) {
-            reach = reach
-                .max(shadow.dx.hypot(shadow.dy) + LINE_CULL_SHADOW_REACH * shadow.blur.max(0.0));
-        }
-        if let Some(spec) = extract_text_decoration(cv, font_size_px) {
-            reach = reach.max(font_size_px + 2.0 * spec.thickness);
-        }
-        reach
-    };
-    match pseudo_style.as_deref() {
-        Some(cv) => Some(reach_for(cv)),
-        None => doc.with_computed_style(element, reach_for),
-    }
+    let styles = doc.styles();
+    crate::sand_style::inline_text::text_run_cull_reach(
+        ctx,
+        &styles,
+        doc,
+        node_id,
+        generated_by,
+        font_size_px,
+        cache,
+    )
 }
 
 pub(crate) fn decoration_cull_reach(
@@ -135,56 +89,8 @@ pub(crate) fn decoration_cull_reach(
     item: &LineItem,
     cache: &mut LineCullCache,
 ) -> Option<f32> {
-    let LineItem::InlineBoxDecoration {
-        rect: local,
-        margin_offset_x,
-        node_id,
-        generated_by,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    let target = decoration_target(ctx, *local, *margin_offset_x);
-    let pseudo = generated_by.and_then(|id| ctx.pseudo_box(Some(id)));
-    let (origin, pseudo_style) = match pseudo {
-        Some(pseudo) => (pseudo.origin, Some(pseudo.style)),
-        None => (resolve_element_node(doc, (*node_id)?)?, None),
-    };
-    if pseudo_style.as_deref().is_some_and(has_effects_filter) {
-        return None;
-    }
-    if inline_chain_has_filter(ctx, doc, origin, cache)? {
-        return None;
-    }
-    let reach_for = |cv: &ComputedValues| {
-        let mut reach = 0.0_f32;
-        let radii = [CornerRadius::ZERO; 4];
-        for shadow in crate::style_extract::extract_box_shadows(cv, target, radii) {
-            if !shadow.inset {
-                reach = reach.max(
-                    shadow.offset_x.hypot(shadow.offset_y)
-                        + shadow.spread_radius.max(0.0)
-                        + LINE_CULL_SHADOW_REACH * shadow.blur_radius.max(0.0),
-                );
-            }
-        }
-        if let Some(outline) = crate::style_extract::extract_outline(cv) {
-            reach = reach.max(outline.width + outline.offset.abs());
-        }
-        let border = computed_border_widths(cv);
-        reach.max(
-            border
-                .top
-                .max(border.right)
-                .max(border.bottom)
-                .max(border.left),
-        )
-    };
-    match pseudo_style.as_deref() {
-        Some(cv) => Some(reach_for(cv)),
-        None => doc.with_computed_style(origin, reach_for),
-    }
+    let styles = doc.styles();
+    crate::sand_style::inline_text::decoration_cull_reach(ctx, &styles, doc, item, cache)
 }
 
 pub(crate) fn pseudo_effect_specs(
@@ -194,8 +100,12 @@ pub(crate) fn pseudo_effect_specs(
     rect: PhysicalRect,
     cache: &mut LineInlineCache,
 ) -> Vec<EffectLayerSpec> {
-    let mut specs = inline_effect_specs(ctx, origin, None, None, Some(rect), cache);
-    if let Some((doc, cv)) = ctx.doc.zip(cv.filter(|cv| inline_element_has_effects(cv))) {
+    let Some(doc) = ctx.doc else {
+        return Vec::new();
+    };
+    let styles = doc.styles();
+    let mut specs = inline_effect_specs(ctx, &styles, origin, None, None, Some(rect), cache);
+    if let Some(cv) = cv.filter(|cv| inline_element_has_effects(cv)) {
         specs.push(extract_inline_effect_spec(cv, doc, rect));
     }
     specs
@@ -218,45 +128,8 @@ pub(crate) fn inline_ancestor_opacity(
     let Some(doc) = ctx.doc else {
         return 1.0;
     };
-    let root = doc.root();
-    let Some(id) = nearest else {
-        return 1.0;
-    };
-    if id == root || Some(id) == ctx.frag_node {
-        return 1.0;
-    }
-    if let Some(&value) = cache.get(&id) {
-        return value.clamp(0.0, 1.0);
-    }
-    let mut path: Vec<(NodeId, f32, bool)> = Vec::new();
-    let mut base = 1.0_f32;
-    let mut current = Some(id);
-    while let Some(cur) = current {
-        if cur == root || Some(cur) == ctx.frag_node {
-            break;
-        }
-        if let Some(&value) = cache.get(&cur) {
-            base = value;
-            break;
-        }
-        let Some((value, boundary)) = doc.with_computed_style(cur, |cv| {
-            let boundary = is_decoration_boundary(cv, doc, cur) || is_item_container(cv);
-            (box_opacity(cv), boundary)
-        }) else {
-            break;
-        };
-        path.push((cur, value, boundary));
-        if boundary {
-            break;
-        }
-        current = flat_parent(doc, cur);
-    }
-    let mut running = base;
-    for &(node, value, boundary) in path.iter().rev() {
-        running = if boundary { value } else { value * running };
-        cache.insert(node, running);
-    }
-    running.clamp(0.0, 1.0)
+    let styles = doc.styles();
+    crate::sand_style::text_runs::inline_ancestor_opacity(ctx, &styles, nearest, cache)
 }
 
 pub(crate) fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
@@ -270,6 +143,7 @@ pub(crate) fn inline_element_has_effects(cv: &style::properties::ComputedValues)
         || !matches!(cv.get_svg().clip_path, ClipPath::None)
 }
 
+#[cfg(test)]
 pub(crate) fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
     use style::values::specified::box_::DisplayOutside;
     let display = cv.get_box().display;
@@ -281,22 +155,9 @@ pub(crate) fn inline_effect_step(
     id: NodeId,
     candidate_rect: PhysicalRect,
 ) -> Option<InlineEffectStep> {
-    doc.with_computed_style(id, |cv| {
-        if cv.get_box().display.is_contents() {
-            return InlineEffectStep::Continue;
-        }
-        if !is_inline_level_style(cv) {
-            return InlineEffectStep::Stop;
-        }
-        if !inline_element_has_effects(cv) {
-            return InlineEffectStep::Continue;
-        }
-        InlineEffectStep::Apply(crate::style_extract::extract_inline_effect_spec(
-            cv,
-            doc,
-            candidate_rect,
-        ))
-    })
+    doc.style_id(id)?;
+    let styles = doc.styles();
+    crate::sand_style::text_runs::inline_effect_step(&styles, doc, id, candidate_rect)
 }
 
 pub(crate) fn inline_axis(cv: &ComputedValues) -> (WritingMode, Direction) {
@@ -406,327 +267,6 @@ pub(crate) fn outline_may_paint(cv: &ComputedValues) -> bool {
         OutlineStyle::BorderStyle(style) => {
             !matches!(style, BorderStyle::None | BorderStyle::Hidden)
         }
-    }
-}
-
-fn paint_inline_outer_shadows<S: PaintSink>(
-    sink: &mut S,
-    cv: &ComputedValues,
-    target: PhysicalRect,
-    radii: [CornerRadius; 4],
-    cut: PhysicalEdges,
-    shadows: &[crate::BoxShadowParams],
-) {
-    if !shadows.iter().any(|shadow| !shadow.inset) {
-        return;
-    }
-    let clip = inline_shadow_clip(target, cut, shadows);
-    if let Some(clip) = clip {
-        sink.push_clip(ClipShape::Rect(clip));
-    }
-    crate::borders_shadows::paint_box_shadows(
-        sink,
-        target,
-        crate::borders_shadows::shadow_radii(radii),
-        crate::style_extract::border_corner_shapes(cv),
-        shadows,
-        Some(false),
-        None,
-        crate::borders_shadows::OutsetShadowClip::ToBorderShape,
-    );
-    if clip.is_some() {
-        sink.pop_clip();
-    }
-}
-
-fn paint_inline_inset_shadows<S: PaintSink>(
-    sink: &mut S,
-    cv: &ComputedValues,
-    target: PhysicalRect,
-    edges: &InlinePieceEdges,
-    shadows: &[crate::BoxShadowParams],
-) {
-    if !shadows.iter().any(|shadow| shadow.inset) {
-        return;
-    }
-    let border = edges.border;
-    let padding = PhysicalRect {
-        x: target.x + border.left,
-        y: target.y + border.top,
-        width: (target.width - border.left - border.right).max(0.0),
-        height: (target.height - border.top - border.bottom).max(0.0),
-    };
-    let padding_radii =
-        crate::style_extract::padding_clip_elliptical_radii_from(edges.radii, border);
-    crate::borders_shadows::paint_box_shadows(
-        sink,
-        padding,
-        crate::borders_shadows::shadow_radii(padding_radii),
-        crate::style_extract::border_corner_shapes(cv),
-        shadows,
-        Some(true),
-        Some(crate::elliptical_radii_xy(padding_radii)),
-        crate::borders_shadows::OutsetShadowClip::ToBorderShape,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_inline_decoration<S: PaintSink>(
-    sink: &mut S,
-    ctx: &LinePaintContext<'_>,
-    view: LayoutView,
-    fragment: Piece,
-    node_id: Option<NodeId>,
-    target: PhysicalRect,
-    alpha: f32,
-    piece: InlinePiece,
-) {
-    if let Some(doc) = ctx.doc {
-        if let Some(element) = node_id.and_then(|node| resolve_element_node(doc, node)) {
-            doc.with_computed_style(element, |cv| {
-                paint_inline_box(
-                    sink,
-                    ctx,
-                    view,
-                    fragment,
-                    cv,
-                    element,
-                    Some(element),
-                    None,
-                    target,
-                    alpha,
-                    piece,
-                );
-            });
-        }
-        return;
-    }
-    if ctx.fragment_hidden && node_id.is_none() {
-        return;
-    }
-    let pushed = alpha < 1.0;
-    if pushed {
-        sink.push_opacity(alpha);
-    }
-    let color = ctx.decoration.map_or(ctx.text_color, |spec| spec.color);
-    sink.fill_rect(target, color);
-    if pushed {
-        sink.pop_opacity();
-    }
-}
-
-/// Paint the box of an inline `::before` or `::after`. It has no fragment, so unlike a block
-/// one its effects, opacity and mask are applied here instead of by an effect scope.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_pseudo_inline_box<S: PaintSink>(
-    sink: &mut S,
-    ctx: &LinePaintContext<'_>,
-    view: LayoutView,
-    fragment: Piece,
-    cache: &mut LineInlineCache,
-    pseudo: &PseudoBox,
-    generated_by: Option<BoxId>,
-    target: PhysicalRect,
-    piece: InlinePiece,
-) {
-    let (origin, cv) = (pseudo.origin, &*pseudo.style);
-    let effects = pseudo_effect_specs(ctx, origin, Some(cv), target, cache);
-    let ancestor_opacity = match ctx.frag_node {
-        Some(_) => inline_ancestor_opacity(ctx, Some(origin), &mut cache.opacity),
-        None => 1.0,
-    };
-    let alpha = cv.get_effects().opacity * ancestor_opacity * ctx.opacity;
-    let mut mask = extract_mask_spec(
-        cv,
-        Some(origin),
-        target,
-        target,
-        target,
-        border_radii(cv, target),
-        computed_border_widths(cv),
-        PhysicalEdges::default(),
-        ctx.provider,
-    );
-    paint_with_inline_effects(sink, &effects, &mut |sink| {
-        sink.begin_pseudo(origin, mask.take());
-        paint_inline_box(
-            sink,
-            ctx,
-            view,
-            fragment,
-            cv,
-            origin,
-            None,
-            generated_by,
-            target,
-            alpha.clamp(0.0, 1.0),
-            piece,
-        );
-        sink.end_pseudo();
-    });
-}
-
-/// Paint one line's piece of an inline box styled by `cv`. `part` is the element to report the
-/// drawing as, or `None` for a pseudo-element, which `element` only resolves images for.
-#[allow(clippy::too_many_arguments)]
-fn paint_inline_box<S: PaintSink>(
-    sink: &mut S,
-    ctx: &LinePaintContext<'_>,
-    view: LayoutView,
-    fragment: Piece,
-    cv: &ComputedValues,
-    element: NodeId,
-    part: Option<NodeId>,
-    generated_by: Option<BoxId>,
-    target: PhysicalRect,
-    alpha: f32,
-    piece: InlinePiece,
-) {
-    if !matches!(
-        cv.get_inherited_box().visibility,
-        style::values::computed::Visibility::Visible
-    ) {
-        return;
-    }
-    let pushed = alpha < 1.0;
-    if pushed {
-        sink.push_opacity(alpha);
-    }
-    let has_shadows = !cv.get_effects().box_shadow.0.is_empty();
-    let has_background = has_background(cv);
-    let has_border_image = crate::border_image::has_border_image_source(cv);
-    let border_widths = computed_border_widths(cv);
-    let has_border = border_widths.top > 0.0
-        || border_widths.right > 0.0
-        || border_widths.bottom > 0.0
-        || border_widths.left > 0.0;
-    let outline = outline_may_paint(cv)
-        .then(|| crate::style_extract::extract_outline(cv))
-        .flatten();
-    if !(has_shadows || has_background || has_border_image || has_border || outline.is_some()) {
-        if pushed {
-            sink.pop_opacity();
-        }
-        return;
-    }
-    let piece = if matches!(
-        cv.get_border().box_decoration_break,
-        style::values::computed::BoxDecorationBreak::Clone
-    ) {
-        InlinePiece::default()
-    } else {
-        piece
-    };
-    let edges = inline_piece_edges(cv, target, piece, border_widths);
-    let shadows = if has_shadows {
-        crate::style_extract::extract_box_shadows(cv, target, edges.radii)
-    } else {
-        Vec::new()
-    };
-    paint_inline_outer_shadows(sink, cv, target, edges.radii, edges.cut, &shadows);
-    let cut = edges.cut.top > 0.0
-        || edges.cut.right > 0.0
-        || edges.cut.bottom > 0.0
-        || edges.cut.left > 0.0;
-    let area = (cut && has_background && inline_has_background_image(cv)).then(|| {
-        let total = inline_piece_total(ctx, view, fragment, (part, generated_by));
-        inline_background_area(cv, target, piece.before, total)
-    });
-    // The whole box, which positions the image, has both ends.
-    let area_border = if area.is_some() {
-        border_widths
-    } else {
-        edges.border
-    };
-    let border_rect = area.unwrap_or(target);
-    let layers = if has_background {
-        extract_background_layers_with_viewport(
-            cv,
-            Some(element),
-            border_rect,
-            border_rect,
-            border_rect,
-            edges.radii,
-            area_border,
-            PhysicalEdges::default(),
-            ctx.provider,
-            Some(ctx.viewport_clip),
-        )
-    } else {
-        Vec::new()
-    };
-    if !layers.is_empty() {
-        let pushed = area.is_some();
-        if pushed {
-            let clip = if edges.radii.iter().any(|radius| !radius.is_zero()) {
-                ClipShape::RoundedRectElliptical {
-                    rect: target,
-                    radii: edges.radii,
-                }
-            } else {
-                ClipShape::Rect(target)
-            };
-            sink.push_clip(clip);
-        }
-        paint_backgrounds(sink, part, target, edges.radii, ctx.viewport_clip, &layers);
-        if pushed {
-            sink.pop_clip();
-        }
-    }
-    paint_inline_inset_shadows(sink, cv, target, &edges, &shadows);
-    let border_image_painted = if has_border_image {
-        if let Some(part) = part {
-            sink.begin_part(part, PaintPartKind::Border);
-        }
-        let painted = crate::border_image::paint_border_image(
-            sink,
-            cv,
-            Some(element),
-            target,
-            edges.border,
-            ctx.provider,
-        );
-        if part.is_some() {
-            sink.end_part();
-        }
-        painted
-    } else {
-        false
-    };
-    if !border_image_painted
-        && (edges.border.top > 0.0
-            || edges.border.right > 0.0
-            || edges.border.bottom > 0.0
-            || edges.border.left > 0.0)
-    {
-        let spec = extract_border_spec_with_radii(cv, edges.border, edges.radii);
-        if let Some(part) = part {
-            sink.begin_part(part, PaintPartKind::Border);
-        }
-        crate::borders_shadows::paint_borders(sink, target, &spec);
-        if part.is_some() {
-            sink.end_part();
-        }
-    }
-    if let Some(outline) = outline {
-        if let Some(part) = part {
-            sink.begin_part(part, PaintPartKind::Outline);
-        }
-        crate::borders_shadows::paint_outline(
-            sink,
-            target,
-            edges.radii,
-            outline.width,
-            outline.offset,
-            outline.style,
-            outline.color,
-        );
-        if part.is_some() {
-            sink.end_part();
-        }
-    }
-    if pushed {
-        sink.pop_opacity();
     }
 }
 
@@ -1032,19 +572,11 @@ pub(crate) fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<
     let Some(element) = node_id.and_then(|id| resolve_box_element(doc, id)) else {
         return false;
     };
-    doc.with_computed_style(element, |cv| {
-        use style::values::computed::{DirectionProperty, UnicodeBidi};
-        let overridden = matches!(
-            *cv.get_unicode_bidi(),
-            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
-        );
-        overridden
-            && matches!(
-                *cv.get_inherited_box().get_direction(),
-                DirectionProperty::Rtl
-            )
-    })
-    .unwrap_or(false)
+    let Some(style) = doc.style_id(element) else {
+        return false;
+    };
+    let styles = doc.styles();
+    crate::sand_style::text_clip::rtl_override(&styles.pool, style)
 }
 
 impl TextClipBoxes {
@@ -1148,14 +680,8 @@ fn element_has_text_clip(
     element: NodeId,
     cache: &mut FxHashMap<NodeId, bool>,
 ) -> bool {
-    if let Some(&found) = cache.get(&element) {
-        return found;
-    }
-    let found = doc
-        .with_computed_style(element, has_background_clip_text)
-        .unwrap_or(false);
-    cache.insert(element, found);
-    found
+    let styles = doc.styles();
+    crate::sand_style::text_runs::element_has_text_clip(&styles, element, cache)
 }
 
 pub(crate) fn text_clip_may_apply(

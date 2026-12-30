@@ -518,6 +518,7 @@ fn culled_long_run_keeps_the_glyphs_of_the_uncut_run() {
         let decorations: rustc_hash::FxHashMap<NodeId, PhysicalRect> = Default::default();
         super::text_run::paint_text_run(
             &mut sink,
+            None,
             view,
             frag,
             None,

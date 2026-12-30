@@ -43,6 +43,21 @@ impl Document {
             .probe_pseudo_style(self, node, pseudo)
     }
 
+    /// The Sand style of `node`'s pseudo-element with `parent` as its inheritance parent.
+    pub fn pseudo_id_with_parent(
+        &self,
+        node: NodeId,
+        pseudo: SandPseudo,
+        parent: StyleId,
+    ) -> Option<StyleId> {
+        if self.element(node).is_none() {
+            return None;
+        }
+        self.styles
+            .borrow_mut()
+            .cascade_pseudo_style(self, node, pseudo, parent)
+    }
+
     /// Resolve `node`'s style with `parent` as its inheritance parent.
     pub fn style_id_with_parent(&self, node: NodeId, parent: StyleId) -> Option<StyleId> {
         self.styles

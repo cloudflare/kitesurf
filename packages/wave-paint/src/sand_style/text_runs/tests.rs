@@ -4,12 +4,8 @@ use crate::backgrounds_text::line_box::LineInlineCache;
 use crate::rect;
 use crate::Rgba8;
 use rustc_hash::FxHashMap;
-use sand::cascade::build_rule_index;
-use sand::cascade::resolve_env;
-use sand::dom::{DefaultFontMetrics, DefaultMediaEnv};
-use sand::limits::StyleLimits;
 use style::selector_parser::PseudoElement as StyloPseudo;
-use wave_dom::sand_dom::{styled_by_both, SandDom};
+use wave_dom::sand_dom::styled_by_both;
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::LineItem;
 use wave_layout::geometry::PhysicalPoint;
@@ -104,6 +100,7 @@ fn inline_effect_chain_matches_stylo() {
         let mut expected_cache = LineInlineCache::default();
         let expected = bt::line_box::inline_effect_specs(
             &ctx,
+            &styles,
             span,
             None,
             None,
@@ -145,26 +142,13 @@ fn generated_text_and_run_style_match_stylo() {
         p::after{content:'x';-webkit-text-fill-color:lime}\
         p::first-line{color:green;font-weight:700}";
     let html = format!("<!doctype html><style>{css}</style><p><span id='s'>x</span></p>");
-    let (doc, mut styles) = styled_by_both(&html);
+    let (doc, _styles) = styled_by_both(&html);
     let p = find(&doc, "p");
     let span = find(&doc, "#s");
-    let dom = SandDom::new(&doc);
-    let limits = StyleLimits::default();
-    let index = build_rule_index(wave_dom::ua_css::HTML_UA_CSS, &[css], &dom, &limits);
-    let media = DefaultMediaEnv::default();
-    let fonts = DefaultFontMetrics;
-    let env = resolve_env(&media, &fonts);
-    let mut resolver = PseudoResolver {
-        styles: &mut styles,
-        dom: &dom,
-        index: &index,
-        env,
-        limits: &limits,
-    };
     let run = text_run(Some(span), None);
     let ctx = context(&doc, None);
     assert_eq!(
-        resolve_text_run_style(&ctx, &mut resolver, None, &run),
+        resolve_text_run_style(&ctx, Some(&doc), None, &run),
         bt::stylo::resolve_text_run_style(&ctx, None, &run)
     );
     let box_id = BoxId::from_index(0).expect("box id");
@@ -189,11 +173,11 @@ fn generated_text_and_run_style_match_stylo() {
         };
         let mut last_sand = None;
         let mut last_stylo = None;
-        let generated_sand = generated_text_for(&ctx, &mut resolver, None, &run, &mut last_sand);
+        let generated_sand = generated_text_for(&ctx, &doc, None, &run, &mut last_sand);
         let generated_stylo = bt::stylo::generated_text_for(&ctx, None, &run, &mut last_stylo);
         assert!(generated_sand.is_some(), "{pseudo:?}");
         assert_eq!(
-            resolve_text_run_style(&ctx, &mut resolver, generated_sand, &run),
+            resolve_text_run_style(&ctx, Some(&doc), generated_sand, &run),
             bt::stylo::resolve_text_run_style(&ctx, generated_stylo, &run),
             "{pseudo:?}"
         );
