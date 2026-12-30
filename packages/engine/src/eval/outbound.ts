@@ -117,6 +117,8 @@ export interface OutboundProps {
   pixelFree?: boolean;
   /** Set on the page isolate's channels: page script chose the request headers. */
   pageRealm?: boolean;
+  /** Set by the document gate, which checks the type of a stylesheet itself. */
+  gated?: boolean;
   /** Holds this request's Network events until the navigation releases the group. */
   networkHoldKey?: string;
 }
@@ -921,7 +923,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     };
 
     function stampScriptSecurity(source: Headers, out: Headers): void {
-      if (resourceType !== "Script") return;
+      if (resourceType !== "Script" && resourceType !== "Stylesheet") return;
       const nosniff = source.get("x-content-type-options");
       if (nosniff) out.set(KITESURF_NOSNIFF_HEADER, nosniff);
       if (corsVerdict !== null) {
@@ -1290,6 +1292,8 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       resourceType === "Stylesheet" ? mimeEssence(resp.headers.get("content-type")) : "";
     if (
       resourceType === "Stylesheet" &&
+      // The engine's document gate decides a gated stylesheet's MIME after CORS filtering.
+      props?.gated !== true &&
       // An error page is still a response: only a 2xx body that would apply as CSS is refused
       // for its type, so a 404 keeps its status instead of becoming a network failure.
       resp.ok &&
