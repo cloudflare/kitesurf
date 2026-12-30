@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
-use super::ascii_scan::{FastAsciiClass, is_digit, is_word};
+use super::ascii_scan::{FastAsciiClass, is_digit, is_space, is_word};
 use super::*;
 use crate::string::{SHORT_ASCII, StringArena, Text};
 
@@ -111,9 +111,19 @@ enum FuelCharge {
 enum RunOutcome {
     Fallback,
     Miss(FuelCharge),
-    Hit {
+    HitSimple {
         charge: FuelCharge,
-        last: LastCaps,
+        whole: (u32, u32),
+        known_ascii: bool,
+    },
+    HitOneCap {
+        charge: FuelCharge,
+        whole: (u32, u32),
+        cap1: (u32, u32),
+        known_ascii: bool,
+    },
+    HitCaps {
+        charge: FuelCharge,
         known_ascii: bool,
     },
 }
@@ -207,17 +217,108 @@ fn run_thousands(
     if !buf.push(&in_bytes[copied..]) {
         return RunOutcome::Fallback;
     }
-    let cap1 = Some(((last_run_end - 3) as u32, last_run_end as u32));
-    let last = LastCaps {
-        whole: (last_pos as u32, last_pos as u32),
-        last_paren: cap1,
-        count: 1,
-        caps: [cap1, None, None, None, None, None, None, None, None],
-    };
+    let cap1 = ((last_run_end - 3) as u32, last_run_end as u32);
     let work = (len + buf.len).max(1) as u32;
-    RunOutcome::Hit {
+    RunOutcome::HitOneCap {
         charge: FuelCharge::Native(work),
-        last,
+        whole: (last_pos as u32, last_pos as u32),
+        cap1,
+        known_ascii,
+    }
+}
+
+/// Scans and copies global `/\s+/g` replacements in one pass without per-run `ReplaceBuf::push`.
+/// Callers guarantee verified ASCII input, `tpl.len() <= 1`, and `in_bytes.len() <= FLAT_MAX`.
+fn run_space_run_global(
+    in_bytes: &[u8],
+    repl: Option<u8>,
+    known_ascii: bool,
+    buf: &mut ReplaceBuf,
+) -> RunOutcome {
+    let len = in_bytes.len();
+    if len <= buf.stack.len() {
+        let dst = &mut buf.stack[..len];
+        let (mut i, mut w) = (0usize, 0usize);
+        let mut matched = false;
+        let mut last_range = (0u32, 0u32);
+        while i < len && w < len {
+            let b = in_bytes[i];
+            if b > b' ' || !is_space(b) {
+                dst[w] = b;
+                w += 1;
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < len && is_space(in_bytes[i]) {
+                i += 1;
+            }
+            matched = true;
+            last_range = (start as u32, i as u32);
+            if let Some(byte) = repl {
+                dst[w] = byte;
+                w += 1;
+            }
+        }
+        if !matched {
+            return RunOutcome::Miss(FuelCharge::Native(len.max(1) as u32));
+        }
+        buf.len = w;
+        let work = (len + w).max(1) as u32;
+        return RunOutcome::HitSimple {
+            charge: FuelCharge::Native(work),
+            whole: last_range,
+            known_ascii,
+        };
+    }
+    let mut i = 0usize;
+    while i < len {
+        let b = in_bytes[i];
+        if b <= b' ' && is_space(b) {
+            break;
+        }
+        i += 1;
+    }
+    if i == len {
+        return RunOutcome::Miss(FuelCharge::Native(len.max(1) as u32));
+    }
+    if buf.heap.try_reserve_exact(len).is_err() {
+        return RunOutcome::Fallback;
+    }
+    buf.spilled = true;
+    buf.heap.extend_from_slice(&in_bytes[..i]);
+    let mut last_range = (0u32, 0u32);
+    while i < len {
+        let b = in_bytes[i];
+        if b > b' ' || !is_space(b) {
+            let seg = i;
+            i += 1;
+            while i < len {
+                let c = in_bytes[i];
+                if c <= b' ' && is_space(c) {
+                    break;
+                }
+                i += 1;
+            }
+            buf.heap.extend_from_slice(&in_bytes[seg..i]);
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < len && is_space(in_bytes[i]) {
+            i += 1;
+        }
+        last_range = (start as u32, i as u32);
+        if let Some(byte) = repl {
+            buf.heap.push(byte);
+        }
+    }
+    buf.len = buf.heap.len();
+    let work = (len + buf.len).max(1) as u32;
+    RunOutcome::HitSimple {
+        charge: FuelCharge::Native(work),
+        whole: last_range,
         known_ascii,
     }
 }
@@ -246,6 +347,13 @@ fn run_fast_class(
     if !input_ascii && !fast.supports_latin1() {
         return RunOutcome::Fallback;
     }
+    if matches!(fast, FastAsciiClass::SpaceRun)
+        && global
+        && tpl.len() <= 1
+        && in_bytes.len() <= FLAT_MAX
+    {
+        return run_space_run_global(in_bytes, tpl.first().copied(), tpl_ascii, buf);
+    }
     let (mut from, mut copied, mut matched) = (0usize, 0usize, false);
     let mut last_range = (0u32, 0u32);
     loop {
@@ -269,14 +377,10 @@ fn run_fast_class(
     if !buf.push(&in_bytes[copied..]) {
         return RunOutcome::Fallback;
     }
-    let last = LastCaps {
-        whole: last_range,
-        ..LastCaps::default()
-    };
     let work = (in_bytes.len() + buf.len).max(1) as u32;
-    RunOutcome::Hit {
+    RunOutcome::HitSimple {
         charge: FuelCharge::Native(work),
-        last,
+        whole: last_range,
         known_ascii: input_ascii && tpl_ascii,
     }
 }
@@ -318,6 +422,7 @@ fn run_regress_ascii(
     rem_val: u64,
     scratch: &mut regress::MatchScratch,
     buf: &mut ReplaceBuf,
+    out_caps: &mut Option<LastCaps>,
     known_ascii: bool,
 ) -> RunOutcome {
     let mut remaining = crate::vm::regex_budget_of(fuel_val, rem_val);
@@ -390,9 +495,16 @@ fn run_regress_ascii(
     if !buf.push(&in_bytes[copied..]) {
         return RunOutcome::Fallback;
     }
-    RunOutcome::Hit {
+    if last.count == 0 {
+        return RunOutcome::HitSimple {
+            charge: FuelCharge::Regex(total_used),
+            whole: last.whole,
+            known_ascii,
+        };
+    }
+    *out_caps = Some(last);
+    RunOutcome::HitCaps {
         charge: FuelCharge::Regex(total_used),
-        last,
         known_ascii,
     }
 }
@@ -413,6 +525,17 @@ fn charge_outcome(vm: &mut Vm, charge: FuelCharge, fuel_val: u64, rem_val: u64) 
     }
 }
 
+#[inline(always)]
+fn flat_latin1_with_ascii(strings: &StringArena, id: Sid) -> Option<(&[u8], bool)> {
+    if let Some(bytes) = strings.ascii_bytes(id) {
+        return Some((bytes, true));
+    }
+    match strings.text(id)? {
+        Text::Latin1(bytes) => Some((bytes, strings.is_ascii(id))),
+        Text::Utf16(_) | Text::Wide(_) => None,
+    }
+}
+
 fn replace_cached(
     vm: &mut Vm,
     compiled: CompiledHandle,
@@ -428,19 +551,19 @@ fn replace_cached(
     let global = flags_bits & Flags::GLOBAL != 0;
     let (fuel_val, rem_val) = (vm.fuel, vm.regex_work_remainder);
     let mut buf = ReplaceBuf::new();
+    let mut caps: Option<LastCaps> = None;
     let outcome = engine::with_cached_simple(
         &mut vm.heap,
         compiled,
         source,
         Flags(flags_bits),
         |heap, pat, scratch| {
-            let (Some(Text::Latin1(in_bytes)), Some(Text::Latin1(tpl_bytes))) =
-                (heap.strings.text(input), heap.strings.text(template))
-            else {
+            let (Some((in_bytes, input_ascii)), Some((tpl_bytes, tpl_ascii))) = (
+                flat_latin1_with_ascii(&heap.strings, input),
+                flat_latin1_with_ascii(&heap.strings, template),
+            ) else {
                 return RunOutcome::Fallback;
             };
-            let input_ascii = heap.strings.is_ascii(input);
-            let tpl_ascii = heap.strings.is_ascii(template);
             let tpl_has_dollar = tpl_bytes.contains(&b'$');
             if !tpl_has_dollar && let Some(fast) = pat.fast_ascii_ref() {
                 run_fast_class(
@@ -463,6 +586,7 @@ fn replace_cached(
                     rem_val,
                     scratch,
                     &mut buf,
+                    &mut caps,
                     tpl_ascii,
                 )
             } else {
@@ -470,8 +594,8 @@ fn replace_cached(
             }
         },
     );
-    let (charge, last, known_ascii) = match outcome {
-        None | Some(RunOutcome::Fallback) => return V::EMPTY,
+    match outcome {
+        None | Some(RunOutcome::Fallback) => V::EMPTY,
         Some(RunOutcome::Miss(charge)) => {
             if !charge_outcome(vm, charge, fuel_val, rem_val) {
                 return V::EMPTY;
@@ -479,30 +603,64 @@ fn replace_cached(
             if global && let Some((id, raw_li)) = live_rx {
                 plain::store_inline_li(vm, id, raw_li, 0);
             }
-            return sv(input);
+            sv(input)
         }
-        Some(RunOutcome::Hit {
+        Some(RunOutcome::HitSimple {
             charge,
-            last,
+            whole,
             known_ascii,
-        }) => (charge, last, known_ascii),
-    };
-    if !charge_outcome(vm, charge, fuel_val, rem_val) {
-        return V::EMPTY;
+        }) => {
+            if !charge_outcome(vm, charge, fuel_val, rem_val) {
+                return V::EMPTY;
+            }
+            if global && let Some((id, raw_li)) = live_rx {
+                plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            let result = buf.finish(&mut vm.heap.strings, known_ascii);
+            legacy::record_match_only(vm, input, whole.0, whole.1);
+            sv(result)
+        }
+        Some(RunOutcome::HitOneCap {
+            charge,
+            whole,
+            cap1,
+            known_ascii,
+        }) => {
+            if !charge_outcome(vm, charge, fuel_val, rem_val) {
+                return V::EMPTY;
+            }
+            if global && let Some((id, raw_li)) = live_rx {
+                plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            let result = buf.finish(&mut vm.heap.strings, known_ascii);
+            legacy::record_direct_captures(vm, input, whole, Some(cap1), 1, &[Some(cap1)]);
+            sv(result)
+        }
+        Some(RunOutcome::HitCaps {
+            charge,
+            known_ascii,
+        }) => {
+            let Some(last) = caps else {
+                return V::EMPTY;
+            };
+            if !charge_outcome(vm, charge, fuel_val, rem_val) {
+                return V::EMPTY;
+            }
+            if global && let Some((id, raw_li)) = live_rx {
+                plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            let result = buf.finish(&mut vm.heap.strings, known_ascii);
+            legacy::record_direct_captures(
+                vm,
+                input,
+                last.whole,
+                last.last_paren,
+                last.count,
+                &last.caps[..last.count.min(9)],
+            );
+            sv(result)
+        }
     }
-    if global && let Some((id, raw_li)) = live_rx {
-        plain::store_inline_li(vm, id, raw_li, 0);
-    }
-    let result = buf.finish(&mut vm.heap.strings, known_ascii);
-    legacy::record_direct_captures(
-        vm,
-        input,
-        last.whole,
-        last.last_paren,
-        last.count,
-        &last.caps[..last.count.min(9)],
-    );
-    sv(result)
 }
 
 pub(super) fn replace_cached_direct(
@@ -770,5 +928,42 @@ mod tests {
             engine.realm_mut().vm.reset_fuel(u64::MAX);
             assert_eq!(engine.eval_script("RegExp.$1").expect("statics"), "q");
         }
+    }
+
+    #[test]
+    fn space_run_single_pass_edge_cases() {
+        let script = r##"(() => {
+            const text = "Contact ann@example.com or +1 (555) 010-9999 before 2024-03-15.";
+            const bench = text.replace(/\s+/g, " ");
+            const bench_last = RegExp.lastMatch;
+            const bench_right = RegExp.rightContext;
+            const checks = [
+                [bench, text],
+                [bench_last, " "],
+                [bench_right, "2024-03-15."],
+                ["".replace(/\s+/g, " "), ""],
+                ["nospaces".replace(/\s+/g, " "), "nospaces"],
+                ["   ".replace(/\s+/g, " "), " "],
+                ["   ".replace(/\s+/g, ""), ""],
+                ["a\t\n\x0b\x0c\r b  c".replace(/\s+/g, " "), "a b c"],
+                ["a\x00\x08\x0e\x1fb c".replace(/\s+/g, "_"), "a\x00\x08\x0e\x1fb_c"],
+                ["a\u00a0b  c".replace(/\s+/g, "_"), "a_b_c"],
+                ["a  b".replace(/\s+/g, "\u00e9"), "a\u00e9b"],
+                ["a  b  c".replace(/\s+/, " "), "a b  c"],
+                ["a  b".replace(/\s+/g, "--"), "a--b"],
+                [("word   ".repeat(20)).replace(/\s+/g, " "), "word ".repeat(20)],
+                [("a" + " ".repeat(80) + "b").replace(/\s+/g, " "), "a b"],
+            ];
+            const tabs = "a\t\n\x0b\x0c\r b  c".replace(/\s+/g, " ");
+            checks.push([RegExp.lastMatch, "  "]);
+            const r = /\s+/g;
+            r.lastIndex = 99;
+            checks.push(["a b".replace(r, " ") + ":" + r.lastIndex, "a b:0"]);
+            r.lastIndex = 99;
+            checks.push(["ab".replace(r, " ") + ":" + r.lastIndex, "ab:0"]);
+            return checks.every(([a, b]) => a === b) + ":" + tabs;
+        })()"##;
+        assert_eq!(crate::eval_fresh(script).expect("fresh"), "true:a b c");
+        assert_eq!(eval_finite(script), "true:a b c");
     }
 }
