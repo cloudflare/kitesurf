@@ -521,6 +521,9 @@ impl<'a> Compiler<'a> {
         if self.try_emit_regexp_replace_lit(base, atom, arg_ids, span)? {
             return Ok(());
         }
+        if self.try_emit_regexp_search_lit(base, atom, arg_ids, span)? {
+            return Ok(());
+        }
         self.emit_method_call_from_receiver(base, atom, arg_ids, span)
     }
 
@@ -593,6 +596,32 @@ impl<'a> Compiler<'a> {
         debug_assert_eq!(repl_reg, base + 3);
         self.compile_expr_to(arg_ids[1], repl_reg)?;
         let arg0 = u16::from(base) | (u16::from(REGEXP_REPLACE_LIT) << 8);
+        let payload = u32::from(pat) | (u32::from(flags.0) << 16);
+        self.emit_ext(ExtOp::NewRegExp, arg0, payload, span);
+        Ok(true)
+    }
+
+    fn try_emit_regexp_search_lit(
+        &mut self,
+        base: u8,
+        atom: Atom,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.atoms.resolve(atom) != Some("search") || arg_ids.len() != 1 {
+            return Ok(false);
+        }
+        let object = crate::compiler::expr::unwrap_paren(self.arena, arg_ids[0]);
+        if !matches!(self.arena.expr(object).kind, ExprKind::RegExp { .. }) {
+            return Ok(false);
+        }
+        let Some((pat, flags)) = self.regexp_literal_const(object)? else {
+            return Ok(false);
+        };
+        self.emit_atom_get(base, base + 1, atom, true, span)?;
+        let rx_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(rx_reg, base + 2);
+        let arg0 = u16::from(base) | (u16::from(REGEXP_SEARCH_LIT) << 8);
         let payload = u32::from(pat) | (u32::from(flags.0) << 16);
         self.emit_ext(ExtOp::NewRegExp, arg0, payload, span);
         Ok(true)

@@ -51,7 +51,11 @@ pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
         return Value::EMPTY;
     };
     let Some((w0, w1, len)) = data.short_words() else {
-        return Value::EMPTY;
+        return if data.is_ascii() {
+            string_ops::case_flat_ascii_shortcut(vm, id, to_upper)
+        } else {
+            Value::EMPTY
+        };
     };
     if !vm.try_charge_work(u32::from(len)) {
         return Value::EMPTY;

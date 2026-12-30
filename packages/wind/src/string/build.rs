@@ -887,7 +887,7 @@ impl StringArena {
     }
 
     /// Takes ownership of an ASCII `Vec<u8>` longer than `SHORT` without rescanning `is_ascii`.
-    /// Converts directly to `AsciiLong` so longer case-map and replace results avoid copies.
+    /// Converts directly to `AsciiLong` so `eval` can promote long strings into shared source text.
     pub(crate) fn adopt_ascii(&mut self, bytes: Vec<u8>) -> StringId {
         debug_assert!(bytes.len() > SHORT && bytes.is_ascii());
         let data = match String::from_utf8(bytes) {
@@ -925,6 +925,22 @@ impl StringArena {
                 return Some(self.finish_short_buf(&buf, len));
             }
         }
+        if value.is_f64() {
+            let mut buf = [0u8; 25];
+            let len =
+                crate::builtins::number_ops::format_f64_ecma(value.as_f64_unchecked(), &mut buf);
+            if len == 1 {
+                return Some(StringId(u32::from(buf[0]) + 1));
+            }
+            if len <= SHORT {
+                let short = [
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+                    buf[10], buf[11],
+                ];
+                return Some(self.alloc_short_inline(short, len as u8));
+            }
+            return Some(self.alloc_long_ascii_slice(&buf[..len]));
+        }
         if let Some(flag) = value.as_bool() {
             return Some(self.intern_short_key(if flag { KEY_TRUE } else { KEY_FALSE }));
         }
@@ -932,6 +948,14 @@ impl StringArena {
             return Some(self.intern_short_key(KEY_NULL));
         }
         chunks::with_primitive_text(value, |text| self.intern_known_ascii(text))
+    }
+
+    /// Outlines the long-float copy so `primitive_text` keeps no `Box` drop glue inline.
+    /// Floats longer than 12 bytes are rare enough that the call overhead is negligible.
+    #[cold]
+    #[inline(never)]
+    fn alloc_long_ascii_slice(&mut self, bytes: &[u8]) -> StringId {
+        self.alloc_latin1_inline(Box::from(bytes), true)
     }
 
     pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {

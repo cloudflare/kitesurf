@@ -113,6 +113,7 @@ pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     memchr::memrchr(needle, haystack)
 }
 /// SWAR first-and-last-byte substring filter (Wojciech Mula's 8-way scan).
+#[inline]
 fn find_bytes_swar(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     let n = needle.len();
     if n == 0 {
@@ -127,25 +128,60 @@ fn find_bytes_swar(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     }
     let (first, last) = (needle[0], needle[n - 1]);
     let mid = &needle[1..n - 1];
-    let mut i = start;
-    while i + WORD_BYTES - 1 <= max_start {
-        let w_first = load_u64(&hay[i..i + WORD_BYTES]);
-        let w_last = load_u64(&hay[i + n - 1..i + n - 1 + WORD_BYTES]);
-        let mut m = eq_mask(w_first, first) & eq_mask(w_last, last);
+    let first_slice = &hay[start..=max_start];
+    let last_slice = &hay[start + n - 1..=max_start + n - 1];
+    let first_splat = u64::from(first) * ONES;
+    let last_splat = u64::from(last) * ONES;
+    let mut offset = start;
+    for (fc, lc) in first_slice
+        .chunks_exact(WORD_BYTES)
+        .zip(last_slice.chunks_exact(WORD_BYTES))
+    {
+        let wf = load_u64(fc);
+        let wl = load_u64(lc);
+        let xf = wf ^ first_splat;
+        let xl = wl ^ last_splat;
+        let mut m = !((xf & LOW_SEVEN).wrapping_add(LOW_SEVEN) | xf)
+            & !((xl & LOW_SEVEN).wrapping_add(LOW_SEVEN) | xl)
+            & HIGH_BITS;
         while m != 0 {
             let lane = (m.trailing_zeros() >> 3) as usize;
-            if &hay[i + lane + 1..i + lane + n - 1] == mid {
-                return Some(i + lane);
+            let i = offset + lane;
+            if n == 2 {
+                return Some(i);
             }
-            m &= !(0x80u64 << (lane * 8));
+            let matched = match n {
+                3 => hay[i + 1] == needle[1],
+                4 => hay[i + 1] == needle[1] && hay[i + 2] == needle[2],
+                _ => &hay[i + 1..i + n - 1] == mid,
+            };
+            if matched {
+                return Some(i);
+            }
+            m &= m - 1;
         }
-        i += WORD_BYTES;
+        offset += WORD_BYTES;
     }
-    while i <= max_start {
-        if hay[i] == first && hay[i + n - 1] == last && &hay[i + 1..i + n - 1] == mid {
-            return Some(i);
+    while offset <= max_start {
+        let matched = match n {
+            2 => hay[offset] == first && hay[offset + 1] == last,
+            3 => hay[offset] == first && hay[offset + 2] == last && hay[offset + 1] == needle[1],
+            4 => {
+                hay[offset] == first
+                    && hay[offset + 3] == last
+                    && hay[offset + 1] == needle[1]
+                    && hay[offset + 2] == needle[2]
+            }
+            _ => {
+                hay[offset] == first
+                    && hay[offset + n - 1] == last
+                    && &hay[offset + 1..offset + n - 1] == mid
+            }
+        };
+        if matched {
+            return Some(offset);
         }
-        i += 1;
+        offset += 1;
     }
     None
 }
@@ -155,6 +191,15 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         [byte] => find_byte(haystack, *byte),
         _ => super::string::search::find_bytes_rare(haystack, needle),
     }
+}
+/// Finds `needle` in short haystacks via SWAR without rare-byte ranking or `SmallVec`.
+/// Longer haystacks delegate to `find_bytes` so SIMD `memchr`/`memmem` still wins there.
+#[inline]
+pub(crate) fn find_bytes_short(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if haystack.len() <= 256 {
+        return find_bytes_swar(haystack, needle, 0);
+    }
+    find_bytes(haystack, needle)
 }
 pub fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
@@ -587,6 +632,35 @@ pub fn trim_start(heap: &mut Heap, id: StringId) -> StringId {
 pub fn trim_end(heap: &mut Heap, id: StringId) -> StringId {
     trim_impl(heap, id, false, true)
 }
+/// Maps ASCII bytes into `dst` in one SWAR pass and reports whether any byte changed.
+/// Keeping the scan and write together avoids a second pass over long flat strings.
+fn case_ascii_swar_into(src: &[u8], dst: &mut [u8], to_upper: bool) -> bool {
+    debug_assert_eq!(src.len(), dst.len());
+    let (lo, hi) = if to_upper { (b'a', b'z') } else { (b'A', b'Z') };
+    let lo_splat = u64::from(lo) * ONES;
+    let hi_splat = u64::from(hi + 1) * ONES;
+    let full = src.len() / WORD_BYTES * WORD_BYTES;
+    let mut any = 0u64;
+    for (chunk, out) in src[..full]
+        .chunks_exact(WORD_BYTES)
+        .zip(dst[..full].chunks_exact_mut(WORD_BYTES))
+    {
+        let word = load_u64(chunk);
+        let mask = (word | HIGH_BITS).wrapping_sub(lo_splat)
+            & !(word | HIGH_BITS).wrapping_sub(hi_splat)
+            & HIGH_BITS;
+        any |= mask;
+        out.copy_from_slice(&(word ^ (mask >> 2)).to_le_bytes());
+    }
+    let mut changed = any != 0;
+    for (src, dst) in src[full..].iter().zip(&mut dst[full..]) {
+        let hit = (*src >= lo) & (*src <= hi);
+        *dst = if hit { *src ^ 0x20 } else { *src };
+        changed |= hit;
+    }
+    changed
+}
+
 /// Maps short ASCII text into a stack buffer in one pass without heap allocation.
 /// Returns `None` for non-ASCII or long text, and `Some(None)` when nothing changes.
 #[inline]
@@ -609,6 +683,88 @@ pub(crate) fn case_ascii_short(
         changed |= hit;
     }
     Some(changed.then_some((out, bytes.len() as u8)))
+}
+
+/// Maps flat ASCII strings up to 256 bytes in one SWAR pass without leaving the shortcut.
+/// Longer, non-ASCII, over-limit, or fuel-exhausted calls return `Value::EMPTY` for the slow path.
+#[inline(never)]
+pub(crate) fn case_flat_ascii_shortcut(
+    vm: &mut crate::vm::Vm,
+    id: StringId,
+    to_upper: bool,
+) -> crate::value::Value {
+    let mut buf = [0u8; 64];
+    let len = {
+        let Some(slice) = vm.heap.strings.fast_ascii_bytes(id) else {
+            return crate::value::Value::EMPTY;
+        };
+        let bytes = slice.as_bytes();
+        let len = bytes.len();
+        if len > 256 || len > vm.heap.strings.max_string_units() as usize {
+            return crate::value::Value::EMPTY;
+        }
+        if len <= buf.len() && !case_ascii_swar_into(bytes, &mut buf[..len], to_upper) {
+            return if vm.try_charge_work(len as u32) {
+                crate::value::Value::from_string(id)
+            } else {
+                crate::value::Value::EMPTY
+            };
+        }
+        len
+    };
+    if len > buf.len() {
+        return case_flat_ascii_medium(vm, id, to_upper);
+    }
+    if !vm.try_charge_work(len as u32) {
+        return crate::value::Value::EMPTY;
+    }
+    if len <= SHORT_ASCII {
+        let mut short = [0u8; SHORT_ASCII];
+        short[..len].copy_from_slice(&buf[..len]);
+        return crate::value::Value::from_string(
+            vm.heap.strings.alloc_short_ascii(short, len as u8),
+        );
+    }
+    let out = vm
+        .heap
+        .strings
+        .alloc_latin1_inline(alloc::boxed::Box::from(&buf[..len]), true);
+    crate::value::Value::from_string(out)
+}
+
+#[inline(never)]
+fn case_flat_ascii_medium(
+    vm: &mut crate::vm::Vm,
+    id: StringId,
+    to_upper: bool,
+) -> crate::value::Value {
+    let mut buf = [0u8; 256];
+    let len = {
+        let Some(slice) = vm.heap.strings.fast_ascii_bytes(id) else {
+            return crate::value::Value::EMPTY;
+        };
+        let bytes = slice.as_bytes();
+        let len = bytes.len();
+        if len > buf.len() || len > vm.heap.strings.max_string_units() as usize {
+            return crate::value::Value::EMPTY;
+        }
+        if !case_ascii_swar_into(bytes, &mut buf[..len], to_upper) {
+            return if vm.try_charge_work(len as u32) {
+                crate::value::Value::from_string(id)
+            } else {
+                crate::value::Value::EMPTY
+            };
+        }
+        len
+    };
+    if !vm.try_charge_work(len as u32) {
+        return crate::value::Value::EMPTY;
+    }
+    let out = vm
+        .heap
+        .strings
+        .alloc_latin1_inline(alloc::boxed::Box::from(&buf[..len]), true);
+    crate::value::Value::from_string(out)
 }
 
 /// Whether one Latin-1 byte changes case, or `None` when its mapping leaves Latin-1.

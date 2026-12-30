@@ -491,12 +491,14 @@ impl StringArena {
     #[inline(always)]
     pub(crate) fn ascii_fast_char(&self, id: StringId, index: u32) -> Option<StringId> {
         let idx = index as usize;
-        let byte = match self.get(id)? {
+        let data = self.get(id)?;
+        let byte = match data {
             JsStringData::AsciiShort { hi, bytes, .. } => {
                 let len = usize::from(*hi >> 4);
                 *bytes.get(idx).filter(|_| idx < len)?
             }
             JsStringData::AsciiLong { text, .. } => *text.as_bytes().get(idx)?,
+            JsStringData::Latin1 { bytes, .. } if data.is_ascii() => *bytes.get(idx)?,
             _ => return None,
         };
         debug_assert!(byte < 128);

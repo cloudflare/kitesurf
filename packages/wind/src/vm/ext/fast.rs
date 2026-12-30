@@ -10,7 +10,7 @@ use core::num::NonZeroI32;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, decode_bx,
+    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_SEARCH_LIT, REGEXP_TEST_LIT, decode_bx,
 };
 use crate::heap::{
     CompiledHandle, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED,
@@ -556,6 +556,27 @@ fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool
             return false;
         };
         let result = crate::builtins::regexp::test_literal_direct(vm, source, flags_bits, input);
+        if result.is_empty() {
+            return false;
+        }
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = result;
+        }
+        return true;
+    }
+    if mode == REGEXP_SEARCH_LIT {
+        let callee = reg_at(vm, base + usize::from(dst));
+        let recv = reg_at(vm, base + usize::from(dst) + 1);
+        let Some(input) = recv.as_string() else {
+            return false;
+        };
+        let Some(callee_id) = callee.as_object() else {
+            return false;
+        };
+        if vm.intrinsics.string_search != Some(callee_id) {
+            return false;
+        }
+        let result = crate::builtins::regexp::search_literal_direct(vm, source, flags_bits, input);
         if result.is_empty() {
             return false;
         }

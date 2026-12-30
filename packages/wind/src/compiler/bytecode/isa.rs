@@ -511,6 +511,9 @@ pub(crate) const REGEXP_REPLACE_LIT: u8 = 1;
 /// High byte of `ExtOp::NewRegExp` for `/lit/flags.test(inert)`.
 /// `ext::fast_step` writes the result without allocating a `RegExp`.
 pub(crate) const REGEXP_TEST_LIT: u8 = 2;
+/// High byte of `ExtOp::NewRegExp` for `x.search(/lit/flags)`.
+/// `ext::fast_step` writes the match index without allocating a `RegExp`.
+pub(crate) const REGEXP_SEARCH_LIT: u8 = 3;
 /// High byte of `ExtOp::RestParams` to materialize a kept rest array on demand.
 /// `run_u32` skips it once the destination register already holds an object.
 pub(crate) const REST_MATERIALIZE: u8 = 0xFE;

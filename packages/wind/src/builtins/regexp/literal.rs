@@ -572,6 +572,70 @@ pub(crate) fn replace_literal_direct(
     super::fast_replace::replace_cached_direct(vm, source, flags_bits, input, template)
 }
 
+/// Searches plain ASCII literals directly without allocating a `RegExp` or entering regress.
+/// Misses and overrides return `Value::EMPTY` so the full path records captures and statics.
+#[inline(never)]
+pub(crate) fn search_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, input: Sid) -> V {
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::SEARCH) {
+        return V::EMPTY;
+    }
+    if flags_bits & (Flags::IGNORE_CASE | Flags::STICKY) == 0
+        && may_be_ascii_literal(&vm.heap.strings, source)
+    {
+        let mut pat_buf = [0u8; 32];
+        let (found, hay_len, pat_len) = {
+            let Some(Text::Latin1(pat_raw)) = vm.heap.strings.text(source) else {
+                return V::EMPTY;
+            };
+            let Some(pat) = decode_ascii_literal(pat_raw, &mut pat_buf) else {
+                return V::EMPTY;
+            };
+            let Some(hay) = vm.heap.strings.fast_ascii_bytes(input) else {
+                return V::EMPTY;
+            };
+            let hay = hay.as_bytes();
+            let hay_len = hay.len();
+            let pat_len = pat.len();
+            let found = crate::builtins::string_ops::find_bytes_short(hay, pat);
+            (found, hay_len, pat_len)
+        };
+        if !vm.try_charge_work(hay_len.max(1) as u32) {
+            return V::EMPTY;
+        }
+        if let Some(at) = found {
+            legacy::record_match_only(vm, input, at as u32, (at + pat_len) as u32);
+            return V::from_i32(at as i32);
+        }
+        return V::from_i32(-1);
+    }
+    let handle = engine::lookup_handle_u64(vm, source, Flags(flags_bits));
+    if handle == 0 {
+        return V::EMPTY;
+    }
+    let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
+        return V::EMPTY;
+    };
+    let res =
+        engine::exec_ascii_cached(handle, text, 0, &mut vm.fuel, &mut vm.regex_work_remainder);
+    if res == engine::ASCII_FALLBACK
+        || res == engine::ASCII_HANDLE_MISS
+        || res == engine::ASCII_EXHAUSTED
+    {
+        return V::EMPTY;
+    }
+    if res == engine::ASCII_NO_MATCH {
+        return V::from_i32(-1);
+    }
+    if res & engine::ASCII_HAS_CAPTURES != 0 {
+        return V::EMPTY;
+    }
+    let start = res as u32;
+    let end = (res >> 32) as u32;
+    legacy::record_match_only(vm, input, start, end);
+    num(start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +957,137 @@ mod tests {
         assert_eq!(
             crate::eval_fresh(source).expect("global literal replace"),
             expected
+        );
+    }
+
+    #[test]
+    fn search_literal_direct_guards_statics_and_evaluation_order() {
+        let source = r#"(() => {
+            const out = [];
+            out.push("the fox".search(/fox/));
+            out.push("the cat".search(/fox/));
+            out.push("the fox".search((/fox/)));
+            out.push("fox fox".search(/fox/g));
+            out.push("x\nfox".search(/fox/m));
+            out.push("a\nfox".search(/fox/s));
+            out.push("a fox".search(/fox/u));
+            out.push("a fox".search(/fox/d));
+            out.push("The FOX".search(/fox/i));
+            out.push("the fox".search(/fox/y) + ":" + "fox".search(/fox/y));
+            out.push("xa.b".search(/a\.b/));
+            out.push("xaXb".search(/a\.b/));
+            out.push("fox".search(/(o)(x)/) + ":" + RegExp.$1 + RegExp.$2);
+            "a fox b".search(/fox/);
+            const hitStatics = [RegExp.lastMatch, RegExp.leftContext,
+                RegExp.rightContext, RegExp.input].join(",");
+            const missIndex = "nothing".search(/fox/);
+            const missStatics = [RegExp.lastMatch, RegExp.leftContext,
+                RegExp.rightContext, RegExp.input].join(",");
+            out.push(missIndex + ":" + (hitStatics === missStatics) + ":" + hitStatics);
+            const origSearch = String.prototype.search;
+            const seen = [];
+            String.prototype.search = function(rx) {
+                seen.push(rx);
+                return 100 + this.length;
+            };
+            const patched1 = "a fox".search(/fox/);
+            const patched2 = "a fox".search(/fox/);
+            String.prototype.search = origSearch;
+            out.push(patched1 + ":" + patched2 + ":" + seen.length + ":"
+                + (seen[0] instanceof RegExp) + ":" + (seen[0] !== seen[1]));
+            const origSym = RegExp.prototype[Symbol.search];
+            const symSeen = [];
+            RegExp.prototype[Symbol.search] = function(s) {
+                symSeen.push(this);
+                return origSym.call(this, s);
+            };
+            const sym1 = "a fox".search(/fox/);
+            const sym2 = "a fox".search(/fox/);
+            RegExp.prototype[Symbol.search] = origSym;
+            out.push(sym1 + ":" + sym2 + ":" + symSeen.length + ":"
+                + (symSeen[0] !== symSeen[1]));
+            const origExec = RegExp.prototype.exec;
+            const execSeen = [];
+            RegExp.prototype.exec = function(s) {
+                execSeen.push(this);
+                return origExec.call(this, s);
+            };
+            const ex1 = "a fox".search(/fox/);
+            const ex2 = "a fox".search(/fox/);
+            RegExp.prototype.exec = origExec;
+            out.push(ex1 + ":" + ex2 + ":" + execSeen.length + ":"
+                + (execSeen[0] !== execSeen[1]));
+            const log = [];
+            const obj = { get search() {
+                log.push("get");
+                return function(rx) {
+                    log.push("call:" + (rx instanceof RegExp));
+                    return 42;
+                };
+            } };
+            const objRes = obj.search(/a/);
+            out.push(objRes + ":" + log.join(","));
+            const searchDesc = Object.getOwnPropertyDescriptor(String.prototype, "search");
+            let getterCount = 0;
+            Object.defineProperty(String.prototype, "search", {
+                configurable: true,
+                get() {
+                    getterCount++;
+                    return searchDesc.value;
+                },
+            });
+            const getterRes = "a fox".search(/fox/);
+            Object.defineProperty(String.prototype, "search", searchDesc);
+            out.push(getterRes + ":" + getterCount);
+            let nullErr = "";
+            try { null.search(/a/); } catch (e) { nullErr = e.name; }
+            out.push(nullErr);
+            return out.join(" | ");
+        })()"#;
+        let expected = concat!(
+            "4 | -1 | 4 | 0 | 2 | 2 | 2 | 2 | 4 | -1:0 | 1 | -1 | 1:ox | ",
+            "-1:true:fox,a , b,a fox b | 105:105:2:true:true | 2:2:2:true | ",
+            "2:2:2:true | 42:get,call:true | 2:1 | TypeError"
+        );
+        assert_eq!(
+            crate::eval_fresh(source).expect("search_literal_direct"),
+            expected
+        );
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"function spin(n) {
+                    let t = 0;
+                    const s = "0123456789fox";
+                    for (let i = 0; i < n; i++) t += s.search(/fox/);
+                    return t;
+                } spin(3);"#,
+            )
+            .expect("warm");
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            assert_eq!(engine.eval_script("spin(10)").expect("spin"), "100");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
+        let big = "a".repeat(10_000);
+        engine
+            .eval_script(&alloc::format!(
+                r#"var big = "{}fox"; /(q)(r)/.exec("qr");"#,
+                big
+            ))
+            .expect("fuel setup");
+        engine.realm_mut().vm.reset_fuel(50);
+        let error = engine
+            .eval_script(r#"big.search(/fox/)"#)
+            .expect_err("fuel");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine
+                .eval_script("RegExp.lastMatch + ':' + RegExp.$1")
+                .expect("statics"),
+            "qr:q"
         );
     }
 }

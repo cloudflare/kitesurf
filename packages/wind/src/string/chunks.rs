@@ -513,8 +513,10 @@ pub(super) fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T
         return Some(read(int_digits(int, 10, &mut [0; INT_DIGITS])));
     }
     if value.is_f64() {
-        let mut buffer = ryu_js::Buffer::new();
-        return Some(read(buffer.format(value.as_f64_unchecked()).as_bytes()));
+        let mut buffer = [0u8; 25];
+        let len =
+            crate::builtins::number_ops::format_f64_ecma(value.as_f64_unchecked(), &mut buffer);
+        return Some(read(&buffer[..len]));
     }
     let text: &[u8] = match value.as_bool() {
         Some(true) => b"true",

@@ -90,6 +90,27 @@ fn flat_latin1(strings: &StringArena, id: StringId) -> Option<&[u8]> {
     }
 }
 
+/// Returns flat Latin-1 bytes and their ASCII trait in one arena lookup.
+/// Avoids re-fetching the string header when assembling the replacement buffer.
+#[inline(always)]
+fn flat_latin1_ascii(strings: &StringArena, id: StringId) -> Option<(&[u8], bool)> {
+    if !id.is_gc_managed() {
+        let Text::Latin1(bytes) = strings.text(id)? else {
+            return None;
+        };
+        return Some((bytes, true));
+    }
+    let data = strings.get(id)?;
+    let ascii = data.is_ascii();
+    let bytes = match data {
+        JsStringData::AsciiShort { hi, bytes, .. } => &bytes[..usize::from(*hi >> 4)],
+        JsStringData::AsciiLong { text, .. } => text.as_bytes(),
+        JsStringData::Latin1 { bytes, .. } => bytes.as_ref(),
+        _ => return None,
+    };
+    Some((bytes, ascii))
+}
+
 /// Replaces the first match for flat Latin-1 inputs with no `$` in the replacement.
 /// Short ASCII writes directly into a free arena slot; long outputs route out of line.
 #[inline]
@@ -127,9 +148,9 @@ pub(crate) fn replace_first(
         out[at] = repl;
         return Some((strings.alloc_short_inline(out, len as u8), work));
     }
-    let input = flat_latin1(strings, input_id)?;
+    let (input, input_ascii) = flat_latin1_ascii(strings, input_id)?;
     let needle = flat_latin1(strings, search)?;
-    let with = flat_latin1(strings, template)?;
+    let (with, with_ascii) = flat_latin1_ascii(strings, template)?;
     if with.contains(&(DOLLAR as u8)) {
         return None;
     }
@@ -151,7 +172,7 @@ pub(crate) fn replace_first(
             at
         }
     } else {
-        let Some(at) = string_ops::find_bytes(input, needle) else {
+        let Some(at) = string_ops::find_bytes_short(input, needle) else {
             return Some((input_id, input.len() as u64));
         };
         at
@@ -165,7 +186,7 @@ pub(crate) fn replace_first(
     if out_len == 0 {
         return Some((StringId::EMPTY, work));
     }
-    let both_ascii = strings.is_ascii(input_id) && strings.is_ascii(template);
+    let both_ascii = input_ascii && with_ascii;
     if out_len <= SHORT_ASCII && both_ascii {
         let mut buf = [0u8; SHORT_ASCII];
         buf[..at].copy_from_slice(&input[..at]);
@@ -175,6 +196,25 @@ pub(crate) fn replace_first(
             return Some((StringId(u32::from(buf[0]) + 1), work));
         }
         return Some((strings.alloc_short_inline(buf, out_len as u8), work));
+    }
+    if out_len <= 256 {
+        let boxed = if out_len == input.len() {
+            let mut out = alloc::boxed::Box::<[u8]>::from(input);
+            out[at..tail].copy_from_slice(with);
+            out
+        } else {
+            let mut out = Vec::with_capacity(out_len);
+            out.extend_from_slice(&input[..at]);
+            out.extend_from_slice(with);
+            out.extend_from_slice(&input[tail..]);
+            out.into_boxed_slice()
+        };
+        let result = if both_ascii {
+            strings.alloc_latin1_inline(boxed, true)
+        } else {
+            strings.intern_latin1(&boxed)
+        };
+        return Some((result, work));
     }
     let result = replace_first_long(strings, input_id, template, at, tail, out_len, both_ascii)?;
     Some((result, work))
