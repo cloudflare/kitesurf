@@ -16,6 +16,7 @@ use crate::value::{ShapeId, StringId, Value};
 
 use super::super::super::fast_ops::{pop_array_element, push_array_element};
 use super::super::super::packed::Packed;
+use super::super::rounds::Method;
 use super::super::super::{Vm, plain_object};
 use super::{
     SHORTCUT_DIRECT, SHORTCUT_MAP, Shortcut, bool_value, number, object_payload_of, payload_of,
@@ -747,6 +748,24 @@ pub(in crate::vm::call) fn run_hot(
             );
             done_or_fallback(Value(bits))
         }
+        Shortcut(75) | Shortcut(76) => {
+            if argc < 1 {
+                return HotOutcome::Rest;
+            }
+            let Some((this, callback)) = read_this_arg1(vm, window, argc) else {
+                return HotOutcome::Rest;
+            };
+            let is_map = sc == Shortcut::round(Method::FOR_EACH_ENTRY).0;
+            if crate::builtins::collections::empty_foreach_shortcut(vm, this, callback, is_map) {
+                HotOutcome::Done(Packed::from_bits(Value::UNDEFINED.to_bits()))
+            } else {
+                HotOutcome::Rest
+            }
+        }
+        Shortcut(110) => match crate::vm::array_from_collection_shortcut(vm, window, argc) {
+            Some(array) => HotOutcome::Done(Packed::from_bits(array.to_bits())),
+            None => HotOutcome::Rest,
+        },
         _ => HotOutcome::Rest,
     }
 }
@@ -900,6 +919,38 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             crate::builtins::function::bind_plain_closure(vm, window, argc, this, first, second)
+        }
+        Shortcut::MAP_KEYS_ITER | Shortcut::MAP_VALUES_ITER | Shortcut::MAP_ENTRIES_ITER => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::map_iterator_shortcut(
+                vm,
+                this,
+                sc - Shortcut::MAP_KEYS_ITER.0,
+            )
+        }
+        Shortcut::SET_VALUES_ITER | Shortcut::SET_ENTRIES_ITER => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::set_iterator_shortcut(
+                vm,
+                this,
+                sc - Shortcut::SET_VALUES_ITER.0,
+            )
+        }
+        Shortcut::MAP_ITER_NEXT => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::iter_next_shortcut(vm, this, true)
+        }
+        Shortcut::SET_ITER_NEXT => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::iter_next_shortcut(vm, this, false)
         }
         _ => Value::EMPTY,
     }

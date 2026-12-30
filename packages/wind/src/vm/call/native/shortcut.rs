@@ -185,6 +185,13 @@ impl Shortcut {
     pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
     pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(0xD3);
     pub(in crate::vm::call) const BIND: Self = Self(0xD4);
+    pub(in crate::vm::call) const MAP_KEYS_ITER: Self = Self(0xD5);
+    pub(in crate::vm::call) const MAP_VALUES_ITER: Self = Self(0xD6);
+    pub(in crate::vm::call) const MAP_ENTRIES_ITER: Self = Self(0xD7);
+    pub(in crate::vm::call) const SET_VALUES_ITER: Self = Self(0xD8);
+    pub(in crate::vm::call) const SET_ENTRIES_ITER: Self = Self(0xD9);
+    pub(in crate::vm::call) const MAP_ITER_NEXT: Self = Self(0xDA);
+    pub(in crate::vm::call) const SET_ITER_NEXT: Self = Self(0xDB);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {

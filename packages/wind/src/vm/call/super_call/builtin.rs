@@ -11,9 +11,7 @@ use alloc::vec::Vec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::Entry;
 use crate::error::JsError;
-use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjHeader, ObjectKind};
-#[cfg(feature = "gc_zeal")]
-use crate::heap::SlabClass;
+use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, Vm, constructor_prototype};
@@ -258,12 +256,13 @@ fn construct_collection(
     argc: usize,
 ) -> Option<Value> {
     if argc == 0 || vm.regs.get(first).is_some_and(|v| v.is_nullish()) {
-        let kind = if tag == CTOR_KIND_MAP {
-            ObjectKind::Map
-        } else {
-            ObjectKind::Set
-        };
-        let id = alloc_empty_class0(vm, kind, ShapeId::EMPTY, proto);
+        if tag == CTOR_KIND_MAP {
+            let id = alloc_empty_class0(vm, ObjectKind::Map, ShapeId::EMPTY, proto);
+            return Some(Value::from_object(id));
+        }
+        let mut header = ObjHeader::new(ObjectKind::Set);
+        header.proto = proto;
+        let id = vm.rooted_alloc_object(SlabClass::Class1, header);
         return Some(Value::from_object(id));
     }
     None

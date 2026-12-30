@@ -78,9 +78,9 @@ fn every_shortcut_belongs_to_a_built_in() {
         .filter(|native| native.shortcut.0 != 0)
         .count();
     let named: usize = MARKS.iter().map(|(_, methods)| methods.len()).sum();
-    // Generator `next` has no entry in `MARKS`, and `BigInt` is removed from `native_objects`
-    // so `normalize_native_metadata` leaves its constructible flag intact.
-    assert_eq!(marked, named);
+    // Generator, Map, and Set iterator `next` sit outside `MARKS`, while `BigInt` is absent from
+    // `native_objects` so `normalize_native_metadata` leaves its constructible flag intact.
+    assert_eq!(marked, named + 2);
     let bigint = vm
         .atoms
         .find("BigInt")
@@ -92,6 +92,16 @@ fn every_shortcut_belongs_to_a_built_in() {
     let next = vm.intrinsics.generator.next.expect("next");
     let next = Native::find(vm, next).expect("built-in");
     assert_eq!(next.shortcut, Shortcut::NEXT);
+    let map_next = vm.intrinsics.map_iterator.next.expect("map next");
+    assert_eq!(
+        Native::find(vm, map_next).expect("built-in").shortcut,
+        Shortcut::MAP_ITER_NEXT
+    );
+    let set_next = vm.intrinsics.set_iterator.next.expect("set next");
+    assert_eq!(
+        Native::find(vm, set_next).expect("built-in").shortcut,
+        Shortcut::SET_ITER_NEXT
+    );
 }
 
 #[test]

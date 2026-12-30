@@ -10,8 +10,7 @@ use crate::builtins::collections_ops::{
     same_value_zero_parts,
 };
 use crate::heap::arena::BufferBytes;
-use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
-use crate::shape::DictObject;
+use crate::heap::{Arena, Entry, ObjectKind, OrderedTable};
 use crate::string::StringArena;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
@@ -538,16 +537,7 @@ fn collection_iterator_at(
     proto: Option<ObjectId>,
     kind: u32,
 ) -> Value {
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::DICT;
-    header.aux = vm.heap.dicts.alloc_raw(DictObject::new());
-    header.proto = proto;
-    header.aux_u32 = kind;
-    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
-    vm.heap.set_inline_value(id, 0, target);
-    vm.heap
-        .set_inline_value(id, 1, Value::from_number(cursor as f64));
-    Value::from_object(id)
+    super::alloc_collection_iterator(vm, target, Value::from_number(cursor as f64), proto, kind)
 }
 
 /// Creates a `Set` values iterator already positioned at `cursor`.
@@ -579,7 +569,10 @@ pub(crate) fn map_entries_pair_step(
 ) -> Option<Option<(Value, Value)>> {
     let id = iterator.as_object()?;
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.aux_u32 != super::weak::MAP_ENTRIES {
+    if header.kind != ObjectKind::Ordinary
+        || header.shape == ShapeId::DICT
+        || header.aux_u32 != super::weak::MAP_ENTRIES
+    {
         return None;
     }
     let Some(position) = vm.heap.inline_value(id, 1).as_f64() else {
@@ -590,6 +583,6 @@ pub(crate) fn map_entries_pair_step(
     let mut cursor = position as u64;
     let pair = next_entry(vm, payload, &mut cursor);
     let next = pair.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
-    vm.heap.set_inline_value(id, 1, next);
+    vm.heap.set_inline_primitive(id, 1, next);
     Some(pair)
 }

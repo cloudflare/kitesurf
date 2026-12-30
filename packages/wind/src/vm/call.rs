@@ -137,8 +137,8 @@ pub(crate) use accessor::{
 };
 pub(crate) use callback::{
     ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
-    collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, trivial_sub_comparator,
-    with_callback_dyn, with_microtask_drain,
+    collect_js_iterator, finish_invoked, map_js_iterator, replace_in_loop, sort_in_loop,
+    trivial_sub_comparator, with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use enter::{
     FastCall, ProtoMethodCall, push_call, push_closure_fast, push_fn_call_fast,

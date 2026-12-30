@@ -255,11 +255,11 @@ pub(crate) fn is_plain_map(vm: &mut Vm, id: ObjectId) -> bool {
 fn plain_map_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, u64)> {
     let header = vm.heap.header(id);
     let kind = header.aux_u32;
-    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT
+    if header.kind != ObjectKind::Ordinary
+        || Some(header.shape) != vm.intrinsics.collection_iterator_shape
         || header.proto != vm.intrinsics.map_iterator.proto
         || !(weak::MAP_KEYS..=weak::MAP_ENTRIES).contains(&kind)
         || !builtin::map_iter_self_intact(vm)
-        || !vm.heap.dicts.get_raw(header.aux).is_some_and(|d| d.is_empty())
     {
         return None;
     }
@@ -297,7 +297,7 @@ fn flatten_plain_map(
         };
         if !still_plain { return Ok(false); }
     }
-    if let Some(id) = iterator { vm.heap.set_inline_value(id, 1, Value::UNDEFINED); }
+    if let Some(id) = iterator { vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED); }
     let added = pairs.len();
     if added == 0 { return Ok(true); }
     reserve_spread(out, added)?;
@@ -312,14 +312,14 @@ fn flatten_plain_map(
 }
 
 #[rustfmt::skip]
-fn plain_set_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, Option<u64>)> {
+pub(crate) fn plain_set_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, Option<u64>)> {
     let header = vm.heap.header(id);
     let kind = header.aux_u32;
-    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT
+    if header.kind != ObjectKind::Ordinary
+        || Some(header.shape) != vm.intrinsics.collection_iterator_shape
         || header.proto != vm.intrinsics.set_iterator.proto
         || !(weak::SET_VALUES..=weak::SET_ENTRIES).contains(&kind)
         || !builtin::set_iter_self_intact(vm)
-        || !vm.heap.dicts.get_raw(header.aux).is_some_and(|d| d.is_empty())
     {
         return None;
     }
@@ -554,6 +554,115 @@ fn clone_plain_set_array(vm: &mut Vm, id: ObjectId) -> Result<Option<Value>, JsE
     Ok(Some(new_array(vm, kind)))
 }
 
+fn clone_plain_map_iter_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    kind: u32,
+) -> Result<Option<Value>, JsError> {
+    let payload = vm.heap.header(id).payload as u32;
+    let len = {
+        let Some(table) = vm.heap.maps.get_raw(payload) else {
+            return Ok(Some(new_array(vm, ElementsKind::Empty)));
+        };
+        let entries = table.entries();
+        if table.len() != entries.len()
+            || entries.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize
+        {
+            return Ok(None);
+        }
+        entries.len()
+    };
+    charge_dense_spread(vm, len)?;
+    let values: Vec<Value> = match vm.heap.maps.get_raw(payload) {
+        Some(table) => table
+            .entries()
+            .iter()
+            .map(|&(key, value)| if kind == weak::MAP_KEYS { key } else { value })
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(Some(new_array(vm, kind_from_values_owned(values))))
+}
+
+fn clone_small_set_array(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+    let payload = vm.heap.header(id).payload as u32;
+    let Some(table) = vm.heap.sets.get_raw(payload) else {
+        return Some(new_array(vm, ElementsKind::Empty));
+    };
+    if table.is_empty() {
+        return Some(new_array(vm, ElementsKind::Empty));
+    }
+    let entries = table.entries();
+    if table.len() != entries.len() || entries.len() > 1024 {
+        return None;
+    }
+    let kind = kind_from_values(entries);
+    Some(new_array(vm, kind))
+}
+
+fn clone_small_map_iter_array(vm: &mut Vm, id: ObjectId, kind: u32) -> Option<Value> {
+    let payload = vm.heap.header(id).payload as u32;
+    let Some(table) = vm.heap.maps.get_raw(payload) else {
+        return Some(new_array(vm, ElementsKind::Empty));
+    };
+    if table.is_empty() {
+        return Some(new_array(vm, ElementsKind::Empty));
+    }
+    let entries = table.entries();
+    if table.len() != entries.len() || entries.len() > 1024 {
+        return None;
+    }
+    let values: Vec<Value> = entries
+        .iter()
+        .map(|&(key, value)| if kind == weak::MAP_KEYS { key } else { value })
+        .collect();
+    Some(new_array(vm, kind_from_values_owned(values)))
+}
+
+pub(crate) fn collect_collection_array_fast(vm: &mut Vm, items: Value) -> Option<Value> {
+    if vm.fuel != u64::MAX {
+        return None;
+    }
+    let id = items.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Set && is_plain_set(vm, id) {
+        return clone_small_set_array(vm, id);
+    }
+    if header.kind == ObjectKind::Ordinary
+        && Some(header.shape) == vm.intrinsics.collection_iterator_shape
+    {
+        if let Some((target, weak::SET_VALUES, Some(0))) = plain_set_iterator(vm, id)
+            && let Some(array) = clone_small_set_array(vm, target)
+        {
+            vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+            return Some(array);
+        }
+        if let Some((target, kind @ (weak::MAP_KEYS | weak::MAP_VALUES), 0)) =
+            plain_map_iterator(vm, id)
+            && let Some(array) = clone_small_map_iter_array(vm, target, kind)
+        {
+            vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+            return Some(array);
+        }
+    }
+    None
+}
+
+pub(crate) fn array_from_collection_shortcut(
+    vm: &mut Vm,
+    window: usize,
+    argc: u8,
+) -> Option<Value> {
+    if argc < 1
+        || vm.regs.get(window + 1).and_then(|v| v.as_object()) != vm.intrinsics.array_ctor
+        || (argc > 1 && !vm.regs.get(window + 3).is_some_and(|v| v.is_undefined()))
+    {
+        return None;
+    }
+    let items = vm.regs.get(window + 2).copied()?;
+    collect_collection_array_fast(vm, items)
+}
+
 /// Collects what `source` yields as a built-in iterable into a fresh dense array, or `None`
 /// when a page changed how it iterates or `source` is anything else.
 #[rustfmt::skip]
@@ -568,12 +677,20 @@ pub(crate) fn collect_plain(
             ObjectKind::Set if is_plain_set(vm, id) => {
                 if let Some(array) = clone_plain_set_array(vm, id)? { return Ok(Some(array)); }
             }
-            ObjectKind::Ordinary if header.shape == ShapeId::DICT => {
+            ObjectKind::Ordinary if Some(header.shape) == vm.intrinsics.collection_iterator_shape => {
                 if let Some((target, weak::SET_VALUES, Some(0))) = plain_set_iterator(vm, id)
                     && let Some(array) = clone_plain_set_array(vm, target)? {
                     vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
                     return Ok(Some(array));
                 }
+                if let Some((target, kind @ (weak::MAP_KEYS | weak::MAP_VALUES), 0)) =
+                    plain_map_iterator(vm, id)
+                    && let Some(array) = clone_plain_map_iter_array(vm, target, kind)? {
+                    vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+                    return Ok(Some(array));
+                }
+            }
+            ObjectKind::Ordinary if header.shape == ShapeId::DICT => {
                 let rx_iter = crate::builtins::regexp::collect_match_all_iter(vm, host, id)?;
                 if rx_iter.is_some() { return Ok(rx_iter); }
             }

@@ -363,6 +363,33 @@ pub(super) fn start_array_from(
             Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
         };
     }
+    if header.kind == ObjectKind::Ordinary
+        && Some(header.shape) == vm.intrinsics.collection_iterator_shape
+        && header.proto == vm.intrinsics.set_iterator.proto
+        && header.aux_u32 == crate::builtins::collections::weak::SET_VALUES
+        && crate::vm::iter::builtin::set_iter_self_intact(vm)
+    {
+        if let Some(caller) = vm.frames.last_mut() {
+            caller.set_pc(resume_pc);
+        }
+        return match crate::builtins::array::from::from_set_iterator_mapped(
+            vm, host, items, items_id, callback, this_arg,
+        ) {
+            Ok(array) => array.to_bits(),
+            Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+        };
+    }
+    if header.kind == ObjectKind::Proxy {
+        if let Some(caller) = vm.frames.last_mut() {
+            caller.set_pc(resume_pc);
+        }
+        return match crate::builtins::array::from::from_plain_mapped(
+            vm, host, items, callback, this_arg, this_ctor,
+        ) {
+            Ok(array) => array.to_bits(),
+            Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+        };
+    }
     if header.kind != ObjectKind::Ordinary
         || !header.shape.is_dynamic()
         || header.elements.is_some()
@@ -388,7 +415,15 @@ pub(super) fn start_array_from(
         vm.heap.inline_value(items_id, slot.offset as u8)
     } else {
         if plain_object::has_cached(vm, items_id, iter_atom) != Some(false) {
-            return Value::EMPTY.to_bits();
+            if let Some(caller) = vm.frames.last_mut() {
+                caller.set_pc(resume_pc);
+            }
+            return match crate::builtins::array::from::from_plain_mapped(
+                vm, host, items, callback, this_arg, this_ctor,
+            ) {
+                Ok(array) => array.to_bits(),
+                Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+            };
         }
         let Some(Some(value)) = plain_object::read(vm, items_id, Atom::LENGTH) else {
             return Value::EMPTY.to_bits();

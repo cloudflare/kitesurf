@@ -33,7 +33,7 @@ use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::{R, arg, ctor, err, make_array_owned, method, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{Entry, ObjHeader, ObjectKind, SetData, SlabClass};
-use crate::shape::{DictObject, PropertyFlags};
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback_dyn};
 use keyed::{canonical_key, clear, lookup, map_store_obj, next_entry, remove, set_add_obj, size};
@@ -56,12 +56,17 @@ fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
 }
 
 fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
-    if data.is_empty() && data.entries().is_empty() {
-        return weak::alloc_payload_object(vm, ObjectKind::Set, proto, 0);
-    }
-    let raw = vm.heap.sets.alloc_raw(data);
-    vm.heap.notice_buffers();
-    weak::alloc_payload_object(vm, ObjectKind::Set, proto, raw)
+    let raw = if data.is_empty() && data.entries().is_empty() {
+        0
+    } else {
+        let raw = vm.heap.sets.alloc_raw(data);
+        vm.heap.notice_buffers();
+        raw
+    };
+    let mut header = ObjHeader::new(ObjectKind::Set);
+    header.proto = Some(proto);
+    header.payload = u64::from(raw);
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class1, header))
 }
 
 fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -211,6 +216,15 @@ fn collection_for_each(
     let payload = this_payload(vm, this, kind, method)?;
     let callback = arg(args, 0);
     crate::builtins::array::require_callable(vm, callback)?;
+    let empty = payload == 0
+        || if kind == ObjectKind::Map {
+            size::<MapEntry>(vm, payload) == 0
+        } else {
+            size::<Value>(vm, payload) == 0
+        };
+    if empty {
+        return Ok(Value::UNDEFINED);
+    }
     with_callback_dyn(
         vm,
         host,
@@ -245,24 +259,53 @@ fn set_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 const ITERATOR_TARGET: u8 = 0;
 const ITERATOR_POSITION: u8 = 1;
 
-/// Creates an iterator over `target`. It has no shape, so the slots of the object itself are
-/// free for its state, and no other object has `kind` in its header.
-fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
-    let ids = if kind <= MAP_ENTRIES {
-        vm.intrinsics.map_iterator
-    } else {
-        vm.intrinsics.set_iterator
-    };
+#[inline]
+pub(crate) fn alloc_collection_iterator(
+    vm: &mut Vm,
+    target: Value,
+    position: Value,
+    proto: Option<ObjectId>,
+    kind: u32,
+) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::DICT;
-    header.aux = vm.heap.dicts.alloc_raw(DictObject::new());
-    header.proto = ids.proto;
+    header.shape = match vm.intrinsics.collection_iterator_shape {
+        Some(shape) => shape,
+        None => {
+            let shapes = &mut vm.heap.shapes;
+            let s = shapes.transition_engine(
+                ShapeId::EMPTY,
+                Atom::COLLECTION_ITER_TARGET,
+                PropertyFlags::DEFAULT,
+            );
+            shapes.transition_engine(s, Atom::COLLECTION_ITER_POS, PropertyFlags::DEFAULT)
+        }
+    };
+    header.proto = proto;
     header.aux_u32 = kind;
-    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
-    vm.heap.set_inline_value(id, ITERATOR_TARGET, target);
-    let start = Value::from_i32(0);
-    vm.heap.set_inline_value(id, ITERATOR_POSITION, start);
+    #[cfg(feature = "gc_zeal")]
+    let id = {
+        let base = vm.enter_roots();
+        if let Some(p) = header.proto {
+            vm.root_temp(Value::from_object(p));
+        }
+        vm.root_temp(target);
+        vm.root_temp(position);
+        let id = vm.heap.alloc_pair_object(header, target, position);
+        vm.exit_roots(base);
+        id
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    let id = vm.heap.alloc_pair_object(header, target, position);
     Value::from_object(id)
+}
+
+fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
+    let proto = if kind <= MAP_ENTRIES {
+        vm.intrinsics.map_iterator.proto
+    } else {
+        vm.intrinsics.set_iterator.proto
+    };
+    alloc_collection_iterator(vm, target, Value::from_i32(0), proto, kind)
 }
 
 pub(crate) fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
@@ -332,6 +375,21 @@ impl IterKind {
     }
 }
 
+#[inline(always)]
+fn decode_iter_pos(position: Value) -> Option<u64> {
+    if let Some(i) = position.as_i32() {
+        return u64::try_from(i).ok();
+    }
+    position
+        .is_f64()
+        .then(|| position.as_f64_unchecked() as u64)
+}
+
+#[inline(always)]
+fn encode_iter_pos(cursor: u64) -> Value {
+    i32::try_from(cursor).map_or_else(|_| Value::from_f64(cursor as f64), Value::from_i32)
+}
+
 fn collection_step(vm: &mut Vm, this: Value, iter: IterKind) -> R<Option<Value>> {
     let incompatible = || err(ErrorKind::TypeError, iter.message());
     let id = this.as_object().ok_or_else(incompatible)?;
@@ -340,20 +398,122 @@ fn collection_step(vm: &mut Vm, this: Value, iter: IterKind) -> R<Option<Value>>
     if header.kind != ObjectKind::Ordinary || !iter.range().contains(&kind) {
         return Err(incompatible());
     }
-    let position = vm.heap.inline_value(id, ITERATOR_POSITION);
-    let Some(position) = position.as_f64() else {
+    let (position, target) = if header.shape != ShapeId::DICT {
+        (
+            vm.heap.inline_value(id, ITERATOR_POSITION),
+            vm.heap.inline_value(id, ITERATOR_TARGET),
+        )
+    } else {
+        let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
+            return Ok(None);
+        };
+        let position = dict
+            .get(Atom::COLLECTION_ITER_POS)
+            .map_or(Value::UNDEFINED, |entry| entry.value);
+        let target = dict
+            .get(Atom::COLLECTION_ITER_TARGET)
+            .map_or(Value::UNDEFINED, |entry| entry.value);
+        (position, target)
+    };
+    let Some(position) = decode_iter_pos(position) else {
         return Ok(None);
     };
-    let target = vm.heap.inline_value(id, ITERATOR_TARGET);
     let target = target.as_object().ok_or_else(incompatible)?;
     let payload = vm.heap.header(target).payload as u32;
-    let mut cursor = position as u64;
+    let mut cursor = position;
     let item = iter.item(vm, payload, &mut cursor, kind);
     // An exhausted iterator stays done even when the collection grows again afterwards,
     // so it keeps no position at all.
-    let position = item.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
-    vm.heap.set_inline_value(id, ITERATOR_POSITION, position);
+    let next_pos = item.map_or(Value::UNDEFINED, |_| encode_iter_pos(cursor));
+    if header.shape != ShapeId::DICT {
+        vm.heap
+            .set_inline_primitive(id, ITERATOR_POSITION, next_pos);
+    } else if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux)
+        && let Some(entry) = dict.get_mut(Atom::COLLECTION_ITER_POS)
+    {
+        entry.value = next_pos;
+    }
     Ok(item)
+}
+
+pub(crate) fn map_iterator_shortcut(vm: &mut Vm, this: Value, offset: u32) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if vm.heap.kind_of(id) != ObjectKind::Map {
+        return Value::EMPTY;
+    }
+    let kind = weak::MAP_KEYS + offset;
+    let proto = vm.intrinsics.map_iterator.proto;
+    alloc_collection_iterator(vm, this, Value::from_i32(0), proto, kind)
+}
+
+pub(crate) fn set_iterator_shortcut(vm: &mut Vm, this: Value, offset: u32) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if vm.heap.kind_of(id) != ObjectKind::Set {
+        return Value::EMPTY;
+    }
+    let kind = weak::SET_VALUES + offset;
+    let proto = vm.intrinsics.set_iterator.proto;
+    alloc_collection_iterator(vm, this, Value::from_i32(0), proto, kind)
+}
+
+pub(crate) fn empty_foreach_shortcut(vm: &Vm, this: Value, callback: Value, is_map: bool) -> bool {
+    let (Some(this_id), Some(cb_id)) = (this.as_object(), callback.as_object()) else {
+        return false;
+    };
+    if vm.heap.header(cb_id).flags & crate::heap::FLAG_CALLABLE == 0 {
+        return false;
+    }
+    let (kind, payload) = vm.heap.kind_payload_of(this_id);
+    let expected = if is_map {
+        ObjectKind::Map
+    } else {
+        ObjectKind::Set
+    };
+    if kind != expected {
+        return false;
+    }
+    payload == 0
+        || if is_map {
+            vm.heap.maps.get_raw(payload).is_none_or(|t| t.is_empty())
+        } else {
+            vm.heap.sets.get_raw(payload).is_none_or(|t| t.is_empty())
+        }
+}
+
+#[inline]
+pub(crate) fn iter_next_shortcut(vm: &mut Vm, this: Value, is_map: bool) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let header = vm.heap.header(id);
+    let kind = header.aux_u32;
+    let iter = if is_map { IterKind::Map } else { IterKind::Set };
+    if header.kind != ObjectKind::Ordinary
+        || header.shape == ShapeId::DICT
+        || !iter.range().contains(&kind)
+    {
+        return Value::EMPTY;
+    }
+    let Some(mut cursor) = decode_iter_pos(vm.heap.inline_value(id, ITERATOR_POSITION)) else {
+        return crate::vm::make_iter_result_raw(vm, Value::UNDEFINED, Value::TRUE);
+    };
+    let Some(target) = vm.heap.inline_value(id, ITERATOR_TARGET).as_object() else {
+        return Value::EMPTY;
+    };
+    let payload = vm.heap.header(target).payload as u32;
+    let item = iter.item(vm, payload, &mut cursor, kind);
+    let next_pos = item.map_or(Value::UNDEFINED, |_| encode_iter_pos(cursor));
+    vm.heap
+        .set_inline_primitive(id, ITERATOR_POSITION, next_pos);
+    let (value, done) = match item {
+        Some(v) => (v, Value::FALSE),
+        None => (Value::UNDEFINED, Value::TRUE),
+    };
+    crate::vm::make_iter_result_raw(vm, value, done)
 }
 
 /// Advances a Map iterator and returns its next value, or `None` at the end.
@@ -567,6 +727,16 @@ fn install_all(vm: &mut Vm) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
     capture_set_ops(vm, &mut host);
+    let iter_shape = {
+        let shapes = &mut vm.heap.shapes;
+        let s = shapes.transition_engine(
+            ShapeId::EMPTY,
+            Atom::COLLECTION_ITER_TARGET,
+            PropertyFlags::DEFAULT,
+        );
+        shapes.transition_engine(s, Atom::COLLECTION_ITER_POS, PropertyFlags::DEFAULT)
+    };
+    vm.intrinsics.collection_iterator_shape = Some(iter_shape);
     let sym = SYMBOL_ITERATOR;
     let object_proto = vm.intrinsics.object_proto;
 

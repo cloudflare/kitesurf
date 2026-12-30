@@ -715,7 +715,7 @@ pub(super) fn delete_at(
 }
 
 /// Implements `CreateDataPropertyOrThrow(O, Pk, V)` for an array index.
-pub(super) fn create_data_property_or_throw(
+pub(crate) fn create_data_property_or_throw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
