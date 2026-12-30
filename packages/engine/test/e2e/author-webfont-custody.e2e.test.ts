@@ -15,16 +15,32 @@ async function waitTitle(page: Page, want: string): Promise<void> {
   if (title !== want) throw new Error(`title never became ${want}`);
 }
 
+const INK_POLL_TIMEOUT_MS = 10_000;
+const INK_POLL_INTERVAL_MS = 25;
+
+type InkBox = { w: number; h: number };
+
+async function redInkOnce(page: Page, y0: number, y1: number): Promise<InkBox | null> {
+  const shot = new Uint8Array(await page.screenshot({ type: "png" }));
+  const png = await decodePng(shot);
+  const found = bbox(png, y0, y1, (r, g, b) => r > 150 && g < 100 && b < 100);
+  if (found) return { w: found.w, h: found.h };
+  return null;
+}
+
+// Poll the screenshot for red ink until it matches, instead of sleeping a fixed 400 ms.
 async function redInkIn(
   page: Page,
   y0: number,
   y1: number,
-): Promise<{ w: number; h: number } | null> {
-  await new Promise((r) => setTimeout(r, 400));
-  const shot = new Uint8Array(await page.screenshot({ type: "png" }));
-  const png = await decodePng(shot);
-  const box = bbox(png, y0, y1, (r, g, b) => r > 150 && g < 100 && b < 100);
-  return box ? { w: box.w, h: box.h } : null;
+  isReady: (box: InkBox | null) => boolean,
+): Promise<InkBox | null> {
+  const deadline = Date.now() + INK_POLL_TIMEOUT_MS;
+  for (;;) {
+    const box = await redInkOnce(page, y0, y1);
+    if (isReady(box) || Date.now() >= deadline) return box;
+    await new Promise((r) => setTimeout(r, INK_POLL_INTERVAL_MS));
+  }
 }
 
 async function rectOf(page: Page, id: string): Promise<{ top: number; bottom: number }> {
@@ -46,17 +62,16 @@ test("author-font custody survives ack, relaunch and late canvas", async ({ page
   await waitTitle(page, "FONTSETTLED");
   const wf = await rectOf(page, "wf");
 
-  const first = await redInkIn(page, wf.top, wf.bottom);
+  const first = await redInkIn(page, wf.top, wf.bottom, (box) => box !== null && box.w > 80);
   expect(first, "first paint has no webfont ink").not.toBeNull();
   if (!first) throw new Error("unreachable");
   expect(first.w).toBeGreaterThan(80);
-
-  const second = await redInkIn(page, wf.top, wf.bottom);
+  const second = await redInkOnce(page, wf.top, wf.bottom);
   expect(second, "post-ack paint lost the webfont").toEqual(first);
 
   const session = await page.createCDPSession();
   await session.send("Kitesurf.disposeRenderer");
-  const third = await redInkIn(page, wf.top, wf.bottom);
+  const third = await redInkOnce(page, wf.top, wf.bottom);
   expect(third, "post-relaunch paint lost the webfont").toEqual(first);
 
   await page.evaluate(() => {
@@ -64,7 +79,12 @@ test("author-font custody survives ack, relaunch and late canvas", async ({ page
   });
   await waitTitle(page, "BRANDDRAWN");
   const brand = await rectOf(page, "brand");
-  const canvasInk = await redInkIn(page, brand.top, brand.bottom);
+  const canvasInk = await redInkIn(
+    page,
+    brand.top,
+    brand.bottom,
+    (box) => box !== null && box.w > 80,
+  );
   expect(canvasInk, "author-face canvas text has no ink").not.toBeNull();
   if (!canvasInk) throw new Error("unreachable");
   expect(canvasInk.w).toBeGreaterThan(80);

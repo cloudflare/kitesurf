@@ -13,7 +13,7 @@ async function waitForUrl(read: () => Promise<string>, want: string, ms = 15_000
   while (Date.now() < deadline) {
     last = await read().catch((err: unknown) => `evaluate failed: ${String(err)}`);
     if (last === want) return last;
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 25));
   }
   return last;
 }

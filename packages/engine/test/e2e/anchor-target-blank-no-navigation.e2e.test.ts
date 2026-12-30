@@ -20,7 +20,7 @@ async function waitForUrl(
   while (Date.now() < deadline) {
     current = (await page.evaluate(() => location.href).catch(() => "")) as string;
     if (current === expected) return current;
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return current;
 }

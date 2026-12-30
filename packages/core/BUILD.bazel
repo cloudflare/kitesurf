@@ -5,6 +5,7 @@ load("@bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("//bazel:executors.bzl", "RUST")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+load("//bazel/rust:opt_deps.bzl", "opt_deps_test")
 
 exports_files(
     ["Cargo.toml"],
@@ -71,8 +72,15 @@ filegroup(
     visibility = ["//packages/renderer-core:__pkg__"],
 )
 
-rust_test(
+opt_deps_test(
     name = "core_test",
+    exec_properties = RUST,
+    test = ":core_test_bin",
+)
+
+rust_test(
+    name = "core_test_bin",
+    tags = ["manual"],
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(
         normal = True,
@@ -244,7 +252,7 @@ rust_comments_test(
 rust_lint_tests(
     targets = [
         "blitz_dom_child_lists_test",
-        "core_test",
+        "core_test_bin",
         "kitesurf_core",
         "kitesurf_core_memprof",
         "svg_cache_test",

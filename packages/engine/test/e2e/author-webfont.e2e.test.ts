@@ -21,6 +21,38 @@ interface WebfontWidths {
   wfpctBottom: number;
 }
 
+interface PaintedInk {
+  red: ReturnType<typeof bbox>;
+  green: ReturnType<typeof bbox>;
+}
+
+const INK_POLL_TIMEOUT_MS = 10_000;
+const INK_POLL_INTERVAL_MS = 25;
+
+// Poll the screenshot until both webfont inks appear, instead of sleeping 300 ms.
+async function paintedInk(page: Page, m: WebfontWidths): Promise<PaintedInk> {
+  const deadline = Date.now() + INK_POLL_TIMEOUT_MS;
+  for (;;) {
+    const shot = new Uint8Array(await page.screenshot({ type: "png" }));
+    const png = await decodePng(shot);
+    const red = bbox(
+      png,
+      Math.floor(m.wfTop),
+      Math.ceil(m.wfBottom),
+      (r, g, b) => r > 150 && g < 100 && b < 100,
+    );
+    const green = bbox(
+      png,
+      Math.floor(m.wfpctTop),
+      Math.ceil(m.wfpctBottom),
+      (r, g, b) => g > 120 && r < 100 && b < 100,
+    );
+    const ready = red !== null && red.w > 80 && green !== null && green.w > 80;
+    if (ready || Date.now() >= deadline) return { red, green };
+    await new Promise((r) => setTimeout(r, INK_POLL_INTERVAL_MS));
+  }
+}
+
 async function settleAndMeasure(page: Page): Promise<WebfontWidths> {
   const title = await waitForTitle(page, "FONTSETTLED", { timeout: 20000 });
   if (title !== "FONTSETTLED") {
@@ -72,26 +104,11 @@ test("author webfonts shape and paint on a paint session", async ({ page }) => {
   expect(m.wfdata).toBe(m.wf);
   expect(m.wfpct).toBe(m.wf);
 
-  await new Promise((r) => setTimeout(r, 300));
-  const shot = new Uint8Array(await page.screenshot({ type: "png" }));
-  const png = await decodePng(shot);
-
-  const red = bbox(
-    png,
-    Math.floor(m.wfTop),
-    Math.ceil(m.wfBottom),
-    (r, g, b) => r > 150 && g < 100 && b < 100,
-  );
+  const { red, green } = await paintedInk(page, m);
   expect(red, "no red webfont ink found").not.toBeNull();
   if (!red) throw new Error("unreachable");
   expect(red.w).toBeGreaterThan(80);
 
-  const green = bbox(
-    png,
-    Math.floor(m.wfpctTop),
-    Math.ceil(m.wfpctBottom),
-    (r, g, b) => g > 120 && r < 100 && b < 100,
-  );
   expect(green, "no green percent-data webfont ink found").not.toBeNull();
   if (!green) throw new Error("unreachable");
   expect(green.w).toBeGreaterThan(80);
