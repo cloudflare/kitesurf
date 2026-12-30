@@ -15,6 +15,7 @@ use wave_text::TextContext;
 
 mod anchors;
 mod counted_blocks;
+mod empty_edits;
 mod grown_blocks;
 mod in_place;
 mod left_behind;
@@ -23,6 +24,7 @@ mod text_edits;
 mod trials;
 mod undo_log;
 mod waiting_boxes;
+mod wiki_edits;
 
 const BASE_CSS: &str =
     "body{margin:0;font:10px/12px Arimo} p,ul,ol{margin:0} ol{padding:0 0 0 30px}";

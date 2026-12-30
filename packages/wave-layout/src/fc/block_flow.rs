@@ -13,8 +13,8 @@ use super::replaced_oof::PlacedOof;
 use super::waiting::{PlacedBefore, PlacedBox, Waiting};
 use super::cache::combine_cache_hash;
 use super::{
-    has_evicted_in_band, is_as_laid_out, LayoutCtx, CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED,
-    CACHE_FLAG_SOLID, CACHE_FLAG_UNRESOLVED_OOF,
+    has_evicted_in_band, has_shaped_out_of_band, is_as_laid_out, LayoutCtx, CACHE_FLAG_EVICTED,
+    CACHE_FLAG_SHAPED, CACHE_FLAG_SOLID, CACHE_FLAG_UNRESOLVED_OOF,
 };
 use crate::box_tree::{BoxKind, BoxNode, StyleId};
 use crate::context::{ConstraintSpace, MarginStrut};
@@ -261,10 +261,13 @@ fn fits_in_place(
         && entry.flags & CACHE_FLAG_EVICTED != 0
         && space.keeps_inline_block(space.abs_block_y, entry.height)
         && has_evicted_in_band(tree, id, space);
+    let has_extra_lines =
+        can_move && entry.flags & CACHE_FLAG_SHAPED != 0 && has_shaped_out_of_band(tree, id, space);
     let has_waiting = entry.flags & CACHE_FLAG_UNRESOLVED_OOF != 0;
     entry.flags & !KNOWN_FLAGS == 0
         && (!has_waiting || tree.pending(id).is_some())
         && !is_missing_lines
+        && !has_extra_lines
         && is_as_laid_out(tree, id, entry)
 }
 

@@ -63,7 +63,7 @@ pub(crate) use box_queries::is_out_of_flow;
 pub(crate) use cache::{
     CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED, CACHE_FLAG_SOLID, CACHE_FLAG_UNRESOLVED_OOF,
 };
-use cache::{combine_cache_hash, has_evicted_in_band, is_as_laid_out};
+use cache::{combine_cache_hash, has_evicted_in_band, has_shaped_out_of_band, is_as_laid_out};
 pub(crate) use list_marker::DISCLOSURE_MARKER_EM;
 pub(crate) use overflow::{
     body_overflow_propagates, clips_own_overflow, overflow_establishes_bfc, ScrollEnd,
