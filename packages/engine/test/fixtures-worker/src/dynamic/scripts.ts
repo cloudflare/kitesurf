@@ -216,6 +216,25 @@ const inlineWasmJs = inlineWasmTemplate
   .replace("__KS_COLLIDE_B_B64__", collideWasmB64(2));
 scripts.all("/inline-wasm.js", (c) => c.body(inlineWasmJs, 200, { "content-type": JS }));
 
+// Delayed classic and module scripts for parser order tests: each pushes `tag` to __order.
+scripts.all("/order-script.js", async (c) => {
+  const tag = (c.req.query("tag") ?? "classic").replace(/[^a-zA-Z0-9_-]/g, "");
+  await sleep(intQuery(c, "ms", { fallback: 0, min: 0, max: 3000 }));
+  return c.body(`globalThis.__order.push(${JSON.stringify(tag)});\n`, 200, {
+    "content-type": JS,
+    "access-control-allow-origin": "*",
+  });
+});
+
+scripts.all("/order-module.js", async (c) => {
+  const tag = (c.req.query("tag") ?? "module").replace(/[^a-zA-Z0-9_-]/g, "");
+  await sleep(intQuery(c, "ms", { fallback: 0, min: 0, max: 3000 }));
+  return c.body(`globalThis.__order.push(${JSON.stringify(tag)});\n`, 200, {
+    "content-type": JS,
+    "access-control-allow-origin": "*",
+  });
+});
+
 // A script for document.write order tests: it waits `ms` and records `tag`.
 // With `next` it writes the script for that tag. With `inline` it writes an
 // inline script that records that tag, then records `<tag>-after`.

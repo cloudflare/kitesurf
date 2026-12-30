@@ -141,8 +141,8 @@ function declarationProxy(
 ): StyleDeclaration {
   const target: StyleDeclaration = Object.create(CSSStyleDeclarationCls.prototype);
   const proxy = new Proxy(target, traps);
+  backends.set(proxy, backend);
   markPageProxy(proxy);
-  return proxy;
 }
 
 export function makeStyleDeclaration(

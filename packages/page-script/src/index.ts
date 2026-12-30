@@ -403,9 +403,7 @@ import {
   extractScripts,
   findParserScript,
   planScripts,
-  runAsyncPhase,
-  runModulePhase,
-  runRegularPhase,
+  startScriptQueue,
 } from "./scripts.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
@@ -4865,7 +4863,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       bundleExec.push(`early-scene:${Math.round(nowMs() - earlySceneStart)}ms`);
     }
     let scriptCount = 0;
-    let legacyPlan: ReturnType<typeof planScripts> | null = null;
+    let legacyQueue: ReturnType<typeof startScriptQueue> | null = null;
 
     if (!state.sandbox.scripts || state.scriptExecutionDisabled) {
       // Without scripts the document still parses, lays out and fires lifecycle events.
@@ -4999,14 +4997,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     } else {
       const scripts = extractScripts();
       const plan = planScripts(scripts);
-      legacyPlan = plan;
+      legacyQueue = startScriptQueue(plan);
 
-      await runRegularPhase(plan);
+      await legacyQueue.runOrdered();
       emitNavigateDiagnostic("end", "regular_scripts");
       markPhase("regularScriptsMs");
       emitNavigateDiagnostic("start", "module_scripts");
-
-      await runModulePhase(plan);
       emitNavigateDiagnostic("end", "module_scripts");
       markPhase("moduleScriptsMs");
 
@@ -5098,8 +5094,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             console.error("[kitesurf] classic async bucket threw:", err);
           }
         }
-      } else if (legacyPlan) {
-        await runAsyncPhase(legacyPlan);
+      } else if (legacyQueue) {
+        await legacyQueue.runAsyncRemaining();
       }
       emitNavigateDiagnostic("end", "async_scripts");
       markLoadPhase("asyncScriptsMs");

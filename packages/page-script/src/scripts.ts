@@ -9,6 +9,7 @@
 
 import { globalizeForBoa } from "./boa-classic.ts";
 import { getInternalState } from "./internal-state.js";
+import { prefetchParserModuleSource } from "./inserted-scripts.ts";
 import { fetchInsertedScript } from "./resource-fetch.ts";
 import {
   importHitFailedFetch,
@@ -52,6 +53,12 @@ export interface ScriptPlan {
   deferred: ScriptDescriptor[];
   async_: ScriptDescriptor[];
   modules: ScriptDescriptor[];
+  // Non-async scripts in execution order: regular first, then deferred and modules in
+  // document order. Async scripts run when their bytes arrive.
+  ordered: ScriptDescriptor[];
+  asyncScripts: ScriptDescriptor[];
+  // Settles when a script's bytes are ready (inline at once, external when its fetch settles).
+  ready: Map<ScriptDescriptor, Promise<void>>;
   // Keyed by descriptor: two elements with one URL may differ in nonce, integrity or CORS.
   sourceCache: Map<ScriptDescriptor, Promise<FetchResult>>;
 }
@@ -207,19 +214,26 @@ export function planScripts(scripts: ScriptDescriptor[]): ScriptPlan {
   const deferred: ScriptDescriptor[] = [];
   const async_: ScriptDescriptor[] = [];
   const modules: ScriptDescriptor[] = [];
+  const afterParse: ScriptDescriptor[] = [];
+  const asyncScripts: ScriptDescriptor[] = [];
   for (const script of scripts) {
     if (script.kind === "module") {
       modules.push(script);
+      if (script.async) asyncScripts.push(script);
+      else afterParse.push(script);
       continue;
     }
     if (script.async && script.src) {
       async_.push(script);
+      asyncScripts.push(script);
     } else if (script.defer && script.src) {
       deferred.push(script);
+      afterParse.push(script);
     } else {
       regular.push(script);
     }
   }
+  const ordered = [...regular, ...afterParse];
 
   const sourceCache = new Map<ScriptDescriptor, Promise<FetchResult>>();
   const startFetch = (script: ScriptDescriptor, url: string) => {
@@ -240,19 +254,26 @@ export function planScripts(scripts: ScriptDescriptor[]): ScriptPlan {
     return fetchPromise;
   };
 
-  // Boa's loader fetches module sources, through the script gate, when runModulePhase imports them.
+  const ready = new Map<ScriptDescriptor, Promise<void>>();
+  const modulePrefetch = new Map<string, Promise<void>>();
   for (const script of [...regular, ...deferred, ...async_, ...modules]) {
-    if (!script.src) continue;
-    const url = resolveScriptUrl(script.src);
-    if (!url) {
+    let pending: Promise<void> = Promise.resolve();
+    const url = script.src ? resolveScriptUrl(script.src) : null;
+    if (script.src && !url) {
       console.error("[kitesurf] cannot resolve <script src>: " + String(script.src));
-      continue;
+    } else if (url) {
+      script._resolvedUrl = url;
+      if (script.kind === "module") {
+        pending = modulePrefetch.get(url) ?? prefetchModuleSource(script, url);
+        modulePrefetch.set(url, pending);
+      } else {
+        pending = startFetch(script, url).then(() => undefined);
+      }
     }
-    script._resolvedUrl = url;
-    if (script.kind !== "module") startFetch(script, url);
+    ready.set(script, pending);
   }
 
-  return { regular, deferred, async_, modules, sourceCache };
+  return { regular, deferred, async_, modules, ordered, asyncScripts, ready, sourceCache };
 }
 
 // The legacy plan runs in the document it scanned, so the scanned node id names the element.
@@ -265,55 +286,33 @@ function fireScriptLifecycle(script: ScriptDescriptor, ok: boolean): void {
   dispatchLifecycle(element, ok ? "load" : "error", { bubbles: false, cancelable: false });
 }
 
-export async function runRegularPhase(plan: ScriptPlan): Promise<void> {
-  for (const script of plan.regular) {
-    if (script.src) {
-      const url = script._resolvedUrl;
-      if (!url) {
-        fireScriptLifecycle(script, false);
-        continue;
-      }
-      const fetchResult = await plan.sourceCache.get(script);
-      if (!fetchResult || !fetchResult.ok) {
-        console.error(
-          "[kitesurf] <script src> fetch failed for " + url + ": " + fetchErrorDetail(fetchResult),
-        );
-        fireScriptLifecycle(script, false);
-        continue;
-      }
-      await runOneClassic(fetchResult.source, script);
-      fireScriptLifecycle(script, true);
-    } else {
-      const pre = await parserScriptAllowed({
-        url: null,
-        nonce: script.nonce,
-        body: script.body,
-      });
-      reportOnly(pre);
-      if (pre.allowed) await runOneClassic(script.body, script);
-      else reportBlocked(pre);
-    }
+async function runClassicScript(plan: ScriptPlan, script: ScriptDescriptor): Promise<void> {
+  if (!script.src) {
+    const pre = await parserScriptAllowed({
+      url: null,
+      nonce: script.nonce,
+      body: script.body,
+    });
+    reportOnly(pre);
+    if (pre.allowed) await runOneClassic(script.body, script);
+    else reportBlocked(pre);
+    return;
   }
-  for (const script of plan.deferred) {
-    const url = script._resolvedUrl;
-    if (!url) {
-      fireScriptLifecycle(script, false);
-      continue;
-    }
-    const fetchResult = await plan.sourceCache.get(script);
-    if (!fetchResult || !fetchResult.ok) {
-      console.error(
-        "[kitesurf] deferred <script src> fetch failed for " +
-          url +
-          ": " +
-          fetchErrorDetail(fetchResult),
-      );
-      fireScriptLifecycle(script, false);
-      continue;
-    }
-    await runOneClassic(fetchResult.source, script);
-    fireScriptLifecycle(script, true);
+  const url = script._resolvedUrl;
+  if (!url) {
+    fireScriptLifecycle(script, false);
+    return;
   }
+  const fetchResult = await plan.sourceCache.get(script);
+  if (!fetchResult || !fetchResult.ok) {
+    console.error(
+      "[kitesurf] <script src> fetch failed for " + url + ": " + fetchErrorDetail(fetchResult),
+    );
+    fireScriptLifecycle(script, false);
+    return;
+  }
+  await runOneClassic(fetchResult.source, script);
+  fireScriptLifecycle(script, true);
 }
 
 function fetchErrorDetail(result: FetchResult | undefined): string {
@@ -322,29 +321,82 @@ function fetchErrorDetail(result: FetchResult | undefined): string {
   return "error" in result ? result.error || "unknown" : "unknown";
 }
 
-export async function runAsyncPhase(plan: ScriptPlan): Promise<void> {
-  await Promise.all(
-    plan.async_.map(async (s) => {
-      const url = s._resolvedUrl;
-      if (!url) {
-        fireScriptLifecycle(s, false);
-        return;
+function prefetchModuleSource(script: ScriptDescriptor, url: string): Promise<void> {
+  const gate = { nonce: script.nonce, integrity: script.integrity, parser: true };
+  setEntryModuleGateAttributes(url, gate);
+  const referrer = state.pageUrl || "about:blank";
+  const pending = Promise.resolve().then(() => prefetchParserModuleSource(url, referrer));
+  return pending.finally(() => clearEntryModuleGateAttributes(url));
+}
+
+type QueueEntry = { script: ScriptDescriptor; ready: boolean; started: boolean };
+
+export interface ScriptQueue {
+  // Ordered scripts first, then the rest of the async scripts as their bytes arrive before load.
+  runOrdered(): Promise<void>;
+  runAsyncRemaining(): Promise<void>;
+}
+
+export function startScriptQueue(plan: ScriptPlan): ScriptQueue {
+  const queueEntries = (scripts: ScriptDescriptor[]): QueueEntry[] =>
+    scripts.map((script) => ({ script, ready: false, started: false }));
+  const ordered = queueEntries(plan.ordered);
+  const asyncEntries = queueEntries(plan.asyncScripts);
+  const asyncSet = new Set<QueueEntry>(asyncEntries);
+  const readyQueue: QueueEntry[] = [];
+  const running: Array<Promise<void>> = [];
+  let wake: (() => void) | null = null;
+  const waitChange = (): Promise<void> => new Promise<void>((resolve) => (wake = resolve));
+  const markReady = (entry: QueueEntry): void => {
+    entry.ready = true;
+    if (asyncSet.has(entry)) readyQueue.push(entry);
+    wake?.();
+    wake = null;
+  };
+  for (const entry of [...ordered, ...asyncEntries]) {
+    const ready = plan.ready.get(entry.script) ?? Promise.resolve();
+    void ready.then(
+      () => markReady(entry),
+      () => markReady(entry),
+    );
+  }
+  const runScript = (script: ScriptDescriptor): Promise<void> =>
+    script.kind === "module"
+      ? runModulePhase({ ...plan, modules: [script] })
+      : runClassicScript(plan, script);
+  const runReadyAsync = async (): Promise<boolean> => {
+    let ran = false;
+    for (let entry = readyQueue.shift(); entry; entry = readyQueue.shift()) {
+      entry.started = true;
+      ran = true;
+      if (entry.script.kind === "module") running.push(runScript(entry.script));
+      else await runScript(entry.script);
+    }
+    return ran;
+  };
+  const runOrdered = async (): Promise<void> => {
+    for (const entry of ordered) {
+      while (!entry.ready) {
+        if (readyQueue.length > 0) {
+          await runReadyAsync();
+          continue;
+        }
+        await waitChange();
       }
-      const fetchResult = await plan.sourceCache.get(s);
-      if (!fetchResult || !fetchResult.ok) {
-        console.error(
-          "[kitesurf] async <script src> fetch failed for " +
-            url +
-            ": " +
-            fetchErrorDetail(fetchResult),
-        );
-        fireScriptLifecycle(s, false);
-        return;
+      await runScript(entry.script);
+    }
+  };
+  const runAsyncRemaining = async (): Promise<void> => {
+    while (asyncEntries.some((entry) => !entry.started)) {
+      if (readyQueue.length > 0) {
+        await runReadyAsync();
+        continue;
       }
-      await runOneClassic(fetchResult.source, s);
-      fireScriptLifecycle(s, true);
-    }),
-  );
+      await waitChange();
+    }
+    await Promise.all(running);
+  };
+  return { runOrdered, runAsyncRemaining };
 }
 
 // Boa's module loader parses each module and fetches its imports through the script gate
