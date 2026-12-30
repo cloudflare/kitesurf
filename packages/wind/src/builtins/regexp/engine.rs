@@ -25,7 +25,7 @@ use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
 use crate::small_map::SmallMap;
 use crate::string::{AsciiSlice, ChunkCursor, TextView};
-use crate::value::{ObjectId, StringId};
+use crate::value::{ObjectId, StringId, Value};
 use crate::vm::Vm;
 
 const PATTERN_CACHE_CAPACITY: usize = 1024;
@@ -379,12 +379,20 @@ impl CompiledPattern {
                 GlobalMatches::Full(kept.to_vec())
             });
         }
+        let mut guard = ScratchGuard::take();
+        self.exec_split_regress_with_scratch(vm, input, guard.get_mut())
+    }
+
+    fn exec_split_regress_with_scratch(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        scratch: &mut regress::MatchScratch,
+    ) -> R<GlobalMatches> {
         let size = vm.heap.strings.len(input);
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
         let unicode = self.regress.flags().0 & UNICODE != 0;
         let mut steps = Steps::of(vm);
-        let mut guard = ScratchGuard::take();
-        let scratch = guard.get_mut();
         let result = with_view_fallible(&mut vm.heap, input, false, |text| {
             let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
                 return GlobalMatches::Empty;
@@ -968,6 +976,69 @@ pub(super) fn exec_simple_cached<T>(
     Ok(outcome)
 }
 
+/// Runs a simple split using the pattern cache's reusable scratch in one TLS borrow.
+/// Returns `Ok(None)` when the pattern is uncached or not simple.
+pub(super) fn exec_split_cached(
+    vm: &mut Vm,
+    regexp: ObjectId,
+    data: &RegExpData,
+    flags: RegExpFlags,
+    input: StringId,
+) -> R<Option<GlobalMatches>> {
+    let mut resolved: Option<CompiledHandle> = None;
+    let outcome = PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let Some((slot, handle, was_cached)) = cache.resolve_cached(vm, data, flags) else {
+            return Ok(None);
+        };
+        if !was_cached {
+            resolved = Some(handle);
+        }
+        if cache.last_slot != slot as u32 {
+            cache.tick += 1;
+            cache.last_slot = slot as u32;
+            let tick = cache.tick;
+            if let Some(entry) = cache.entries[slot].as_mut() {
+                entry.used = tick;
+            }
+        }
+        let PatternCache {
+            entries, scratch, ..
+        } = &mut *cache;
+        let Some(entry) = entries[slot].as_ref() else {
+            return Ok(None);
+        };
+        let compiled = &entry.compiled;
+        if !compiled.simple {
+            return Ok(None);
+        }
+        let result = if let Some(fast) = compiled.fast_ascii
+            && fast.supports_capture_free()
+            && let Some((len, ranges)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+                let slice = bytes.as_bytes();
+                (slice.len(), fast.find_all(slice))
+            }) {
+            vm.charge_work(len.max(1) as u64)?;
+            if let Some(last) = ranges.last() {
+                super::legacy::record_match_only(vm, input, last.start, last.end);
+                GlobalMatches::Ranges(ranges)
+            } else {
+                GlobalMatches::Empty
+            }
+        } else {
+            compiled.exec_split_regress_with_scratch(vm, input, scratch)?
+        };
+        if scratch.captures().len() > 128 {
+            *scratch = regress::MatchScratch::default();
+        }
+        Ok(Some(result))
+    })?;
+    if let Some(handle) = resolved {
+        remember_handle(vm, regexp, handle);
+    }
+    Ok(outcome)
+}
+
 /// Lends a cached simple `CompiledPattern` and `MatchScratch` in one TLS borrow.
 /// Returns `None` when the pattern is uncached, evicted, or uses non-simple features.
 pub(super) fn with_cached_simple<T>(
@@ -1023,13 +1094,8 @@ pub(super) const ASCII_NO_MATCH: u64 = u64::MAX;
 pub(super) const ASCII_FALLBACK: u64 = u64::MAX - 1;
 pub(super) const ASCII_HANDLE_MISS: u64 = u64::MAX - 2;
 pub(super) const ASCII_EXHAUSTED: u64 = u64::MAX - 3;
+pub(super) const ASCII_NOT_ASCII: u64 = u64::MAX - 4;
 pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
-
-#[cold]
-#[inline(never)]
-fn reset_scratch(scratch: &mut regress::MatchScratch) {
-    *scratch = regress::MatchScratch::default();
-}
 
 /// Runs capture-free fast ASCII classes out of line so non-fast patterns in
 /// `exec_ascii_cached` keep zero stack stores and no scratch-reset frame.
@@ -1040,7 +1106,6 @@ fn exec_fast_ascii_cached(
     start: u32,
     fuel: &mut u64,
     rem: &mut u64,
-    scratch: &mut regress::MatchScratch,
 ) -> u64 {
     let from = start as usize;
     let scanned = bytes.len().saturating_sub(from);
@@ -1049,9 +1114,6 @@ fn exec_fast_ascii_cached(
         && !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, scanned.max(1) as u64)
     {
         return ASCII_EXHAUSTED;
-    }
-    if !scratch.captures().is_empty() {
-        reset_scratch(scratch);
     }
     let Some(range) = fast.find_first(bytes, from) else {
         return ASCII_NO_MATCH;
@@ -1102,7 +1164,7 @@ pub(super) fn exec_ascii_cached(
         if let Some(fast) = entry.compiled.fast_ascii_ref()
             && fast.supports_capture_free()
         {
-            return exec_fast_ascii_cached(fast, text.as_bytes(), start, fuel, rem, scratch);
+            return exec_fast_ascii_cached(fast, text.as_bytes(), start, fuel, rem);
         }
         let (fuel_val, rem_val) = (*fuel, *rem);
         let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
@@ -1127,6 +1189,191 @@ pub(super) fn exec_ascii_cached(
         } else {
             packed | ASCII_HAS_CAPTURES
         }
+    })
+}
+
+/// Runs `exec`/`test` for a cached simple ASCII pattern in one `PATTERN_CACHE` borrow.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exec_ascii_shortcut(
+    vm: &mut Vm,
+    handle_u64: u64,
+    id: ObjectId,
+    raw_li: Value,
+    input: StringId,
+    start: u32,
+    tracked: bool,
+    is_test: bool,
+    intrinsic_proto: bool,
+) -> u64 {
+    let slot = handle_u64 as u32 as usize;
+    let stamp = (handle_u64 >> 32) as u32;
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let PatternCache {
+            entries,
+            tick,
+            total_units,
+            last_slot,
+            scratch,
+            ..
+        } = &mut *cache;
+        let entry_count = entries.len();
+        let Some(Some(entry)) = entries.get_mut(slot) else {
+            return ASCII_HANDLE_MISS;
+        };
+        if entry.stamp != stamp {
+            return ASCII_HANDLE_MISS;
+        }
+        if !entry.compiled.simple {
+            return ASCII_FALLBACK;
+        }
+        if (entry_count >= PATTERN_CACHE_CAPACITY / 2
+            || *total_units >= PATTERN_CACHE_MAX_UNITS / 2)
+            && *last_slot != slot as u32
+        {
+            *tick += 1;
+            *last_slot = slot as u32;
+            entry.used = *tick;
+        }
+        let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
+            return ASCII_NOT_ASCII;
+        };
+        let bytes = text.as_bytes();
+        let input_len = bytes.len() as u32;
+        if start > input_len {
+            if tracked {
+                super::plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            return if is_test {
+                Value::FALSE.to_bits()
+            } else {
+                Value::NULL.to_bits()
+            };
+        }
+        if let Some(fast) = entry.compiled.fast_ascii_ref()
+            && fast.supports_capture_free()
+        {
+            let scanned = bytes.len().saturating_sub(start as usize);
+            let (fuel_val, rem_val) = (vm.fuel, vm.regex_work_remainder);
+            if fuel_val != u64::MAX
+                && !crate::vm::apply_regex_fuel(
+                    &mut vm.fuel,
+                    &mut vm.regex_work_remainder,
+                    fuel_val,
+                    rem_val,
+                    scanned.max(1) as u64,
+                )
+            {
+                return ASCII_EXHAUSTED;
+            }
+            let Some(range) = fast.find_first(bytes, start as usize) else {
+                if tracked {
+                    super::plain::store_inline_li(vm, id, raw_li, 0);
+                }
+                return if is_test {
+                    Value::FALSE.to_bits()
+                } else {
+                    Value::NULL.to_bits()
+                };
+            };
+            let single_raw = if range.start == range.end {
+                StringId::EMPTY.0
+            } else if range.end == range.start + 1 {
+                u32::from(bytes[range.start as usize]) + 1
+            } else if range.start == 0 && range.end == input_len {
+                input.0
+            } else {
+                super::fast_exec::NO_SINGLE
+            };
+            if tracked {
+                super::plain::store_inline_li(vm, id, raw_li, range.end);
+            }
+            if is_test {
+                super::legacy::record_match_only(vm, input, range.start, range.end);
+                return Value::TRUE.to_bits();
+            }
+            if intrinsic_proto {
+                super::legacy::record_match_only(vm, input, range.start, range.end);
+            }
+            let packed = u64::from(range.start) | (u64::from(range.end) << 32);
+            return super::fast_exec::build_match_array_0(vm, input, packed, single_raw).to_bits();
+        }
+        let (fuel_val, rem_val) = (vm.fuel, vm.regex_work_remainder);
+        let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
+        let (found, used, exhausted) = entry
+            .compiled
+            .regress
+            .regex
+            .find_from_ascii_bytes_with_scratch(bytes, start as usize, limit, scratch);
+        #[cfg(test)]
+        crate::builtins::regexp_cache::add_steps_spent(used);
+        if fuel_val != u64::MAX
+            && (exhausted
+                || !crate::vm::apply_regex_fuel(
+                    &mut vm.fuel,
+                    &mut vm.regex_work_remainder,
+                    fuel_val,
+                    rem_val,
+                    used,
+                ))
+        {
+            return ASCII_EXHAUSTED;
+        }
+        let Some(range) = found else {
+            if tracked {
+                super::plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            return if is_test {
+                Value::FALSE.to_bits()
+            } else {
+                Value::NULL.to_bits()
+            };
+        };
+        let mut single_raw = super::fast_exec::NO_SINGLE;
+        if !is_test && scratch.captures().is_empty() {
+            single_raw = if range.start == range.end {
+                StringId::EMPTY.0
+            } else if range.end == range.start + 1 {
+                u32::from(bytes[range.start]) + 1
+            } else if range.start == 0 && range.end == bytes.len() {
+                input.0
+            } else {
+                super::fast_exec::NO_SINGLE
+            };
+        }
+        let packed = (range.start as u64) | ((range.end as u64) << 32);
+        if tracked {
+            super::plain::store_inline_li(vm, id, raw_li, range.end as u32);
+        }
+        if scratch.captures().is_empty() {
+            if is_test {
+                super::legacy::record_match_only(vm, input, range.start as u32, range.end as u32);
+                return Value::TRUE.to_bits();
+            }
+            if intrinsic_proto {
+                super::legacy::record_match_only(vm, input, range.start as u32, range.end as u32);
+            }
+            return super::fast_exec::build_match_array_0(vm, input, packed, single_raw).to_bits();
+        }
+        let out = if is_test {
+            super::legacy::record_scratch(vm, input, &range, scratch.captures());
+            Value::TRUE
+        } else {
+            if intrinsic_proto {
+                super::legacy::record_scratch(vm, input, &range, scratch.captures());
+            }
+            super::fast_exec::build_simple_match_array_len(
+                vm,
+                input,
+                input_len,
+                packed,
+                scratch.captures(),
+            )
+        };
+        if scratch.captures().len() > 128 {
+            *scratch = regress::MatchScratch::default();
+        }
+        out.to_bits()
     })
 }
 
