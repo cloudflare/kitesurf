@@ -50,8 +50,8 @@ use crate::dom::{DomView, ElementState, FontMetrics, FontRelativeMetrics, MediaE
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{
-    property_meta, ExpandedDecl, PropertyId, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_NORMAL,
-    CONTAINER_TYPE_SIZE,
+    property_meta, CssWideKeyword, ExpandedDecl, PropertyId, CONTAINER_TYPE_INLINE_SIZE,
+    CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE,
 };
 use crate::selectors::matcher::{
     matches_selector_presence_checked, ops_refer_to_scope, subject_can_match,
@@ -828,6 +828,96 @@ pub fn resolve_document_with_index<D: DomView, M: MediaEnv, F: FontMetrics>(
         scan_doc_presence(dom),
     );
     resolver.resolve_whole_document(dom.node_count(), dom.root())
+}
+
+pub enum DeclaredTree {
+    NotDeclared,
+    Inherited,
+    Tree(Option<NodeId>),
+}
+
+pub fn declaring_tree<D: DomView>(
+    dom: &D,
+    index: &RuleIndex,
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    property: PropertyId,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+) -> DeclaredTree {
+    let mut r = standalone_resolver(dom, index, env, limits);
+    let root = dom.root();
+    let node_tree = tree_root(dom, node);
+    let mut best: Option<(CascadeKey, Option<NodeId>, CompiledValue)> = None;
+    let mut keep = |key: CascadeKey, tree: Option<NodeId>, value: CompiledValue| {
+        if best.is_none_or(|(k, _, _)| key >= k) {
+            best = Some((key, tree, value));
+        }
+    };
+    for (idx, rule) in index.rules.iter().enumerate() {
+        let p = rule.selector.pseudo_element;
+        let part = matches!(p, Some(PseudoElement::Part | PseudoElement::Slotted));
+        if p != pseudo && !(pseudo.is_none() && part) {
+            continue;
+        }
+        let Some(meta) = index.rule_meta.get(idx) else {
+            continue;
+        };
+        let author = meta.origin == Origin::Author;
+        let slot = meta.sheet_slot() as usize;
+        let rule_tree = if author {
+            r.sheet_trees.get(slot).map_or(root, |&(t, _)| t)
+        } else {
+            root
+        };
+        if author && !r.shadow_rule_matches(node, node_tree, rule, rule_tree) {
+            continue;
+        }
+        let ctx = MatchContext {
+            ancestor_filter: Some(AncestorFilter::saturated()),
+            document_sheet: rule_tree == root,
+            ..Default::default()
+        };
+        if !matches_selector_presence_checked(dom, node, &rule.selector, &ctx, &mut r.match_cache) {
+            continue;
+        }
+        r.ensure_rule_decls(idx);
+        let before = r.cache.winners.len();
+        r.push_rule_winners(index, idx, UNSCOPED_HOPS, &mut false);
+        let tree = (author && rule_tree != root).then_some(rule_tree);
+        let ws = &r.cache.winners[before..];
+        if let Some(e) = ws.iter().rev().find(|e| e.property == property) {
+            keep(e.key, tree, e.compiled);
+        }
+    }
+    if pseudo.is_none() {
+        r.collect_hints(node);
+        if r.cache.hints.iter().any(|(p, _)| *p == property) {
+            let key = simple_key(Origin::PresentationalHint, false, 0);
+            keep(key, None, CompiledValue::Auto);
+        }
+        if let Some(text) = dom.inline_style(node) {
+            let base = index.custom_names.len() as u32;
+            let (names, arena) = (&mut r.cache.lazy_custom_names, &mut r.cache.decl_arena);
+            let mut custom = CustomNameSink::new(names, base, arena);
+            let decls = parse_inline_decls(text, limits, &mut custom, Context::default());
+            let tree = Some(node_tree).filter(|&tree| tree != root);
+            for (i, decl) in decls.iter().enumerate() {
+                if decl.property != property {
+                    continue;
+                }
+                let key = simple_key(Origin::Inline, decl.important, i as u32);
+                keep(key, tree, decl.compiled);
+            }
+        }
+    }
+    match best {
+        None => DeclaredTree::NotDeclared,
+        Some((_, _, CompiledValue::Wide(CssWideKeyword::Inherit | CssWideKeyword::Unset))) => {
+            DeclaredTree::Inherited
+        }
+        Some((_, tree, _)) => DeclaredTree::Tree(tree),
+    }
 }
 
 pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(

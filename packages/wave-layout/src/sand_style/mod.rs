@@ -8,6 +8,7 @@ mod box_core;
 pub mod box_inputs;
 pub mod computed;
 pub mod counter_styles;
+pub mod declaring_tree;
 mod effects_anchor;
 pub mod flags;
 mod flex_align;
