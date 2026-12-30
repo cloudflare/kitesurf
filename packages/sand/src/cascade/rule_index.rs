@@ -481,6 +481,7 @@ struct BucketEntry {
     hash: u32,
     atom: AtomId,
     start: u32,
+    end: u32,
 }
 
 /// String-keyed ranges into `RuleBuckets::bucket_rules`, one hash probe per lookup.
@@ -490,42 +491,68 @@ pub struct BucketRanges {
     entries: Vec<BucketEntry>,
     slots: Vec<u32>,
     ctrl: Vec<u8>,
-    end: u32,
 }
 
 impl Default for BucketRanges {
     fn default() -> Self {
-        Self::new(Vec::new(), 0, next_hash_seed())
+        Self::new(Vec::new(), next_hash_seed())
     }
 }
 
 impl BucketRanges {
-    fn new(entries: Vec<BucketEntry>, end: u32, seed: u64) -> Self {
-        let mut slots = Vec::new();
-        let mut ctrl = Vec::new();
-        if !entries.is_empty() {
-            let mut cap = 8usize;
-            while cap < entries.len().saturating_mul(2) {
-                cap *= 2;
-            }
-            slots = vec![0u32; cap];
-            ctrl = vec![0u8; cap + 8];
-            let mask = cap - 1;
-            for (index, entry) in entries.iter().enumerate() {
-                let pos = Self::insert_slot(&mut slots, entry.hash as usize, mask);
-                if let Some(slot) = slots.get_mut(pos) {
-                    *slot = index as u32 + 1;
-                }
-                Self::set_ctrl(&mut ctrl, cap, pos, Self::h2_tag(entry.hash));
-            }
-        }
-        Self {
+    fn new(entries: Vec<BucketEntry>, seed: u64) -> Self {
+        let mut ranges = Self {
             seed,
             entries,
-            slots,
-            ctrl,
-            end,
+            slots: Vec::new(),
+            ctrl: Vec::new(),
+        };
+        ranges.rebuild_slots();
+        ranges
+    }
+
+    fn rebuild_slots(&mut self) {
+        let count = self.entries.len();
+        if count == 0 {
+            return;
         }
+        let mut cap = 8usize;
+        while cap < count.saturating_mul(2) {
+            cap *= 2;
+        }
+        self.slots = vec![0u32; cap];
+        self.ctrl = vec![0u8; cap + 8];
+        let mask = cap - 1;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let pos = Self::insert_slot(&mut self.slots, entry.hash as usize, mask);
+            if let Some(slot) = self.slots.get_mut(pos) {
+                *slot = index as u32 + 1;
+            }
+            Self::set_ctrl(&mut self.ctrl, cap, pos, Self::h2_tag(entry.hash));
+        }
+    }
+
+    /// Adds an entry for a new key, rebuilding the slot table past half load.
+    fn insert(&mut self, atoms: &AtomTable, atom: AtomId, start: u32, end: u32) {
+        let hash = seeded_hash(self.seed, atoms.resolve(atom));
+        let index = self.entries.len();
+        self.entries.push(BucketEntry {
+            hash,
+            atom,
+            start,
+            end,
+        });
+        if self.slots.is_empty() || self.entries.len().saturating_mul(2) > self.slots.len() {
+            self.rebuild_slots();
+            return;
+        }
+        let cap = self.slots.len();
+        let mask = cap - 1;
+        let pos = Self::insert_slot(&mut self.slots, hash as usize, mask);
+        if let Some(slot) = self.slots.get_mut(pos) {
+            *slot = index as u32 + 1;
+        }
+        Self::set_ctrl(&mut self.ctrl, cap, pos, Self::h2_tag(hash));
     }
 
     fn insert_slot(slots: &mut [u32], start: usize, mask: usize) -> usize {
@@ -564,13 +591,13 @@ impl BucketRanges {
     }
 
     #[inline(always)]
-    fn probe_slot_range(
+    fn probe_entry(
         &self,
         slot_index: usize,
         hash: u32,
         atoms: &AtomTable,
         key: &str,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<usize> {
         let slot = *self.slots.get(slot_index)?;
         if slot == 0 {
             return None;
@@ -580,11 +607,41 @@ impl BucketRanges {
         if entry.hash != hash || atoms.resolve(entry.atom) != key {
             return None;
         }
-        let end = match self.entries.get(index + 1) {
-            Some(next) => next.start,
-            None => self.end,
-        };
-        Some((entry.start, end))
+        Some(index)
+    }
+
+    fn find_index(&self, atoms: &AtomTable, key: &str, hash: u32) -> Option<usize> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let h2 = Self::h2_tag(hash);
+        let mut pos = hash as usize & mask;
+        loop {
+            let word = self.load_group(pos);
+            let mut hits = match_byte(word, h2);
+            while hits != 0 {
+                let lane = (hits.trailing_zeros() >> 3) as usize;
+                hits &= hits - 1;
+                let slot_index = (pos + lane) & mask;
+                if let Some(index) = self.probe_entry(slot_index, hash, atoms, key) {
+                    return Some(index);
+                }
+            }
+            if match_byte(word, 0) != 0 {
+                return None;
+            }
+            pos = (pos + 8) & mask;
+        }
+    }
+
+    fn find_entry(&self, atoms: &AtomTable, atom: AtomId) -> Option<usize> {
+        let key = atoms.resolve(atom);
+        let hash = seeded_hash(self.seed, key);
+        self.find_index(atoms, key, hash)
+    }
+
+    fn len_for_atom(&self, atoms: &AtomTable, atom: AtomId) -> u32 {
+        self.find_entry(atoms, atom)
+            .and_then(|index| self.entries.get(index))
+            .map_or(0, |entry| entry.end - entry.start)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -604,25 +661,12 @@ impl BucketRanges {
             return (0, 0);
         }
         let hash = seeded_hash(self.seed, key);
-        let mask = self.slots.len() - 1;
-        let h2 = Self::h2_tag(hash);
-        let mut pos = hash as usize & mask;
-        loop {
-            let word = self.load_group(pos);
-            let mut hits = match_byte(word, h2);
-            while hits != 0 {
-                let lane = (hits.trailing_zeros() >> 3) as usize;
-                hits &= hits - 1;
-                let slot_index = (pos + lane) & mask;
-                if let Some(range) = self.probe_slot_range(slot_index, hash, atoms, key) {
-                    return range;
-                }
-            }
-            if match_byte(word, 0) != 0 {
-                return (0, 0);
-            }
-            pos = (pos + 8) & mask;
-        }
+        let Some(index) = self.find_index(atoms, key, hash) else {
+            return (0, 0);
+        };
+        self.entries
+            .get(index)
+            .map_or((0, 0), |entry| (entry.start, entry.end))
     }
 }
 
@@ -638,6 +682,8 @@ pub struct RuleBuckets {
     pub by_attr: Vec<u32>,
     pub root_rules: Vec<u32>,
     pub bucket_rules: Vec<u32>,
+    /// Abandoned ranges in `bucket_rules` left by appended buckets.
+    garbage: u32,
 }
 
 impl RuleBuckets {
@@ -703,8 +749,99 @@ impl RuleBuckets {
         self.bucket_rules.shrink_to_fit();
     }
 
+    /// Merges the buckets of a later build, keeping each key's rules in order.
+    fn append_delta(&mut self, atoms: &AtomTable, mut delta: RuleBuckets) {
+        let mut garbage = self.garbage;
+        let delta_rules = std::mem::take(&mut delta.bucket_rules);
+        for (target, incoming) in [
+            (&mut self.id_ranges, delta.id_ranges),
+            (&mut self.class_ranges, delta.class_ranges),
+            (&mut self.tag_ranges, delta.tag_ranges),
+            (&mut self.attr_ranges, delta.attr_ranges),
+        ] {
+            merge_ranges(
+                atoms,
+                &mut self.bucket_rules,
+                &mut garbage,
+                target,
+                incoming,
+                &delta_rules,
+            );
+        }
+        self.garbage = garbage;
+        self.universal.extend(delta.universal);
+        self.universal_unconditional
+            .extend(delta.universal_unconditional);
+        self.universal_anc.extend(delta.universal_anc);
+        self.by_attr.extend(delta.by_attr);
+        self.root_rules.extend(delta.root_rules);
+        let garbage = self.garbage as usize;
+        let live = self.bucket_rules.len().saturating_sub(garbage);
+        if garbage > live {
+            self.compact_ranges();
+        }
+    }
+
+    /// Drops abandoned ranges, keeping each key's rules contiguous.
+    fn compact_ranges(&mut self) {
+        let old = std::mem::take(&mut self.bucket_rules);
+        let mut rules = Vec::new();
+        for ranges in [
+            &mut self.id_ranges,
+            &mut self.class_ranges,
+            &mut self.tag_ranges,
+            &mut self.attr_ranges,
+        ] {
+            for entry in &mut ranges.entries {
+                let slice = old
+                    .get(entry.start as usize..entry.end as usize)
+                    .unwrap_or(&[]);
+                let len = slice.len() as u32;
+                let start = rules.len() as u32;
+                rules.extend_from_slice(slice);
+                entry.start = start;
+                entry.end = start + len;
+            }
+        }
+        self.bucket_rules = rules;
+        self.garbage = 0;
+    }
+
     fn rules_for<'a>(&'a self, atoms: &AtomTable, ranges: &BucketRanges, key: &str) -> &'a [u32] {
         ranges.lookup(atoms, key, &self.bucket_rules)
+    }
+}
+
+fn merge_ranges(
+    atoms: &AtomTable,
+    out: &mut Vec<u32>,
+    garbage: &mut u32,
+    target: &mut BucketRanges,
+    delta: BucketRanges,
+    delta_rules: &[u32],
+) {
+    for entry in delta.entries {
+        let Some(rules) = delta_rules.get(entry.start as usize..entry.end as usize) else {
+            continue;
+        };
+        if rules.is_empty() {
+            continue;
+        }
+        if let Some(index) = target.find_entry(atoms, entry.atom) {
+            if let Some(target_entry) = target.entries.get_mut(index) {
+                let old_len = target_entry.end - target_entry.start;
+                let start = out.len() as u32;
+                out.extend_from_within(target_entry.start as usize..target_entry.end as usize);
+                out.extend_from_slice(rules);
+                target_entry.start = start;
+                target_entry.end = out.len() as u32;
+                *garbage = garbage.saturating_add(old_len);
+            }
+        } else {
+            let start = out.len() as u32;
+            out.extend_from_slice(rules);
+            target.insert(atoms, entry.atom, start, out.len() as u32);
+        }
     }
 }
 
@@ -806,6 +943,11 @@ pub struct RuleIndex {
     pub(crate) sheet_order: Vec<u16>,
     sheet_ranks: Vec<u32>,
     runs: Vec<compact::Run>,
+    /// Whether any publish has built the derived state.
+    published: bool,
+    /// Rule and scope counts already classified into the derived state.
+    derived_rules: usize,
+    derived_scopes: usize,
     /// Slots of removed sheets, whose rules stay until the next `publish`.
     removed_slots: Vec<u16>,
     free_slots: Vec<u16>,
@@ -1026,15 +1168,37 @@ impl RuleIndex {
 
     fn publish_with(&mut self, presence: Option<&DocPresence>) {
         self.assign_sheet_ranks();
+        let mut full = !self.published || presence.is_some() || self.doc_presence_filtered;
         if !self.removed_slots.is_empty() {
             self.compact_removed();
+            full = true;
         }
         self.rebuild_layers();
         self.rebuild_properties();
-        self.reset_derived();
+        full |= self.rules.len() < self.derived_rules || self.scopes.len() < self.derived_scopes;
+        let (from_rule, from_scope) = if full {
+            self.reset_derived();
+            (0, 0)
+        } else {
+            self.feature_set = OnceCell::default();
+            self.state_scopes = OnceCell::default();
+            (self.derived_rules, self.derived_scopes)
+        };
+        self.run_derived(presence, from_rule, from_scope, !full);
+        self.derived_rules = self.rules.len();
+        self.derived_scopes = self.scopes.len();
+        self.published = true;
+    }
+
+    fn run_derived(
+        &mut self,
+        presence: Option<&DocPresence>,
+        from_rule: usize,
+        from_scope: usize,
+        append: bool,
+    ) {
         self.rebuild_decl_info();
-        let limits = self.limits;
-        let media = crate::dom::DefaultMediaEnv::default();
+        let (limits, media) = (self.limits, crate::dom::DefaultMediaEnv::default());
         let mut builder = Builder::new_for(
             self,
             &media,
@@ -1044,8 +1208,8 @@ impl RuleIndex {
             0,
             Context::default(),
         );
-        builder.rebuild_derived();
-        builder.finish();
+        builder.classify_derived(from_rule, from_scope);
+        builder.finish_publish(from_rule, from_scope, append);
     }
 
     fn assign_sheet_ranks(&mut self) {
@@ -2707,11 +2871,18 @@ impl BucketBuilder {
         presence: Option<&DocPresence>,
         idx: u32,
         ancestor_mask: [u64; 2],
+        base: &BucketRanges,
     ) {
         if presence.is_none() {
             let smallest = rarest_rightmost_class(&selector.ops, |class| {
-                let head = atoms.get(class).and_then(|atom| self.classes.get(&atom));
-                list_len(&self.links, head.copied().unwrap_or(0))
+                let Some(atom) = atoms.get(class) else {
+                    return 0;
+                };
+                let delta = self
+                    .classes
+                    .get(&atom)
+                    .map_or(0, |&head| list_len(&self.links, head));
+                base.len_for_atom(atoms, atom) + delta
             });
             if let Some(class) = smallest {
                 self.push(atoms, RightmostKeyRef::Class(class), idx, ancestor_mask);
@@ -2731,7 +2902,8 @@ impl BucketBuilder {
         }
     }
 
-    fn finish_into(&mut self, atoms: &AtomTable, out: &mut RuleBuckets) {
+    fn finish_into(&mut self, atoms: &AtomTable) -> RuleBuckets {
+        let mut out = RuleBuckets::default();
         let mut scratch = Vec::new();
         // Every link becomes one rule entry, so one reserve covers all four maps.
         out.bucket_rules.reserve(self.links.len());
@@ -2752,6 +2924,7 @@ impl BucketBuilder {
         out.universal_anc = std::mem::take(&mut self.universal_anc);
         out.by_attr = std::mem::take(&mut self.by_attr);
         out.root_rules = std::mem::take(&mut self.root_rules);
+        out
     }
 }
 
@@ -3895,11 +4068,13 @@ impl Builder<'_, '_> {
         } else {
             let presence = self.presence;
             let Self {
+                index,
                 atoms,
                 normal_buckets,
                 ..
             } = self;
-            normal_buckets.push_selector(atoms, &rule.selector, presence, idx, ancestor_mask);
+            let base = &index.normal.class_ranges;
+            normal_buckets.push_selector(atoms, &rule.selector, presence, idx, ancestor_mask, base);
         }
     }
 
@@ -3947,22 +4122,23 @@ impl Builder<'_, '_> {
         let ancestor_mask = filter.ancestor_mask;
         let unconditional_universal = is_unconditional_universal(rule, meta, &filter);
         let Self {
+            index,
             atoms,
             normal_buckets,
             pseudo_buckets,
             ..
         } = self;
-        let target = match pseudo_slot {
+        let (target, base) = match pseudo_slot {
             Some(slot) => match pseudo_buckets.get_mut(slot) {
-                Some(bucket) => bucket,
-                None => normal_buckets,
+                Some(bucket) => (bucket, &index.pseudo_buckets[slot].class_ranges),
+                None => (normal_buckets, &index.normal.class_ranges),
             },
-            None => normal_buckets,
+            None => (normal_buckets, &index.normal.class_ranges),
         };
         if root_only {
             target.root_rules.push(idx);
         } else {
-            target.push_selector(atoms, &rule.selector, presence, idx, ancestor_mask);
+            target.push_selector(atoms, &rule.selector, presence, idx, ancestor_mask, base);
             if unconditional_universal {
                 target.universal_unconditional.push(idx);
             }
@@ -4373,9 +4549,9 @@ impl Builder<'_, '_> {
         });
     }
 
-    fn rebuild_derived(&mut self) {
+    fn classify_derived(&mut self, from_rule: usize, from_scope: usize) {
         let scopes = std::mem::take(&mut self.index.scopes);
-        for scope in &scopes {
+        for scope in scopes.iter().skip(from_scope) {
             let root_selectors: &[CompiledSelector] = match &scope.root {
                 ScopeRoot::Selectors(list) => &list.selectors,
                 ScopeRoot::Node(_) => &[],
@@ -4394,14 +4570,16 @@ impl Builder<'_, '_> {
         self.index.scopes = scopes;
         let rules = std::mem::take(&mut self.index.rules);
         let metas = std::mem::take(&mut self.index.rule_meta);
-        for idx in 0..rules.len() {
+        for idx in from_rule..rules.len() {
+            #[cfg(test)]
+            CLASSIFIED_RULES.with(|count| count.set(count.get() + 1));
             self.bucket_indexed(idx as u32, &rules, &metas);
         }
         self.index.rules = rules;
         self.index.rule_meta = metas;
     }
 
-    fn finish(self) {
+    fn finish_publish(self, from_rule: usize, from_scope: usize, append: bool) {
         let Self {
             index,
             mut atoms,
@@ -4420,7 +4598,7 @@ impl Builder<'_, '_> {
         } = self;
         drop(raw_decl_dedup);
         let mut scope_buckets = BucketBuilder::default();
-        for (sid, scope) in index.scopes.iter().enumerate() {
+        for (sid, scope) in index.scopes.iter().enumerate().skip(from_scope) {
             // An element can start a scope or limit one, so both lists name candidates.
             let root_selectors: &[CompiledSelector] = match &scope.root {
                 ScopeRoot::Selectors(root) => &root.selectors,
@@ -4447,17 +4625,28 @@ impl Builder<'_, '_> {
         index.layer_roots = layer_roots;
         index.source_order = source_order;
         let atoms = &index.atoms;
-        normal_buckets.finish_into(atoms, &mut index.normal);
-        drop(normal_buckets);
-        for (builder, out) in pseudo_buckets
-            .iter_mut()
-            .zip(index.pseudo_buckets.iter_mut())
-        {
-            builder.finish_into(atoms, out);
+        if append {
+            let delta = normal_buckets.finish_into(atoms);
+            index.normal.append_delta(atoms, delta);
+            for (builder, out) in pseudo_buckets
+                .iter_mut()
+                .zip(index.pseudo_buckets.iter_mut())
+            {
+                let delta = builder.finish_into(atoms);
+                out.append_delta(atoms, delta);
+            }
+            let delta = scope_buckets.finish_into(atoms);
+            index.scope_buckets.append_delta(atoms, delta);
+        } else {
+            index.normal = normal_buckets.finish_into(atoms);
+            for (builder, out) in pseudo_buckets
+                .iter_mut()
+                .zip(index.pseudo_buckets.iter_mut())
+            {
+                *out = builder.finish_into(atoms);
+            }
+            index.scope_buckets = scope_buckets.finish_into(atoms);
         }
-        drop(pseudo_buckets);
-        scope_buckets.finish_into(&index.atoms, &mut index.scope_buckets);
-        drop(scope_buckets);
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
         let ancestor_flags = ATOM_FLAG_ANCESTOR_TAG
@@ -4474,33 +4663,52 @@ impl Builder<'_, '_> {
             || !index.normal.universal_anc_rules().is_empty();
         let mut has_lazy_rules = false;
         let mut author_rule_count = 0u16;
-        for meta in index.rule_meta.iter() {
+        let mut reads_attr = false;
+        for meta in index.rule_meta.iter().skip(from_rule) {
             has_lazy_rules |= meta.raw_decl().is_some();
             if meta.origin == Origin::Author {
                 author_rule_count = author_rule_count.saturating_add(1);
             }
+            reads_attr |= meta.reads_attr();
         }
-        index.has_lazy_rules = has_lazy_rules;
-        index.author_rule_count = author_rule_count;
+        if append {
+            index.has_lazy_rules |= has_lazy_rules;
+            index.author_rule_count = index.author_rule_count.saturating_add(author_rule_count);
+        } else {
+            index.has_lazy_rules = has_lazy_rules;
+            index.author_rule_count = author_rule_count;
+        }
         index.track_ancestor_filter = track_ancestor_filter;
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
-        index.has_non_inherited_inherit_keyword =
-            scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
+        if !append || !index.has_non_inherited_inherit_keyword {
+            let found = scan_non_inherited_inherit(
+                index,
+                limits,
+                &mut decl_tokens,
+                &mut scratch_shorthand,
+                from_rule,
+            );
+            index.has_non_inherited_inherit_keyword =
+                found || (append && index.has_non_inherited_inherit_keyword);
+        }
         for name in &mut index.decl_attr_names {
             name.make_ascii_lowercase();
         }
         index.decl_attr_names.sort_unstable();
         index.decl_attr_names.dedup();
-        index.has_attr_decls = !index.decl_attr_names.is_empty()
-            || index.rule_meta.iter().any(|meta| meta.reads_attr());
-        index.shrink_to_fit();
+        let attr_decls = !index.decl_attr_names.is_empty() || reads_attr;
+        index.has_attr_decls = attr_decls || (append && index.has_attr_decls);
+        if !append {
+            index.shrink_to_fit();
+        }
     }
 }
 
 #[cfg(test)]
 thread_local! {
     static INHERIT_SCAN_DECLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLASSIFIED_RULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn scan_non_inherited_inherit(
@@ -4508,12 +4716,13 @@ fn scan_non_inherited_inherit(
     limits: &StyleLimits,
     tokens: &mut Vec<Token>,
     scratch: &mut Vec<ExpandedDecl>,
+    from_rule: usize,
 ) -> bool {
     // The rules of one selector list are adjacent and share a declaration range, so
     // comparing with the previous rule checks each block once.
     let mut last_raw = None;
     let mut last_eager = None;
-    for meta in &index.rule_meta {
+    for meta in index.rule_meta.iter().skip(from_rule) {
         if meta.origin == Origin::UserAgent {
             continue;
         }
@@ -4840,9 +5049,10 @@ fn pack_buckets(
             hash: seeded_hash(seed, atoms.resolve(atom)),
             atom,
             start,
+            end: bucket_rules.len() as u32,
         });
     }
-    BucketRanges::new(entries, bucket_rules.len() as u32, seed)
+    BucketRanges::new(entries, seed)
 }
 
 #[inline(never)]
