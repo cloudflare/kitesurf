@@ -10,6 +10,7 @@ use wave_dom::element::{ImageResourceState, ReplacedData};
 use wave_dom::{Document, NaturalSize, NodeId};
 use wave_text::TextContext;
 use std::mem::size_of;
+use crate::incremental_random_tests::compare;
 
 fn layout_html(html: &str) -> (Document, LayoutEngine) {
     let mut doc = Document::from_html(html);
@@ -414,7 +415,51 @@ fn incremental_style_mutation_reuses_clean_siblings() {
         assert_eq!(incremental, full, "block {i}");
     }
 }
+fn layout_and_compare(doc: &mut Document, text: &mut TextContext, engine: &mut LayoutEngine) {
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(doc, text);
+    assert!(compare(doc, engine).is_ok());
+}
 
+#[test]
+fn moving_a_subtree_that_keeps_its_style_matches_a_fresh_layout() {
+    let (mut doc, mut text, mut engine) = incremental_layout(
+        "<!doctype html><div id='a'></div><div id='m'><div>1</div><div>2</div></div>",
+    );
+    assert!(doc.insert_before(node_id(&doc, "a"), node_id(&doc, "m")));
+    layout_and_compare(&mut doc, &mut text, &mut engine);
+}
+#[test]
+fn moving_an_item_that_changes_nth_child_font_size_matches_a_fresh_layout() {
+    let (mut doc, mut text, mut engine) = incremental_layout(
+        "<!doctype html><style>body,ul{margin:0} li:nth-child(2){font-size:30px}</style>\
+         <body><ul id='a'><li id='x'>1</li><li id='y'>2</li></ul><ul id='b'><li>3</li></ul></body>",
+    );
+    assert!(doc.append_child(node_id(&doc, "b"), node_id(&doc, "x")));
+    layout_and_compare(&mut doc, &mut text, &mut engine);
+    assert!(rect_of(&doc, &engine, "y").height < 25.0);
+}
+#[test]
+fn moving_a_cell_that_changes_table_auto_columns_matches_a_fresh_layout() {
+    let (mut doc, mut text, mut engine) = incremental_layout(
+        "<!doctype html><style>body{margin:0}</style><body><table id='t1'><tr><td id='wide'>\
+         wide wide wide</td></tr></table><table id='t2'><tr id='r'><td>x</td></tr></table></body>",
+    );
+    let (before, wide) = (rect_of(&doc, &engine, "t2").width, node_id(&doc, "wide"));
+    assert!(doc.append_child(node_id(&doc, "r"), wide));
+    layout_and_compare(&mut doc, &mut text, &mut engine);
+    assert!(rect_of(&doc, &engine, "t2").width > before);
+}
+#[test]
+fn moving_a_float_out_of_a_block_matches_a_fresh_layout() {
+    let (mut doc, mut text, mut engine) = incremental_layout(
+        "<!doctype html><style>body{margin:0} #f{float:left;width:60px;height:20px}</style><body><div>\
+         <div id='f'></div><div id='t'>w</div></div><div id='s'></div></body>",
+    );
+    assert!(doc.append_child(node_id(&doc, "s"), node_id(&doc, "f")));
+    layout_and_compare(&mut doc, &mut text, &mut engine);
+    assert!(rect_of(&doc, &engine, "t").x < 60.0);
+}
 fn item_fragment(engine: &LayoutEngine, item: NodeId) -> Fragment {
     let fragments = engine.fragments();
     let id = fragments.fragments_for_node(item)[0];
