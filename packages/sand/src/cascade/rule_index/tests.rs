@@ -1212,3 +1212,207 @@ fn layer_statements_are_atomic_and_match_escaped_names() {
     let commented = index_for("@layer /*c*/ a { p { color: red } }");
     assert_eq!(commented.rules.len(), 1);
 }
+
+fn incremental_case_css(i: usize) -> String {
+    let next = (i + 1) % 12;
+    let media = if i % 3 == 0 {
+        "@media (min-width: 1px)"
+    } else {
+        "@media (max-width: 0px)"
+    };
+    let inherit = if i == 5 {
+        "; background-color: inherit"
+    } else {
+        ""
+    };
+    let content = if i % 3 == 0 {
+        format!("attr(data-w{i})")
+    } else {
+        "\"x\"".to_owned()
+    };
+    format!(
+        "@layer l{j} {{ {media} {{ #id{i}, .c{i}, .shared, .shared.c{i}, [data-a{i}], \
+         :is(.c{i}, .c{next}) {{ color: red }} }} }} \
+         @layer l{j} {{ div.c{i} {{ margin: 0{inherit} }} .c{i}:has(.h{i}) {{ width: 1px }} \
+         @scope (.scope{i}) {{ .in{i} {{ height: 1px }} }} }} \
+         @layer l{j} {{ .c{i}::before {{ content: {content} }} * {{ opacity: 0 }} \
+         :root {{ color: black }} .c{i} * {{ padding: 0 }} }}",
+        j = i % 4
+    )
+}
+
+fn derived_signature(index: &RuleIndex) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..12 {
+        out.push(format!("{:?}", index.rules_for_id(&format!("id{i}"))));
+        out.push(format!("{:?}", index.rules_for_class(&format!("c{i}"))));
+        out.push(format!("{:?}", index.rules_for_class("shared")));
+        out.push(format!("{:?}", index.rules_for_tag("div")));
+        out.push(format!("{:?}", index.rules_for_attr(&format!("data-a{i}"))));
+        out.push(format!("{:?}", index.rules_for_class(&format!("in{i}"))));
+        out.push(format!(
+            "{:?}",
+            index
+                .scope_buckets
+                .rules_for_class(&index.atoms, &format!("scope{i}"))
+        ));
+    }
+    out.push(format!("{:?}", index.universal_rules()));
+    out.push(format!("{:?}", index.universal_unconditional_rules()));
+    out.push(format!("{:?}", index.normal.by_attr));
+    out.push(format!("{:?}", index.normal.root_rules));
+    out.push(format!("{:?}", index.scope_buckets.universal_rules()));
+    for bucket in &index.pseudo_buckets {
+        out.push(format!("{:?}", bucket.rules_for_class(&index.atoms, "c0")));
+        out.push(format!("{:?}", bucket.universal_rules()));
+        out.push(format!("{:?}", bucket.root_rules));
+    }
+    out.push(format!(
+        "{:?}",
+        index
+            .rule_meta
+            .iter()
+            .map(|meta| index.layer_rank(meta.layer))
+            .collect::<Vec<_>>()
+    ));
+    out.push(format!(
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        index.has_non_inherited_inherit_keyword,
+        index.has_lazy_rules,
+        index.author_rule_count,
+        index.has_pseudo_rules,
+        index.has_attr_decls,
+        index.has_scope_rules,
+        index.has_has_rules,
+        index.has_container_rules,
+        index.has_lang_rules,
+        index.has_dir_rules,
+        index.has_namespace_rules,
+        index.has_sibling_cond,
+        index.has_unscoped_structural,
+        index.track_ancestor_filter,
+        index.attr_key_hashed,
+        index.atom_flag_mask,
+    ));
+    out.push(format!("{:?}", index.decl_attr_names));
+    out.push(format!("{:?}", index.pseudo_has_content));
+    out
+}
+
+fn split_cases(cases: &[String], seed: u64) -> Vec<String> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut sheets = Vec::new();
+    let mut index = 0usize;
+    while index < cases.len() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let take = 1 + ((state >> 33) as usize) % 4;
+        let end = (index + take).min(cases.len());
+        sheets.push(cases[index..end].join("\n"));
+        index = end;
+    }
+    sheets
+}
+
+#[test]
+fn incremental_publish_matches_full_build_on_random_splits() {
+    let (media, limits) = (DefaultMediaEnv::default(), StyleLimits::default());
+    let cases: Vec<String> = (0..12).map(incremental_case_css).collect();
+    for seed in 1..=8u64 {
+        let sheets = split_cases(&cases, seed);
+        let mut reference = RuleIndex::default();
+        for css in &sheets {
+            reference
+                .append_sheet(css, Origin::Author, None, &media, &limits)
+                .unwrap();
+        }
+        reference.publish();
+        let expected = derived_signature(&reference);
+
+        let mut incremental = RuleIndex::default();
+        let mut slots = Vec::new();
+        for (i, css) in sheets.iter().enumerate() {
+            let before = incremental.rules.len();
+            slots.push(
+                incremental
+                    .append_sheet(css, Origin::Author, None, &media, &limits)
+                    .unwrap(),
+            );
+            let added = incremental.rules.len() - before;
+            CLASSIFIED_RULES.with(|count| count.set(0));
+            incremental.publish();
+            assert_eq!(
+                CLASSIFIED_RULES.with(|count| count.get()),
+                added,
+                "seed {seed} sheet {i}"
+            );
+        }
+        assert_eq!(derived_signature(&incremental), expected, "seed {seed}");
+
+        let mut chunked = RuleIndex::default();
+        let slot = chunked
+            .append_sheet(&cases[0], Origin::Author, None, &media, &limits)
+            .unwrap();
+        chunked.publish();
+        for css in &cases[1..] {
+            let before = chunked.rules.len();
+            assert!(chunked.append_rules(slot, css, &media, &limits));
+            let added = chunked.rules.len() - before;
+            CLASSIFIED_RULES.with(|count| count.set(0));
+            chunked.publish();
+            assert_eq!(CLASSIFIED_RULES.with(|count| count.get()), added);
+        }
+        assert_eq!(derived_signature(&chunked), expected, "seed {seed} chunked");
+
+        let removed = (seed as usize) % sheets.len();
+        let mut edited = incremental.clone();
+        assert!(edited.remove_sheet(slots[removed]));
+        edited.publish();
+        let remaining: Vec<&str> = sheets
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != removed)
+            .map(|(_, css)| css.as_str())
+            .collect();
+        let mut fresh = RuleIndex::default();
+        for css in remaining {
+            fresh
+                .append_sheet(css, Origin::Author, None, &media, &limits)
+                .unwrap();
+        }
+        fresh.publish();
+        assert_eq!(
+            derived_signature(&edited),
+            derived_signature(&fresh),
+            "seed {seed} removed {removed}"
+        );
+    }
+}
+
+#[test]
+fn abandoned_bucket_ranges_stay_bounded_after_repeated_publishes() {
+    let (media, limits) = (DefaultMediaEnv::default(), StyleLimits::default());
+    let mut index = RuleIndex::default();
+    let slot = index
+        .append_sheet(
+            ".shared { color: red }",
+            Origin::Author,
+            None,
+            &media,
+            &limits,
+        )
+        .unwrap();
+    index.publish();
+    for round in 0..16 {
+        assert!(index.append_rules(slot, ".shared { color: blue }", &media, &limits));
+        index.publish();
+        let live = index.rules_for_class("shared").len();
+        assert_eq!(live, round + 2);
+        assert!(
+            index.normal.bucket_rules.len() <= live * 2 + 8,
+            "round {round}: {} rules for {live} live",
+            index.normal.bucket_rules.len()
+        );
+    }
+}

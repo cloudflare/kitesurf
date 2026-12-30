@@ -11,10 +11,10 @@ fn build_ranges(keys: &[&str]) -> (AtomTable, BucketRanges, Vec<u32>) {
             hash: seeded_hash(0, key),
             atom: atoms.intern(key),
             start,
+            end: start + 1,
         });
     }
-    let end = rules.len() as u32;
-    (atoms, BucketRanges::new(entries, end, 0), rules)
+    (atoms, BucketRanges::new(entries, 0), rules)
 }
 
 fn keys_with_low_bits(count: usize, bits: usize, want: usize) -> Vec<String> {
@@ -34,7 +34,7 @@ fn keys_with_low_bits(count: usize, bits: usize, want: usize) -> Vec<String> {
 #[test]
 fn empty_table_misses() {
     let atoms = AtomTable::new();
-    let ranges = BucketRanges::new(Vec::new(), 0, 0);
+    let ranges = BucketRanges::new(Vec::new(), 0);
     assert!(ranges.is_empty());
     assert!(ranges.ctrl.is_empty());
     assert!(ranges.lookup(&atoms, "missing", &[]).is_empty());
