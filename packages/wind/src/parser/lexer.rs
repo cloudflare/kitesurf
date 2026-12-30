@@ -321,7 +321,7 @@ impl<'a> Lexer<'a> {
                 return self.lex_token_slow_into(start, line_terminator_before, out);
             }
             let kind = if ident::is_ascii_ident_start(b) {
-                let (end, slow) = ident::scan_ascii_ident_end(bytes, start);
+                let (end, slow) = scan_ascii_ident_end(bytes, start);
                 if slow {
                     return self.lex_token_slow_into(start, line_terminator_before, out);
                 }
@@ -702,6 +702,21 @@ pub(crate) fn is_whitespace_char(ch: char) -> bool {
             ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
     )
 }
+
+// Declared after non-test items so wasm32 panic locations in this file keep
+// their exact line numbers and the compiled .wasm stays byte-for-byte equal.
+#[cfg(target_arch = "x86_64")]
+mod simd_x86;
+
+#[cfg(not(target_arch = "x86_64"))]
+use ident::scan_ascii_ident_end;
+#[cfg(target_arch = "x86_64")]
+use simd_x86::scan_ascii_ident_end;
+
+#[cfg(not(target_arch = "x86_64"))]
+use swar::ascii_ident_continue_len;
+#[cfg(target_arch = "x86_64")]
+use simd_x86::ascii_ident_continue_len;
 
 #[cfg(test)]
 mod tests {
