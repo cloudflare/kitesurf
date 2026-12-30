@@ -15,9 +15,9 @@ use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, CALL_ITER_NEXT, ChunkBody, ChunkFlags, CompareTest, ExtOp,
     HAS_THROUGH_CACHE, IcKind, ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, NO_FAST_REG,
     Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind,
-    REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE,
-    SPREAD_REST_MODE, SPREAD_TAIL_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b,
-    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    REGEXP_REPLACE_LIT, REGEXP_SEARCH_LIT, REGEXP_TEST_LIT, RETURN_ITER_RESULT, RETURN_UNDEFINED,
+    SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH,
+    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
 use crate::parser::PError as JsError;
@@ -294,6 +294,7 @@ fn verify_ext(
             match (arg0 >> 8) as u8 {
                 0 => check_reg(dst, max)?,
                 REGEXP_REPLACE_LIT => check_window(dst, 4, max)?,
+                REGEXP_SEARCH_LIT => check_window(dst, 3, max)?,
                 REGEXP_TEST_LIT => check_window(dst, 3, max)?,
                 _ => return Err(invalid("invalid NewRegExp mode")),
             }

@@ -7,6 +7,7 @@ use alloc::{format, vec};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::counters::{Event, total};
 use crate::value::Value;
 #[cfg(feature = "local-unicode-normalize")]
 use NormalizationForm::{Nfc, Nfd, Nfkc, Nfkd};
@@ -670,4 +671,189 @@ fn try_split_builders_pass_the_old_array_limit() {
     assert_eq!(ok.len(), 2);
     let ok = try_split_flat_byte(&mut heap, short, b'a', 4).expect("small byte split");
     assert_eq!(ok.len(), 2);
+}
+
+#[test]
+fn ascii_swar_case_covers_lengths_boundaries_and_char_at() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let base = "@AZ[`az{AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    for len in [0usize, 1, 12, 13, 16, 56, 63, 64, 65, 128, 255, 256, 257] {
+        let text: String = base.chars().cycle().take(len).collect();
+        assert_eq!(
+            engine
+                .eval_script(&format!("'{}'.toLowerCase()", text))
+                .expect("lower"),
+            text.to_ascii_lowercase(),
+            "lower len={len}"
+        );
+        assert_eq!(
+            engine
+                .eval_script(&format!("'{}'.toUpperCase()", text))
+                .expect("upper"),
+            text.to_ascii_uppercase(),
+            "upper len={len}"
+        );
+    }
+    let boundary = "@AZ[`az{";
+    for offset in 0..8usize {
+        let text = format!(
+            "{}{}{}",
+            "x".repeat(offset),
+            boundary,
+            "y".repeat(8 - offset)
+        );
+        assert_eq!(
+            engine
+                .eval_script(&format!("'{}'.toLowerCase()", text))
+                .expect("boundary lower"),
+            text.to_ascii_lowercase()
+        );
+        assert_eq!(
+            engine
+                .eval_script(&format!("'{}'.toUpperCase()", text))
+                .expect("boundary upper"),
+            text.to_ascii_uppercase()
+        );
+    }
+    assert_eq!(
+        engine
+            .eval_script("'already lower 123'.toLowerCase()")
+            .expect("unchanged lower"),
+        "already lower 123"
+    );
+    assert_eq!(
+        engine
+            .eval_script("'ALREADY UPPER 123'.toUpperCase()")
+            .expect("unchanged upper"),
+        "ALREADY UPPER 123"
+    );
+    let long = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz";
+    let lower = long.to_ascii_lowercase();
+    let upper = long.to_ascii_uppercase();
+    for i in [0usize, 1, 7, 8, 12, 13, 31, 55, 56] {
+        assert_eq!(
+            engine
+                .eval_script(&format!("'{}'.toLowerCase().charAt({})", long, i))
+                .expect("charAt lower"),
+            lower.chars().nth(i).into_iter().collect::<String>(),
+            "lower charAt {i}"
+        );
+        assert_eq!(
+            engine
+                .eval_script(&format!("'{}'.toUpperCase().charAt({})", long, i))
+                .expect("charAt upper"),
+            upper.chars().nth(i).into_iter().collect::<String>(),
+            "upper charAt {i}"
+        );
+    }
+
+    let mut heap = Heap::new();
+    let id = s(&mut heap, "AbCdEfGhIjKlM");
+    for to_upper in [false, true] {
+        let error = case_with_limit(&mut heap, id, to_upper, 12).expect_err("limit");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+    }
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var s13 = 'abcdefghijklm'; var s13u = 'ABCDEFGHIJKLM'; var s100 = 'a'.repeat(100);",
+        )
+        .expect("limit setup");
+    engine.realm_mut().vm.heap.strings.set_max_string_units(12);
+    assert_eq!(
+        engine.eval_script("s13.toLowerCase()").expect("lower"),
+        "abcdefghijklm"
+    );
+    assert_eq!(
+        engine.eval_script("s13u.toUpperCase()").expect("upper"),
+        "ABCDEFGHIJKLM"
+    );
+    assert_eq!(
+        engine.eval_script("s100.toUpperCase()").expect("upper100"),
+        "A".repeat(100)
+    );
+    let agree = engine
+        .eval_script(
+            r#"Reflect.apply(String.prototype.toLowerCase, s13, []) === s13.toLowerCase()
+                && Reflect.apply(String.prototype.toUpperCase, s13u, []) === s13u.toUpperCase()
+                && Reflect.apply(String.prototype.toUpperCase, s100, []) === s100.toUpperCase()"#,
+        )
+        .expect("agree");
+    assert_eq!(agree, "true");
+
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = r#"
+        let total = 0;
+        for (let i = 0; i < 1000; i++) {
+            total += "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz".toLowerCase().length;
+        }
+        total;
+    "#;
+    engine.realm_mut().vm.reset_fuel(50);
+    let error = engine.eval_script(script).expect_err("fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+
+    let mut engine = crate::Engine::new().expect("engine");
+    let s56: String = base.chars().cycle().take(56).collect();
+    let s128: String = base.chars().cycle().take(128).collect();
+    let warm = format!(
+        r#"function spin(n) {{
+            let t = 0;
+            const a = '{}';
+            const b = '{}';
+            for (let i = 0; i < n; i++) {{
+                t += a.toLowerCase().length + a.toUpperCase().length
+                    + b.toLowerCase().length + b.toUpperCase().length;
+            }}
+            return t;
+        }} spin(3);"#,
+        s56, s128
+    );
+    engine.eval_script(&warm).expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(10)").expect("spin"), "3680");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+}
+
+#[test]
+fn find_bytes_short_matches_scalar_across_lengths() {
+    for len in [0usize, 1, 2, 3, 4, 5, 8, 9, 16] {
+        let pat: Vec<u8> = (0..len)
+            .map(|i| {
+                if i == 0 || i + 1 == len {
+                    b'a'
+                } else {
+                    b'b' + (i % 20) as u8
+                }
+            })
+            .collect();
+        let hay_len = 128usize;
+        for pos in 0..=64usize {
+            let mut hay = vec![0u8; hay_len];
+            if len > 0 {
+                hay[pos..pos + len].copy_from_slice(&pat);
+            }
+            let expected = if pat.is_empty() {
+                Some(0)
+            } else {
+                hay.windows(pat.len()).position(|w| w == pat)
+            };
+            assert_eq!(
+                find_bytes_short(&hay, &pat),
+                expected,
+                "len={len} pos={pos}"
+            );
+        }
+        let miss_hay = vec![0u8; hay_len];
+        let expected = if pat.is_empty() { Some(0) } else { None };
+        assert_eq!(
+            find_bytes_short(&miss_hay, &pat),
+            expected,
+            "miss len={len}"
+        );
+    }
 }

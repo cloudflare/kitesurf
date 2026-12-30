@@ -293,3 +293,58 @@ fn replace_first_short_ascii_edge_cases_and_fuel() {
     let error = engine.eval_script(script).expect_err("fuel");
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
 }
+
+#[test]
+fn medium_replace_handles_equal_shorter_longer_and_non_ascii_to_ascii() {
+    let source = r#"
+        (() => {
+            const base = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(8);
+            let ok = true;
+            for (let len = 13; len <= 260; len++) {
+                const positions = [0, len - 3, (len - 3) >> 1];
+                for (const at of positions) {
+                    const prefix = base.slice(0, at);
+                    const suffix = base.slice(at, len - 3);
+                    const text = prefix + "fox" + suffix;
+                    if (text.length !== len) { ok = false; break; }
+                    if (text.replace("fox", "cat") !== prefix + "cat" + suffix) {
+                        ok = false; break;
+                    }
+                    if (text.replace("fox", "x") !== prefix + "x" + suffix) {
+                        ok = false; break;
+                    }
+                    if (text.replace("fox", "elephant") !== prefix + "elephant" + suffix) {
+                        ok = false; break;
+                    }
+                    if (text.replace("~", "x") !== text) { ok = false; break; }
+                }
+            }
+            return ok && "café".replace("é", "e") === "cafe"
+                && "éa".replace("é", "") === "a";
+        })()
+    "#;
+    assert_eq!(crate::eval_fresh(source).expect("medium replace"), "true");
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var medium = 'abcdefghijklmnopqrst';")
+        .expect("limit setup");
+    engine.realm_mut().vm.heap.strings.set_max_string_units(30);
+    let wrapped = "(function(){try{medium.replace('abc','xxxxxxxxxxxxxxxxxxxxxx');return 'no error'}catch(e){return (e instanceof RangeError)+'|'+e.message}})()";
+    assert_eq!(
+        engine.eval_script(wrapped).expect("limit"),
+        "true|Invalid string length"
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = r#"
+        let total = 0;
+        for (let i = 0; i < 1000; i++) {
+            total += "abcdefghijklmnopqrstuvwxyzfox0123456789abcdefghijklmnopqrstuvwxyz".replace("fox", "cat").length;
+        }
+        total;
+    "#;
+    engine.realm_mut().vm.reset_fuel(50);
+    let error = engine.eval_script(script).expect_err("fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}

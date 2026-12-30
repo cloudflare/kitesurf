@@ -189,6 +189,11 @@ fn capture_to_primitive_intrinsics(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         intrinsics.array_join = super::object::own_entry(vm, arr_proto, join_atom)
             .and_then(|entry| entry.value.as_object());
     }
+    if let Some(str_proto) = intrinsics.string_proto {
+        let search_atom = vm.atoms.intern("search");
+        intrinsics.string_search = super::object::own_entry(vm, str_proto, search_atom)
+            .and_then(|entry| entry.value.as_object());
+    }
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.

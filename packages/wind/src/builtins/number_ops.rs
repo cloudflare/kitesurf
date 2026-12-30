@@ -26,7 +26,9 @@ use super::bigint_ops::to_f64;
 use crate::error::{ErrorKind, JsError};
 
 mod digits;
+mod schubfach;
 pub(crate) use digits::{DIGIT_PAIRS, FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
+pub(crate) use schubfach::format_f64_ecma;
 
 #[cfg(feature = "local-number-formatters")]
 const MAX_DIGITS: u32 = 100;
@@ -63,8 +65,11 @@ pub fn number_to_string(value: f64, radix: u8) -> String {
             let mut buffer = [0; INT_DIGITS];
             return String::from_utf8_lossy(int_digits(int, 10, &mut buffer)).into_owned();
         }
-        let mut buffer = ryu_js::Buffer::new();
-        return buffer.format(value).to_owned();
+        let mut buffer = [0u8; 25];
+        let len = format_f64_ecma(value, &mut buffer);
+        return core::str::from_utf8(&buffer[..len])
+            .unwrap_or_default()
+            .to_owned();
     }
     if value.is_nan() {
         return "NaN".to_owned();

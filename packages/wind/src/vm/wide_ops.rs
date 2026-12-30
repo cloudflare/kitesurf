@@ -5,7 +5,7 @@
 //! 32-bit constant loads and register-sourced regular expressions.
 
 use crate::builtins::regexp_cache::alloc_regexp;
-use crate::compiler::bytecode::{REGEXP_REPLACE_LIT, REGEXP_TEST_LIT};
+use crate::compiler::bytecode::{REGEXP_REPLACE_LIT, REGEXP_SEARCH_LIT, REGEXP_TEST_LIT};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::CompiledHandle;
 use crate::host::HostHooks;
@@ -115,6 +115,12 @@ pub(super) fn new_regexp_cold(
             let atom = vm.atoms.intern("test");
             let callee = vm.with_root(rx, |vm| super::get_property(vm, host, rx, atom))?;
             set_reg(vm, base, dst, callee);
+            Ok(super::ext::dispatch_window(
+                vm, host, base, dst, 1, false, instr_pc,
+            ))
+        }
+        REGEXP_SEARCH_LIT => {
+            set_reg(vm, base, dst + 2, rx);
             Ok(super::ext::dispatch_window(
                 vm, host, base, dst, 1, false, instr_pc,
             ))

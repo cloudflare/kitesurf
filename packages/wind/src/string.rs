@@ -421,6 +421,28 @@ impl StringArena {
         self.alloc_data_cold(data)
     }
 
+    /// Writes a boxed Latin-1 string into a free slot without inline `Drop` glue.
+    /// Empty free lists and `gc_zeal` route `data` to the cold allocator helper.
+    #[inline(always)]
+    pub(crate) fn alloc_latin1_inline(
+        &mut self,
+        bytes: alloc::boxed::Box<[u8]>,
+        ascii: bool,
+    ) -> StringId {
+        let len = bytes.len();
+        let data = JsStringData::latin1(bytes, ascii);
+        #[cfg(not(feature = "gc_zeal"))]
+        match self.dynamic.try_alloc_free_with_bytes(data, len) {
+            Ok(raw) => {
+                self.set_compound_bit(raw, false);
+                Self::id_from_raw(raw)
+            }
+            Err(data) => self.alloc_data_cold(data),
+        }
+        #[cfg(feature = "gc_zeal")]
+        self.alloc_data_cold(data)
+    }
+
     #[cold]
     #[inline(never)]
     fn alloc_data_cold(&mut self, data: JsStringData) -> StringId {
