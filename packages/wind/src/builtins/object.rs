@@ -989,6 +989,29 @@ pub(crate) use descriptor::store_accessor_in_shape;
 pub(crate) use keys::{get_own_property_symbols_shortcut, own_keys, own_keys_into, KeyFilter};
 pub(crate) use proto::{get_proto, is_prototype_of_shortcut, set_proto};
 use proto::{ProtoStep, for_each_proto, object_proto_value, object_set_prototype_of, refused_proto};
+/// Freezes `value` as `Object.freeze` does, without reading the global.
+pub fn freeze_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Value, crate::error::JsError> {
+    vm.with_rooted([value], |vm| {
+        integrity::object_freeze(vm, host, Value::UNDEFINED, &[value])
+    })
+}
+
+/// Sets `target`'s prototype as `Object.setPrototypeOf` does, without reading the global.
+pub fn set_prototype_of_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    proto: Value,
+) -> Result<Value, crate::error::JsError> {
+    vm.with_rooted([target, proto], |vm| {
+        proto::object_set_prototype_of(vm, host, Value::UNDEFINED, &[target, proto])
+    })
+}
+
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, b, builtin_tag, define_accessor,

@@ -22,6 +22,7 @@ _DEPS = [
     "@crates//:image",
     "@crates//:markup5ever",
     "@crates//:rustc-hash",
+    "@crates//:skrifa",
     "@crates//:stylo",
     "@crates//:stylo_traits",
     "@crates//:url",
@@ -246,10 +247,14 @@ js_run_binary(
 genrule(
     name = "dist_wasm",
     srcs = [":runtime_wasm"],
-    outs = ["dist/runtime.wasm"],
+    outs = ["dist/runtime.wasm", "dist/runtime.wasm.d.ts"],
     cmd = """
         mkdir -p $(@D)/dist
         cp $(location :runtime_wasm) $(location dist/runtime.wasm)
+        cat > $(location dist/runtime.wasm.d.ts) <<'EOF'
+declare const wasmModule: WebAssembly.Module;
+export default wasmModule;
+EOF
     """,
     visibility = ["//visibility:public"],
 )
@@ -310,6 +315,15 @@ node_test(
     data = [
         ":worker_srcs",
         "//packages/script-gate:pkg",
+    ],
+)
+
+node_test(
+    name = "query_dom_diagnostics_test",
+    args = ["ts/query-dom-diagnostics.test.ts"],
+    data = [
+        ":worker_srcs",
+        "//packages/jsrpc-types:pkg",
     ],
 )
 

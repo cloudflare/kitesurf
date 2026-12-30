@@ -8,10 +8,15 @@ import {
   buildScriptGateContext,
   checkScriptBeforeFetch,
   cspAllowsEval,
+  parseCspPolicies,
   scriptGateIsNoop,
   type ScriptGateContext,
 } from "@kitesurf/script-gate";
-import type { DocumentGate, ImportMapDecision, ResourceDecision } from "@kitesurf/jsrpc-types/page-script";
+import type {
+  DocumentGate,
+  ImportMapDecision,
+  ResourceDecision,
+} from "@kitesurf/jsrpc-types/page-script";
 import type { SandboxRestrictions } from "@kitesurf/jsrpc-types/sandbox";
 import type { DocScan, ParentScriptDescriptor } from "../wasm.ts";
 
@@ -53,13 +58,19 @@ export function resolveScriptUrl(src: string, baseUrl: string): string | null {
   }
 }
 export interface DocumentGateInput {
-  documentUrl: string; frameId?: string; gateId?: string; sources?: DocumentPolicySources;
-  sandbox?: SandboxRestrictions | null; scriptExecutionDisabled?: boolean; baseHref?: string | null;
+  documentUrl: string;
+  frameId?: string;
+  gateId?: string;
+  sources?: DocumentPolicySources;
+  sandbox?: SandboxRestrictions | null;
+  scriptExecutionDisabled?: boolean;
+  baseHref?: string | null;
   // The embedder's committed origin for about:blank/srcdoc; derived from the URL otherwise.
   documentOrigin?: string;
   // The embedder's origin for about:blank and srcdoc documents when documentOrigin is absent.
   embedderOrigin?: string;
-  importMaps?: readonly ImportMapDecision[]; resources?: ReadonlyMap<string, ResourceDecision>;
+  importMaps?: readonly ImportMapDecision[];
+  resources?: ReadonlyMap<string, ResourceDecision>;
 }
 function derivedDocumentOrigin(
   documentUrl: string,
@@ -82,6 +93,10 @@ function derivedDocumentOrigin(
 /** Builds the immutable per-document gate snapshot before any page script runs. */
 export function buildDocumentGate(input: DocumentGateInput): DocumentGate {
   const ctx = documentGateContext(input.documentUrl, input.sources ?? {});
+  const headerPolicies = parseCspPolicies([
+    input.sources?.csp ?? null,
+    input.sources?.cspReportOnly ?? null,
+  ]).length;
   const copy = <T extends object>(items: readonly T[] | undefined): T[] =>
     (items ?? []).map((item) => ({ ...item }));
   const resources = new Map<string, ResourceDecision>();
@@ -89,14 +104,27 @@ export function buildDocumentGate(input: DocumentGateInput): DocumentGate {
   const sandboxScripts = input.sandbox?.scripts !== false;
   const scriptExecutionDisabled = input.scriptExecutionDisabled === true;
   return {
-    gateId: input.gateId ?? crypto.randomUUID(), frameId: input.frameId ?? "", documentUrl: input.documentUrl,
-    baseUrl: documentBaseUrl(input.documentUrl, input.baseHref ?? input.sources?.scan?.baseHref ?? null),
-    documentOrigin: input.documentOrigin ?? derivedDocumentOrigin(
-      input.documentUrl, input.sandbox, input.embedderOrigin),
-    policies: { enforced: ctx.policies.map((p) => p.text), reportOnly: ctx.reportOnlyPolicies.map((p) => p.text) },
-    upgradeInsecureRequests: ctx.upgradeInsecureRequests, sandboxScripts, scriptExecutionDisabled,
+    gateId: input.gateId ?? crypto.randomUUID(),
+    frameId: input.frameId ?? "",
+    documentUrl: input.documentUrl,
+    baseUrl: documentBaseUrl(
+      input.documentUrl,
+      input.baseHref ?? input.sources?.scan?.baseHref ?? null,
+    ),
+    documentOrigin:
+      input.documentOrigin ??
+      derivedDocumentOrigin(input.documentUrl, input.sandbox, input.embedderOrigin),
+    policies: {
+      enforced: ctx.policies.map((p) => p.text),
+      reportOnly: ctx.reportOnlyPolicies.map((p) => p.text),
+    },
+    upgradeInsecureRequests: ctx.upgradeInsecureRequests,
+    sandboxScripts,
+    scriptExecutionDisabled,
     evalAllowed: cspAllowsEval(ctx.policies).allowed,
-    importMaps: copy(input.importMaps), resources,
+    hideNonceAttribute: headerPolicies > 0,
+    importMaps: copy(input.importMaps),
+    resources,
   };
 }
 
@@ -208,13 +236,24 @@ export function scriptGateDecisions(
     const integrity = d.integrity == null ? {} : { integrity: d.integrity };
     let resource: ResourceDecision;
     if (d.blocked) {
-      resource = { allowed: false, reason: d.blocked.reason, message: d.blocked.message, url, ...integrity };
+      resource = {
+        allowed: false,
+        reason: d.blocked.reason,
+        message: d.blocked.message,
+        url,
+        ...integrity,
+      };
     } else if (d.prefetchError) {
       resource = { allowed: false, reason: "fetch", message: d.prefetchError, url, ...integrity };
     } else {
       const body = d.src ? d.prefetchedSource : d.body;
-      resource = { allowed: true, url, ...(body === undefined ? {} : { body }), ...integrity,
-        ...(d.kind === "module" ? { moduleType: "javascript" as const } : {}) };
+      resource = {
+        allowed: true,
+        url,
+        ...(body === undefined ? {} : { body }),
+        ...integrity,
+        ...(d.kind === "module" ? { moduleType: "javascript" as const } : {}),
+      };
     }
     resources.set(`${url}\u0000${descriptorCorsMode(d)}`, resource);
   }
@@ -230,20 +269,29 @@ export interface ChildDocumentGateInput {
   descriptors?: readonly ParentScriptDescriptor[];
 }
 /** Builds a child frame's own gate from its own document, policies and sandbox. */
-export async function buildChildDocumentGate(
-  input: ChildDocumentGateInput,
-): Promise<DocumentGate> {
+export async function buildChildDocumentGate(input: ChildDocumentGateInput): Promise<DocumentGate> {
   const scan = input.sources.scan;
   const gateContext = documentGateContext(input.documentUrl, input.sources);
   const baseUrl = documentBaseUrl(input.documentUrl, scan?.baseHref);
   const gated = await applyPreFetchScriptGate(
-    input.descriptors ?? scan?.scripts ?? [], gateContext, baseUrl);
-  const importMaps = await applyImportMapGate(scan?.importMaps ?? [], gateContext, input.documentUrl);
+    input.descriptors ?? scan?.scripts ?? [],
+    gateContext,
+    baseUrl,
+  );
+  const importMaps = await applyImportMapGate(
+    scan?.importMaps ?? [],
+    gateContext,
+    input.documentUrl,
+  );
   const decisions = scriptGateDecisions(gated, baseUrl);
   return buildDocumentGate({
-    documentUrl: input.documentUrl, frameId: input.frameId, sources: input.sources,
-    sandbox: input.sandbox, scriptExecutionDisabled: input.scriptExecutionDisabled,
+    documentUrl: input.documentUrl,
+    frameId: input.frameId,
+    sources: input.sources,
+    sandbox: input.sandbox,
+    scriptExecutionDisabled: input.scriptExecutionDisabled,
     embedderOrigin: input.embedderOrigin,
-    importMaps, resources: decisions.resources,
+    importMaps,
+    resources: decisions.resources,
   });
 }

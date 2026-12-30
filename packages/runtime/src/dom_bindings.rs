@@ -44,6 +44,7 @@ mod node;
 mod select;
 mod xpath;
 
+pub(crate) use forms::{byte_to_utf16, set_text_input_selection_utf16};
 pub use event_target::dispatch_event_on;
 pub use install::install;
 pub use named_props::sync_named_properties;

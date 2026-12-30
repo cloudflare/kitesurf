@@ -429,6 +429,7 @@ fn set_attr_notifying(node: NodeId, attr: &str, value: &str) {
     });
     crate::dom_bindings::bump_dom_epoch();
     crate::observers::notify_attribute(node, attr, old);
+    crate::script_gate::note_meta_attribute_change(node, attr);
 }
 
 fn remove_attr_notifying(node: NodeId, attr: &str) {

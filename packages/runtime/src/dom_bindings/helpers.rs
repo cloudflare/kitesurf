@@ -605,6 +605,9 @@ pub(super) fn global_proto(
     host: &mut dyn HostHooks<Vm>,
     name: &str,
 ) -> Option<ObjectId> {
+    if let Some(proto) = crate::state::intrinsic_proto(vm, name) {
+        return proto;
+    }
     let global = vm.global_object?;
     let ctor = get_prop(vm, host, Value::from_object(global), name).ok()?;
     if !ctor.is_object() {
@@ -628,16 +631,7 @@ pub(super) fn set_object_proto(
     target: Value,
     proto: Value,
 ) {
-    let object_atom = vm.intern("Object");
-    let Some(binding) = vm.global_binding(object_atom) else {
-        return;
-    };
-    let object_ctor = binding.value;
-    if let Ok(setter) = get_prop(vm, host, object_ctor, "setPrototypeOf")
-        && wind::vm::is_callable(vm, setter)
-    {
-        let _ = vm.call_value(setter, object_ctor, &[target, proto], host);
-    }
+    let _ = wind::builtins::object::set_prototype_of_value(vm, host, target, proto);
 }
 
 pub(super) fn install_to_string_tag(
@@ -646,15 +640,7 @@ pub(super) fn install_to_string_tag(
     target: ObjectId,
     tag: &str,
 ) {
-    let symbol_atom = vm.intern("Symbol");
-    let Some(binding) = vm.global_binding(symbol_atom) else {
-        return;
-    };
-    let symbol_ctor = binding.value;
-    if !symbol_ctor.is_object() {
-        return;
-    }
-    let Ok(symbol) = get_prop(vm, host, symbol_ctor, "toStringTag") else {
+    let Some(symbol) = wind::builtins::symbol::well_known_symbol_value("toStringTag") else {
         return;
     };
     let value = str_value(vm, tag);
@@ -790,26 +776,7 @@ pub(super) fn element_children_of(_vm: &Vm, node: NodeId) -> Vec<NodeId> {
 }
 
 pub(super) fn resolved_promise(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Value {
-    let Some(global_id) = vm.global_object else {
-        return Value::UNDEFINED;
-    };
-    let global = Value::from_object(global_id);
-    let atom = vm.intern("Promise");
-    let Ok(ctor) = wind::vm::get_property(vm, host, global, atom) else {
-        return Value::UNDEFINED;
-    };
-    if !wind::vm::is_callable(vm, ctor) {
-        return Value::UNDEFINED;
-    }
-    let resolve_atom = vm.intern("resolve");
-    let Ok(resolve) = wind::vm::get_property(vm, host, ctor, resolve_atom) else {
-        return Value::UNDEFINED;
-    };
-    if !wind::vm::is_callable(vm, resolve) {
-        return Value::UNDEFINED;
-    }
-    vm.call_value(resolve, ctor, &[value], host)
-        .unwrap_or(Value::UNDEFINED)
+    wind::builtins::promise::promise_resolve_intrinsic(vm, host, value).unwrap_or(Value::UNDEFINED)
 }
 pub(super) fn noop_method(
     _vm: &mut Vm,

@@ -14,6 +14,7 @@ use wave_layout::geometry::PhysicalPoint;
 use wind::value::Value;
 use wind::vm::Vm;
 
+use crate::dom_bindings::set_text_input_selection_utf16;
 use crate::events::TargetKey;
 use crate::state::{StateGuard, TextDragSelection, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
@@ -631,7 +632,7 @@ fn begin_text_drag(host: &mut WaveWindHost, target: NodeId, x: f64, y: f64) {
         state.text_drag_selection = None;
         return;
     };
-    page.doc.set_text_input_selection(target, offset, offset);
+    set_text_input_selection_utf16(page, target, offset, offset);
     state.text_drag_selection = Some(TextDragSelection {
         node: target,
         anchor: offset,
@@ -648,8 +649,7 @@ fn update_text_drag(host: &mut WaveWindHost, x: f64, y: f64) {
         state.text_drag_selection = None;
         return;
     };
-    page.doc
-        .set_text_input_selection(drag.node, drag.anchor, caret);
+    set_text_input_selection_utf16(page, drag.node, drag.anchor, caret);
 }
 
 fn end_text_drag(host: &mut WaveWindHost, x: f64, y: f64) {
@@ -675,7 +675,7 @@ fn select_all_on_triple_click(
         let mut state = host.state.borrow_mut();
         let page = &mut state.page;
         let len = utf16_len(&page.input_value(target));
-        page.doc.set_text_input_selection(target, 0, len);
+        set_text_input_selection_utf16(page, target, 0, len);
         return;
     }
     let has_text = {

@@ -5,6 +5,7 @@
 // Shared strict TypeScript types across the runtime loaded-worker.
 
 import type { RpcTarget } from "cloudflare:workers";
+import type { GateReply, GateRequest } from "@kitesurf/jsrpc-types/page-script";
 
 export type HeaderPair = [string, string];
 
@@ -76,6 +77,7 @@ export interface WasmExports {
 
 export interface WasmRuntime {
   setDocumentGate(gate: unknown): void;
+  setSessionGate(gate: SessionGateRequestFn | null): void;
   init(width: number, height: number): boolean;
   preload(url: string, status: number, contentType: string, body: Uint8Array | string): void;
   loadPage(url: string, html: string, runScripts: boolean, paint: boolean): LoadPageResult;
@@ -190,9 +192,19 @@ export interface FlushHostResult {
   asyncStarted: boolean;
 }
 
+export type SessionGateRequestFn = ((request: GateRequest) => Promise<GateReply>) & {
+  dup?(): SessionGateRequestFn;
+  [Symbol.dispose]?(): void;
+};
+
+export interface SessionGateStub {
+  request: SessionGateRequestFn;
+}
+
 export interface SessionInit {
   upstream?: UpstreamStub | null;
   outbound?: OutboundStub | null;
+  gate?: SessionGateStub | null;
 }
 
 export interface SessionBoot {

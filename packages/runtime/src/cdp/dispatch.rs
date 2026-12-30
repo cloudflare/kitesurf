@@ -34,7 +34,7 @@ use super::runtime::{
     cdp_runtime_call_function_on, cdp_runtime_evaluate, cdp_runtime_get_properties,
     cdp_runtime_release_object,
 };
-use super::{mutations, paint, pdf};
+use super::{diagnostics, mutations, paint, pdf};
 
 /// Dispatches one CDP method call and returns a JSON envelope (`result` or `error`).
 pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_json: &str) -> String {
@@ -165,6 +165,8 @@ fn dispatch_ks_bridge(
         "__ks.refetchImage" => paint::cdp_refetch_image(engine, params),
         "__ks.recordPdfScenes" => pdf::cdp_record_pdf_scenes(engine, params),
         "__ks.pageBoxJson" => pdf::cdp_page_box_json(engine, params),
+        "__ks.boaForceCollect" => diagnostics::cdp_boa_force_collect(engine, params),
+        "__ks.fontFamilies" => diagnostics::cdp_font_families(engine, params),
         "__ks.setSuppressBackgrounds" => paint::cdp_set_suppress_backgrounds(engine, params),
         "__ks.setCdpDomActive" => mutations::cdp_set_cdp_dom_active(engine, params),
         "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, params),
@@ -183,7 +185,11 @@ fn dispatch_ks_bridge(
         | "__ks.syncCookies"
         | "__ks.webStorage"
         | "__ks.installBindings"
-        | "__ks.setInitScripts" => super::host_bridge::dispatch_host_bridge(engine, method, params),
+        | "__ks.setInitScripts"
+        | "__ks.traverseHistory"
+        | "__ks.setHistoryLength" => {
+            super::host_bridge::dispatch_host_bridge(engine, method, params)
+        }
         _ => return None,
     })
 }

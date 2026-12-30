@@ -434,10 +434,7 @@ fn js_array_push(
     if array.as_object().is_none() {
         return Ok(());
     }
-    let push = get_prop_named(vm, host, array, "push")?;
-    if wind::vm::is_callable(vm, push) {
-        let _ = vm.call_value(push, array, &[item], host)?;
-    }
+    let _ = wind::builtins::array::array_push_value(vm, host, array, item)?;
     Ok(())
 }
 

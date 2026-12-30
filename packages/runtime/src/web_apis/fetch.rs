@@ -48,12 +48,7 @@ fn type_error_value(
     host: &mut dyn HostHooks<Vm>,
     message: &str,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "TypeError");
-    let msg = str_value(vm, message);
-    if ctor.is_object() {
-        return vm.construct_value_with_target(host, ctor, &[msg], ctor);
-    }
-    Ok(msg)
+    wind::builtins::error::error_value(vm, host, wind::error::ErrorKind::TypeError, message)
 }
 
 fn decode_utf8_text(bytes: &[u8]) -> String {

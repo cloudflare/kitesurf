@@ -58,6 +58,7 @@ pub use event_init::create_event_obj;
 pub use install::install;
 pub use range::create_range;
 pub use selection::get_selection;
+pub(crate) use location_history::{seed_history, traverse_history};
 pub(crate) use platform::{html_element_ctor, maybe_upgrade_custom_element};
 pub(crate) use timers::LoadPageAnimGuard;
 pub use timers::{MAX_TIMER_ADVANCE_MS, drain_timers_and_microtasks, tick_animations};

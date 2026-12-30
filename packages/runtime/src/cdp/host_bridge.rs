@@ -51,6 +51,8 @@ pub(super) fn dispatch_host_bridge(
         "__ks.deliverStyleLoad" => cdp_deliver_style_load(engine, params),
         "__ks.deliverImageLoad" => cdp_deliver_image_load(engine, params),
         "__ks.seedRuntime" => cdp_seed_runtime(engine, params),
+        "__ks.traverseHistory" => cdp_traverse_history(engine, params),
+        "__ks.setHistoryLength" => cdp_set_history_length(engine, params),
         _ => Err(CdpError::new(-32601, format!("Method not found: {method}"))),
     }
 }
@@ -307,12 +309,7 @@ fn make_type_error(
     host: &mut dyn HostHooks<Vm>,
     message: &str,
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, "TypeError");
-    let msg = intern_js_str(vm, message);
-    if ctor.is_object() {
-        return vm.construct_value_with_target(host, ctor, &[msg], ctor);
-    }
-    Ok(msg)
+    wind::builtins::error::error_value(vm, host, wind::error::ErrorKind::TypeError, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,21 +1604,52 @@ fn cdp_install_bindings(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     ok_true()
 }
 
-fn history_seed_script(history: &Json) -> String {
-    let entries = history
-        .get("entries")
-        .cloned()
-        .unwrap_or(Json::Array(Vec::new()));
-    let index = history.get("index").and_then(Json::as_u32).unwrap_or(0);
-    let before = history.get("before").and_then(Json::as_u32).unwrap_or(0);
-    let after = history.get("after").and_then(Json::as_u32).unwrap_or(0);
-    format!(
-        "if (typeof __ksSeedHistory === 'function') __ksSeedHistory({}, {}, {}, {});",
-        entries.to_json_string(),
-        index,
-        before,
-        after
-    )
+fn history_seed_from_json(history: &Json) -> crate::state::HistorySeed {
+    let entries = match history.get("entries") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|item| {
+                let url = item
+                    .get("url")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let state = item.get("state").and_then(Json::as_str).map(str::to_owned);
+                (url, state)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    crate::state::HistorySeed {
+        entries,
+        index: history.get("index").and_then(Json::as_u32).unwrap_or(0) as usize,
+        before: history.get("before").and_then(Json::as_u32).unwrap_or(0) as usize,
+        after: history.get("after").and_then(Json::as_u32).unwrap_or(0) as usize,
+    }
+}
+
+pub(super) fn cdp_traverse_history(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let delta = opt_f64(params, "delta").unwrap_or(0.0) as i64;
+    let url = opt_str(params, "url").unwrap_or("").to_owned();
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let moved = crate::web_apis::traverse_history(vm, &mut host, delta, &url)
+        .map_err(|err| CdpError::new(-32000, format!("{err:?}")))?;
+    let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
+    settle_host_jobs(vm, &mut host);
+    super::runtime::flush_pending_resources(engine, &mut host);
+    Ok(json_obj(vec![("moved", Json::Bool(moved))]))
+}
+
+pub(super) fn cdp_set_history_length(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let length = opt_f64(params, "length").unwrap_or(0.0).max(0.0) as usize;
+    engine.state.borrow_mut().history_length_override = Some(length);
+    ok_true()
 }
 
 fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
@@ -1650,9 +1678,7 @@ fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     s.handled_style_nodes.clear();
     s.pending_scripts.clear();
     s.pending_links.clear();
-    if let Some(history) = history {
-        s.init_scripts.push(history_seed_script(history));
-    }
+    s.pending_history_seed = history.map(history_seed_from_json);
     if let Some(ua) = user_agent {
         s.user_agent = ua;
     }

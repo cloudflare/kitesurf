@@ -22,6 +22,7 @@ function gate(enforced: string[], overrides: Partial<DocumentGate> = {}): Docume
     sandboxScripts: true,
     scriptExecutionDisabled: false,
     evalAllowed: false,
+    hideNonceAttribute: false,
     importMaps: [],
     resources: new Map(),
     ...overrides,
@@ -98,4 +99,14 @@ test("nonce, hash, unsafe-hashes, sandbox, disabled and missing gate", () => {
     false,
   );
   assert.equal(decideDocumentGate(null, "inline-script", "1", null).allowed, false);
+});
+
+test("sha384 and sha512 inline hashes match the platform", () => {
+  for (const algorithm of ["sha384", "sha512"] as const) {
+    const body = "go(1)";
+    const expected = createHash(algorithm).update(body).digest("base64");
+    const policy = gate([`script-src '${algorithm}-${expected}'`]);
+    assert.equal(decideDocumentGate(policy, "inline-script", body, null).allowed, true);
+    assert.equal(decideDocumentGate(policy, "inline-script", "other()", null).allowed, false);
+  }
 });

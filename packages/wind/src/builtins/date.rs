@@ -343,7 +343,12 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
 }
 
 fn date_now(_vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> R<Value> {
-    Ok(Value::from_number(dm::time_clip(host.now_ms())))
+    Ok(Value::from_number(now_ms(host)))
+}
+
+/// Returns the clipped current time in milliseconds, without reading the global `Date`.
+pub fn now_ms(host: &dyn HostHooks<Vm>) -> f64 {
+    dm::time_clip(host.now_ms())
 }
 
 fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {

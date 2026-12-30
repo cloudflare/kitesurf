@@ -89,6 +89,9 @@ export const NativeTextEncoder: typeof TextEncoder = TextEncoder;
 export const NativeURL: typeof URL = URL;
 export const NativeUint8Array: Uint8ArrayConstructor = Uint8Array;
 export const NativeUint16Array: Uint16ArrayConstructor = Uint16Array;
+export const NativeUint32Array: Uint32ArrayConstructor = Uint32Array;
+export const NativeBigInt: BigIntConstructor = BigInt;
+export const bigIntAsUintN = BigInt.asUintN;
 
 export const arrayPop = uncurryThis(Array.prototype.pop);
 // Array.prototype.push assigns through Set, so an Array.prototype index setter swallows elements.

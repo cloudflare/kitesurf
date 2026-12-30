@@ -181,7 +181,7 @@ fn utf16_len(text: &str) -> usize {
     }
 }
 
-fn byte_to_utf16(text: &str, byte: usize) -> usize {
+pub(crate) fn byte_to_utf16(text: &str, byte: usize) -> usize {
     let mut end = byte.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
@@ -198,6 +198,23 @@ fn utf16_to_byte(text: &str, unit: usize) -> usize {
         seen += ch.len_utf16();
     }
     text.len()
+}
+
+/// Set the selection of a text control from UTF-16 offsets, as the DOM reports them.
+pub(crate) fn set_text_input_selection_utf16(
+    page: &mut WavePage,
+    node: NodeId,
+    anchor: usize,
+    caret: usize,
+) -> bool {
+    let _ = page.doc.ensure_form_control_state(node);
+    let value = page.input_value(node);
+    let (anchor_byte, caret_byte) = (utf16_to_byte(&value, anchor), utf16_to_byte(&value, caret));
+    let is_raw =
+        byte_to_utf16(&value, anchor_byte) != anchor || byte_to_utf16(&value, caret_byte) != caret;
+    page.text_selection_raw = is_raw.then_some((node, anchor, caret, anchor_byte, caret_byte));
+    page.doc
+        .set_text_input_selection(node, anchor_byte, caret_byte)
 }
 
 fn input_type_supports_selection(ty: &str) -> bool {
@@ -222,16 +239,26 @@ pub(super) fn input_selection(vm: &Vm, node: NodeId) -> Option<(usize, usize)> {
     }
     let value = control_value(vm, node);
     let len = utf16_len(&value);
-    let stored = with_state(|s| match s.page.doc.form_control_state(node) {
-        Some(
-            FormControlState::TextInput { selection, .. }
-            | FormControlState::TextArea { selection, .. },
-        ) => Some(*selection),
-        _ => None,
+    let (stored, raw) = with_state(|s| {
+        let stored = match s.page.doc.form_control_state(node) {
+            Some(
+                FormControlState::TextInput { selection, .. }
+                | FormControlState::TextArea { selection, .. },
+            ) => Some(*selection),
+            _ => None,
+        };
+        let raw = s
+            .page
+            .text_selection_raw
+            .filter(|&(at, _, _, a, b)| at == node && stored == Some((a, b)));
+        (stored, raw)
     });
-    let (a, b) = stored
-        .map(|(a, b)| (byte_to_utf16(&value, a), byte_to_utf16(&value, b)))
-        .unwrap_or((0, 0));
+    let (a, b) = match raw {
+        Some((_, a, b, _, _)) => (a, b),
+        None => stored
+            .map(|(a, b)| (byte_to_utf16(&value, a), byte_to_utf16(&value, b)))
+            .unwrap_or((0, 0)),
+    };
     Some((a.min(len), b.min(len)))
 }
 
@@ -381,11 +408,8 @@ fn set_selection_pair(
     } else {
         (start, end)
     };
-    let value = control_value(vm, node);
-    let anchor = utf16_to_byte(&value, anchor);
-    let caret = utf16_to_byte(&value, caret);
     with_state_mut(|s| {
-        s.page.doc.set_text_input_selection(node, anchor, caret);
+        set_text_input_selection_utf16(&mut s.page, node, anchor, caret);
     });
     set_selection_direction(vm, host, node, direction);
     sync_document_selection(vm, host, node);
@@ -1950,6 +1974,7 @@ fn assign_input_value(
     let old_sanitized = sanitize_value_for_type(vm, node, ty, old_raw);
     let value_changed = old_sanitized != value;
     let len = value.len();
+    let units = utf16_len(&value);
     with_state_mut(|s| {
         s.page.set_input_value(node, &value);
         if ty == "color" {
@@ -1959,12 +1984,12 @@ fn assign_input_value(
                 Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT,
             );
             s.page.mark_mutated();
-            s.page.doc.set_text_input_selection(node, len, len);
+            set_text_input_selection_utf16(&mut s.page, node, units, units);
             s.page.doc.refresh_form_validity();
             return;
         }
         if value_changed {
-            s.page.doc.set_text_input_selection(node, len, len);
+            set_text_input_selection_utf16(&mut s.page, node, units, units);
         }
         s.page.doc.refresh_form_validity();
     });
@@ -2325,14 +2350,16 @@ pub(super) fn input_type_set(
         let new_value = input_value_string(vm, host, node);
         if old_selectable && old_value == new_value {
             if let Some((anchor, caret)) = old_sel {
+                let anchor = byte_to_utf16(&new_value, anchor);
+                let caret = byte_to_utf16(&new_value, caret);
                 with_state_mut(|s| {
-                    s.page.doc.set_text_input_selection(node, anchor, caret);
+                    set_text_input_selection_utf16(&mut s.page, node, anchor, caret);
                 });
             }
             set_selection_direction(vm, host, node, &old_dir);
         } else {
             with_state_mut(|s| {
-                s.page.doc.set_text_input_selection(node, 0, 0);
+                set_text_input_selection_utf16(&mut s.page, node, 0, 0);
             });
             set_selection_direction(vm, host, node, "none");
         }
@@ -2676,11 +2703,11 @@ pub(super) fn textarea_value_set(
     let value = str_of(vm, host, arg(args, 0));
     let old = control_value(vm, node);
     let changed = old != value;
-    let len = value.len();
+    let len = utf16_len(&value);
     with_state_mut(|s| {
         s.page.set_input_value(node, &value);
         if changed {
-            s.page.doc.set_text_input_selection(node, len, len);
+            set_text_input_selection_utf16(&mut s.page, node, len, len);
         }
     });
     if changed {

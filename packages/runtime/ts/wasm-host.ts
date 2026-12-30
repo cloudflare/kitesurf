@@ -13,7 +13,7 @@ import {
   textEncoder,
 } from "./constants.ts";
 import { errorMessage } from "./http.ts";
-import { decideDocumentGate, type DocumentGatePolicy } from "./script-gate.ts";
+import { appendPolicy, decideDocumentGate, type DocumentGatePolicy } from "./script-gate.ts";
 import { matchBakedWasmByBytes } from "./wasm-registry.ts";
 import type {
   AllocStats,
@@ -22,6 +22,7 @@ import type {
   JsonRecord,
   LoadPageResult,
   MemoryChunkResult,
+  SessionGateRequestFn,
   WasmExports,
   WasmRuntime,
 } from "./types.ts";
@@ -59,6 +60,7 @@ interface HostRequest {
   kind?: string;
   body?: string;
   nonce?: string | null;
+  content?: string;
 }
 
 interface CbResult {
@@ -121,11 +123,13 @@ function readDocumentGate(value: unknown): DocumentGatePolicy | null {
   if (!isStringArray(lists.enforced) || !isStringArray(lists.reportOnly)) return null;
   if (typeof gate.documentUrl !== "string" || typeof gate.sandboxScripts !== "boolean") return null;
   if (typeof gate.scriptExecutionDisabled !== "boolean") return null;
+  if (typeof gate.hideNonceAttribute !== "boolean") return null;
   return {
     documentUrl: gate.documentUrl,
     policies: { enforced: lists.enforced, reportOnly: lists.reportOnly },
     sandboxScripts: gate.sandboxScripts,
     scriptExecutionDisabled: gate.scriptExecutionDisabled,
+    hideNonceAttribute: gate.hideNonceAttribute,
   };
 }
 
@@ -155,6 +159,32 @@ export function createWasm(): WasmRuntime {
 
   let lastNumFallback: JsonRecord | null = null;
   let documentGate: DocumentGatePolicy | null = null;
+  let sessionGate: SessionGateRequestFn | null = null;
+  let gateFailed = false;
+  let policySeq = 0;
+  const sendPolicyToEngine = (content: string): void => {
+    const gate = sessionGate;
+    if (!gate) {
+      gateFailed = true;
+      return;
+    }
+    policySeq += 1;
+    let pending: ReturnType<SessionGateRequestFn>;
+    try {
+      pending = gate({ requestId: `policy-${policySeq}`, kind: "policy", content });
+    } catch {
+      gateFailed = true;
+      return;
+    }
+    Promise.resolve(pending).then(
+      (reply) => {
+        if (!reply || reply.allowed !== true) gateFailed = true;
+      },
+      () => {
+        gateFailed = true;
+      },
+    );
+  };
 
   const hostKindOf = (v: unknown): string => {
     if (typeof v === "function") return "function";
@@ -554,7 +584,23 @@ export function createWasm(): WasmRuntime {
   };
 
   const runScriptGateOp = (req: HostRequest): JsonRecord | undefined => {
+    if (req.op === "nonce_hidden") {
+      return { ok: true, hidden: documentGate?.hideNonceAttribute === true };
+    }
+    if (req.op === "policy") {
+      const content = typeof req.content === "string" ? req.content : "";
+      sendPolicyToEngine(content);
+      appendPolicy(documentGate, content);
+      return { ok: true, allowed: true };
+    }
     if (req.op !== "script_gate") return undefined;
+    if (gateFailed) {
+      return {
+        ok: true,
+        allowed: false,
+        message: "Refused to execute script: the document gate is unavailable.",
+      };
+    }
     const reply = decideDocumentGate(
       documentGate,
       typeof req.kind === "string" ? req.kind : "",
@@ -745,6 +791,10 @@ export function createWasm(): WasmRuntime {
   return {
     setDocumentGate(gate: unknown): void {
       documentGate = readDocumentGate(gate);
+    },
+    setSessionGate(gate: SessionGateRequestFn | null): void {
+      sessionGate = gate;
+      gateFailed = false;
     },
     init(width: number, height: number): boolean {
       return ex.rt_init(width, height) === 0;

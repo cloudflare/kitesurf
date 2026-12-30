@@ -782,6 +782,7 @@ impl WaveWindEngine {
             }
         }
 
+        crate::script_gate::apply_initial_meta_policies();
         // Collect and execute `<script>` tags in document order.
         if run_scripts {
             self.install_bindings(&mut host);
@@ -984,7 +985,18 @@ impl WaveWindEngine {
                     .push(format!("{name}: {err:?}"));
             }
         }
-        if !scripts.is_empty() {
+        let seed = self.state.borrow_mut().pending_history_seed.take();
+        let mut ran = !scripts.is_empty();
+        if let Some(seed) = seed {
+            ran = true;
+            if let Err(err) = web_apis::seed_history(&mut self.realm.vm, host, &seed) {
+                self.state
+                    .borrow_mut()
+                    .errors
+                    .push(format!("history seed: {err:?}"));
+            }
+        }
+        if ran {
             let _ = web_apis::drain_timers_and_microtasks(&mut self.realm.vm, host, 64, false, 0.0);
         }
     }
@@ -1814,6 +1826,7 @@ mod tests {
     use super::*;
 
     mod gc_roots;
+    mod native_builtins;
     mod script_gate;
 
     #[test]

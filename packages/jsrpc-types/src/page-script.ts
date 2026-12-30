@@ -147,36 +147,78 @@ export interface NavigateOptions {
 
 export type GateModuleType = "javascript" | "json" | "text";
 export interface ResourceDecision {
-  allowed: boolean; reason?: string; message?: string; url: string;
-  body?: string; moduleType?: GateModuleType; integrity?: string;
+  allowed: boolean;
+  reason?: string;
+  message?: string;
+  url: string;
+  body?: string;
+  moduleType?: GateModuleType;
+  integrity?: string;
 }
-export interface ImportMapDecision { scriptDomIndex: number; baseUrl: string; source: string; }
+export interface ImportMapDecision {
+  scriptDomIndex: number;
+  baseUrl: string;
+  source: string;
+}
 /** The engine's record for one document: a snapshot no page mutation can change. */
 export interface DocumentGate {
-  gateId: string; frameId: string; documentUrl: string; baseUrl: string;
+  gateId: string;
+  frameId: string;
+  documentUrl: string;
+  baseUrl: string;
   // The committed origin: "" when opaque (sandbox without allow-same-origin, data:), the
   // embedder's origin for about:blank/srcdoc, and the inner origin for blob:.
   documentOrigin: string;
   policies: { enforced: string[]; reportOnly: string[] };
-  upgradeInsecureRequests: boolean; sandboxScripts: boolean;
-  scriptExecutionDisabled: boolean; evalAllowed: boolean;
-  importMaps: ImportMapDecision[]; resources: Map<string, ResourceDecision>;
+  upgradeInsecureRequests: boolean;
+  sandboxScripts: boolean;
+  scriptExecutionDisabled: boolean;
+  evalAllowed: boolean;
+  hideNonceAttribute: boolean;
+  importMaps: ImportMapDecision[];
+  resources: Map<string, ResourceDecision>;
 }
 export type GateRequest =
-  | { requestId: string; kind: "script"; url: string | null; integrity: string | null;
-      nonce: string | null; body: string | null; module: boolean; expectedModuleType?: GateModuleType;
-      corsMode: "cors" | "no-cors"; runtimeInserted: boolean; }
-  | { requestId: string; kind: "style-link"; url: string; corsMode: "cors" | "no-cors";
-      nonce?: string | null; integrity?: string | null; }
+  | {
+      requestId: string;
+      kind: "script";
+      url: string | null;
+      integrity: string | null;
+      nonce: string | null;
+      body: string | null;
+      module: boolean;
+      expectedModuleType?: GateModuleType;
+      corsMode: "cors" | "no-cors";
+      runtimeInserted: boolean;
+    }
+  | {
+      requestId: string;
+      kind: "style-link";
+      url: string;
+      corsMode: "cors" | "no-cors";
+      nonce?: string | null;
+      integrity?: string | null;
+    }
   | { requestId: string; kind: "style-import"; url: string }
-  | { requestId: string; kind: "style-element" | "style-attribute"; body: string; nonce?: string | null; }
-  | { requestId: string; kind: "handler"; body: string; name?: string; }
-  | { requestId: string; kind: "javascript-url"; body: string; }
+  | {
+      requestId: string;
+      kind: "style-element" | "style-attribute";
+      body: string;
+      nonce?: string | null;
+    }
+  | { requestId: string; kind: "handler"; body: string; name?: string }
+  | { requestId: string; kind: "javascript-url"; body: string }
   | { requestId: string; kind: "worker"; url: string; module: boolean }
   | { requestId: string; kind: "policy"; content: string };
 export type GateReply =
-  | { requestId: string; allowed: true; body?: string; readable?: boolean;
-      moduleType?: GateModuleType; reportOnly?: string; }
+  | {
+      requestId: string;
+      allowed: true;
+      body?: string;
+      readable?: boolean;
+      moduleType?: GateModuleType;
+      reportOnly?: string;
+    }
   | { requestId: string; allowed: false; reason: string; message: string; reportOnly?: string };
 export interface ModuleLoadError {
   readonly src: string;

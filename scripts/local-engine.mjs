@@ -145,6 +145,8 @@ export function localEngines({ tag, launcher, dist, outDir, firstPort, skipBuild
         throw new Error("KITESURF_NATIVE_EVAL needs --engine-launcher miniflare");
       cliArgs.push("--var", "KITESURF_NATIVE_EVAL:1");
     }
+    if (process.env.KITESURF_RUNTIME)
+      cliArgs.push("--var", `KITESURF_RUNTIME:${process.env.KITESURF_RUNTIME}`);
     mkdirSync(outDir, { recursive: true });
     const logPath = join(outDir, `kitesurf-engine-${port}.log`);
     const fd = openSync(logPath, "w");

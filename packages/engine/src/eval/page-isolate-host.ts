@@ -36,7 +36,7 @@ import type {
 } from "@kitesurf/jsrpc-types/page-renderer";
 import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import type { RpcSessionCallable, RpcSessionEntrypoint } from "./page-script-rpc-session.ts";
-import { addStaticPageModules } from "./page-script.ts";
+import { addStaticPageModules, pageScriptRuntime } from "./page-script.ts";
 import { addStaticRendererModules } from "./page-renderer.ts";
 
 /** One page isolate: per-navigation modules only, since the host adds the shared ones. */
@@ -44,6 +44,8 @@ export interface PageIsolateSpec {
   code: WorkerLoaderWorkerCode;
   entrypoint: string;
   props: Record<string, unknown>;
+  /** True when the isolate runs the Wind page runtime instead of the V8 page script. */
+  runtime?: boolean;
 }
 
 /** One renderer isolate spec passed through PageIsolateHost so disposal frees its IoContext. */
@@ -126,15 +128,21 @@ export type PageIsolateHostExport = {
 // this loopback request instead of the caller's connection: the request stays open while the
 // caller holds the returned handle, and disposing the handle ends it, releasing the isolate's
 // heap, wasm memory and compiled code.
-export class PageIsolateHost extends WorkerEntrypoint<{ LOADER: WorkerLoader }> {
+export class PageIsolateHost extends WorkerEntrypoint<{
+  LOADER: WorkerLoader;
+  KITESURF_RUNTIME?: string;
+}> {
   open(spec: PageIsolateSpec, modulesId?: string): PageIsolateHandle {
+    const runtime = pageScriptRuntime(this.env) === "wind";
+    if ((spec.runtime === true) !== runtime)
+      throw new Error("PageIsolateHost.open: runtime mode does not match the engine env");
     if (modulesId !== undefined) {
       const entry = stashedPageModules.get(modulesId);
       stashedPageModules.delete(modulesId);
       if (!entry) throw new Error("PageIsolateHost.open: missing stashed page modules");
       spec.code.modules = entry.modules;
     }
-    addStaticPageModules(spec.code.modules);
+    addStaticPageModules(spec.code.modules, runtime);
     const loaded = this.env.LOADER.load(spec.code).getEntrypoint<PageScriptEntrypoint>(
       spec.entrypoint,
       { props: spec.props },

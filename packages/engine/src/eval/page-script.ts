@@ -6,6 +6,7 @@
 
 import type Protocol from "devtools-protocol";
 import { pageIsolateEntry } from "./page-isolate-entry.ts";
+import { RUNTIME_PAGE_SCRIPT_SOURCE, RUNTIME_WASM_MODULE } from "./runtime-assets.ts";
 import wasmGlueSource from "../../../core/pkg/kitesurf_core.glue.js";
 import coreWasmModule from "../../../core/pkg/kitesurf_core_bg.wasm";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
@@ -122,6 +123,17 @@ export function pageScriptCompatOptions(env: { KITESURF_NATIVE_EVAL?: string }):
   };
 }
 
+// Local-only switch: "wind" loads the packages/runtime page isolate instead of the V8 page script.
+const RUNTIME_WIND = "wind";
+
+/** Reads KITESURF_RUNTIME; an unknown value throws so a typo never falls back to V8. */
+export function pageScriptRuntime(env: { KITESURF_RUNTIME?: string }): "wind" | "v8" {
+  const value = env.KITESURF_RUNTIME;
+  if (value === undefined || value === "") return "v8";
+  if (value === RUNTIME_WIND) return "wind";
+  throw new Error(`KITESURF_RUNTIME: unknown page runtime ${JSON.stringify(value)}`);
+}
+
 export const PAGE_SCRIPT_SUBREQUEST_CAP = 10_000;
 
 const PAGE_SCRIPT_CPU_TIME_MS_CAP = 300_000;
@@ -212,7 +224,11 @@ function emptyWasmBytes(): ArrayBuffer {
 type PageScriptModules = WorkerLoaderWorkerCode["modules"];
 
 /** Adds the modules every page isolate shares; a host adds them to skip the per-load clone. */
-export function addStaticPageModules(modules: PageScriptModules): void {
+export function addStaticPageModules(modules: PageScriptModules, runtime = false): void {
+  if (runtime) {
+    addRuntimeStaticPageModules(modules, RUNTIME_PAGE_SCRIPT_SOURCE, RUNTIME_WASM_MODULE);
+    return;
+  }
   modules["page.js"] = PAGE_SCRIPT_SOURCE;
   modules["dom-shim.js"] = DOM_SHIM_SOURCE;
   modules["internal-state.js"] = INTERNAL_STATE_SOURCE;
@@ -220,6 +236,20 @@ export function addStaticPageModules(modules: PageScriptModules): void {
   // The parent's compiled module: each page isolate shares its code instead of compiling
   // 27 MB of bytes again on every navigation.
   modules["core_bg.wasm"] = { wasm: coreWasmModule };
+  modules["__ks_empty.wasm"] = { wasm: emptyWasmBytes() };
+}
+
+/** Adds the Wind runtime bundle and wasm; a missing part is an error, never a V8 fallback. */
+export function addRuntimeStaticPageModules(
+  modules: PageScriptModules,
+  source: string | null,
+  wasm: WebAssembly.Module | null,
+): void {
+  // Built with --//packages/engine:bundle_runtime; without it the generated module has nulls.
+  if (!source) throw new Error("KITESURF_RUNTIME=wind needs the runtime bundle");
+  if (!wasm) throw new Error("KITESURF_RUNTIME=wind needs the runtime wasm");
+  modules["page.js"] = source;
+  modules["runtime.wasm"] = { wasm };
   modules["__ks_empty.wasm"] = { wasm: emptyWasmBytes() };
 }
 
@@ -333,6 +363,7 @@ export function openHostedPageEntrypoint(
   code: WorkerLoaderWorkerCode,
   props: PageScriptProps,
   modulesId: string,
+  runtime = false,
 ): RpcSessionEntrypoint {
   let handle: Promise<RpcSessionEntrypoint>;
   try {
@@ -341,6 +372,7 @@ export function openHostedPageEntrypoint(
         code: { ...code, modules: {} },
         entrypoint: "PageScript",
         props,
+        runtime,
       },
       modulesId,
     );
@@ -355,6 +387,7 @@ interface GetOrCreatePageScriptOptions {
   env: {
     LOADER: WorkerLoader;
     KITESURF_NATIVE_EVAL?: string;
+    KITESURF_RUNTIME?: string;
     KITESURF_RESOURCE_DRAIN_QUIET_TURNS?: string;
     KITESURF_LAG_WATCHDOG?: string;
     KITESURF_PAGE_CPU_MS_CAP?: string;
@@ -458,8 +491,9 @@ export function getOrCreatePageScript({
   const csp = Array.isArray(startupInput.csp) ? startupInput.csp : [];
   const metaCsp = Array.isArray(startupInput.metaCsp) ? startupInput.metaCsp : [];
 
+  const runtime = pageScriptRuntime(env) === "wind";
   const modules: PageScriptModules = {};
-  addStaticPageModules(modules);
+  addStaticPageModules(modules, runtime);
   // The shared modules stay on the host side; only these names travel in the load spec.
   const staticModuleNames = Object.keys(modules);
 
@@ -640,7 +674,7 @@ export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};
   let entrypoint: RpcSessionEntrypoint;
   if (host) {
     const modulesId = stashPageModules(withoutStaticPageModules(modules, staticModuleNames));
-    entrypoint = openHostedPageEntrypoint(env.LOADER, host, code, props, modulesId);
+    entrypoint = openHostedPageEntrypoint(env.LOADER, host, code, props, modulesId, runtime);
   } else {
     entrypoint = loadPageScriptDirect(env.LOADER, code, props);
   }
@@ -707,6 +741,7 @@ export function spawnFramePageScript(
     LOADER: WorkerLoader;
     KITESURF_NATIVE_EVAL?: string;
     KITESURF_LAG_WATCHDOG?: string;
+    KITESURF_RUNTIME?: string;
   },
   ctx: SessionContext,
   args: {
