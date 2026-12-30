@@ -97,6 +97,16 @@ fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
     let shared = "function f(o, n) { const g = () => (s = 1); let s = 0;
         for (let i = 0; i < n; i++) s += o.get(i); return s }";
     assert_round(shared, &around(&[Mov, Mov, Mov, CallMethodIc, Add]));
+    let uncaptured_prop = concat!(
+        "function f(o, n) { const g = () => 0; let s = 0; ",
+        "for (let i = 0; i < n; i++) s += o.p; return s }"
+    );
+    assert_round(uncaptured_prop, &around(&[GetPropIc, Add]));
+    let shared_prop = concat!(
+        "function f(o, n) { let s = 0; for (let i = 0; i < n; i++) s += o.p; ",
+        "const g = () => (s = 1); return s }"
+    );
+    assert_round(shared_prop, &around(&[Mov, GetPropIc, Add]));
 }
 
 #[test]
