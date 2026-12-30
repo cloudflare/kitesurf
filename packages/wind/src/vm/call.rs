@@ -16,7 +16,7 @@ mod known;
 mod spread;
 mod super_call;
 mod trap;
-pub(crate) use cache::{CallCache, PairPtr};
+pub(crate) use cache::{CallCache, MethodSlotState, PairPtr};
 pub(crate) use spread::copy_elements_to_regs;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
@@ -140,7 +140,9 @@ pub(crate) use callback::{
     collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, trivial_sub_comparator,
     with_callback_dyn, with_microtask_drain,
 };
-pub(crate) use enter::{FastCall, push_call, push_closure_fast, push_fn_call_fast};
+pub(crate) use enter::{
+    FastCall, push_call, push_closure_fast, push_fn_call_fast, push_proto_method_fast,
+};
 pub(crate) use forward::{
     apply_arguments, bound_function, is_bound_value, resolve_bound_new_target, unwind_bound_chain,
 };

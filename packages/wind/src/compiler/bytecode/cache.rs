@@ -48,6 +48,9 @@ pub enum IcKind {
     /// Getter-only own accessor stored directly in an ordinary shape slot.
     /// `slot_or_pic` holds the slot offset, and `shape_getters` caches the resolved target.
     OwnAccessor = 18,
+    /// Monomorphic inherited plain JS method guarded by shape, prototype, and epochs.
+    /// `slot_or_pic` indexes `CallCache::methods`, skipping prototype and closure loads.
+    ProtoMethod = 19,
 }
 
 impl IcKind {
@@ -74,6 +77,7 @@ impl IcKind {
             16 => Self::ProtoShortcut,
             17 => Self::OwnShortcut,
             18 => Self::OwnAccessor,
+            19 => Self::ProtoMethod,
             _ => Self::Uninitialized,
         }
     }
