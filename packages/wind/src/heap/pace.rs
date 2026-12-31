@@ -9,15 +9,16 @@ use super::MIN_GC_THRESHOLD;
 
 /// Every collection has fixed costs, such as visiting the roots. In a small heap they would
 /// come up for each few hundred kilobytes if young objects had no room of their own.
-#[cfg(target_arch = "wasm32")]
 const MIN_YOUNG_BYTES: usize = 1024 * 1024;
-/// Native heaps keep small inline objects in slab pages rather than `brk`, so a 512 KiB
-/// floor prevents small-heap young bursts from adding an extra MiB of resident slab pages.
+/// Native small heaps store inline arrays in slab cells, so a 512 KiB young floor below
+/// 8 MiB live prevents `Heap::cells` doubling without shifting large-heap full GCs.
 #[cfg(not(target_arch = "wasm32"))]
-const MIN_YOUNG_BYTES: usize = 512 * 1024;
+const SMALL_YOUNG_BYTES: usize = 512 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const SMALL_HEAP_KEPT_MAX: usize = 8 * 1024 * 1024;
 /// A young collection reads what survives and nothing else, so waiting for more garbage than this
 /// saves hardly any time. It would only take memory, and a page has 128 MiB for everything.
-const MAX_YOUNG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_YOUNG_BYTES: usize = 4 * MIN_YOUNG_BYTES;
 /// A small heap may double before the next full collection, and a larger one grows by three
 /// sevenths. More garbage than that would make lists of many megabytes double as well.
 const MAX_DOUBLING_BYTES: usize = 2 * 1024 * 1024;
@@ -80,6 +81,22 @@ impl Pace {
         self.kept >= self.full_at || self.kept_buffers >= self.buffer_at || self.skips > 0
     }
 
+    #[inline]
+    fn min_young_bytes(&self) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        {
+            MIN_YOUNG_BYTES
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.wants_full() && self.kept < SMALL_HEAP_KEPT_MAX {
+                SMALL_YOUNG_BYTES
+            } else {
+                MIN_YOUNG_BYTES
+            }
+        }
+    }
+
     pub(crate) fn buffer_at(&self) -> usize {
         self.buffer_at
     }
@@ -94,7 +111,7 @@ impl Pace {
             let young = (self.kept / 4).max(self.young_room).min(MAX_YOUNG_BYTES);
             self.full_at.min(self.kept.saturating_add(young))
         };
-        goal.max(self.kept.saturating_add(MIN_YOUNG_BYTES))
+        goal.max(self.kept.saturating_add(self.min_young_bytes()))
     }
 
     pub(crate) fn full_at(&self) -> usize {
@@ -122,7 +139,8 @@ impl Pace {
             let young = (self.kept / 4).max(self.young_room).min(MAX_YOUNG_BYTES);
             self.full_at.saturating_sub(self.kept).min(young)
         };
-        self.kept_live.saturating_add(room.max(MIN_YOUNG_BYTES))
+        self.kept_live
+            .saturating_add(room.max(self.min_young_bytes()))
     }
 
     /// `unmarked` is code and host memory that gives the heap no room to grow; `buffers` are
@@ -190,7 +208,6 @@ impl Pace {
         self.kept_live = live;
         self.kept_buffers = buffers;
         self.full_buffers = buffers;
-        self.young_room = MIN_YOUNG_BYTES;
         let mut room = (owned / 7 * 3).max(owned.min(MAX_DOUBLING_BYTES));
         if self.poor_fulls >= 2 {
             room = room.max(owned.min(MAX_POOR_ROOM));
@@ -231,6 +248,7 @@ impl Pace {
             self.misses = 0;
             self.skips = 0;
         }
+        self.young_room = self.min_young_bytes();
     }
 
     /// A young collection that frees too little has done work that the next full one repeats. The
@@ -250,14 +268,16 @@ impl Pace {
             self.backed_off = false;
             #[cfg(target_arch = "wasm32")]
             let young_cap = MAX_YOUNG_BYTES;
+            // Native heaps keep small inline arrays in slab pages, so capping young growth at
+            // half of `kept` avoids 2-4 MiB bursts on ~1 MiB heaps without shifting large ones.
             #[cfg(not(target_arch = "wasm32"))]
-            let young_cap = (self.kept / 2).clamp(MIN_YOUNG_BYTES, MAX_YOUNG_BYTES);
+            let young_cap = (self.kept / 2).clamp(self.min_young_bytes(), MAX_YOUNG_BYTES);
             self.young_room = (self.young_room * 2).min(young_cap);
             return;
         }
-        self.young_room = (self.young_room / 2).max(MIN_YOUNG_BYTES);
         self.misses = (self.misses + 1).min(MAX_MISSES);
         self.skips = (1u8 << self.misses) - 1;
+        self.young_room = (self.young_room / 2).max(self.min_young_bytes());
     }
 }
 
@@ -334,10 +354,10 @@ mod tests {
     fn a_small_heap_leaves_room_for_young_objects() {
         let mut pace = Pace::default();
         pace.after_full(0, 0, 0, 0, 0, false);
-        assert_eq!(pace.next_at(), MIN_YOUNG_BYTES);
+        assert_eq!(pace.next_at(), pace.min_young_bytes());
         pace.after_young(MB, MB / 8, 0);
         assert!(!pace.wants_full());
-        assert_eq!(pace.next_at(), MB / 8 + MIN_YOUNG_BYTES);
+        assert_eq!(pace.next_at(), MB / 8 + pace.min_young_bytes());
         pace.after_young(MB, MIN_GC_THRESHOLD, 0);
         assert!(pace.wants_full());
         assert_eq!(pace.next_at(), MIN_GC_THRESHOLD + MIN_YOUNG_BYTES);
@@ -574,10 +594,13 @@ mod tests {
         let mut pace = Pace::default();
         pace.after_full(MB, MB, 0, 0, 0, false);
         for _ in 0..4 {
-            pace.after_young(MB + MIN_YOUNG_BYTES, MB, 0);
+            pace.after_young(MB + SMALL_YOUNG_BYTES, MB, 0);
         }
-        assert_eq!(pace.young_room, MIN_YOUNG_BYTES);
-        assert_eq!(pace.next_at(), MB + MIN_YOUNG_BYTES);
+        assert_eq!(pace.young_room, SMALL_YOUNG_BYTES);
+        assert_eq!(pace.next_at(), MB + SMALL_YOUNG_BYTES);
+        pace.after_young(2 * MB, 2 * MB, 0);
+        assert!(pace.wants_full());
+        assert_eq!(pace.next_at(), 2 * MB + MIN_YOUNG_BYTES);
 
         let mut medium = Pace::default();
         medium.after_full(4 * MB, 4 * MB, 0, 0, 0, false);
@@ -592,6 +615,10 @@ mod tests {
             large.after_young(20 * MB, 16 * MB, 0);
         }
         assert_eq!(large.young_room, MAX_YOUNG_BYTES);
+        assert_eq!(MIN_YOUNG_BYTES, MB);
+        large.after_young(30 * MB, 25 * MB, 0);
+        assert!(large.wants_full());
+        assert_eq!(large.next_at(), 25 * MB + MIN_YOUNG_BYTES);
     }
 
     #[test]
