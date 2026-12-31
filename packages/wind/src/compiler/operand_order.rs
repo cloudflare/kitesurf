@@ -63,8 +63,9 @@ impl Compiler<'_> {
             | ExprKind::BigInt(_)
             | ExprKind::RegExp { .. }
             | ExprKind::Function(_)
-            | ExprKind::Arrow(_)
-            | ExprKind::ConstArray(_) => true,
+            | ExprKind::Arrow(_) => true,
+            // ConstArray stays non-inert so method calls with constant array args avoid
+            // CallMethodIc's uncached callee lookup when a built-in shortcut falls back.
             _ => false,
         })
     }

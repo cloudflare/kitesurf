@@ -260,14 +260,13 @@ fn upval_tdz_dedup_within_basic_block_and_across_labels() {
 fn widened_pure_args_keep_call_method_ic_and_preserve_order() {
     let source = "function f(o, x, c) {
         o.m(undefined);
-        o.m([1, 2]);
         o.m({ a: x });
         o.m(c ? 1 : 2);
         o.m(typeof x);
     }";
     let (chunks, atoms, _) = compile_source(source).expect("compile");
     let f = body_named(&chunks, &atoms, "f");
-    assert_eq!(count_op(f, Opcode::CallMethodIc), 5, "{:?}", f.code);
+    assert_eq!(count_op(f, Opcode::CallMethodIc), 4, "{:?}", f.code);
     assert_eq!(count_op(f, Opcode::Call), 0, "{:?}", f.code);
     let order = "(() => {
         let o1 = { m() { return 1; } };
@@ -284,6 +283,44 @@ fn widened_pure_args_keep_call_method_ic_and_preserve_order() {
         return [r1, r2, r3].join(',');
     })()";
     assert_eq!(eval_both(order), "1,1,1");
+}
+
+#[test]
+fn array_literal_method_args_emit_get_prop_and_call() {
+    let source = r#"function f(a, i) { return a.concat([i]); }
+        function g(r) { return JSON.stringify(r, ["id", "name"]); }
+        function h(r) { return JSON.stringify(r, ["a", "b", "c", "d"]); }"#;
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    for name in ["f", "g", "h"] {
+        let body = body_named(&chunks, &atoms, name);
+        assert_eq!(
+            count_op(body, Opcode::CallMethodIc),
+            0,
+            "{name}: {:?}",
+            body.code
+        );
+        assert!(
+            count_op(body, Opcode::GetPropIc) >= 1,
+            "{name}: {:?}",
+            body.code
+        );
+        assert!(count_op(body, Opcode::Call) >= 1, "{name}: {:?}", body.code);
+    }
+    let run = format!(
+        "{source}
+         let o = {{ m(a) {{ return a[0]; }} }};
+         let order = o.m([(o.m = () => 99, 7)]);
+         [
+             f([1, 2], 3).join(','),
+             g({{ id: 7, name: 'Ann', extra: 1 }}),
+             h({{ a: 1, b: 2, c: 3, d: 4, e: 5 }}),
+             order,
+         ].join('|')"
+    );
+    assert_eq!(
+        eval_both(&run),
+        r#"1,2,3|{"id":7,"name":"Ann"}|{"a":1,"b":2,"c":3,"d":4}|7"#
+    );
 }
 
 #[test]

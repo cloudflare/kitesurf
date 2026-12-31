@@ -242,17 +242,6 @@ impl Compiler<'_> {
                     && self.is_pure_at(consequent, depth + 1)?
                     && self.is_pure_at(alternate, depth + 1)?);
             }
-            ExprKind::Array { elems } => {
-                for elem in self.arena.array_elems(elems) {
-                    if let ArrayElem::Expr(id) = *elem
-                        && (matches!(self.arena.expr(id).kind, ExprKind::Spread { .. })
-                            || !self.is_pure_at(id, depth + 1)?)
-                    {
-                        return Ok(false);
-                    }
-                }
-                return Ok(true);
-            }
             ExprKind::Object { props } => {
                 for &prop_id in self.arena.prop_items(props) {
                     match self.arena.props[prop_id.0 as usize] {
@@ -281,6 +270,8 @@ impl Compiler<'_> {
                 }
                 return Ok(true);
             }
+            // Array literals stay impure so method calls emit GetPropIc + Call instead of
+            // CallMethodIc, avoiding uncached callee lookup on built-in shortcut fallbacks.
             _ => return self.is_inert(expr),
         };
         for part in [first, second] {
