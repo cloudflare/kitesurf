@@ -10,10 +10,10 @@ mod clone;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, METHOD_LEN, bound_function, call_reaction_handler, call_reaction_handler_slot,
-    closure_payload, collect_js_iterator, fast_prototype, find_plain, mark_shortcuts,
-    raise_regexp_error, replace_in_loop, resolve_bound_new_target, sort_in_loop,
-    trivial_sub_comparator, with_callback_dyn, with_microtask_drain,
+    Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
+    collect_js_iterator, fast_prototype, find_plain, mark_shortcuts, raise_regexp_error,
+    replace_in_loop, resolve_bound_new_target, sort_in_loop, trivial_sub_comparator,
+    with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use call::{
     call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,

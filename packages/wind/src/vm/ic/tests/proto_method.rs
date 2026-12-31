@@ -651,3 +651,77 @@ fn primitive_receivers_and_string_proto_fn_call_stay_spec_compliant() {
         "object:a|string:a|object:1|number:1|TypeError,TypeError,TypeError,TypeError"
     );
 }
+
+#[test]
+fn primitive_native_methods_skip_closure_entry_and_invalidate_on_override() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        function callNorm(s) { return s.normalize("NFC"); }
+        function callPrec(n) { return n.toPrecision(2); }
+        function callRep(s) { return s.replaceAll("/", ":"); }
+    "#;
+    let paths = super::slow_paths(
+        &mut engine,
+        setup,
+        "callNorm('e\\u0301'); callPrec(1.234); callRep('a/b/c');",
+    );
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(paths, super::NONE);
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"callNorm('e\u0301') + '|' + callPrec(1.234) + '|' + callRep('a/b/c')"#
+        ),
+        "\u{00e9}|1.2|a:b:c"
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let norm = find_ic(vm, "callNorm", IcKind::StringMember).expect("callNorm ic");
+        let prec = find_ic(vm, "callPrec", IcKind::NumberMember).expect("callPrec ic");
+        let rep = find_ic(vm, "callRep", IcKind::StringMember).expect("callRep ic");
+        assert_eq!((norm.aux() >> 16) & 0xFF, 1);
+        assert_eq!((prec.aux() >> 16) & 0xFF, 1);
+        assert!(((rep.aux() >> 16) & 0xFF) >= 2);
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"var __origNorm = String.prototype.normalize;
+            String.prototype.normalize = function () { return typeof this + ':' + String(this); };
+            (function () { let r = ''; for (let i = 0; i < 4; i++) r = callNorm('ok'); return r; })()"#
+        ),
+        "object:ok"
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let norm = find_ic(vm, "callNorm", IcKind::StringMember).expect("callNorm ic");
+        assert_eq!((norm.aux() >> 16) & 0xFF, 0);
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"String.prototype.normalize = __origNorm; callNorm('e\u0301')"#
+        ),
+        "\u{00e9}"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            r#"String.prototype.fnApply = Function.prototype.apply;
+            String.prototype.notFn = {};
+            var errs = [];
+            for (let i = 0; i < 4; i++) {
+                try { 'hi'.fnApply(null); errs.push('none'); } catch (e) { errs.push(e.name); }
+            }
+            var errs2 = [];
+            for (let i = 0; i < 4; i++) {
+                try { 'hi'.notFn(); errs2.push('none'); } catch (e) { errs2.push(e.name); }
+            }
+            delete String.prototype.fnApply;
+            delete String.prototype.notFn;
+            errs.join(',') + '|' + errs2.join(',')"#
+        ),
+        "TypeError,TypeError,TypeError,TypeError|TypeError,TypeError,TypeError,TypeError"
+    );
+}

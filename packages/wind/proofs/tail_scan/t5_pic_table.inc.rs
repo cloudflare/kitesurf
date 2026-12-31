@@ -35,6 +35,10 @@ fn prove_verify_pic_table_full() {
         kind0 == 18 && meta0 == 1 && slot0 == 0xFFFF,
         "OwnAccessor accepts max metadata and slot"
     );
+    kani::cover!(
+        kind0 == 19 && meta0 == 0 && slot0 == (METHOD_LEN - 1) as u32,
+        "ProtoMethod accepts zero metadata and max method slot"
+    );
 }
 
 #[kani::proof]

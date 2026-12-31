@@ -83,6 +83,10 @@ impl IcKind {
     }
 }
 
+/// Fixed slot count of `CallCache`'s inherited-method side table for `IcKind::ProtoMethod`.
+/// Lives in `bytecode::cache` so the VM, verifier, and standalone Kani proofs share one bound.
+pub(crate) const METHOD_LEN: usize = 512;
+
 /// 16-byte power-of-2 inline cache slot with the kind and slot in one 64-bit load.
 /// The low half of `slot_aux` is `aux`; the high half is `slot_or_pic`.
 #[repr(C, align(8))]

@@ -629,7 +629,13 @@ fn fill_primitive_member(
         debug_assert_ne!(epoch, u32::MAX);
         next.shape = ShapeId(epoch);
         let sc = super::call::native_shortcut_id(vm, callee);
-        let sc_byte = if (2..=255).contains(&sc) { sc } else { 0 };
+        let sc_byte = if sc == 0 {
+            u32::from(vm.heap.kind_of(callee) == ObjectKind::NativeFn)
+        } else if (2..=255).contains(&sc) && sc != super::call::SHORTCUT_FN_CALL {
+            sc
+        } else {
+            0
+        };
         let aux = pack_kind(kind) | (1 << 8) | (sc_byte << 16);
         next.set_slot_aux(callee.raw(), aux);
     }

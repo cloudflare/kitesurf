@@ -1038,17 +1038,12 @@ pub(crate) fn fast_method_object_rest(
     id: ObjectId,
 ) -> Value {
     let kind = (slot_aux as u32) & 0xFF;
-    if kind == IcKind::ArrayLength as u32 {
-        let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+    if kind == IcKind::Dictionary as u32 {
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
         let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-        return view_array_length(cells, vm, shape, id);
+        return view_dictionary(vm, cells, atom, id);
     }
     match kind {
-        k if k == IcKind::Dictionary as u32 => {
-            let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
-            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-            view_dictionary(vm, cells, atom, id)
-        }
         k if k == IcKind::OwnAccessor as u32
             || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
         {
@@ -1058,6 +1053,11 @@ pub(crate) fn fast_method_object_rest(
         k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
             let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
             view_elsewhere(vm, cells, ic_index, slot_aux as u32, id)
+        }
+        k if k == IcKind::ArrayLength as u32 => {
+            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            view_array_length(cells, vm, shape, id)
         }
         _ => Value::EMPTY,
     }
@@ -1085,15 +1085,24 @@ pub(crate) fn view_pic_method_rest(
 pub(crate) fn fast_method_get(vm: &mut Vm, ic_index: u8, slot_aux: u64, obj: Value) -> MethodHit {
     let kind = (slot_aux as u32) & 0xFF;
     if let Some(id) = obj.as_object() {
-        if kind == IcKind::ProtoShortcut as u32 {
-            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
-            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-            let word0 = header_word(cells, id, 0);
-            let expected = u64::from(shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
-            if word0 == expected && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32 {
-                return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+        if vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32 {
+            if kind == IcKind::ProtoShortcut as u32 {
+                let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+                let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+                let word0 = header_word(cells, id, 0);
+                let expected = u64::from(shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
+                if word0 == expected {
+                    return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+                }
+                return MethodHit::Miss;
             }
-            return MethodHit::Miss;
+            if kind == IcKind::OwnShortcut as u32 {
+                let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+                if id.raw() == shape.0 {
+                    return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+                }
+                return MethodHit::Miss;
+            }
         }
         if kind == IcKind::ProtoMethod as u32 {
             return MethodHit::ProtoMethod(id);
@@ -1101,14 +1110,6 @@ pub(crate) fn fast_method_get(vm: &mut Vm, ic_index: u8, slot_aux: u64, obj: Val
         if kind == IcKind::ProtoConst as u32 {
             let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
             return MethodHit::from_value(view_proto_get(cells, vm, ic_index, slot_aux, id));
-        }
-        if kind == IcKind::OwnShortcut as u32 {
-            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
-            if id.raw() == shape.0 && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32
-            {
-                return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
-            }
-            return MethodHit::Miss;
         }
         if is_own(kind) {
             let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
@@ -1141,8 +1142,8 @@ pub(crate) fn fast_method_get(vm: &mut Vm, ic_index: u8, slot_aux: u64, obj: Val
         };
         let callee = Value::from_object(id);
         let sc = ((slot_aux >> 16) & 0xFF) as u32;
-        return if sc >= 2 && sc != super::call::SHORTCUT_FN_CALL {
-            MethodHit::Direct(callee, sc)
+        return if sc != 0 {
+            MethodHit::Direct(callee, if sc == 1 { 0 } else { sc })
         } else {
             MethodHit::Callee(callee)
         };

@@ -5,7 +5,7 @@
 use alloc::boxed::Box;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkArena, Entry};
+use crate::compiler::bytecode::{ChunkArena, Entry, METHOD_LEN};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::start::Target;
@@ -13,9 +13,8 @@ use super::start::Target;
 const LEN: usize = 1024;
 const MASK: usize = LEN - 1;
 
-/// Side table sizes for inherited method targets: 512 aligned entries and an 8-way probe.
+/// Bitmask and probe limit for the `METHOD_LEN`-entry inherited-method side table.
 /// Aligned entries keep each target's epoch and code pointers within one cache line.
-pub(crate) const METHOD_LEN: usize = 512;
 pub(crate) const METHOD_MASK: usize = METHOD_LEN - 1;
 const METHOD_PROBE: usize = 8;
 

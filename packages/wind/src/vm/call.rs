@@ -16,7 +16,7 @@ mod known;
 mod spread;
 mod super_call;
 mod trap;
-pub(crate) use cache::{CallCache, METHOD_LEN, METHOD_MASK, MethodSlotState, PairPtr};
+pub(crate) use cache::{CallCache, METHOD_MASK, MethodSlotState, PairPtr};
 pub(crate) use spread::copy_elements_to_regs;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
