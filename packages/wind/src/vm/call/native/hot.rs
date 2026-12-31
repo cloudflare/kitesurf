@@ -751,7 +751,7 @@ pub(in crate::vm::call) fn run_hot(
     }
 }
 
-/// Runs mutating and map shortcuts `0xC0..=0xD3` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xE0` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -895,6 +895,20 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
             };
             super::date_string::date_set_time(vm, this, first)
         }
+        Shortcut::DV_GET_INT8
+        | Shortcut::DV_GET_UINT8
+        | Shortcut::DV_GET_INT16
+        | Shortcut::DV_GET_UINT16
+        | Shortcut::DV_GET_INT32
+        | Shortcut::DV_GET_UINT32
+        | Shortcut::DV_GET_F32 => {
+            super::data_view::dv_get_small(vm, (sc - Shortcut::DV_GET_INT8.0) as u8, window, argc)
+        }
+        Shortcut::DV_GET_F64 => super::data_view::dv_get_f64(vm, window, argc),
+        Shortcut::DV_SET_8 | Shortcut::DV_SET_16 | Shortcut::DV_SET_32 | Shortcut::DV_SET_F32 => {
+            super::data_view::dv_set_small(vm, (sc - Shortcut::DV_SET_8.0) as u8, window, argc)
+        }
+        Shortcut::DV_SET_F64 => super::data_view::dv_set_f64(vm, window, argc),
         _ => Value::EMPTY,
     }
 }
