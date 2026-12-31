@@ -103,6 +103,38 @@ fn chunk_name_atom(chunks: &ChunkArena, lazy_store: &LazyStore, id: ChunkId) -> 
     }
 }
 
+/// Resolves a frame's display name from its chunk without allocating.
+/// Script, module, and `new Function` chunks stay unnamed; `eval` and inferred names stay visible.
+pub(super) fn stack_chunk_name<'a>(
+    chunks: &'a ChunkArena,
+    lazy_store: &'a LazyStore,
+    atoms: &'a AtomTable,
+    id: ChunkId,
+) -> Option<&'a str> {
+    let chunk = chunks.get(id)?;
+    let declared = chunk_name_atom(chunks, lazy_store, id);
+    let inferred = match &chunk.storage {
+        ChunkStorage::Resident(body) => body.inferred_name,
+        ChunkStorage::Swapped(meta) => meta.inferred_name,
+        ChunkStorage::Lazy(lazy_id) => lazy_store
+            .entry(*lazy_id)
+            .map_or(Atom::INVALID, |entry| entry.inferred_name()),
+        ChunkStorage::Freed(_) => Atom::INVALID,
+    };
+    if let Some(name) = atoms.resolve(declared) {
+        if matches!(name, "script" | "module") {
+            return None;
+        }
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    if chunks.is_anonymous_source(id) {
+        return None;
+    }
+    atoms.resolve(inferred).filter(|name| !name.is_empty())
+}
+
 fn chunk_source_url<'a>(
     chunks: &'a ChunkArena,
     lazy_store: &'a LazyStore,
@@ -178,10 +210,7 @@ fn append_frames_fast(
     frames: &[StackFrame],
 ) {
     for frame in frames {
-        let name = atoms
-            .resolve(chunk_name_atom(chunks, lazy_store, frame.chunk))
-            .unwrap_or("");
-        let named = !matches!(name, "" | "script" | "module");
+        let name = stack_chunk_name(chunks, lazy_store, atoms, frame.chunk);
         let (line, column, own_url) = tables.locate_frame(
             chunks,
             lazy_store,
@@ -193,7 +222,7 @@ fn append_frames_fast(
             .or_else(|| chunk_source_url(chunks, lazy_store, frame.chunk))
             .unwrap_or("<anonymous>");
         builder.push_ascii(b"\n    at ");
-        if named {
+        if let Some(name) = name {
             if frame.construct {
                 builder.push_ascii(b"new ");
             }

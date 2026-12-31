@@ -449,26 +449,41 @@ impl ChunkArena {
         let Some(chunk) = self.get(id) else {
             return false;
         };
+        let anon = self.is_anonymous_source(id);
         let name;
         let mut named_sid = 0;
         let mut lazy_source = None;
         match &chunk.storage {
             ChunkStorage::Freed(_) => return false,
             ChunkStorage::Resident(body) => {
-                name = body.name;
+                name = if anon {
+                    Atom::INVALID
+                } else {
+                    body.property_name()
+                };
                 if is_named {
                     named_sid = self.source_id_of_body(id, body);
                 }
             }
             ChunkStorage::Swapped(meta) => {
-                name = meta.name;
+                name = if anon {
+                    Atom::INVALID
+                } else if meta.name.is_invalid() {
+                    meta.inferred_name
+                } else {
+                    meta.name
+                };
                 if is_named {
                     named_sid = meta.source_id;
                 }
             }
             ChunkStorage::Lazy(lazy_id) => {
                 let entry = lazy.entry(*lazy_id);
-                name = entry.map_or(Atom::INVALID, |entry| entry.name());
+                name = if anon {
+                    Atom::INVALID
+                } else {
+                    entry.map_or(Atom::INVALID, |entry| entry.property_name())
+                };
                 if is_named {
                     lazy_source =
                         entry.and_then(|entry| lazy.script_info(lazy.script_of(*lazy_id, entry)));

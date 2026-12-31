@@ -360,6 +360,9 @@ impl<'a> Compiler<'a> {
             ClassFnName::Atom(atom) => Some(atom),
             ClassFnName::None | ClassFnName::KeyReg(_) => None,
         };
+        if let Some(atom) = define_name {
+            class_def::set_chunk_inferred_name(self.chunks, &mut self.lazy_store, ctor_chunk, atom);
+        }
         if let Some(folded_statics) = self.try_emit_define_class(
             dst,
             elems,
@@ -479,6 +482,14 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value = self.alloc_temp(span)?;
                 let child_id = self.compile_child_function(func, self.cur, ChunkFlags::METHOD)?;
+                if let Some(name) = self.literal_method_name(field_key, kind) {
+                    class_def::set_chunk_inferred_name(
+                        self.chunks,
+                        &mut self.lazy_store,
+                        child_id,
+                        name,
+                    );
+                }
                 let child_idx = self.push_child_chunk(child_id)?;
                 let result = (|| {
                     self.emit_new_closure(value, child_idx, span);

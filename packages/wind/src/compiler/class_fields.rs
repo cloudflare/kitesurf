@@ -349,6 +349,27 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    pub(super) fn literal_method_name(&mut self, key: FieldKey, kind: MethodKind) -> Option<Atom> {
+        let FieldKey::Literal(prop_key) = key else {
+            return None;
+        };
+        let base = self.field_key_name_atom(FieldKey::Literal(prop_key))?;
+        if !matches!(kind, MethodKind::Get | MethodKind::Set) {
+            return Some(base);
+        }
+        let prefix = if kind == MethodKind::Get {
+            "get "
+        } else {
+            "set "
+        };
+        let base_text = self.atoms.resolve(base).unwrap_or("");
+        let mut text = String::with_capacity(prefix.len() + base_text.len());
+        text.push_str(prefix);
+        text.push_str(base_text);
+        Some(self.atoms.intern(&text))
+    }
+
+    #[optimize(size)]
     pub(super) fn apply_method_metadata(
         &mut self,
         key: FieldKey,
@@ -357,23 +378,9 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         match key {
-            FieldKey::Literal(prop_key) => {
-                let Some(base) = self.field_key_name_atom(FieldKey::Literal(prop_key)) else {
+            FieldKey::Literal(_) => {
+                let Some(name) = self.literal_method_name(key, kind) else {
                     return Ok(());
-                };
-                let name = if matches!(kind, MethodKind::Get | MethodKind::Set) {
-                    let prefix = if kind == MethodKind::Get {
-                        "get "
-                    } else {
-                        "set "
-                    };
-                    let base_text = self.atoms.resolve(base).unwrap_or("");
-                    let mut text = String::with_capacity(prefix.len() + base_text.len());
-                    text.push_str(prefix);
-                    text.push_str(base_text);
-                    self.atoms.intern(&text)
-                } else {
-                    base
                 };
                 self.apply_name_atom(value_reg, name, span)
             }

@@ -30,6 +30,8 @@ mod call_sites;
 mod format;
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod name_tests;
 mod position;
 
 pub(crate) use position::source_offset_at;
@@ -575,8 +577,8 @@ fn frame_info(vm: &mut Vm, tables: &mut SourceTables, frame: &StackFrame) -> Opt
     if !frame.resolved {
         let _ = vm.load_chunk(frame.chunk);
     }
-    let name = vm.atoms.resolve(vm.chunk_name(frame.chunk)).unwrap_or("");
-    let named = !matches!(name, "" | "script" | "module");
+    let name = format::stack_chunk_name(&vm.chunks, &vm.lazy_store, &vm.atoms, frame.chunk)
+        .map(ToOwned::to_owned);
     let offset = if frame.resolved {
         frame.offset
     } else {
@@ -587,7 +589,7 @@ fn frame_info(vm: &mut Vm, tables: &mut SourceTables, frame: &StackFrame) -> Opt
     let own_url = table.and_then(|table| table.own_url.clone());
     let (line, column) = table.map_or((1, 1), |table| table.locate(offset));
     Some(FrameInfo {
-        name: named.then(|| name.to_owned()),
+        name,
         url: own_url.or_else(|| vm.chunk_source_url_arc(frame.chunk)),
         line,
         column,

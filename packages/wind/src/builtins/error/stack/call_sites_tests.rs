@@ -281,3 +281,76 @@ fn call_site_methods_require_a_call_site_receiver() {
     "#;
     assert_eq!(eval(source), "22|22");
 }
+
+#[test]
+fn call_site_reports_inferred_and_class_names() {
+    let source = r#"(function () {
+        function capture(fn) {
+            try { fn(); } catch (e) { return e; }
+            return null;
+        }
+        function frameText(err) {
+            return String(err.stack).split('\n')[1].trim().slice(3);
+        }
+        var scenarios = [
+            ['constF', function () { const f = () => { null.x }; f(); }],
+            ['orAssign', function () { let f; f ??= () => { null.x }; f(); }],
+            ['classField', function () {
+                class C { f = () => { null.x }; }
+                const fn = new C().f;
+                fn();
+            }],
+            ['classCtor', function () {
+                const X = class { constructor() { null.x } };
+                new X();
+            }],
+            ['getter', function () {
+                class C { get g() { null.x } }
+                new C().g;
+            }]
+        ];
+        var rows = [];
+        for (var i = 0; i < scenarios.length; i++) {
+            var name = scenarios[i][0];
+            var make = scenarios[i][1];
+            var text = frameText(capture(make));
+            var err = capture(make);
+            var info = '';
+            var agrees = false;
+            Error.prepareStackTrace = function (error, sites) {
+                var s = sites[0];
+                info = [String(s.getFunctionName()), s.isConstructor()].join(',');
+                agrees = s.toString() === text;
+                return 'ok';
+            };
+            String(err.stack);
+            delete Error.prepareStackTrace;
+            rows.push(name + '=' + info + ',' + agrees);
+        }
+        return rows.join(';');
+    })()"#;
+    let expected = "constF=f,false,true;orAssign=f,false,true;\
+classField=f,false,true;classCtor=X,true,true;getter=get g,false,true";
+    assert_eq!(eval(source), expected);
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var row = ''; const af = async () => { null.x }; var text = ''; \
+             af().catch(function (e) { \
+                 text = String(e.stack).split('\\n')[1].trim().slice(3); \
+                 return af(); \
+             }).catch(function (e) { \
+                 Error.prepareStackTrace = function (error, sites) { \
+                     var s = sites[0]; \
+                     row = [String(s.getFunctionName()), s.isConstructor(), \
+                         s.toString() === text].join(','); \
+                     return 'ok'; \
+                 }; \
+                 String(e.stack); \
+                 delete Error.prepareStackTrace; \
+             }); 0",
+        )
+        .expect("async setup");
+    assert_eq!(engine.eval_script("row").expect("row"), "af,false,true");
+}
