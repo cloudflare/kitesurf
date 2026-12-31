@@ -25,16 +25,26 @@ pub(crate) enum Event {
     NameList,
     Buffer,
     CodeVisit,
+    DeclScan,
+    RefScan,
+    ElementKeyVisit,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u32>; 15] = const { [const { Cell::new(0) }; 15] };
+    static COUNTS: [Cell<u32>; 18] = const { [const { Cell::new(0) }; 18] };
 }
 
 pub(crate) fn count(event: Event) {
     COUNTS.with(|counts| {
         let cell = &counts[event as usize];
         cell.set(cell.get() + 1);
+    });
+}
+
+pub(crate) fn add(event: Event, amount: u32) {
+    COUNTS.with(|counts| {
+        let cell = &counts[event as usize];
+        cell.set(cell.get().saturating_add(amount));
     });
 }
 

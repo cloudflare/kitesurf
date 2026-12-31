@@ -422,8 +422,13 @@ pub(crate) fn check_scope_list(
             table.insert(entry.atom, entry.duplicate_ok)
         } else {
             let mut same = lexical[..index].iter().rev();
-            same.find(|other| other.atom == entry.atom)
-                .map(|other| other.duplicate_ok)
+            let found = same.find(|other| other.atom == entry.atom);
+            #[cfg(test)]
+            crate::counters::add(
+                crate::counters::Event::DeclScan,
+                (index - same.len()) as u32,
+            );
+            found.map(|other| other.duplicate_ok)
         };
         let allowed = previous.is_none_or(|ok| ok && entry.duplicate_ok && !strict);
         let in_params = match &param_set {

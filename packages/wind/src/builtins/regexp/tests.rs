@@ -296,6 +296,8 @@ fn regexp_backref_length_charges_fuel() {
 
 #[test]
 fn catastrophic_patterns_exhaust_fuel_promptly() {
+    const FUEL: u64 = 200_000;
+    let max_steps = FUEL * crate::vm::REGEX_WORK_PER_STEP;
     for source in [
         "/(a*)*$/.test('a'.repeat(5000)+'!')",
         "/(?:a|a)*$/.test('a'.repeat(22)+'!')",
@@ -303,10 +305,10 @@ fn catastrophic_patterns_exhaust_fuel_promptly() {
         "/^(?:(?<x>a)|(?<x>a))*\\k<x>$/.test('a'.repeat(40)+'!')",
     ] {
         let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.reset_fuel(200_000);
-        let start = std::time::Instant::now();
+        engine.realm_mut().vm.reset_fuel(FUEL);
+        crate::builtins::regexp_cache::take_steps_spent();
         let error = engine.eval_script(source).expect_err(source);
-        let elapsed = start.elapsed();
+        let steps = crate::builtins::regexp_cache::take_steps_spent();
         assert_eq!(
             error.kind,
             crate::error::ErrorKind::InternalError,
@@ -314,12 +316,10 @@ fn catastrophic_patterns_exhaust_fuel_promptly() {
         );
         assert_eq!(error.message, LOOPS, "{source}");
         assert_eq!(engine.realm().vm.fuel, 0, "{source}");
-        let limit = if cfg!(debug_assertions) {
-            std::time::Duration::from_secs(10)
-        } else {
-            std::time::Duration::from_millis(100)
-        };
-        assert!(elapsed < limit, "{source}: {elapsed:?}");
+        assert!(
+            steps > 0 && steps <= max_steps,
+            "{source}: spent {steps} steps (limit {max_steps})"
+        );
     }
 }
 
@@ -499,25 +499,21 @@ fn a_class_with_the_v_flag_reserves_only_a_repeated_punctuator() {
 #[test]
 fn production_fuel_finishes_d8_bounded_patterns() {
     // Same value as DEFAULT_LOOP_FUEL in packages/core/src/js/wind_v8_host/handles.rs.
+    // Debug builds drop six chars and halve fuel six times because each char doubles the steps.
     const PRODUCTION_LOOP_FUEL: u64 = 50_000_000;
-    for (source, expected) in [
-        ("/(?:a|a)*$/.test('a'.repeat(22)+'!')", "true"),
-        ("/(a+)+b/.test('a'.repeat(24)+'!')", "false"),
+    let shift: usize = if cfg!(debug_assertions) { 6 } else { 0 };
+    let fuel = PRODUCTION_LOOP_FUEL >> shift;
+    for (pattern, len, expected) in [
+        ("/(?:a|a)*$/", 22usize, "true"),
+        ("/(a+)+b/", 24usize, "false"),
     ] {
+        let source = format!("{pattern}.test('a'.repeat({})+'!')", len - shift);
         let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.reset_fuel(PRODUCTION_LOOP_FUEL);
-        let start = std::time::Instant::now();
+        engine.realm_mut().vm.reset_fuel(fuel);
         let result = engine
-            .eval_script(source)
+            .eval_script(&source)
             .unwrap_or_else(|error| panic!("{source}: {error}"));
-        let elapsed = start.elapsed();
         assert_eq!(result, expected, "{source}");
-        let limit = if cfg!(debug_assertions) {
-            std::time::Duration::from_secs(240)
-        } else {
-            std::time::Duration::from_secs(1)
-        };
-        assert!(elapsed < limit, "{source}: {elapsed:?}");
     }
 }
 

@@ -46,6 +46,8 @@ impl RefTracker {
         let mut few: SmallVec<[(Atom, u32); SMALL_TRACKER]> = SmallVec::new();
         let mut atoms = atoms.map(|atom| (atom, u32::MAX));
         while let Some(entry) = atoms.next() {
+            #[cfg(test)]
+            crate::counters::add(crate::counters::Event::RefScan, few.len() as u32);
             if few.contains(&entry) {
                 continue;
             }

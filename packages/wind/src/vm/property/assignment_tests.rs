@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::format;
 use alloc::vec::Vec;
 
 use crate::heap::SlabClass;
@@ -217,17 +218,46 @@ fn sparse_element_keys_visit_only_present_indices() {
         crate::eval_fresh(adjacent).expect(adjacent),
         r#"{"2":3,"b":2}"#
     );
-    let source = "var o = {}; var k = 400000000; o[k] = 1; JSON.stringify(o)";
-    let start = std::time::Instant::now();
-    assert_eq!(
-        crate::eval_fresh(source).expect(source),
-        r#"{"400000000":1}"#
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(2),
-        "sparse key enumeration took {:?}",
-        start.elapsed()
-    );
+    for (index, json) in [
+        ("50000", r#"{"50000":1}"#),
+        ("400000000", r#"{"400000000":1}"#),
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(&format!("var o = {{}}; var k = {index}; o[k] = 1;"))
+            .expect("setup");
+        // Plain JSON.stringify walks sparse maps directly; a replacer hits own_enumerable_keys.
+        // Counting visits on the replacer and Reflect.ownKeys paths avoids any wall-clock check.
+        assert_eq!(
+            engine.eval_script("JSON.stringify(o)").expect("stringify"),
+            json
+        );
+        let before = crate::counters::total(crate::counters::Event::ElementKeyVisit);
+        assert_eq!(
+            engine
+                .eval_script("JSON.stringify(o, function(_, v) { return v; })")
+                .expect("stringify replacer"),
+            json
+        );
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::ElementKeyVisit).saturating_sub(before),
+            1,
+            "stringify replacer index={index}"
+        );
+        let before = crate::counters::total(crate::counters::Event::ElementKeyVisit);
+        engine.realm_mut().vm.reset_fuel(1_000);
+        assert_eq!(
+            engine
+                .eval_script("Reflect.ownKeys(o).join(',')")
+                .expect("ownKeys"),
+            index
+        );
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::ElementKeyVisit).saturating_sub(before),
+            1,
+            "ownKeys index={index}"
+        );
+    }
 }
 
 #[test]

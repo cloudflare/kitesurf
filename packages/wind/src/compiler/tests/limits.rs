@@ -5,7 +5,6 @@
 //! Deep-input compiler tests: long jumps, long chains, large scopes, and deep nesting.
 
 use std::thread;
-use std::time::{Duration, Instant};
 use alloc::{format, vec};
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
@@ -221,16 +220,37 @@ fn ten_thousand_locals_and_captured_variables_compile_and_run() {
 
 #[test]
 fn seventy_thousand_locals_still_rejects_as_internal_error() {
+    const COUNT: usize = 70_000;
     for captured in [false, true] {
-        let source = many_locals_source(70_000, captured);
-        let start = Instant::now();
-        let error = compile_deep(source).expect_err("local limit");
-        let elapsed = start.elapsed();
+        let source = many_locals_source(COUNT, captured);
+        let (error, decl_scans, ref_scans) = run_deep(move || {
+            let decl_before = crate::counters::total(crate::counters::Event::DeclScan);
+            let ref_before = crate::counters::total(crate::counters::Event::RefScan);
+            let mut atoms = AtomTable::new();
+            let error = parse_script(&source, &mut atoms, false)
+                .map_err(|e| e.to_string())
+                .and_then(|program| {
+                    let mut heap = Heap::new();
+                    let mut chunks = ChunkArena::new();
+                    compile_script(&program, &mut heap, &mut atoms, &mut chunks, false)
+                        .map_err(|e| e.to_string())
+                })
+                .expect_err("local limit");
+            (
+                error,
+                crate::counters::total(crate::counters::Event::DeclScan)
+                    .saturating_sub(decl_before),
+                crate::counters::total(crate::counters::Event::RefScan).saturating_sub(ref_before),
+            )
+        });
         assert_eq!(error, "InternalError: too many local variables in function");
-        let limit = if cfg!(debug_assertions) { 5 } else { 1 };
         assert!(
-            elapsed < Duration::from_secs(limit),
-            "too slow: {elapsed:?}"
+            decl_scans <= 1_024,
+            "captured={captured}: decl scope linear scans {decl_scans}"
+        );
+        assert!(
+            ref_scans <= 1_024,
+            "captured={captured}: refscan linear scans {ref_scans}"
         );
     }
 }

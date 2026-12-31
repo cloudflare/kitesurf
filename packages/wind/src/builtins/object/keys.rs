@@ -302,6 +302,8 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
         return 0;
     };
     if let ElementsKind::Sparse(map) = kind {
+        #[cfg(test)]
+        crate::counters::add(crate::counters::Event::ElementKeyVisit, map.len() as u32);
         let present = map.iter().filter(|(_, value)| !value.is_empty());
         listed.extend(present.map(|(index, _)| *index));
         return 0;
@@ -312,6 +314,8 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
     if let DenseView::Values(values) = dense
         && values.iter().any(|value| value.is_empty())
     {
+        #[cfg(test)]
+        crate::counters::add(crate::counters::Event::ElementKeyVisit, values.len() as u32);
         let present = values
             .iter()
             .enumerate()
@@ -319,6 +323,8 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
         listed.extend(present.map(|(index, _)| index as u32));
         return 0;
     }
+    #[cfg(test)]
+    crate::counters::add(crate::counters::Event::ElementKeyVisit, dense.len() as u32);
     dense.len() as u32
 }
 
