@@ -311,7 +311,7 @@ impl StringArena {
     }
 
     #[inline(always)]
-    pub(super) fn intern_pair_bytes(&mut self, b0: u8, b1: u8) -> StringId {
+    pub(crate) fn intern_pair_bytes(&mut self, b0: u8, b1: u8) -> StringId {
         let key = 2u64 | (u64::from(b0) << 8) | (u64::from(b1) << 16);
         self.probe_short_key(key)
             .unwrap_or_else(|| self.intern_short_key_miss(key))

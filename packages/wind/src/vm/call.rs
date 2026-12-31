@@ -758,15 +758,22 @@ pub(crate) fn construct_ic(
     resume_pc: u32,
 ) -> Ran {
     let slot = vm.top_reg_base() + usize::from(a);
-    if argc == 0
+    if vm.heap.call_limit() != 0
+        && vm.fuel > 1
         && let Some(date_proto) = vm.intrinsics.date_proto
-        && vm.heap.call_limit() != 0
         && vm.regs.get(slot).and_then(|v| v.as_object()) == vm.intrinsics.date_ctor
     {
-        let time = crate::builtins::date_math::time_clip(host.now_ms());
-        let id = crate::builtins::date::alloc_date_object(vm, date_proto, time.to_bits());
-        set_reg(vm, slot, Value::from_object(id));
-        return Ran::Done;
+        if argc == 0 {
+            let time = crate::builtins::date_math::time_clip(host.now_ms());
+            let id = crate::builtins::date::alloc_date_object(vm, date_proto, time.to_bits());
+            set_reg(vm, slot, Value::from_object(id));
+            return Ran::Done;
+        }
+        if argc >= 2
+            && crate::builtins::date::construct_date_fields_fast(vm, host, date_proto, slot, argc)
+        {
+            return Ran::Done;
+        }
     }
     construct_any(vm, host, a, argc, instr_pc, resume_pc)
 }

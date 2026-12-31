@@ -6,7 +6,6 @@
 //! answered right here as long as their operands are the usual ones.
 
 use crate::atom::Atom;
-use crate::builtins::array::join;
 use crate::builtins::array_ops::search_shortcut_rev;
 use crate::builtins::collections::weak;
 use crate::error::{ErrorKind, JsError};
@@ -591,7 +590,6 @@ fn answer(
             push_array_many(vm, array, window, count)
         }
         Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
-        Shortcut::JOIN => join::join_plain(vm, this, first),
         Shortcut::WEAK_MAP_SET => {
             let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
             if first.as_object().is_none() {
@@ -611,7 +609,6 @@ fn answer(
             let field = (shortcut.0 - Shortcut::DATE_GET_FULL_YEAR.0) as u8;
             date_string::date_part(vm, host, field, this)
         }
-        Shortcut::STRING_CALL => string_call_shortcut(vm, count, first),
         Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
@@ -634,7 +631,7 @@ pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<
 /// Converts primitive values, clean plain objects, and dense arrays for `String(x)`.
 /// Symbols, BigInts, and customized objects return `Value::EMPTY` for `string_ctor`.
 #[inline(never)]
-fn string_call_shortcut(vm: &mut Vm, count: usize, first: Value) -> Value {
+pub(super) fn string_call_shortcut(vm: &mut Vm, count: usize, first: Value) -> Value {
     if count == 0 {
         return Value::from_string(StringId::EMPTY);
     }

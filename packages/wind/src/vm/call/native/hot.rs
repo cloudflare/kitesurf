@@ -513,6 +513,10 @@ fn run_hot_direct(vm: &mut Vm, window: usize, argc: u8, sc: u32) -> HotOutcome {
         | Shortcut::DATE_GET_SECONDS
         | Shortcut::DATE_GET_MILLISECONDS => HotOutcome::Rest,
         Shortcut::PUSH if argc != 1 => HotOutcome::Rest,
+        Shortcut::STRING_CALL => {
+            let first = arg_or_undef(vm, window, argc);
+            done_or_fallback(super::string_call_shortcut(vm, usize::from(argc), first))
+        }
         _ => {
             let packed_sc = u32::from(argc) | (sc << 8);
             let val = if sc & SHORTCUT_MAP == 0 {
@@ -751,7 +755,7 @@ pub(in crate::vm::call) fn run_hot(
     }
 }
 
-/// Runs mutating and map shortcuts `0xC0..=0xE0` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xE4` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -909,6 +913,18 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
             super::data_view::dv_set_small(vm, (sc - Shortcut::DV_SET_8.0) as u8, window, argc)
         }
         Shortcut::DV_SET_F64 => super::data_view::dv_set_f64(vm, window, argc),
+        Shortcut::STRING_CALL => {
+            let first = arg_or_undef(vm, window, argc);
+            super::string_call_shortcut(vm, usize::from(argc), first)
+        }
+        Shortcut::STRING_PAD_START => super::text_methods::pad_start_window(vm, window, argc),
+        Shortcut::JOIN => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::join::join_plain(vm, this, first)
+        }
+        Shortcut::ARRAY_FILL => crate::builtins::array::fill_fast(vm, window, argc),
         _ => Value::EMPTY,
     }
 }

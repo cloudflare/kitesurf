@@ -162,6 +162,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("includes", Shortcut::INCLUDES),
             ("lastIndexOf", Shortcut::LAST_INDEX_OF),
             ("join", Shortcut::JOIN),
+            ("fill", Shortcut::ARRAY_FILL),
             ("slice", Shortcut::ARRAY_SLICE),
             ("concat", Shortcut::ARRAY_CONCAT),
             ("at", Shortcut::ARRAY_AT),

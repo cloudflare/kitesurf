@@ -549,7 +549,7 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let source = st[SOURCE];
     let Some(elem) = source
         .as_object()
-        .and_then(|id| dense_element(&vm.heap, id, next_pos))
+        .and_then(|id| dense_element_arena(&vm.heap, id, next_pos))
     else {
         return false;
     };
@@ -695,15 +695,11 @@ pub(super) fn judge_fast(
         _ => None,
     }
 }
-/// Reads an existing element directly without a cross-module call. Holes and out-of-bounds
-/// indices return `None` so the caller falls back to the full lookup path.
+/// Reads an arena-backed dense element without decoding a full header in `step_fast_body`.
+/// Safe because `start` sets `FLAG_SLOW_ONLY` on inline sources, which never re-inline later.
 #[inline(always)]
-fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
-    let header = heap.header(array);
-    if header.kind == ObjectKind::Array && header.flags & FLAG_INLINE_ELEMENTS != 0 {
-        return heap.array_elem_get(array, &header, index);
-    }
-    let elements = header.elements?;
+fn dense_element_arena(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
+    let elements = heap.elements_of(array)?;
     match heap.elements.get(elements)? {
         ElementsKind::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
         ElementsKind::PackedValues(data) => {
@@ -716,6 +712,17 @@ fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
         ElementsKind::InlineValue(value) => (index == 0).then_some(*value),
         ElementsKind::Sparse(_) | ElementsKind::Empty => None,
     }
+}
+
+/// Reads an existing element directly without a cross-module call. Holes and out-of-bounds
+/// indices return `None` so the caller falls back to the full lookup path.
+#[inline(always)]
+fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
+    let header = heap.header(array);
+    if header.kind == ObjectKind::Array && header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        return heap.array_elem_get(array, &header, index);
+    }
+    dense_element_arena(heap, array, index)
 }
 /// Tests truthiness inline for booleans, which predicates return almost every time. Non-boolean
 /// results go to `ops::to_boolean` out of line to keep the hot frame small.

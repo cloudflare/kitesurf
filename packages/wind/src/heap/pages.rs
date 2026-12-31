@@ -31,6 +31,7 @@ const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 const PLAIN_NATIVE_FN: u64 = (ObjectKind::NativeFn as u64) << 16;
 const PLAIN_TYPED_ARRAY: u64 = (ObjectKind::TypedArray as u64) << 16;
+const PLAIN_DATE: u64 = (ObjectKind::Date as u64) << 16;
 
 /// The granules of a page that a cell starts at, one bit each, for every size class. With these
 /// a sweep finds the cells without a mark and never reads any of the others.
@@ -103,7 +104,8 @@ fn sweep_word_fast(
                 || masked == PLAIN_CLOSURE
                 || (masked == PLAIN_PROMISE && (word3 >> 32) != 0)
                 || masked == PLAIN_NATIVE_FN
-                || (masked == PLAIN_TYPED_ARRAY && (word3 & u64::from(FLAG_INLINE_TYPED)) != 0))
+                || (masked == PLAIN_TYPED_ARRAY && (word3 & u64::from(FLAG_INLINE_TYPED)) != 0)
+                || masked == PLAIN_DATE)
         {
             if masked == PLAIN_CLOSURE
                 && word3 & u64::from(FLAG_INLINE_UPVALS) != 0
