@@ -10,6 +10,10 @@ use super::Vm;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
 const MAX_NATIVE_DEPTH: u32 = 512;
 
+/// Default weight (in 512-byte units) for one Rust-to-JS re-entry across ops or built-ins.
+/// Matches the ~2-3 KiB V8 native frame cost per cycle so recursion throws RangeError on Wasm.
+pub(crate) const DEFAULT_CALL_STACK_WEIGHT: u32 = 5;
+
 /// RAII guard counting one nested native or Rust-entry call on a VM.
 pub(crate) struct NativeCallGuard<'a> {
     pub(crate) vm: &'a mut Vm,

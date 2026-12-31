@@ -502,7 +502,7 @@ fn thrown_to_error_stops_after_name_getter_exhausts_fuel() {
 }
 
 #[test]
-fn coercion_depth_400_succeeds_without_double_charging_stack_guard() {
+fn coercion_depth_succeeds_without_double_charging_stack_guard() {
     use crate::host::HostHooks;
     use crate::value::Value;
     use crate::vm::{NativeFnPtr, Vm};
@@ -531,9 +531,10 @@ fn coercion_depth_400_succeeds_without_double_charging_stack_guard() {
         let value = vm.register_native(atom, probe as NativeFnPtr);
         vm.declare_global(atom, value, true);
     }
-    // Native debug test frames consume most of the stack budget; wasm uses the full depth.
+    // Native debug frames are larger than release Wasm, so each target uses a safe depth that
+    // stays below the native stack budget while verifying single-guard accounting per level.
     let depth = if cfg!(target_arch = "wasm32") {
-        400
+        150
     } else {
         40
     };
@@ -548,9 +549,18 @@ fn coercion_depth_400_succeeds_without_double_charging_stack_guard() {
         let levels = levels.borrow();
         assert_eq!(levels.len(), depth);
         for (index, &(native_depth, stack_weight)) in levels.iter().enumerate() {
-            let expected = index as u32 + 1;
-            assert_eq!(native_depth, expected, "level {} native_depth", expected);
-            assert_eq!(stack_weight, expected, "level {} stack_weight", expected);
+            let expected_depth = index as u32 + 1;
+            let expected_weight = expected_depth * crate::vm::DEFAULT_CALL_STACK_WEIGHT;
+            assert_eq!(
+                native_depth, expected_depth,
+                "level {} native_depth",
+                expected_depth
+            );
+            assert_eq!(
+                stack_weight, expected_weight,
+                "level {} stack_weight",
+                expected_depth
+            );
         }
     });
     assert_eq!(engine.realm().vm.native_depth, 0);

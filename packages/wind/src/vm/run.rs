@@ -268,7 +268,7 @@ impl Vm {
         args: &[Value],
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
-        self.call_value_weighted(callee, this, args, host, 1)
+        self.call_value_weighted(callee, this, args, host, super::DEFAULT_CALL_STACK_WEIGHT)
     }
 
     /// Calls a value from Rust with the stack weight of the entry it crosses.

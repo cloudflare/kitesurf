@@ -85,7 +85,7 @@ pub(crate) mod slot;
 mod stack_guard;
 mod string_key;
 mod super_construct;
-pub(crate) use stack_guard::{NativeCallGuard, StackWeightGuard};
+pub(crate) use stack_guard::{DEFAULT_CALL_STACK_WEIGHT, NativeCallGuard, StackWeightGuard};
 mod instance_of;
 pub(crate) mod upvalue;
 mod wide_ops;

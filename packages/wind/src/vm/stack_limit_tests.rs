@@ -82,6 +82,58 @@ const CASES: &[(&str, &str)] = &[
         r#"const o = { [Symbol.toPrimitive]() { d++; return o + 1; } }; o + 1;"#,
     ),
     (
+        "template-toString",
+        r#"const o = { toString() { d++; return `${this}`; } }; `${o}`;"#,
+    ),
+    (
+        "array-join-toString",
+        r#"const o = { toString() { d++; return [this].join(); } }; [o].join();"#,
+    ),
+    (
+        "ge-valueOf",
+        r#"const o = { valueOf() { d++; return this >= 1; } }; o >= 1;"#,
+    ),
+    (
+        "loose-eq-valueOf",
+        r#"const o = { valueOf() { d++; return this == 1; } }; o == 1;"#,
+    ),
+    (
+        "regexp-test-toString",
+        r#"const o = { toString() { d++; return /a/.test(this); } }; /a/.test(o);"#,
+    ),
+    (
+        "pow-valueOf",
+        r#"const o = { valueOf() { d++; return this ** 2; } }; o ** 2;"#,
+    ),
+    (
+        "define-property-key-toString",
+        r#"const o = { toString() { d++; Object.defineProperty({}, this, {}); return "a"; } }; Object.defineProperty({}, o, {});"#,
+    ),
+    (
+        "template-toPrimitive",
+        r#"const o = { [Symbol.toPrimitive]() { d++; return `${this}`; } }; `${o}`;"#,
+    ),
+    (
+        "pow-toPrimitive",
+        r#"const o = { [Symbol.toPrimitive]() { d++; return this ** 2; } }; o ** 2;"#,
+    ),
+    (
+        "bigint-valueOf",
+        r#"const o = { valueOf() { d++; return BigInt(this); } }; BigInt(o);"#,
+    ),
+    (
+        "computed-key-toString",
+        r#"const o = { toString() { d++; return o[this]; } }; o[o];"#,
+    ),
+    (
+        "mixed-conversion",
+        r#"const o = { toString() { d++; return Number(this); }, valueOf() { d++; return `${this}`; } }; `${o}`;"#,
+    ),
+    (
+        "regexp-exec-custom",
+        r#"const r = { exec() { d++; return /a/.test.call(r, "a"); } }; /a/.test.call(r, "a");"#,
+    ),
+    (
         "getter",
         r#"const o = { get x() { d++; return o.x; } }; o.x;"#,
     ),
@@ -312,6 +364,46 @@ fn property_accessors_charge_three_stack_units() {
 }
 
 #[test]
+fn coercion_calls_charge_default_stack_weight() {
+    fn probe(
+        vm: &mut Vm,
+        _host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        Ok(Value::from_i32(vm.stack_weight as i32))
+    }
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let atom = realm.vm.intern("probe");
+    let value = realm.vm.register_native(atom, probe as NativeFnPtr);
+    realm.vm.declare_global(atom, value, true);
+    let source = r#"
+        const weights = [];
+        const record = () => { weights.push(probe()); };
+        const a = { toString() { record(); return "a"; } };
+        `${a}`;
+        [a].join();
+        const b = { valueOf() { record(); return 1; } };
+        b >= 1;
+        b == 1;
+        const c = { toString() { record(); return "a"; } };
+        /a/.test(c);
+        const d = { valueOf() { record(); return 2; } };
+        d ** 2;
+        const e = { toString() { record(); return "a"; } };
+        Object.defineProperty({}, e, {});
+        const f = { [Symbol.toPrimitive]() { record(); return 2; } };
+        f ** 2;
+        weights.join(",") + ":" + probe()
+    "#;
+    assert_eq!(
+        eval_string(&mut realm, &mut host, source),
+        "5,5,5,5,5,5,5,5:0"
+    );
+}
+
+#[test]
 fn recursion_cases_throw_and_restore_state_on_small_stack() {
     let thread = std::thread::Builder::new()
         .name("wind-stack-limit".to_owned())
@@ -387,9 +479,11 @@ fn run_array_like_depth() {
     assert_eq!(fields.len(), 5, "{outcome}");
     let (top, inside, top_depth, inside_depth, after) =
         (fields[0], fields[1], fields[2], fields[3], fields[4]);
+    let expected_delta = (crate::builtins::array::from::ARRAY_LIKE_WEIGHT - 1
+        + crate::vm::DEFAULT_CALL_STACK_WEIGHT) as i32;
     assert_eq!(
         inside - top,
-        crate::builtins::array::from::ARRAY_LIKE_WEIGHT as i32,
+        expected_delta,
         "array-like charge must not reprice nested calls: {outcome}"
     );
     assert!(
