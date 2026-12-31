@@ -229,7 +229,7 @@ fn return_unusual(vm: &mut Vm, host: Hooks<'_>, mut value: Value) -> ReturnOutco
         }
     }
     if frame.has_flag(FRAME_IS_TRAP) {
-        value = match super::call::finish_trap(vm, frame, value) {
+        value = match super::call::finish_trap(vm, host, frame, value) {
             Ok(answer) => answer,
             Err(error) => return construct_return_error(vm, frame, error),
         };

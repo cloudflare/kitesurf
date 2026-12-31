@@ -604,9 +604,9 @@ impl ModuleRuntime {
         }
         match self.graph.settled_status(id) {
             Err(failure) => Err(raise(vm, failure)),
-            Ok(ModuleStatus::Evaluated) => {
-                self.namespace_of(vm, id, false).map(ImportProgress::Done)
-            }
+            Ok(ModuleStatus::Evaluated) => self
+                .namespace_of(vm, host, id, false)
+                .map(ImportProgress::Done),
             Ok(_) => Ok(ImportProgress::Waiting(
                 self.pending_async
                     .iter()
@@ -670,7 +670,7 @@ impl ModuleRuntime {
     }
 
     pub fn namespace(&mut self, vm: &mut Vm, id: ModuleId) -> Res<Value> {
-        self.namespace_of(vm, id, false)
+        self.namespace_of(vm, None, id, false)
     }
 
     pub(super) fn push_deferred_helper(&mut self, module: ModuleId) -> Res<u32> {
@@ -788,7 +788,7 @@ impl ModuleRuntime {
             };
             self.modules.insert(id, kind);
         }
-        self.bind_namespaces(vm, seed, entry, &new_ids)?;
+        self.bind_namespaces(vm, host.as_deref_mut(), seed, entry, &new_ids)?;
         // Functions exist before any body runs, because a cycle can call them first.
         for id in new_ids {
             if let ModuleKind::Source(chunks) = self.modules[&id] {
@@ -823,14 +823,15 @@ impl ModuleRuntime {
     fn bind_namespaces(
         &mut self,
         vm: &mut Vm,
+        mut host: Option<&mut (dyn HostHooks<Vm> + '_)>,
         seed: u32,
         entry: ModuleId,
         ids: &[ModuleId],
     ) -> Res<()> {
-        self.namespace_of(vm, entry, false)?;
+        self.namespace_of(vm, host.as_deref_mut(), entry, false)?;
         for &id in ids {
             if let ModuleKind::Namespace(_, _) = self.modules[&id] {
-                self.namespace_of(vm, id, false)?;
+                self.namespace_of(vm, host.as_deref_mut(), id, false)?;
             }
             let bindings = self.graph.record(id).live_bindings.clone();
             for (&local, resolved) in &bindings {
@@ -839,7 +840,8 @@ impl ModuleRuntime {
                     BindingName::DeferredNamespace => true,
                     BindingName::Name(_) => continue,
                 };
-                let value = self.namespace_of(vm, resolved.module, deferred)?;
+                let value =
+                    self.namespace_of(vm, host.as_deref_mut(), resolved.module, deferred)?;
                 let global = mangle_atom(vm, seed, id, local);
                 vm.declare_global(global, value, true);
             }
@@ -848,13 +850,25 @@ impl ModuleRuntime {
     }
 
     /// Returns a namespace object of a linked module, building re-exported namespaces iteratively.
-    fn namespace_of(&mut self, vm: &mut Vm, id: ModuleId, deferred: bool) -> Res<Value> {
+    fn namespace_of(
+        &mut self,
+        vm: &mut Vm,
+        host: Option<&mut (dyn HostHooks<Vm> + '_)>,
+        id: ModuleId,
+        deferred: bool,
+    ) -> Res<Value> {
         let base = vm.enter_roots();
-        let result = self.build_namespaces(vm, id, deferred);
+        let result = self.build_namespaces(vm, host, id, deferred);
         vm.exit_roots(base);
         result
     }
-    fn build_namespaces(&mut self, vm: &mut Vm, id: ModuleId, deferred: bool) -> Res<Value> {
+    fn build_namespaces(
+        &mut self,
+        vm: &mut Vm,
+        mut host: Option<&mut (dyn HostHooks<Vm> + '_)>,
+        id: ModuleId,
+        deferred: bool,
+    ) -> Res<Value> {
         let mut work = vec![(id, deferred)];
         let mut built: FxHashMap<(ModuleId, bool), Value> = FxHashMap::default();
         let mut entry_value = None;
@@ -887,12 +901,25 @@ impl ModuleRuntime {
                 ModuleKind::Namespace(value, _) => value,
                 _ => {
                     names = collect_export_names(&self.graph, cur_id)?;
+                    let mut fallback = crate::DefaultHost;
+                    let hooks: &mut dyn HostHooks<Vm> = match host.as_deref_mut() {
+                        Some(host) => host,
+                        None => &mut fallback,
+                    };
                     if cur_deferred {
                         let helper = self.create_deferred_helper(vm, cur_id)?;
                         vm.root_temp(helper);
-                        build_deferred_namespace(vm, seed, &self.graph, cur_id, &names, helper)?
+                        build_deferred_namespace(
+                            vm,
+                            hooks,
+                            seed,
+                            &self.graph,
+                            cur_id,
+                            &names,
+                            helper,
+                        )?
                     } else {
-                        build_namespace(vm, seed, &self.graph, cur_id, &names)?
+                        build_namespace(vm, hooks, seed, &self.graph, cur_id, &names)?
                     }
                 }
             };

@@ -42,7 +42,7 @@ mod tests {
         let mut realm = Realm::with_proposals().expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
         vm.installing_builtins = true;
-        install_iterator_builtins(&mut vm);
+        install_iterator_builtins(&mut vm, &mut crate::DefaultHost);
         vm.chunks.mark_builtins();
         vm.installing_builtins = false;
         realm.vm = vm;
