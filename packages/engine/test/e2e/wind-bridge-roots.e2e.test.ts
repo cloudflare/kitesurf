@@ -68,22 +68,62 @@ test("bridge conversion keeps Wind descriptor values and skips a page call gette
 test("setting through a prototype proxy completes on the V8 receiver", async ({ page }) => {
   await setContent(page, `<!doctype html><body></body>`);
   const out = await page.evaluate(`(() => {
-    const o = {};
-    const el = document.createElement("div");
-    let traps = 0;
-    Object.setPrototypeOf(o, new Proxy({}, {
-      getOwnPropertyDescriptor() {
-        traps++;
-        Object.setPrototypeOf(o, null);
-        const junk = [];
-        for (let i = 0; i < 1e5; i++) junk.push({ i: i, s: "x" + i });
-      },
-    }));
-    Object.setPrototypeOf(el, o);
-    el.x = 1;
-    return { value: el.x, detached: Object.getPrototypeOf(o) === null, traps: traps };
+    const gopdOnly = (() => {
+      const o = {};
+      const el = document.createElement("div");
+      let traps = 0;
+      Object.setPrototypeOf(o, new Proxy({}, {
+        getOwnPropertyDescriptor() {
+          traps++;
+          Object.setPrototypeOf(o, null);
+          const junk = [];
+          for (let i = 0; i < 1e5; i++) junk.push({ i: i, s: "x" + i });
+        },
+      }));
+      Object.setPrototypeOf(el, o);
+      el.x = 1;
+      return {
+        value: el.x,
+        own: Object.prototype.hasOwnProperty.call(el, "x"),
+        detached: Object.getPrototypeOf(o) === null,
+        traps: traps,
+      };
+    })();
+
+    const runSetTrap = function (makeValue) {
+      const o = {};
+      const el = document.createElement("div");
+      let traps = 0;
+      Object.setPrototypeOf(o, new Proxy({}, {
+        set(target, key, value, receiver) {
+          traps++;
+          Object.setPrototypeOf(o, null);
+          const junk = [];
+          for (let i = 0; i < 1e5; i++) junk.push({ i: i, s: "x" + i });
+          return Reflect.set(target, key, value, receiver);
+        },
+      }));
+      Object.setPrototypeOf(el, o);
+      el.x = makeValue();
+      return {
+        value: el.x,
+        own: Object.prototype.hasOwnProperty.call(el, "x"),
+        detached: Object.getPrototypeOf(o) === null,
+        traps: traps,
+      };
+    };
+
+    return {
+      gopdOnly: gopdOnly,
+      setPrimitive: runSetTrap(() => 1),
+      setObject: runSetTrap(() => ({ tag: ["kept", 2].join("-"), n: 2 })),
+    };
   })()`);
-  expect(out).toEqual({ value: 1, detached: true, traps: 1 });
+  expect(out).toEqual({
+    gopdOnly: { value: 1, own: true, detached: false, traps: 0 },
+    setPrimitive: { value: 1, own: true, detached: true, traps: 1 },
+    setObject: { value: { tag: "kept-2", n: 2 }, own: true, detached: true, traps: 1 },
+  });
 }, 60_000);
 
 test("an awaited value stays rooted while its then getter runs", async ({ page, cdpSession }) => {
