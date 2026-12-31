@@ -719,19 +719,19 @@ pub(in crate::vm::call) fn run_hot(
             }
         }
         Shortcut::OBJECT_ASSIGN => {
-            if argc != 2 {
-                return HotOutcome::Fallback;
+            if argc == 2 {
+                let Some((first, second)) = read_args2(vm, window, argc) else {
+                    return HotOutcome::Fallback;
+                };
+                if let (Some(dest), Some(from)) = (first.as_object(), second.as_object())
+                    && crate::builtins::object::copy::assign_empty_plain(vm, dest, from)
+                {
+                    return HotOutcome::Done(Packed::from_bits(first.to_bits()));
+                }
             }
-            let Some((first, second)) = read_args2(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            if let (Some(dest), Some(from)) = (first.as_object(), second.as_object())
-                && crate::builtins::object::copy::assign_empty_plain(vm, dest, from)
-            {
-                HotOutcome::Done(Packed::from_bits(first.to_bits()))
-            } else {
-                HotOutcome::Fallback
-            }
+            done_or_fallback(crate::builtins::object::copy::assign_shortcut_slow(
+                vm, window, argc,
+            ))
         }
         Shortcut::PROMISE_THEN | Shortcut::PROMISE_CATCH | Shortcut::PROMISE_RESOLVE => {
             let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
@@ -751,7 +751,7 @@ pub(in crate::vm::call) fn run_hot(
     }
 }
 
-/// Runs mutating and map shortcuts `0xC0..=0xD3` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xD5` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -894,6 +894,18 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             super::date_string::date_set_time(vm, this, first)
+        }
+        Shortcut::OBJECT_VALUES => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::object::copy::values_shortcut(vm, id)
+        }
+        Shortcut::OBJECT_GET_OWN_PROPERTY_DESCRIPTOR => {
+            let Some((first, second)) = read_args2(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::object::get_own_property_descriptor_shortcut(vm, first, second)
         }
         _ => Value::EMPTY,
     }

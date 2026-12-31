@@ -185,6 +185,8 @@ impl Shortcut {
     pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(0xD1);
     pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
     pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(0xD3);
+    pub(in crate::vm::call) const OBJECT_VALUES: Self = Self(0xD4);
+    pub(in crate::vm::call) const OBJECT_GET_OWN_PROPERTY_DESCRIPTOR: Self = Self(0xD5);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
