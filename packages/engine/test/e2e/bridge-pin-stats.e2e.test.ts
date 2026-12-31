@@ -176,3 +176,76 @@ test("rereading one V8 promise from Boa keeps one identity slot", async ({ page 
   const after = await bridgeStats(page);
   expect(after.wrappers - before.wrappers, "each read reuses the promise's slot").toBeLessThan(10);
 });
+
+test("GC during bridged Array.prototype.entries getter runs real host hooks", async ({ page }) => {
+  await setContent(page, "<div id=t>p4</div>");
+  await page.evaluate(() => document.getElementById("t")?.tagName);
+  const before = await bridgeStats(page);
+  const result = await page.evaluate(() => {
+    const sc = (globalThis as typeof globalThis & { structuredClone(v: unknown): unknown })
+      .structuredClone;
+    const d = document.getElementById("t");
+    if (!d) throw new Error("missing #t");
+    const hostArr = sc([1, 2, 3]) as unknown[];
+    const box = sc({ child: { tag: "ok" } }) as { child: { tag: string } };
+    for (let i = 0; i < 400; i++) d.getBoundingClientRect();
+    const firstTag = box.child.tag;
+    let getterRan = 0;
+    let hostIdInGetter: string | undefined;
+    let leaseBeforeGc: string | undefined;
+    let leaseAfterGc: string | undefined;
+    const proto = Array.prototype;
+    const orig = Object.getOwnPropertyDescriptor(proto, "entries");
+    let fn: unknown;
+    let afterTag: string | undefined;
+    try {
+      Object.defineProperty(proto, "entries", {
+        configurable: true,
+        get() {
+          getterRan++;
+          try {
+            leaseBeforeGc = box.child?.tag;
+          } catch {}
+          for (let round = 0; round < 6; round++) {
+            const a: unknown[] = [];
+            for (let i = 0; i < 40000; i++) a.push({ x: i });
+          }
+          try {
+            leaseAfterGc = box.child?.tag;
+          } catch {}
+          try {
+            hostIdInGetter = document.getElementById("t")?.id;
+          } catch {}
+          return orig?.value;
+        },
+      });
+      fn = hostArr.entries;
+      afterTag = box.child.tag;
+    } finally {
+      if (orig) Object.defineProperty(proto, "entries", orig);
+    }
+    return {
+      getterRan,
+      sameFn: fn === orig?.value,
+      firstTag,
+      hostIdInGetter,
+      leaseBeforeGc,
+      leaseAfterGc,
+      afterTag,
+    };
+  });
+  expect(result).toEqual({
+    getterRan: 1,
+    sameFn: true,
+    firstTag: "ok",
+    hostIdInGetter: "t",
+    leaseBeforeGc: "ok",
+    leaseAfterGc: "ok",
+    afterTag: "ok",
+  });
+  const after = await bridgeStats(page);
+  expect(
+    after.releasedV8 - before.releasedV8,
+    "Wind GC inside the getter must release the 400 swept DOMRect V8 handles",
+  ).toBeGreaterThanOrEqual(400);
+}, 120000);
