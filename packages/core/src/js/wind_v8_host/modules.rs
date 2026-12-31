@@ -10,7 +10,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 
-use js_sys::{Array, Function, Object, Promise, Reflect};
+use js_sys::{Array, Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::atom::AtomTable;
 use wind::error::{ErrorKind, JsError};
@@ -20,14 +20,13 @@ use wind::parser::parse_module;
 use wind::value::Value;
 use wind::vm::Vm;
 
-use super::backend::{V8Host, js_error_from_v8, v8_error_to_wind};
+use super::backend::{js_error_from_v8, v8_error_to_wind};
 use super::construct_result::wind_error_to_runtime;
 use super::convert::check_crossing;
 use super::handles::{SharedRef, VmSwap};
 use super::realm::{convert_in, convert_out, drain_in};
 use super::roots::VmRootScope;
 use super::runtime::{RuntimeError, with_page_realm};
-use crate::js::wind_bridge::WindBridgeHost;
 
 const DEFAULT_BASE: &str = "https://kitesurf.local/";
 
@@ -511,47 +510,20 @@ impl ModuleSourceLoader for CacheLoader<'_> {
     }
 }
 
-fn define_module_tag(object: &Object) {
-    let descriptor = Object::new();
-    let value = JsValue::from_str("Module");
-    let enumerable = JsValue::FALSE;
-    if Reflect::set(&descriptor, &JsValue::from_str("value"), &value).is_err() {
-        return;
-    }
-    if Reflect::set(&descriptor, &JsValue::from_str("enumerable"), &enumerable).is_err() {
-        return;
-    }
-    let tag: JsValue = js_sys::Symbol::to_string_tag().into();
-    let _ = Reflect::define_property(object, &tag, &descriptor);
-}
-
+// Expose Wind's live namespace through the bridge proxy so V8 sees live
+// bindings and invariants, and Wind callers unwrap back to the same object.
 fn convert_namespace(
     vm: &mut Vm,
-    host: &mut WindBridgeHost<V8Host>,
     shared: &SharedRef,
     namespace: Value,
 ) -> Result<JsValue, RuntimeError> {
     let mut scope = VmRootScope::enter(vm);
     scope.root(namespace);
-    let keys = wind::vm::own_enumerable_keys(scope.vm(), host, namespace)
+    let object = convert_out(scope.vm(), shared, namespace);
+    check_crossing(scope.vm())
         .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-    for &key in &keys {
-        scope.root(key);
-    }
-    let object = Object::new();
-    for key in keys {
-        let value = wind::vm::get_element(scope.vm(), host, namespace, key)
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        scope.root(value);
-        let key_js = convert_out(scope.vm(), shared, key);
-        let value_js = convert_out(scope.vm(), shared, value);
-        check_crossing(scope.vm())
-            .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let _ = Reflect::set(&object, &key_js, &value_js);
-    }
-    define_module_tag(&object);
     let _ = reclaim_idle_atoms(scope.vm(), 64);
-    Ok(object.into())
+    Ok(object)
 }
 enum ImportStep {
     Done(JsValue),
@@ -647,9 +619,9 @@ async fn import_entry(
             })
             .ok_or_else(RuntimeError::busy)?;
             match polled? {
-                ImportProgress::Done(namespace) => Ok(ImportStep::Done(convert_namespace(
-                    vm, host, shared, namespace,
-                )?)),
+                ImportProgress::Done(namespace) => {
+                    Ok(ImportStep::Done(convert_namespace(vm, shared, namespace)?))
+                }
                 ImportProgress::Waiting(promises) => {
                     if promises.is_empty() {
                         return Err(RuntimeError::from_js(

@@ -7,7 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 
-use super::runtime::{ImportProgress, ModuleRuntime};
+use super::runtime::{ImportProgress, ModuleRuntime, ModuleSource};
 use super::runtime_tests::{Loader, TestHost, as_text, drive, realm, run_module};
 use crate::builtins::promise::drain_microtasks;
 use crate::counters::{Event, total};
@@ -608,4 +608,205 @@ fn modules_that_have_not_run_yet_keep_their_code() {
     host.load(&mut r, "entry").expect("entry");
     assert_eq!(host.output(&mut r), "4,5,4");
     assert_eq!(host.run(&mut r, "churn(); import('./next');"), "4,5,4,2");
+}
+
+#[test]
+fn dynamic_import_namespace_live_bindings_and_invariants() {
+    let sources = [
+        (
+            "counter.js",
+            "export let count = 0; export function inc() { count++; }",
+        ),
+        ("empty.js", "export {}"),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    let script = "globalThis.out = [];\
+        (async () => {\
+          const m = await import('./counter.js');\
+          const empty = await import('./empty.js');\
+          const again = await import('./counter.js');\
+          out.push(\
+            m === again,\
+            Object.prototype.toString.call(m),\
+            m[Symbol.toStringTag],\
+            Object.getPrototypeOf(m) === null,\
+            Object.isExtensible(m),\
+            Object.isSealed(m),\
+            Object.isFrozen(m),\
+            Object.isFrozen(empty),\
+          );\
+          m.inc();\
+          out.push(m.count);\
+          const cd = Object.getOwnPropertyDescriptor(m, 'count');\
+          out.push(cd.value, cd.writable, cd.enumerable, cd.configurable);\
+          const td = Object.getOwnPropertyDescriptor(m, Symbol.toStringTag);\
+          out.push(td.value, td.writable, td.enumerable, td.configurable);\
+          const strictSet = (() => {\
+            'use strict';\
+            try { m.count = 99; return false; }\
+            catch (e) { return e instanceof TypeError; }\
+          })();\
+          const strictDelete = (() => {\
+            'use strict';\
+            try { delete m.count; return false; }\
+            catch (e) { return e instanceof TypeError; }\
+          })();\
+          const missingDelete = (() => { 'use strict'; return delete m.missing; })();\
+          out.push(strictSet, strictDelete, missingDelete);\
+          out.push(\
+            Reflect.set(m, 'count', 99),\
+            Reflect.deleteProperty(m, 'count'),\
+            Reflect.defineProperty(m, 'count', { value: 99 }),\
+            Reflect.defineProperty(m, 'extra', { value: 1 }),\
+            Reflect.defineProperty(m, Symbol.toStringTag, { value: 'Module' }),\
+            Reflect.setPrototypeOf(m, null),\
+            Reflect.setPrototypeOf(m, {}),\
+          );\
+          const child = Object.create(m);\
+          const inherited = Reflect.set(m, 'count', 99, child);\
+          const childStrict = (() => {\
+            'use strict';\
+            try { child.count = 99; return false; }\
+            catch (e) { return e instanceof TypeError; }\
+          })();\
+          out.push(inherited, childStrict);\
+        })().catch((error) => out.push('error:' + error));";
+    assert_eq!(
+        host.run(&mut r, script),
+        "true,[object Module],Module,true,false,true,false,true,\
+         1,1,true,true,false,Module,false,false,false,true,true,true,\
+         false,false,false,false,true,true,false,false,true"
+    );
+}
+
+#[test]
+fn dynamic_import_namespace_matches_static_reexport_and_circular_bindings() {
+    let sources = [
+        (
+            "a.js",
+            "import { bumpB, bVal } from './b.js';\
+             export let aVal = 1;\
+             export function bumpA() { aVal++; }\
+             export function readB() { return bVal; }\
+             export { bumpB };",
+        ),
+        (
+            "b.js",
+            "import { aVal } from './a.js';\
+             export let bVal = 10;\
+             export function bumpB() { bVal++; }\
+             export function readA() { return aVal; }",
+        ),
+        (
+            "re.js",
+            "export { aVal, bumpA } from './a.js';\
+             export * as aNs from './a.js';",
+        ),
+        (
+            "entry.js",
+            "import * as staticA from './a.js';\
+             import * as b from './b.js';\
+             const dynA = await import('./a.js');\
+             const re = await import('./re.js');\
+             const same = dynA === staticA;\
+             const reSame = re.aNs === staticA;\
+             re.bumpA();\
+             const aUpdates = [dynA.aVal, staticA.aVal, re.aVal, b.readA()].join(',');\
+             dynA.bumpB();\
+             globalThis.out = [same, reSame, aUpdates, dynA.readB()];",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    host.load(&mut r, "entry.js").expect("entry");
+    assert_eq!(
+        eval_text_simple(&mut r, &mut host, "out.join(',')"),
+        "true,true,2,2,2,2,11"
+    );
+}
+
+#[test]
+fn dynamic_import_namespace_json_and_text_invariants() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.typed(
+        "json-data",
+        "json",
+        ModuleSource::Json(String::from("{\"a\":1}")),
+    );
+    l.typed(
+        "text-data",
+        "text",
+        ModuleSource::Text(String::from("hello")),
+    );
+    let json = {
+        let mut host = TestHost::new();
+        run_module(
+            &mut rt,
+            &mut r,
+            &mut l,
+            "json-data",
+            Some("json"),
+            &mut host,
+        )
+        .expect("json")
+    };
+    let text = {
+        let mut host = TestHost::new();
+        run_module(
+            &mut rt,
+            &mut r,
+            &mut l,
+            "text-data",
+            Some("text"),
+            &mut host,
+        )
+        .expect("text")
+    };
+    let json_again = {
+        let mut host = TestHost::new();
+        run_module(
+            &mut rt,
+            &mut r,
+            &mut l,
+            "json-data",
+            Some("json"),
+            &mut host,
+        )
+        .expect("json again")
+    };
+    let text_again = {
+        let mut host = TestHost::new();
+        run_module(
+            &mut rt,
+            &mut r,
+            &mut l,
+            "text-data",
+            Some("text"),
+            &mut host,
+        )
+        .expect("text again")
+    };
+    assert_eq!(json, json_again);
+    assert_eq!(text, text_again);
+    let json_atom = r.vm.intern("jsonNs");
+    r.vm.declare_global(json_atom, json, true);
+    let text_atom = r.vm.intern("textNs");
+    r.vm.declare_global(text_atom, text, true);
+    let probe = "\
+        const tag = Symbol.toStringTag;\
+        function check(ns) {\
+          const keys = Reflect.ownKeys(ns);\
+          return [\
+            Object.prototype.toString.call(ns) === '[object Module]',\
+            Object.getPrototypeOf(ns) === null,\
+            Object.isExtensible(ns) === false,\
+            Reflect.set(ns, 'default', 2) === false,\
+            Reflect.deleteProperty(ns, 'default') === false,\
+            keys.length === 2 && keys[0] === 'default' && keys[1] === tag,\
+          ].join(',');\
+        }\
+        globalThis.out = [check(jsonNs), check(textNs)].join('|');";
+    r.eval_value(probe, &mut crate::DefaultHost).expect("probe");
+    let out = r.eval_value("out", &mut crate::DefaultHost).expect("out");
+    let expected = "true,true,true,true,true,true|true,true,true,true,true,true";
+    assert_eq!(as_text(&r.vm, out), expected);
 }
