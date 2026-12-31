@@ -255,8 +255,31 @@ impl Work {
     }
 }
 
+fn root_slot_is_live(heap: &Heap, root: Value) -> bool {
+    if let Some(id) = root.as_object() {
+        heap.is_live(id)
+    } else if let Some(id) = root.as_string() {
+        !id.is_gc_managed() || heap.strings.get(id).is_some()
+    } else if let Some(id) = root.as_symbol() {
+        !id.is_gc_managed() || heap.symbol(id).is_some()
+    } else if let Some(id) = root.as_bigint() {
+        heap.bigint(id).is_some()
+    } else {
+        !root.is_gc_managed()
+    }
+}
+
+// Rejects roots pointing at unallocated slots so marking cannot set header flags on reused
+// slab pages or mark freed arena slots as settled.
+fn leads_to_object(heap: &Heap, root: Value) -> bool {
+    let live = root_slot_is_live(heap, root);
+    debug_assert!(live, "root {root:?} points to an unallocated slot");
+    live
+}
+
 #[inline(never)]
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
+    debug_assert!(heap.unswept.is_none());
     for id in heap.begin_collection(work) {
         heap.mark_clean(id);
         let mut header = heap.header(id);
@@ -267,7 +290,9 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
     }
     for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
         for &value in roots {
-            work.value(value);
+            if value.is_gc_managed() && leads_to_object(heap, value) {
+                work.values.push(value);
+            }
         }
     }
     hold_open_cells(heap, work);
