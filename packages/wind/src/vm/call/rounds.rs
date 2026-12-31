@@ -92,6 +92,7 @@ impl Method {
     pub(super) const REDUCE: Self = Self(74);
     pub(super) const FOR_EACH_ENTRY: Self = Self(75);
     pub(super) const FOR_EACH_MEMBER: Self = Self(76);
+    pub(super) const FLAT_MAP: Self = Self(77);
     pub(super) const ARRAY_FROM: Self = Self(110);
 
     pub(super) const fn number(self) -> u32 {
@@ -100,13 +101,13 @@ impl Method {
 
     #[inline(always)]
     pub(super) fn of(shortcut: u32) -> Option<Self> {
-        matches!(shortcut, 67..=76 | 110).then_some(Self(shortcut))
+        matches!(shortcut, 67..=77 | 110).then_some(Self(shortcut))
     }
 
     #[inline(always)]
     fn to_index(self) -> u64 {
         if self == Self::ARRAY_FROM {
-            10
+            11
         } else {
             u64::from(self.0 - Self::FOR_EACH.0)
         }
@@ -151,7 +152,7 @@ const FLAG_READS_HOLES: u64 = 1 << 53;
 const FLAG_EXPECT_TRUE: u64 = 1 << 54;
 const FLAG_ANY_BOOL: u64 = 1 << 55;
 const FLAG_ENTRIES: u64 = 1 << 56;
-const FLAG_ARRAY_FROM: u64 = 1 << 57;
+pub(super) const FLAG_ARRAY_FROM: u64 = 1 << 57;
 const FLAG_MAP_ENTRY: u64 = 1 << 58;
 pub(super) const FLAG_PROXY: u64 = 1 << 59;
 pub(super) const PHASE_SHIFT: u32 = 60;
@@ -177,7 +178,7 @@ fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> V
     }
     if matches!(
         method,
-        Method::MAP | Method::FILTER | Method::REDUCE | Method::ARRAY_FROM
+        Method::MAP | Method::FILTER | Method::REDUCE | Method::ARRAY_FROM | Method::FLAT_MAP
     ) {
         bits |= FLAG_HAS_ACTION;
     }
@@ -321,7 +322,7 @@ pub(super) fn start(
                 Some(list) => list,
                 None => return Value::EMPTY.to_bits(),
             },
-            Method::FILTER => match new_list(vm, source, 0) {
+            Method::FILTER | Method::FLAT_MAP => match new_growable_list(vm, source, length) {
                 Some(list) => list,
                 None => return Value::EMPTY.to_bits(),
             },
@@ -333,7 +334,7 @@ pub(super) fn start(
                 method,
                 length,
                 write_argc,
-                params > max_argc || inline_source,
+                params > max_argc || (inline_source && method != Method::FLAT_MAP),
             ),
             Value::UNDEFINED,
             result,
@@ -383,6 +384,28 @@ fn new_list(vm: &mut Vm, source: Value, length: u32) -> Option<Value> {
         return None;
     }
     array_with_len(vm, length).ok()
+}
+
+/// Allocates a growable result array for `filter` and `flatMap`, pre-sizing larger inputs.
+/// Tiny inputs stay empty so short arrays do not pre-allocate a heap buffer.
+fn new_growable_list(vm: &mut Vm, source: Value, length: u32) -> Option<Value> {
+    if !makes_plain_arrays(vm, source) {
+        return None;
+    }
+    if length <= 4 {
+        return array_with_len(vm, 0).ok();
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        Some(
+            vm.heap
+                .alloc_growable_array((length as usize).min(16), vm.intrinsics.array_proto),
+        )
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        array_with_len(vm, 0).ok()
+    }
 }
 /// Goes on with the built-in in whose function the top frame is, now that this returns `value`.
 /// `None` is for all other frames.
@@ -633,7 +656,11 @@ fn go_on(
     if method == Method::REDUCE {
         regs[RESULT] = value;
     }
-    if let Some(done) = judge_fast(vm, method, pos, value, result, element) {
+    if method == Method::FLAT_MAP {
+        if let Err(error) = extra::append_flat_mapped(vm, host, result, value) {
+            return fail_running(vm, error);
+        }
+    } else if let Some(done) = judge_fast(vm, method, pos, value, result, element) {
         return finish_early(vm, window, done);
     }
     let next_pos = next_pos_of(packed);
@@ -779,7 +806,11 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
     if method == Method::REDUCE {
         regs[RESULT] = value;
     }
-    if !method.visits_entries()
+    if method == Method::FLAT_MAP {
+        if let Err(error) = extra::append_flat_mapped(vm, host, result, value) {
+            return throw(vm, error);
+        }
+    } else if !method.visits_entries()
         && let Some(done) = judge_fast(vm, method, pos, value, result, element)
     {
         complete(vm, window, done);
@@ -851,7 +882,7 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 fn store_heap(heap: &mut Heap, list: Value, index: u32, value: Value) {
     let elements = list.as_object().and_then(|id| heap.elements_of(id));
     if let Some(elements) = elements
@@ -863,7 +894,7 @@ fn store_heap(heap: &mut Heap, list: Value, index: u32, value: Value) {
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 fn append_heap(heap: &mut Heap, list: Value, value: Value) {
     let Some(id) = list.as_object() else {
         return;
@@ -1037,7 +1068,7 @@ fn look_up(
 pub(super) fn finish(vm: &mut Vm, window: usize, method: Method) -> Result<Value, JsError> {
     let result = state(vm, window)[RESULT];
     Ok(match method {
-        Method::MAP | Method::FILTER | Method::ARRAY_FROM => {
+        Method::MAP | Method::FILTER | Method::ARRAY_FROM | Method::FLAT_MAP => {
             pack(vm, result);
             result
         }

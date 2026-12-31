@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::array_with_len;
 use crate::builtins::collections::keyed;
@@ -9,7 +11,7 @@ use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::{MAX_DENSE_ARRAY_LEN, R};
 use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, Heap, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_INLINE_ELEMENTS, Heap, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call::callback::{constant_receiver, missing_code};
@@ -674,11 +676,471 @@ pub(super) fn next_entry(
 #[inline(always)]
 pub(super) fn method_of_round(packed: u64) -> Method {
     let idx = ((packed >> super::METHOD_SHIFT) & 0xF) as u32;
-    if idx == 10 {
+    if idx == 11 {
         Method::ARRAY_FROM
     } else {
         Method(Method::FOR_EACH.0 + idx)
     }
+}
+
+#[inline(always)]
+fn append_slice_to_result(heap: &mut Heap, result: Value, items: &[Value]) {
+    if let Some(id) = result.as_object() {
+        let Some(dst_id) = heap.elements_of(id) else {
+            if !items.is_empty() && items.len() <= 8 && items.iter().all(|v| v.is_i32()) {
+                let mut ints = [0i32; 8];
+                for (slot, &v) in ints.iter_mut().zip(items) {
+                    *slot = v.as_i32_unchecked();
+                }
+                heap.attach_i32_elements(id, &ints[..items.len()]);
+                return;
+            }
+            for &item in items {
+                super::append_heap(heap, result, item);
+            }
+            return;
+        };
+        if let Some(mut kind) = heap.elements.get_mut(dst_id) {
+            match &mut *kind {
+                ElementsKind::PackedI32(data)
+                    if data.len() + items.len() <= MAX_DENSE_ARRAY_LEN as usize
+                        && items.iter().all(|v| v.is_i32()) =>
+                {
+                    data.extend(items.iter().map(|v| v.as_i32_unchecked()));
+                    return;
+                }
+                ElementsKind::PackedValues(data)
+                    if data.len() + items.len() <= MAX_DENSE_ARRAY_LEN as usize =>
+                {
+                    data.extend_from_slice(items);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    for &item in items {
+        super::append_heap(heap, result, item);
+    }
+}
+
+fn append_arena_to_result(
+    heap: &mut Heap,
+    res_id: ObjectId,
+    src: crate::value::ElementsId,
+    src_len: usize,
+) -> bool {
+    let src_is_i32 = matches!(heap.elements.get(src), Some(ElementsKind::PackedI32(_)));
+    let dst_id = match heap.elements_of(res_id) {
+        Some(dst_id) => dst_id,
+        None => {
+            let kind = if src_is_i32 {
+                ElementsKind::PackedI32(Vec::with_capacity(src_len))
+            } else {
+                ElementsKind::PackedValues(Vec::with_capacity(src_len))
+            };
+            let elements = heap.alloc_elements(kind);
+            let mut h = heap.header(res_id);
+            h.elements = Some(elements);
+            heap.set_header(res_id, &h);
+            elements
+        }
+    };
+    if src_is_i32 && matches!(heap.elements.get(dst_id), Some(ElementsKind::PackedI32(_))) {
+        let mut taken = match heap.elements.get_mut(dst_id) {
+            Some(mut dst_kind) => match &mut *dst_kind {
+                ElementsKind::PackedI32(data) => core::mem::take(data),
+                _ => return false,
+            },
+            None => return false,
+        };
+        if let Some(ElementsKind::PackedI32(d)) = heap.elements.get(src) {
+            taken.extend_from_slice(d);
+        }
+        if let Some(mut dst_kind) = heap.elements.get_mut(dst_id) {
+            *dst_kind = ElementsKind::PackedI32(taken);
+        }
+        return true;
+    }
+    let mut taken = {
+        let Some(mut dst_kind) = heap.elements.get_mut(dst_id) else {
+            return false;
+        };
+        match &mut *dst_kind {
+            ElementsKind::PackedValues(data) => core::mem::take(data),
+            ElementsKind::Empty => Vec::with_capacity(src_len),
+            ElementsKind::InlineValue(v) => {
+                let mut vec = Vec::with_capacity(1 + src_len);
+                vec.push(*v);
+                *dst_kind = ElementsKind::PackedValues(Vec::new());
+                vec
+            }
+            ElementsKind::InlineI32 { len, data } => {
+                let slice = ElementsKind::inline_i32_slice(*len, data);
+                let mut vec = Vec::with_capacity(slice.len() + src_len);
+                vec.extend(slice.iter().map(|&n| Value::from_i32(n)));
+                *dst_kind = ElementsKind::PackedValues(Vec::new());
+                vec
+            }
+            ElementsKind::PackedI32(d) => {
+                let mut vec = Vec::with_capacity(d.len() + src_len);
+                vec.extend(d.iter().map(|&n| Value::from_i32(n)));
+                *dst_kind = ElementsKind::PackedValues(Vec::new());
+                vec
+            }
+            _ => return false,
+        }
+    };
+    if let Some(src_kind) = heap.elements.get(src) {
+        match src_kind {
+            ElementsKind::PackedI32(d) => {
+                taken.extend(d.iter().map(|&n| Value::from_i32(n)));
+            }
+            ElementsKind::PackedF64(d) => {
+                taken.extend(d.iter().map(|&f| Value::from_f64(f)));
+            }
+            ElementsKind::PackedValues(d) => {
+                for &v in d {
+                    if !v.is_empty() {
+                        taken.push(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(mut dst_kind) = heap.elements.get_mut(dst_id) {
+        *dst_kind = ElementsKind::PackedValues(taken);
+    }
+    true
+}
+
+/// Flattens one callback return value into the `flatMap` result array at depth 1.
+/// Handles primitives, non-arrays, and dense arrays directly, bailing on proxies or holes.
+pub(super) fn append_flat_mapped(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    mapped: Value,
+) -> Result<(), JsError> {
+    let Some(id) = mapped.as_object() else {
+        super::append_heap(&mut vm.heap, result, mapped);
+        return Ok(());
+    };
+    let header = vm.heap.header(id);
+    if matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host) {
+        return append_flat_mapped_slow(vm, host, result, mapped);
+    }
+    if header.kind != ObjectKind::Array {
+        super::append_heap(&mut vm.heap, result, mapped);
+        return Ok(());
+    }
+    if header.shape != ShapeId::DENSE_ARRAY {
+        return append_flat_mapped_slow(vm, host, result, mapped);
+    }
+    if header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32;
+        let mut buf = [Value::EMPTY; 4];
+        let mut out_len = 0usize;
+        let mut has_hole = false;
+        for i in 0..len {
+            let v = vm.heap.inline_value(id, i as u8);
+            if v.is_empty() {
+                has_hole = true;
+            } else {
+                buf[out_len] = v;
+                out_len += 1;
+            }
+        }
+        if has_hole && !crate::vm::inherits_no_index(vm, header.proto) {
+            return append_flat_mapped_slow(vm, host, result, mapped);
+        }
+        charge_work(vm, u64::from(len) * 2 * ELEMENT_ACCESS_WORK)?;
+        append_slice_to_result(&mut vm.heap, result, &buf[..out_len]);
+        return Ok(());
+    }
+    let Some(src) = header.elements else {
+        return Ok(());
+    };
+    let (src_len, need_slow) = match vm.heap.elements.get(src) {
+        Some(ElementsKind::Empty) => return Ok(()),
+        Some(ElementsKind::Sparse(_)) | None => {
+            return append_flat_mapped_slow(vm, host, result, mapped);
+        }
+        Some(ElementsKind::InlineValue(v)) => {
+            let v = *v;
+            if v.is_empty() {
+                if !crate::vm::inherits_no_index(vm, header.proto) {
+                    return append_flat_mapped_slow(vm, host, result, mapped);
+                }
+                charge_work(vm, 2 * ELEMENT_ACCESS_WORK)?;
+                return Ok(());
+            }
+            charge_work(vm, 2 * ELEMENT_ACCESS_WORK)?;
+            super::append_heap(&mut vm.heap, result, v);
+            return Ok(());
+        }
+        Some(ElementsKind::InlineI32 { len, data }) => {
+            let n = usize::from(*len);
+            let mut buf = [Value::EMPTY; 3];
+            for (slot, &x) in buf
+                .iter_mut()
+                .zip(ElementsKind::inline_i32_slice(*len, data))
+            {
+                *slot = Value::from_i32(x);
+            }
+            charge_work(vm, (n as u64) * 2 * ELEMENT_ACCESS_WORK)?;
+            append_slice_to_result(&mut vm.heap, result, &buf[..n]);
+            return Ok(());
+        }
+        Some(ElementsKind::PackedI32(d)) => (d.len(), false),
+        Some(ElementsKind::PackedF64(d)) => (d.len(), false),
+        Some(ElementsKind::PackedValues(d)) => {
+            let has_hole = d.iter().any(|v| v.is_empty());
+            (
+                d.len(),
+                has_hole && !crate::vm::inherits_no_index(vm, header.proto),
+            )
+        }
+    };
+    if need_slow {
+        return append_flat_mapped_slow(vm, host, result, mapped);
+    }
+    let Some(res_id) = result.as_object() else {
+        return append_flat_mapped_slow(vm, host, result, mapped);
+    };
+    let dst_len = vm
+        .heap
+        .elements_of(res_id)
+        .and_then(|e| vm.heap.elements.get(e))
+        .map_or(0, |k| k.len() as usize);
+    if dst_len + src_len > MAX_DENSE_ARRAY_LEN as usize {
+        return append_flat_mapped_slow(vm, host, result, mapped);
+    }
+    charge_work(vm, (src_len as u64) * 2 * ELEMENT_ACCESS_WORK)?;
+    if !append_arena_to_result(&mut vm.heap, res_id, src, src_len) {
+        return append_flat_mapped_slow(vm, host, result, mapped);
+    }
+    Ok(())
+}
+
+/// Appends one element to a `flatMap` result array, growing past `MAX_DENSE_ARRAY_LEN`.
+/// Avoids `push_element`'s dense cap so large `flatMap` outputs match `RootedList`.
+fn push_flat_result(vm: &mut Vm, result: Value, value: Value) -> Result<(), JsError> {
+    let Some(id) = result.as_object() else {
+        return Ok(());
+    };
+    let Some(elements) = vm.heap.elements_of(id) else {
+        let elements = vm
+            .heap
+            .alloc_elements(ElementsKind::PackedValues(alloc::vec![value]));
+        let mut h = vm.heap.header(id);
+        h.elements = Some(elements);
+        vm.heap.set_header(id, &h);
+        return Ok(());
+    };
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+        return Ok(());
+    };
+    if !matches!(&*kind, ElementsKind::PackedValues(_)) {
+        kind.promote_to_values();
+    }
+    if let ElementsKind::PackedValues(data) = &mut *kind {
+        if data.len() >= u32::MAX as usize {
+            return Err(JsError::new(ErrorKind::RangeError, "Invalid array length"));
+        }
+        data.try_reserve(1)
+            .map_err(|_| JsError::new(ErrorKind::RangeError, "Array allocation failed"))?;
+        data.push(value);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn append_flat_mapped_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    mapped: Value,
+) -> Result<(), JsError> {
+    let base = vm.enter_roots();
+    vm.root_temp(mapped);
+    let outcome = (|| -> Result<(), JsError> {
+        if crate::builtins::array::is_array_value(vm, host, mapped)? {
+            let len = crate::builtins::array::length_of(vm, host, mapped)?;
+            for index in 0..len {
+                let iter_roots = vm.heap.roots.len();
+                if let Some(val) = crate::builtins::array::present_at(vm, host, mapped, index)? {
+                    push_flat_result(vm, result, val)?;
+                }
+                vm.heap.roots.truncate(iter_roots);
+            }
+        } else {
+            push_flat_result(vm, result, mapped)?;
+        }
+        Ok(())
+    })();
+    vm.exit_roots(base);
+    outcome
+}
+
+/// Validates a `flatMap` callback result before mutating VM state in `step_special_body`.
+/// Returns `(added_len, extra_work)` for hole-free dense arrays and non-proxy values.
+#[inline(always)]
+fn flat_mapped_fast_info(heap: &Heap, mapped: Value) -> Option<(usize, u64)> {
+    let Some(id) = mapped.as_object() else {
+        return Some((1, 0));
+    };
+    let header = heap.header(id);
+    if matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host) {
+        return None;
+    }
+    if header.kind != ObjectKind::Array {
+        return Some((1, 0));
+    }
+    if header.shape != ShapeId::DENSE_ARRAY {
+        return None;
+    }
+    if header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32;
+        for i in 0..len {
+            if heap.inline_value(id, i as u8).is_empty() {
+                return None;
+            }
+        }
+        return Some((len as usize, u64::from(len) * 2 * ELEMENT_ACCESS_WORK));
+    }
+    let Some(src) = header.elements else {
+        return Some((0, 0));
+    };
+    match heap.elements.get(src)? {
+        ElementsKind::Empty => Some((0, 0)),
+        ElementsKind::PackedI32(d) => Some((d.len(), (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK)),
+        ElementsKind::PackedF64(d) => Some((d.len(), (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK)),
+        ElementsKind::InlineI32 { len, .. } => {
+            Some((usize::from(*len), u64::from(*len) * 2 * ELEMENT_ACCESS_WORK))
+        }
+        ElementsKind::InlineValue(v) if !v.is_empty() => Some((1, 2 * ELEMENT_ACCESS_WORK)),
+        ElementsKind::PackedValues(d) if !d.iter().any(|v| v.is_empty()) => {
+            Some((d.len(), (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK))
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn append_flat_fast_infallible(heap: &mut Heap, result: Value, mapped: Value) {
+    let Some(id) = mapped.as_object() else {
+        super::append_heap(heap, result, mapped);
+        return;
+    };
+    let header = heap.header(id);
+    if header.kind != ObjectKind::Array {
+        super::append_heap(heap, result, mapped);
+        return;
+    }
+    if header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        let mut buf = [Value::EMPTY; 4];
+        let items = heap.copy_inline_elements(id, header.aux_u32, &mut buf);
+        append_slice_to_result(heap, result, items);
+        return;
+    }
+    let Some(src) = header.elements else {
+        return;
+    };
+    let (inline_n, inline_buf, arena_len) = match heap.elements.get(src) {
+        Some(ElementsKind::InlineValue(v)) => {
+            super::append_heap(heap, result, *v);
+            return;
+        }
+        Some(ElementsKind::InlineI32 { len, data }) => {
+            let n = usize::from(*len);
+            let mut buf = [Value::EMPTY; 3];
+            for (slot, &x) in buf
+                .iter_mut()
+                .zip(ElementsKind::inline_i32_slice(*len, data))
+            {
+                *slot = Value::from_i32(x);
+            }
+            (n, buf, 0)
+        }
+        Some(ElementsKind::PackedI32(d)) => (0, [Value::EMPTY; 3], d.len()),
+        Some(ElementsKind::PackedF64(d)) => (0, [Value::EMPTY; 3], d.len()),
+        Some(ElementsKind::PackedValues(d)) => (0, [Value::EMPTY; 3], d.len()),
+        _ => return,
+    };
+    if inline_n > 0 {
+        append_slice_to_result(heap, result, &inline_buf[..inline_n]);
+        return;
+    }
+    if let Some(res_id) = result.as_object() {
+        append_arena_to_result(heap, res_id, src, arena_len);
+    }
+}
+
+#[inline(always)]
+fn step_flat_map_fast(
+    vm: &mut Vm,
+    window: usize,
+    packed: u64,
+    rounds: u32,
+    write_argc: usize,
+    value: Value,
+) -> bool {
+    let next_pos = super::next_pos_of(packed);
+    if next_pos >= super::end_of(packed) {
+        return false;
+    }
+    let (source, result) = {
+        let st = state(vm, window);
+        (st[SOURCE], st[RESULT])
+    };
+    let Some(elem) = source
+        .as_object()
+        .and_then(|id| super::dense_element(&vm.heap, id, next_pos))
+    else {
+        return false;
+    };
+    let Some((added_len, extra_work)) = flat_mapped_fast_info(&vm.heap, value) else {
+        return false;
+    };
+    let dst_len = result
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .and_then(|e| vm.heap.elements.get(e))
+        .map_or(0, |k| k.len() as usize);
+    if dst_len + added_len > MAX_DENSE_ARRAY_LEN as usize {
+        return false;
+    }
+    if vm.fuel != u64::MAX {
+        let work = NATIVE_WORK_PER_STEP + 2 * ELEMENT_ACCESS_WORK + extra_work;
+        let total = vm.work_remainder.wrapping_add(work);
+        let steps = total / NATIVE_WORK_PER_STEP;
+        if vm.fuel <= steps {
+            return false;
+        }
+        vm.fuel -= steps;
+        vm.work_remainder = total % NATIVE_WORK_PER_STEP;
+    }
+    vm.tier_up.rounds = rounds;
+    if let Some(tail) = vm.regs.get_mut(window..)
+        && let Some((st, args)) = tail.split_first_chunk_mut::<STATE>()
+    {
+        st[METHOD] = Value::from_bits(packed + 1);
+        write_args(
+            args,
+            write_argc,
+            elem,
+            Value::from_i32(next_pos as i32),
+            source,
+        );
+    }
+    finish_step_test(vm, window, write_argc);
+    if added_len > 0 {
+        append_flat_fast_infallible(&mut vm.heap, result, value);
+    }
+    true
 }
 
 #[inline(always)]
@@ -757,6 +1219,9 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         super::commit_round(&mut vm.tier_up, &mut vm.fuel, rounds, next_fuel);
         finish_step_test(vm, window, write_argc);
         return true;
+    }
+    if packed & super::FLAG_ARRAY_FROM == 0 {
+        return step_flat_map_fast(vm, window, packed, rounds, write_argc, value);
     }
     let next_pos = super::next_pos_of(packed);
     if next_pos >= super::end_of(packed) {

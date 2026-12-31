@@ -630,3 +630,119 @@ fn splice_keeps_a_species_value_while_the_proxy_trap_getter_runs() {
     let wrapped = format!("(() => {{ try {{ {source} }} catch (e) {{ return 'threw ' + e }} }})()");
     assert_eq!(engine.eval_script(&wrapped).expect("eval"), "kept");
 }
+
+#[test]
+fn array_splice_shortcut_semantics_gc_and_zero_calls() {
+    let source = r#"(function() {
+        const a = [0, 1, 2, 3, 4, 5, 6];
+        const d1 = a.splice(4, 1, 40);
+        const d2 = a.splice(1, 2, 10, 20);
+        const d3 = a.splice(2, 2);
+        const d4 = a.splice(1, 0, 7, 8);
+        const d5 = a.splice(-2, 1, 99);
+        const d6 = a.splice(100, 1, 101);
+        const d7 = a.splice(undefined, undefined);
+        const d8 = [1, 2, 3, 4, 5].splice();
+        const d9 = [1, 2, 3, 4, 5].splice(2);
+        const f = [1.5, 2.5, 3.5, 4.5, 5.5];
+        const df = f.splice(1, 2, 9.5);
+        const v = ['a', 'b', 'c', 'd', 'e'];
+        const dv = v.splice(1, 2, 'B', 'C');
+        const w = [1, 2, 3, 4, 5];
+        const dw = w.splice(2, 1, 'mid');
+        const inl0 = []; const di0 = inl0.splice(0, 0, 1);
+        const inl1 = [1]; const di1 = inl1.splice(0, 1, 2);
+        const inl2 = [1, 2]; const di2 = inl2.splice(1, 1, 9);
+        const inl4 = [1, 2, 3, 4]; const di4 = inl4.splice(1, 2, 8);
+        const holedOut = [, 'a', 'b', 'c', 'd'];
+        const dho = holedOut.splice(2, 1, 'B');
+        Array.prototype[0] = 'P0';
+        const holedIn = [, 'a', 'b'];
+        const dhi = holedIn.splice(0, 1);
+        const growProto = [1, 2, 3, 4, 5];
+        growProto.splice(1, 0, 9);
+        delete Array.prototype[0];
+        let frozenErr = '';
+        try { Object.freeze([1, 2, 3]).splice(0, 1, 9); } catch (e) { frozenErr = e.name; }
+        let sealedErr = '';
+        try { Object.seal([1, 2, 3]).splice(0, 1); } catch (e) { sealedErr = e.name; }
+        const sh1 = 'a,b,c'.split(',');
+        const sh2 = 'a,b,c'.split(',');
+        const dsh = sh1.splice(1, 1, 'Z');
+        class Sub extends Array {}
+        const sp = [1, 2, 3, 4, 5];
+        sp.constructor = { [Symbol.species]: Sub };
+        const dsp = sp.splice(1, 2) instanceof Sub;
+        let side = 0;
+        const sv = [1, 2, 3, 4, 5];
+        sv.splice({ valueOf() { side += 1; return 1; } }, { valueOf() { side += 2; return 1; } }, 9);
+        const origSplice = Array.prototype.splice;
+        Array.prototype.splice = function() { return 'patched'; };
+        const patched = [1, 2, 3].splice(0, 1, 9);
+        Array.prototype.splice = origSplice;
+        return [
+            a.join(), d1.join(), d2.join(), d3.join(), d4.length, d5.join(), d6.length,
+            d7.length, d8.length, d9.join(),
+            f.join(), df.join(), v.join(), dv.join(), w.join(), dw.join(),
+            inl0.join(), di0.length, inl1.join(), di1.join(), inl2.join(), di2.join(),
+            inl4.join(), di4.join(),
+            dho.join(), dhi.join(), growProto.join(),
+            frozenErr, sealedErr, sh1.join(), sh2.join(), dsh.join(),
+            dsp, side, sv.join(), patched,
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "0,7,8,10,40,99,6,101|4|1,2|20,3|0|5|0|0|0|3,4,5|\
+         1.5,9.5,4.5,5.5|2.5,3.5|a,B,C,d,e|b,c|1,2,mid,4,5|3|\
+         1|0|2|1|1,9|2|1,8,4|2,3|b|P0|1,9,2,3,4,5|\
+         TypeError|TypeError|a,Z,c|a,b,c|b|true|3|1,9,3,4,5|patched"
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var gList = [{ t: 'a' }, { t: 'b' }, { t: 'c' }, { t: 'd' }, { t: 'e' }]; \
+             var gDel = gList.splice(1, 2, { t: 'X' }, { t: 'Y' });",
+        )
+        .expect("gc setup");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("gList.map(x => x.t).join() + '|' + gDel.map(x => x.t).join()")
+            .expect("gc check"),
+        "a,X,Y,d,e|b,c"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+
+    engine
+        .eval_script("var big = []; for (var i = 0; i < 600; i++) big.push(i);")
+        .expect("fuel setup");
+    engine.realm_mut().vm.reset_fuel(1);
+    let err = engine.eval_script("big.splice(0, 500)").unwrap_err();
+    assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+    assert_eq!(engine.realm().vm.fuel, 0);
+
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var nums = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];")
+            .expect("loop setup");
+        let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+        let sum = engine
+            .eval_script(
+                "(function() { let s = 0; for (let i = 0; i < 40; i++) { \
+                 s += nums.splice(4, 1, i)[0]; } return s; })()",
+            )
+            .expect("loop");
+        assert_eq!(sum, "745");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+}

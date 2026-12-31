@@ -18,7 +18,7 @@ use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::{Vm, new_array, plain_object};
 
 use super::SYMBOL_CONCAT_SPREADABLE;
-use super::generic::{array_concat_is_default, array_species_is_default, slice_source_elements};
+use super::generic::{array_concat_is_default, array_species_is_default, slice_source_elements_other};
 
 const SPREADABLE: Atom = Atom::from_symbol(SYMBOL_CONCAT_SPREADABLE);
 
@@ -210,28 +210,46 @@ fn pack_value_slice(slice: &[Value]) -> ElementsKind {
 }
 
 #[inline(always)]
-fn pack_inline_slice(slice: &[Value]) -> ElementsKind {
-    if slice.iter().all(|value| value.is_i32()) {
-        let mut ints = [0i32; 4];
-        for (slot, &value) in ints.iter_mut().zip(slice) {
-            *slot = value.as_i32_unchecked();
-        }
-        return pack_i32_slice(&ints[..slice.len()]);
-    }
-    if slice.iter().all(|value| value.is_number()) {
-        let mut floats = Vec::with_capacity(slice.len());
-        for &value in slice {
-            if let Some(number) = value.as_f64() {
-                floats.push(number);
+fn copy_dense_values(dense: DenseView<'_>, dst: &mut [Value]) -> Option<usize> {
+    match dense {
+        DenseView::Empty => Some(0),
+        DenseView::I32(data) => {
+            for (slot, &n) in dst.iter_mut().zip(data) {
+                *slot = Value::from_i32(n);
             }
+            Some(data.len())
         }
-        return if floats.is_empty() {
-            ElementsKind::Empty
-        } else {
-            ElementsKind::PackedF64(floats)
-        };
+        DenseView::F64(data) => {
+            for (slot, &f) in dst.iter_mut().zip(data) {
+                *slot = Value::from_f64(f);
+            }
+            Some(data.len())
+        }
+        DenseView::Values(data) => {
+            for (slot, &v) in dst.iter_mut().zip(data) {
+                if v.is_empty() {
+                    return None;
+                }
+                *slot = v;
+            }
+            Some(data.len())
+        }
     }
-    pack_value_slice(slice)
+}
+
+#[inline(always)]
+fn copy_side_values(side: SideData<'_>, dst: &mut [Value]) -> usize {
+    match side {
+        SideData::Empty => 0,
+        SideData::Inline(items) => {
+            dst[..items.len()].copy_from_slice(items);
+            items.len()
+        }
+        SideData::Arena(kind) => kind
+            .as_dense()
+            .and_then(|dense| copy_dense_values(dense, dst))
+            .unwrap_or(0),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -368,15 +386,6 @@ fn plain_array_source_with_proto(vm: &Vm, value: Value, proto: ObjectId) -> Opti
 }
 
 #[inline(always)]
-pub(super) fn plain_array_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
-    match plain_array_source_with_proto(vm, value, vm.intrinsics.array_proto?)? {
-        PlainSource::Arena(id) => Some(Some(id)),
-        PlainSource::Empty => Some(None),
-        PlainSource::Inline(..) => None,
-    }
-}
-
-#[inline(always)]
 fn slice_kind(
     kind: &ElementsKind,
     start_arg: Value,
@@ -483,7 +492,54 @@ fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<El
         (DenseView::Values(a), DenseView::Empty) | (DenseView::Empty, DenseView::Values(a)) => {
             join_values(a, &[], len)
         }
-        _ => None,
+        (DenseView::I32(a), DenseView::F64(b)) => {
+            let mut out = Vec::with_capacity(len);
+            out.extend(a.iter().map(|&n| f64::from(n)));
+            out.extend_from_slice(b);
+            Some(ElementsKind::PackedF64(out))
+        }
+        (DenseView::F64(a), DenseView::I32(b)) => {
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(a);
+            out.extend(b.iter().map(|&n| f64::from(n)));
+            Some(ElementsKind::PackedF64(out))
+        }
+        (DenseView::I32(a), DenseView::Values(b)) => {
+            if b.iter().any(|v| v.is_empty()) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(len);
+            out.extend(a.iter().map(|&n| Value::from_i32(n)));
+            out.extend_from_slice(b);
+            Some(ElementsKind::PackedValues(out))
+        }
+        (DenseView::Values(a), DenseView::I32(b)) => {
+            if a.iter().any(|v| v.is_empty()) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(a);
+            out.extend(b.iter().map(|&n| Value::from_i32(n)));
+            Some(ElementsKind::PackedValues(out))
+        }
+        (DenseView::F64(a), DenseView::Values(b)) => {
+            if b.iter().any(|v| v.is_empty()) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(len);
+            out.extend(a.iter().map(|&f| Value::from_f64(f)));
+            out.extend_from_slice(b);
+            Some(ElementsKind::PackedValues(out))
+        }
+        (DenseView::Values(a), DenseView::F64(b)) => {
+            if a.iter().any(|v| v.is_empty()) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(a);
+            out.extend(b.iter().map(|&f| Value::from_f64(f)));
+            Some(ElementsKind::PackedValues(out))
+        }
     }
 }
 
@@ -511,14 +567,53 @@ fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
     vm.charge_work(units).is_ok()
 }
 
+#[inline(always)]
+pub(super) fn alloc_empty_array(vm: &mut Vm, proto: ObjectId) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_dense_array_cell_raw(0, Some(proto))
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let _ = proto;
+        new_array(vm, ElementsKind::Empty)
+    }
+}
+
+#[inline(always)]
+pub(super) fn alloc_inline_values(vm: &mut Vm, proto: ObjectId, slice: &[Value]) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        match slice {
+            [] => alloc_empty_array(vm, proto),
+            [a] => vm.heap.alloc_inline_c1(1, *a, Value::EMPTY, Some(proto)),
+            [a, b] => vm.heap.alloc_inline_c1(2, *a, *b, Some(proto)),
+            [a, b, c] => vm
+                .heap
+                .alloc_inline_c2(3, *a, *b, *c, Value::EMPTY, Some(proto)),
+            [a, b, c, d] => vm.heap.alloc_inline_c2(4, *a, *b, *c, *d, Some(proto)),
+            _ => unreachable!(),
+        }
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        if slice.is_empty() {
+            alloc_empty_array(vm, proto)
+        } else {
+            let _ = proto;
+            crate::vm::iter_gen::alloc_inline_array_zeal(vm, slice)
+        }
+    }
+}
+
 #[inline(never)]
 fn slice_inline_fast(
     vm: &mut Vm,
-    this: Value,
     id: ObjectId,
     len: u32,
     start_arg: Value,
     end_arg: Value,
+    proto: ObjectId,
 ) -> Value {
     let mut buf = [Value::EMPTY; 4];
     let items = vm.heap.copy_inline_elements(id, len, &mut buf);
@@ -538,16 +633,7 @@ fn slice_inline_fast(
     if vm.fuel != u64::MAX && vm.charge_work(sub.len() as u64).is_err() {
         return Value::EMPTY;
     }
-    let sliced = pack_inline_slice(sub);
-    if matches!(sliced.as_dense(), Some(DenseView::Values(_))) {
-        let base = vm.enter_roots();
-        vm.root_temp(this);
-        let out = new_array(vm, sliced);
-        vm.exit_roots(base);
-        out
-    } else {
-        new_array(vm, sliced)
-    }
+    alloc_inline_values(vm, proto, sub)
 }
 
 #[inline(never)]
@@ -557,7 +643,7 @@ pub(crate) fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Va
     };
     let source = match plain_array_source_with_proto(vm, this, proto) {
         Some(source) => source,
-        None => match slice_source_elements(vm, this) {
+        None => match slice_source_elements_other(vm, this) {
             Some(Some(elements)) => PlainSource::Arena(elements),
             Some(None) => PlainSource::Empty,
             None => return Value::EMPTY,
@@ -567,15 +653,15 @@ pub(crate) fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Va
         return Value::EMPTY;
     }
     match source {
-        PlainSource::Inline(id, len) => slice_inline_fast(vm, this, id, len, start_arg, end_arg),
+        PlainSource::Inline(id, len) => slice_inline_fast(vm, id, len, start_arg, end_arg, proto),
         PlainSource::Arena(elements) => {
             #[cfg(not(feature = "gc_zeal"))]
             if let Some(out) = slice_i32_fast(vm, elements, start_arg, end_arg, proto) {
                 return out;
             }
-            slice_fast_other(vm, this, Some(elements), start_arg, end_arg)
+            slice_fast_other(vm, this, Some(elements), start_arg, end_arg, proto)
         }
-        PlainSource::Empty => slice_fast_other(vm, this, None, start_arg, end_arg),
+        PlainSource::Empty => slice_fast_other(vm, this, None, start_arg, end_arg, proto),
     }
 }
 
@@ -586,7 +672,63 @@ fn slice_fast_other(
     elements: Option<ElementsId>,
     start_arg: Value,
     end_arg: Value,
+    proto: ObjectId,
 ) -> Value {
+    let mut small = [Value::EMPTY; 4];
+    let small_count = {
+        let kind = match elements {
+            Some(id) => match vm.heap.elements.get(id) {
+                Some(kind) => kind,
+                None => return Value::EMPTY,
+            },
+            None => &EMPTY_ELEMENTS,
+        };
+        let Some(dense) = kind.as_dense() else {
+            return Value::EMPTY;
+        };
+        let len = dense.len() as u32;
+        let Some(start) = plain_slice_bound(start_arg, len, 0) else {
+            return Value::EMPTY;
+        };
+        let Some(end) = plain_slice_bound(end_arg, len, len) else {
+            return Value::EMPTY;
+        };
+        let lo = start as usize;
+        let hi = (end as usize).max(lo);
+        let count = hi - lo;
+        if count <= 4 {
+            match dense {
+                DenseView::Empty => {}
+                DenseView::I32(data) => {
+                    for (slot, &n) in small.iter_mut().zip(&data[lo..hi]) {
+                        *slot = Value::from_i32(n);
+                    }
+                }
+                DenseView::F64(data) => {
+                    for (slot, &f) in small.iter_mut().zip(&data[lo..hi]) {
+                        *slot = Value::from_f64(f);
+                    }
+                }
+                DenseView::Values(data) => {
+                    for (slot, &v) in small.iter_mut().zip(&data[lo..hi]) {
+                        if v.is_empty() {
+                            return Value::EMPTY;
+                        }
+                        *slot = v;
+                    }
+                }
+            }
+            Some(count)
+        } else {
+            None
+        }
+    };
+    if let Some(count) = small_count {
+        if vm.fuel != u64::MAX && vm.charge_work(count as u64).is_err() {
+            return Value::EMPTY;
+        }
+        return alloc_inline_values(vm, proto, &small[..count]);
+    }
     let kind = match elements {
         Some(id) => match vm.heap.elements.get(id) {
             Some(kind) => kind,
@@ -620,7 +762,7 @@ fn slice_i32_fast(
     end_arg: Value,
     proto: crate::value::ObjectId,
 ) -> Option<Value> {
-    let (lo, hi, d0, d1, d2) = {
+    let (lo, hi, d0, d1, d2, d3) = {
         let Some(DenseView::I32(slice)) = vm.heap.elements.get(id)?.as_dense() else {
             return None;
         };
@@ -634,25 +776,49 @@ fn slice_i32_fast(
         let lo = start as usize;
         let hi = (end as usize).max(lo);
         let sub = slice.get(lo..hi).unwrap_or(&[]);
-        let (d0, d1, d2) = match *sub {
-            [a, b, c] => (a, b, c),
-            [a, b] => (a, b, 0),
-            [a] => (a, 0, 0),
-            _ => (0, 0, 0),
+        let (d0, d1, d2, d3) = match *sub {
+            [a, b, c, d] => (a, b, c, d),
+            [a, b, c] => (a, b, c, 0),
+            [a, b] => (a, b, 0, 0),
+            [a] => (a, 0, 0, 0),
+            _ => (0, 0, 0, 0),
         };
-        (lo, hi, d0, d1, d2)
+        (lo, hi, d0, d1, d2, d3)
     };
     let count = hi - lo;
     if !charge_work_ok(vm, count as u64) {
         return Some(Value::EMPTY);
     }
-    let elem_raw = if count == 0 {
-        0
-    } else if count <= 3 {
-        vm.heap.alloc_inline_i32_slot(count as u8, d0, d1, d2)
-    } else {
-        vm.heap.alloc_sliced_i32_slot(id, lo, hi)
-    };
+    if count == 0 {
+        return Some(vm.heap.alloc_dense_array_cell_raw(0, Some(proto)));
+    }
+    if count <= 2 {
+        let v1 = if count == 2 {
+            Value::from_i32(d1)
+        } else {
+            Value::EMPTY
+        };
+        return Some(
+            vm.heap
+                .alloc_inline_c1(count as u32, Value::from_i32(d0), v1, Some(proto)),
+        );
+    }
+    if count <= 4 {
+        let v3 = if count == 4 {
+            Value::from_i32(d3)
+        } else {
+            Value::EMPTY
+        };
+        return Some(vm.heap.alloc_inline_c2(
+            count as u32,
+            Value::from_i32(d0),
+            Value::from_i32(d1),
+            Value::from_i32(d2),
+            v3,
+            Some(proto),
+        ));
+    }
+    let elem_raw = vm.heap.alloc_sliced_i32_slot(id, lo, hi);
     Some(vm.heap.alloc_dense_array_cell_raw(elem_raw, Some(proto)))
 }
 
@@ -663,6 +829,7 @@ fn concat_inline_fast(
     other: Value,
     ls: PlainSource,
     rs: PlainSource,
+    proto: ObjectId,
 ) -> Value {
     let mut lbuf = [Value::EMPTY; 4];
     let mut rbuf = [Value::EMPTY; 4];
@@ -674,7 +841,8 @@ fn concat_inline_fast(
         PlainSource::Inline(id, len) => vm.heap.copy_inline_elements(id, len, &mut rbuf).len(),
         _ => 0,
     };
-    let (kind, total) = {
+    let mut small = [Value::EMPTY; 4];
+    let (kind_or_small, total) = {
         let left = match ls {
             PlainSource::Empty => SideData::Empty,
             PlainSource::Inline(..) => SideData::Inline(&lbuf[..llen]),
@@ -701,37 +869,36 @@ fn concat_inline_fast(
         if total > MAX_DENSE_ARRAY_LEN as usize {
             return Value::EMPTY;
         }
-        let kind = if total == 0 {
-            ElementsKind::Empty
-        } else if left_i32 && right_i32 {
-            let mut out = Vec::with_capacity(total);
-            extend_i32(left, &mut out);
-            extend_i32(right, &mut out);
-            if total <= 3 {
-                pack_i32_slice(&out)
-            } else {
-                ElementsKind::PackedI32(out)
-            }
-        } else if left_num && right_num {
-            let mut out = Vec::with_capacity(total);
-            extend_f64(left, &mut out);
-            extend_f64(right, &mut out);
-            ElementsKind::PackedF64(out)
+        if total <= 4 {
+            let n = copy_side_values(left, &mut small);
+            copy_side_values(right, &mut small[n..]);
+            (None, total)
         } else {
-            let mut out = Vec::with_capacity(total);
-            extend_values(left, &mut out);
-            extend_values(right, &mut out);
-            if total == 1 {
-                pack_value_slice(&out)
+            let kind = if left_i32 && right_i32 {
+                let mut out = Vec::with_capacity(total);
+                extend_i32(left, &mut out);
+                extend_i32(right, &mut out);
+                ElementsKind::PackedI32(out)
+            } else if left_num && right_num {
+                let mut out = Vec::with_capacity(total);
+                extend_f64(left, &mut out);
+                extend_f64(right, &mut out);
+                ElementsKind::PackedF64(out)
             } else {
+                let mut out = Vec::with_capacity(total);
+                extend_values(left, &mut out);
+                extend_values(right, &mut out);
                 ElementsKind::PackedValues(out)
-            }
-        };
-        (kind, total)
+            };
+            (Some(kind), total)
+        }
     };
     if vm.fuel != u64::MAX && vm.charge_work(total as u64).is_err() {
         return Value::EMPTY;
     }
+    let Some(kind) = kind_or_small else {
+        return alloc_inline_values(vm, proto, &small[..total]);
+    };
     if matches!(kind.as_dense(), Some(DenseView::Values(_))) {
         let base = vm.enter_roots();
         vm.root_temp(this);
@@ -764,7 +931,7 @@ pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
         rs
     };
     if matches!(ls, PlainSource::Inline(..)) || matches!(rs, PlainSource::Inline(..)) {
-        return concat_inline_fast(vm, this, other, ls, rs);
+        return concat_inline_fast(vm, this, other, ls, rs, proto);
     }
     let le = match ls {
         PlainSource::Arena(id) => Some(id),
@@ -780,7 +947,7 @@ pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
     {
         return out;
     }
-    concat_fast_other(vm, this, other, le, re)
+    concat_fast_other(vm, this, other, le, re, proto)
 }
 
 #[inline(never)]
@@ -790,31 +957,52 @@ fn concat_fast_other(
     other: Value,
     le: Option<ElementsId>,
     re: Option<ElementsId>,
+    proto: ObjectId,
 ) -> Value {
-    let lk = match le {
-        Some(id) => match vm.heap.elements.get(id) {
-            Some(kind) => kind,
-            None => return Value::EMPTY,
-        },
-        None => &EMPTY_ELEMENTS,
-    };
-    let rk = match re {
-        Some(id) => match vm.heap.elements.get(id) {
-            Some(kind) => kind,
-            None => return Value::EMPTY,
-        },
-        None => &EMPTY_ELEMENTS,
-    };
-    let len = u64::from(lk.len()) + u64::from(rk.len());
-    if len > u64::from(MAX_DENSE_ARRAY_LEN) {
-        return Value::EMPTY;
-    }
-    let Some(kind) = join_two_kinds(lk, rk, len as usize) else {
-        return Value::EMPTY;
+    let mut small = [Value::EMPTY; 4];
+    let (kind_or_small, len) = {
+        let lk = match le {
+            Some(id) => match vm.heap.elements.get(id) {
+                Some(kind) => kind,
+                None => return Value::EMPTY,
+            },
+            None => &EMPTY_ELEMENTS,
+        };
+        let rk = match re {
+            Some(id) => match vm.heap.elements.get(id) {
+                Some(kind) => kind,
+                None => return Value::EMPTY,
+            },
+            None => &EMPTY_ELEMENTS,
+        };
+        let len = u64::from(lk.len()) + u64::from(rk.len());
+        if len > u64::from(MAX_DENSE_ARRAY_LEN) {
+            return Value::EMPTY;
+        }
+        if len <= 4 {
+            let (Some(ld), Some(rd)) = (lk.as_dense(), rk.as_dense()) else {
+                return Value::EMPTY;
+            };
+            let Some(n) = copy_dense_values(ld, &mut small) else {
+                return Value::EMPTY;
+            };
+            if copy_dense_values(rd, &mut small[n..]).is_none() {
+                return Value::EMPTY;
+            }
+            (None, len)
+        } else {
+            let Some(kind) = join_two_kinds(lk, rk, len as usize) else {
+                return Value::EMPTY;
+            };
+            (Some(kind), len)
+        }
     };
     if vm.fuel != u64::MAX && vm.charge_work(len).is_err() {
         return Value::EMPTY;
     }
+    let Some(kind) = kind_or_small else {
+        return alloc_inline_values(vm, proto, &small[..len as usize]);
+    };
     if matches!(kind.as_dense(), Some(DenseView::Values(_))) {
         let base = vm.enter_roots();
         vm.root_temp(this);
@@ -861,7 +1049,8 @@ mod tests {
     use alloc::string::String;
 
     use crate::counters::{Event, total};
-    use crate::heap::ElementsKind;
+    use crate::heap::FLAG_INLINE_ELEMENTS;
+    use crate::value::Value;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -1083,82 +1272,103 @@ mod tests {
                  e = [1, 2, 3, 4]; e.length = 0;",
             )
             .expect("setup");
-        let s3 = engine
-            .eval_value("a.slice(1)")
-            .expect("s3")
-            .as_object()
-            .expect("obj");
-        let s3_id = engine.realm().vm.heap.elements_of(s3).expect("elems");
-        assert!(matches!(
-            engine.realm().vm.heap.elements.get(s3_id),
-            Some(ElementsKind::InlineI32 {
-                len: 3,
-                data: [2, 3, 4]
-            })
-        ));
-        let s1 = engine
-            .eval_value("a.slice(2, 3)")
-            .expect("s1")
-            .as_object()
-            .expect("obj");
-        let s1_id = engine.realm().vm.heap.elements_of(s1).expect("elems");
-        assert!(matches!(
-            engine.realm().vm.heap.elements.get(s1_id),
-            Some(ElementsKind::InlineI32 {
-                len: 1,
-                data: [3, 0, 0]
-            })
-        ));
-        let sv = engine
-            .eval_value("s.slice(1, 2)")
-            .expect("sv")
-            .as_object()
-            .expect("obj");
-        let sv_id = engine.realm().vm.heap.elements_of(sv).expect("elems");
-        assert!(matches!(
-            engine.realm().vm.heap.elements.get(sv_id),
-            Some(ElementsKind::InlineValue(_))
-        ));
-        let c3 = engine
-            .eval_value("[1, 2].concat([3])")
-            .expect("c3")
-            .as_object()
-            .expect("obj");
-        let c3_id = engine.realm().vm.heap.elements_of(c3).expect("elems");
-        assert!(matches!(
-            engine.realm().vm.heap.elements.get(c3_id),
-            Some(ElementsKind::InlineI32 {
-                len: 3,
-                data: [1, 2, 3]
-            })
-        ));
-        let cv = engine
-            .eval_value("['a'].concat([])")
-            .expect("cv")
-            .as_object()
-            .expect("obj");
-        let cv_id = engine.realm().vm.heap.elements_of(cv).expect("elems");
-        assert!(matches!(
-            engine.realm().vm.heap.elements.get(cv_id),
-            Some(ElementsKind::InlineValue(_))
-        ));
+        let assert_inline_i32 = |engine: &mut crate::Engine, expr: &str, expected: &[i32]| {
+            let id = engine
+                .eval_value(expr)
+                .expect(expr)
+                .as_object()
+                .expect("obj");
+            let heap = &engine.realm().vm.heap;
+            let header = heap.header(id);
+            assert_eq!(header.elements, None, "{expr}");
+            assert_ne!(header.flags & FLAG_INLINE_ELEMENTS, 0, "{expr}");
+            assert_eq!(header.aux_u32 as usize, expected.len(), "{expr}");
+            for (i, &n) in expected.iter().enumerate() {
+                assert_eq!(heap.inline_value(id, i as u8), Value::from_i32(n), "{expr}");
+            }
+        };
+        assert_inline_i32(&mut engine, "a.slice(1)", &[2, 3, 4]);
+        assert_inline_i32(&mut engine, "a.slice(2, 3)", &[3]);
+        assert_inline_i32(&mut engine, "[1, 2].concat([3])", &[1, 2, 3]);
+        for (expr, expected) in [("s.slice(1, 2)", "b"), ("['a'].concat([])", "a")] {
+            let id = engine
+                .eval_value(expr)
+                .expect(expr)
+                .as_object()
+                .expect("obj");
+            let heap = &engine.realm().vm.heap;
+            let header = heap.header(id);
+            assert_eq!(header.elements, None, "{expr}");
+            assert_ne!(header.flags & FLAG_INLINE_ELEMENTS, 0, "{expr}");
+            assert_eq!(header.aux_u32, 1, "{expr}");
+            let sid = heap.inline_value(id, 0).as_string().expect("inline string");
+            assert_eq!(heap.strings.to_rust_string_lossy(sid), expected, "{expr}");
+        }
         let ce = engine
             .eval_value("e.concat([])")
             .expect("ce")
             .as_object()
             .expect("obj");
-        assert_eq!(engine.realm().vm.heap.elements_of(ce), None);
+        let ce_header = engine.realm().vm.heap.header(ce);
+        assert_eq!(ce_header.elements, None);
+        assert_eq!(ce_header.flags & FLAG_INLINE_ELEMENTS, 0);
         if !cfg!(feature = "gc_zeal") {
             let before = total(Event::BuiltinCall);
             let sum = engine
                 .eval_script(
-                    "(function() { let n = 0; for (let i = 0; i < 20; i++) { \
+                    "(function() { let n = 0; const ints = [1, 2, 3, 4, 5], strs = ['x', 'y']; \
+                     for (let i = 0; i < 20; i++) { \
                      n += a.slice(1).length + a.concat(b).length + s.slice(1, 2).length \
-                          + [1, 2].concat([3]).length + ['a'].concat([]).length; \
+                          + [1, 2].concat([3]).length + ['a'].concat([]).length \
+                          + ints.concat(strs).length; \
                      } return n; })()",
                 )
                 .expect("loop");
-            assert_eq!(sum, "280");
+            assert_eq!(sum, "420");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
+    }
+
+    #[test]
+    fn mixed_kind_concat_shortcut_and_tiny_slice_inline() {
+        let source = r#"(function() {
+            const i5 = [1, 2, 3, 4, 5];
+            const s5 = ['a', 'b', 'c', 'd', 'e'];
+            const f5 = [1.5, 2.5, 3.5, 4.5, 5.5];
+            const r1 = i5.concat(['a', 'b']).join();
+            const r2 = s5.concat([1, 2]).join();
+            const r3 = i5.concat([1.5, 2.5]).join();
+            const r4 = f5.concat([1, 2]).join();
+            const r5 = f5.concat(['x']).join();
+            const r6 = s5.concat([1.5]).join();
+            Array.prototype[0] = 'P0';
+            const r7 = i5.concat([, 'a']).join();
+            delete Array.prototype[0];
+            return [r1, r2, r3, r4, r5, r6, r7].join('|');
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "1,2,3,4,5,a,b|a,b,c,d,e,1,2|1,2,3,4,5,1.5,2.5|\
+             1.5,2.5,3.5,4.5,5.5,1,2|1.5,2.5,3.5,4.5,5.5,x|a,b,c,d,e,1.5|1,2,3,4,5,P0,a"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script(
+                    "var i5 = [1, 2, 3, 4, 5], s5 = ['a', 'b', 'c', 'd', 'e'], \
+                     f5 = [1.5, 2.5, 3.5, 4.5, 5.5];",
+                )
+                .expect("setup");
+            let before = total(Event::BuiltinCall);
+            let sum = engine
+                .eval_script(
+                    "(function() { let n = 0; for (let i = 0; i < 20; i++) { \
+                     n += i5.concat(s5).length + s5.concat(i5).length \
+                          + i5.concat(f5).length + f5.concat(s5).length; \
+                     } return n; })()",
+                )
+                .expect("mixed loop");
+            assert_eq!(sum, "800");
             assert_eq!(total(Event::BuiltinCall) - before, 0);
         }
     }

@@ -425,6 +425,41 @@ impl RootedList {
     }
 
     fn extend_dense(&mut self, vm: &mut Vm, value: Value, len: u64) -> R<bool> {
+        if let Some(id) = value.as_object() {
+            let header = vm.heap.header(id);
+            if header.kind == ObjectKind::Array
+                && header.shape == ShapeId::DENSE_ARRAY
+                && header.elements.is_none()
+                && header.flags & FLAG_INLINE_ELEMENTS != 0
+                && u64::from(header.aux_u32) == len
+            {
+                let mut buf = [Value::EMPTY; 4];
+                let items = vm.heap.copy_inline_elements(id, header.aux_u32, &mut buf);
+                if items.iter().any(|v| v.is_empty()) {
+                    return Ok(false);
+                }
+                if let RootedStorage::Local(data) = &mut self.storage
+                    && !items.iter().any(|v| v.is_gc_managed())
+                {
+                    data.extend_from_slice(items);
+                    return Ok(true);
+                }
+                let dst_id = match self.storage {
+                    RootedStorage::Local(_) => self.spill_to_heap(vm, value)?,
+                    RootedStorage::Heap { elements, .. } => elements,
+                };
+                if let Some(mut kind) = vm.heap.elements.get_mut(dst_id)
+                    && let ElementsKind::PackedValues(data) = &mut *kind
+                {
+                    data.extend_from_slice(items);
+                    return Ok(true);
+                }
+                return Err(err(
+                    ErrorKind::InternalError,
+                    "rooted list lost its elements",
+                ));
+            }
+        }
         let Some((src_id, has_gc)) = dense_concat_info(vm, value, len) else {
             return Ok(false);
         };
@@ -821,6 +856,329 @@ fn flatten_into(
         }
     }
     Ok(())
+}
+
+#[inline(always)]
+fn push_flat_val(
+    v: Value,
+    out: &mut SmallVec<[Value; 16]>,
+    all_i32: &mut bool,
+    all_num: &mut bool,
+) -> bool {
+    if out.len() >= MAX_DENSE_ARRAY_LEN as usize {
+        return false;
+    }
+    if !v.is_i32() {
+        *all_i32 = false;
+        if !v.is_number() {
+            *all_num = false;
+        }
+    }
+    out.push(v);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_flat_inner_arena(
+    kind: &ElementsKind,
+    inner_clear: bool,
+    out: &mut SmallVec<[Value; 16]>,
+    all_i32: &mut bool,
+    all_num: &mut bool,
+    work: &mut u64,
+) -> bool {
+    match kind {
+        ElementsKind::Empty => true,
+        ElementsKind::PackedI32(d) => {
+            *work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+            if out.len() + d.len() > MAX_DENSE_ARRAY_LEN as usize {
+                return false;
+            }
+            out.extend(d.iter().map(|&n| Value::from_i32(n)));
+            true
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            let d = ElementsKind::inline_i32_slice(*len, data);
+            *work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+            if out.len() + d.len() > MAX_DENSE_ARRAY_LEN as usize {
+                return false;
+            }
+            out.extend(d.iter().map(|&n| Value::from_i32(n)));
+            true
+        }
+        ElementsKind::PackedF64(d) => {
+            *all_i32 = false;
+            *work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+            if out.len() + d.len() > MAX_DENSE_ARRAY_LEN as usize {
+                return false;
+            }
+            out.extend(d.iter().map(|&f| Value::from_f64(f)));
+            true
+        }
+        ElementsKind::InlineValue(v) => {
+            *work += 2 * ELEMENT_ACCESS_WORK;
+            if v.is_empty() {
+                inner_clear
+            } else {
+                push_flat_val(*v, out, all_i32, all_num)
+            }
+        }
+        ElementsKind::PackedValues(d) => {
+            *work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+            for &v in d {
+                if v.is_empty() {
+                    if !inner_clear {
+                        return false;
+                    }
+                    continue;
+                }
+                if !push_flat_val(v, out, all_i32, all_num) {
+                    return false;
+                }
+            }
+            true
+        }
+        ElementsKind::Sparse(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_flat_inner_array(
+    vm: &Vm,
+    inner_id: ObjectId,
+    proto: ObjectId,
+    inherits_clear: bool,
+    out: &mut SmallVec<[Value; 16]>,
+    all_i32: &mut bool,
+    all_num: &mut bool,
+    work: &mut u64,
+) -> bool {
+    let ih = vm.heap.header(inner_id);
+    if ih.shape != ShapeId::DENSE_ARRAY {
+        return false;
+    }
+    let inner_clear = inherits_clear && ih.proto == Some(proto);
+    if ih.flags & FLAG_INLINE_ELEMENTS != 0 {
+        let ilen = ih.aux_u32;
+        *work += u64::from(ilen) * 2 * ELEMENT_ACCESS_WORK;
+        for i in 0..ilen {
+            let v = vm.heap.inline_value(inner_id, i as u8);
+            if v.is_empty() {
+                if !inner_clear {
+                    return false;
+                }
+                continue;
+            }
+            if !push_flat_val(v, out, all_i32, all_num) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let Some(ie) = ih.elements else {
+        return true;
+    };
+    let Some(kind) = vm.heap.elements.get(ie) else {
+        return false;
+    };
+    push_flat_inner_arena(kind, inner_clear, out, all_i32, all_num, work)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_flat_element(
+    vm: &Vm,
+    elem: Value,
+    depth: u32,
+    proto: ObjectId,
+    inherits_clear: bool,
+    out: &mut SmallVec<[Value; 16]>,
+    all_i32: &mut bool,
+    all_num: &mut bool,
+    work: &mut u64,
+) -> bool {
+    if elem.is_empty() {
+        return inherits_clear;
+    }
+    if depth == 1
+        && let Some(inner_id) = elem.as_object()
+    {
+        let kind = vm.heap.kind_of(inner_id);
+        if matches!(kind, ObjectKind::Proxy | ObjectKind::Host) {
+            return false;
+        }
+        if kind == ObjectKind::Array {
+            return push_flat_inner_array(
+                vm,
+                inner_id,
+                proto,
+                inherits_clear,
+                out,
+                all_i32,
+                all_num,
+                work,
+            );
+        }
+    }
+    push_flat_val(elem, out, all_i32, all_num)
+}
+
+/// Direct shortcut for dense `Array.prototype.flat` at depth 0 or 1 with default species.
+/// Reads inline and arena inner arrays without pushing `FlatFrame`s or calling property lookups.
+#[inline(never)]
+pub(crate) fn flat_fast(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some(&this) = vm.regs.get(window + 1) else {
+        return Value::EMPTY;
+    };
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some(proto) = vm.intrinsics.array_proto else {
+        return Value::EMPTY;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != Some(proto)
+        || !array_species_is_default(vm)
+    {
+        return Value::EMPTY;
+    }
+    let depth = if argc == 0 {
+        1
+    } else {
+        let Some(&arg0) = vm.regs.get(window + 2) else {
+            return Value::EMPTY;
+        };
+        if arg0.is_undefined() {
+            1
+        } else if let Some(n) = arg0.as_i32() {
+            if n <= 0 {
+                0
+            } else if n == 1 {
+                1
+            } else {
+                return Value::EMPTY;
+            }
+        } else {
+            return Value::EMPTY;
+        }
+    };
+    let inherits_clear = crate::vm::inherits_no_index(vm, Some(proto));
+    let mut out: SmallVec<[Value; 16]> = SmallVec::new();
+    let mut all_i32 = true;
+    let mut all_num = true;
+    let mut work = 0u64;
+    if header.flags & FLAG_INLINE_ELEMENTS != 0 {
+        let olen = header.aux_u32;
+        work += u64::from(olen) * 2 * ELEMENT_ACCESS_WORK;
+        for i in 0..olen {
+            let elem = vm.heap.inline_value(id, i as u8);
+            if !push_flat_element(
+                vm,
+                elem,
+                depth,
+                proto,
+                inherits_clear,
+                &mut out,
+                &mut all_i32,
+                &mut all_num,
+                &mut work,
+            ) {
+                return Value::EMPTY;
+            }
+        }
+    } else if let Some(oe) = header.elements {
+        let Some(kind) = vm.heap.elements.get(oe) else {
+            return Value::EMPTY;
+        };
+        match kind {
+            ElementsKind::Empty => {}
+            ElementsKind::PackedI32(d) => {
+                work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+                if out.len() + d.len() > MAX_DENSE_ARRAY_LEN as usize {
+                    return Value::EMPTY;
+                }
+                out.extend(d.iter().map(|&n| Value::from_i32(n)));
+            }
+            ElementsKind::InlineI32 { len, data } => {
+                let d = ElementsKind::inline_i32_slice(*len, data);
+                work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+                if out.len() + d.len() > MAX_DENSE_ARRAY_LEN as usize {
+                    return Value::EMPTY;
+                }
+                out.extend(d.iter().map(|&n| Value::from_i32(n)));
+            }
+            ElementsKind::PackedF64(d) => {
+                all_i32 = false;
+                work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+                if out.len() + d.len() > MAX_DENSE_ARRAY_LEN as usize {
+                    return Value::EMPTY;
+                }
+                out.extend(d.iter().map(|&f| Value::from_f64(f)));
+            }
+            ElementsKind::InlineValue(v) => {
+                work += 2 * ELEMENT_ACCESS_WORK;
+                if !push_flat_element(
+                    vm,
+                    *v,
+                    depth,
+                    proto,
+                    inherits_clear,
+                    &mut out,
+                    &mut all_i32,
+                    &mut all_num,
+                    &mut work,
+                ) {
+                    return Value::EMPTY;
+                }
+            }
+            ElementsKind::PackedValues(d) => {
+                work += (d.len() as u64) * 2 * ELEMENT_ACCESS_WORK;
+                for &v in d {
+                    if !push_flat_element(
+                        vm,
+                        v,
+                        depth,
+                        proto,
+                        inherits_clear,
+                        &mut out,
+                        &mut all_i32,
+                        &mut all_num,
+                        &mut work,
+                    ) {
+                        return Value::EMPTY;
+                    }
+                }
+            }
+            ElementsKind::Sparse(_) => return Value::EMPTY,
+        }
+    }
+    if vm.fuel != u64::MAX && !vm.try_charge_work(work.min(u64::from(u32::MAX)) as u32) {
+        return Value::EMPTY;
+    }
+    if out.len() <= 4 {
+        return super::concat::alloc_inline_values(vm, proto, &out);
+    }
+    if all_i32 {
+        let ints = out.iter().map(|v| v.as_i32_unchecked()).collect();
+        return crate::vm::new_array(vm, ElementsKind::PackedI32(ints));
+    }
+    if all_num {
+        let floats = out.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
+        return crate::vm::new_array(vm, ElementsKind::PackedF64(floats));
+    }
+    if out.iter().any(|v| v.is_gc_managed()) {
+        let base = vm.enter_roots();
+        for &v in &out {
+            if v.is_gc_managed() {
+                vm.root_temp(v);
+            }
+        }
+        let result = crate::vm::new_array(vm, ElementsKind::PackedValues(out.into_vec()));
+        vm.exit_roots(base);
+        return result;
+    }
+    crate::vm::new_array(vm, ElementsKind::PackedValues(out.into_vec()))
 }
 
 fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {

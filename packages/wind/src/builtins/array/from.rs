@@ -553,6 +553,21 @@ fn from_array_like(
         Ok(())
     })?;
     set_length(vm, host, target, len)?;
+    if this.as_object() == vm.intrinsics.array_ctor
+        && let Some(id) = target.as_object()
+    {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && header.flags & FLAG_SHARED_ELEMENTS == 0
+            && let Some(elements) = header.elements
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && let ElementsKind::PackedValues(values) = &mut *kind
+        {
+            let owned = core::mem::take(values);
+            *kind = crate::builtins::elements_from_owned(owned);
+        }
+    }
     Ok(target)
 }
 

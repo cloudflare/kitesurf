@@ -28,20 +28,10 @@ use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
 use super::index_key;
 
-/// Returns the dense elements of a plain array, or of an unmapped `arguments` object, whose own
-/// data `length` matches the count in that storage. Nothing else can be read element by element
-/// without the property protocol.
-#[inline(always)]
-pub(super) fn slice_source_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
-    if let Some(elements) = super::concat::plain_array_elements(vm, value) {
-        return Some(elements);
-    }
-    slice_source_elements_other(vm, value)
-}
-
-#[cold]
+/// Returns the dense elements of an unmapped `arguments` object whose own data `length`
+/// matches the count in that storage, so `slice` can read it without the property protocol.
 #[inline(never)]
-fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
+pub(super) fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
@@ -53,6 +43,11 @@ fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsI
     let len = header
         .elements
         .map_or(0, |elements| vm.heap.elements.len(elements));
+    if Some(header.shape) == vm.intrinsics.unmapped_arguments_shape {
+        return (len <= i32::MAX as u32
+            && vm.heap.inline_value(id, 0).as_i32() == Some(len as i32))
+        .then_some(header.elements);
+    }
     let entry = own_entry(vm, id, Atom::LENGTH)?;
     if entry.flags.is_accessor()
         || len > i32::MAX as u32

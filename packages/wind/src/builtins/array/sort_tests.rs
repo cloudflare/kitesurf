@@ -71,12 +71,12 @@ fn packed_values_numeric_sort_preserves_storage_and_representations() {
     engine
         .eval_script(
             "var fmt = (v) => Object.is(v, -0) ? '-0' : String(v); \
-             var fromInts = Array.from({ length: 32 }, \
-                 ((_, i) => (i * 7) % 31).bind(null)); \
-             var fromMixed = Array.from({ length: 8 }, \
-                 ((_, i) => i === 0 ? 3 : i === 1 ? 1.5 : i === 2 ? -2 : \
-                     i === 3 ? 0.5 : i === 4 ? 2147483647 : \
-                     i === 5 ? -2147483648 : i === 6 ? -0 : 0).bind(null)); \
+             var fromInts = new Array(32); \
+             for (var i = 0; i < 32; i++) fromInts[i] = (i * 7) % 31; \
+             var fromMixed = new Array(8); \
+             fromMixed[0] = 3; fromMixed[1] = 1.5; fromMixed[2] = -2; \
+             fromMixed[3] = 0.5; fromMixed[4] = 2147483647; fromMixed[5] = -2147483648; \
+             fromMixed[6] = -0; fromMixed[7] = 0; \
              var newArr = new Array(5); \
              newArr[0] = 4; newArr[1] = 1.5; newArr[2] = -0; \
              newArr[3] = 0; newArr[4] = -3; \
@@ -353,18 +353,16 @@ fn packed_values_numeric_sort_charges_fuel_and_leaves_untouched_on_exhaustion() 
     let mut engine = Engine::new().expect("engine");
     engine
         .eval_script(
-            "var big = Array.from({ length: 200 }, \
-                 ((_, i) => (i * 73) % 200).bind(null)); \
-             var bigFail = Array.from({ length: 200 }, \
-                 ((_, i) => (i * 73) % 200).bind(null)); \
-             var mixed = Array.from({ length: 200 }, \
-                 ((_, i) => i === 0 ? 0.5 : (i * 73) % 200).bind(null)); \
-             var mixedFail = Array.from({ length: 200 }, \
-                 ((_, i) => i === 0 ? 0.5 : (i * 73) % 200).bind(null)); \
-             var nanArr = Array.from({ length: 4 }, \
-                 ((_, i) => [3, NaN, 1, 2][i]).bind(null)); \
-             var strArr = Array.from({ length: 4 }, \
-                 ((_, i) => [3, '1', 2, 0][i]).bind(null)); \
+            "var big = new Array(200), bigFail = new Array(200), \
+                 mixed = new Array(200), mixedFail = new Array(200); \
+             for (var i = 0; i < 200; i++) { \
+                 var v = (i * 73) % 200; \
+                 big[i] = v; bigFail[i] = v; \
+                 mixed[i] = i === 0 ? 0.5 : v; mixedFail[i] = i === 0 ? 0.5 : v; \
+             } \
+             var nanArr = new Array(4), strArr = new Array(4); \
+             nanArr[0] = 3; nanArr[1] = NaN; nanArr[2] = 1; nanArr[3] = 2; \
+             strArr[0] = 3; strArr[1] = '1'; strArr[2] = 2; strArr[3] = 0; \
              var cmpAsc = (a, b) => a - b; \
              var nanCmp = (a, b) => a - b; 0",
         )

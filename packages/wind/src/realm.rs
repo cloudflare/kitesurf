@@ -102,6 +102,7 @@ pub struct Intrinsics {
     pub array_iterator: IteratorIds,
     /// The shape of an array iterator that has only its three hidden fields.
     pub array_iterator_shape: Option<crate::value::ShapeId>,
+    pub unmapped_arguments_shape: Option<crate::value::ShapeId>,
     pub map_proto: Option<ObjectId>,
     pub set_proto: Option<ObjectId>,
     pub weak_map_proto: Option<ObjectId>,
@@ -260,6 +261,7 @@ impl Intrinsics {
             array_values,
             array_iterator,
             array_iterator_shape: _,
+            unmapped_arguments_shape: _,
             map_proto,
             set_proto,
             weak_map_proto,

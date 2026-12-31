@@ -285,9 +285,60 @@ pub(crate) fn create(
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ArgumentsObject);
     let argc = usize::from(frame.argc());
+    let mapped_needed =
+        payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0;
+    let restricted = frame.has_flag(FRAME_IS_STRICT) || payload & RESTRICTED_CALLEE != 0;
+    if !mapped_needed && !restricted && argc <= 8 {
+        let start = base.saturating_add(1);
+        let end = start.saturating_add(argc).min(vm.regs.len());
+        #[cfg(not(feature = "gc_zeal"))]
+        if let Some(shape) = vm.intrinsics.unmapped_arguments_shape {
+            let src = vm.regs.get(start..end).unwrap_or(&[]);
+            let elem_raw = if src.is_empty() {
+                0
+            } else if src.len() <= 3 && src.iter().all(|v| v.is_i32()) {
+                let d0 = src[0].as_i32_unchecked();
+                let d1 = src.get(1).map_or(0, |v| v.as_i32_unchecked());
+                let d2 = src.get(2).map_or(0, |v| v.as_i32_unchecked());
+                vm.heap.alloc_inline_i32_slot(src.len() as u8, d0, d1, d2)
+            } else {
+                let mut stack = [Value::UNDEFINED; 8];
+                let count = src.len();
+                stack[..count].copy_from_slice(src);
+                pack_arguments_elements(vm, &stack[..count])
+                    .map_or(0, crate::value::ElementsId::raw)
+            };
+            let array_iter = vm
+                .intrinsics
+                .array_values
+                .map_or(Value::UNDEFINED, Value::from_object);
+            return Ok(vm.heap.alloc_unmapped_arguments_cell(
+                shape,
+                vm.intrinsics.object_proto,
+                elem_raw,
+                Value::from_i32(argc as i32),
+                Value::from_object(frame.closure()),
+                array_iter,
+            ));
+        }
+        let mut stack = [Value::UNDEFINED; 8];
+        let src = vm.regs.get(start..end).unwrap_or(&[]);
+        let count = src.len();
+        stack[..count].copy_from_slice(src);
+        let slice = &stack[..count];
+        let root = vm.enter_roots();
+        for &value in slice {
+            if value.is_gc_managed() {
+                vm.root_temp(value);
+            }
+        }
+        let result = build_unmapped(vm, frame, slice);
+        vm.exit_roots(root);
+        return result;
+    }
     let (mut values, root) = rooted_values(vm, base, argc);
     let mut mapping: Vec<Option<UpvalId>> = Vec::new();
-    if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
+    if mapped_needed {
         let const_index = (payload >> 1) as usize;
         let map_text = vm
             .chunk_body(frame.chunk())
@@ -314,10 +365,83 @@ pub(crate) fn create(
             mapping = slots;
         }
     }
-    let restricted = frame.has_flag(FRAME_IS_STRICT) || payload & RESTRICTED_CALLEE != 0;
     let result = build(vm, host, frame, values, mapping, restricted);
     vm.exit_roots(root);
     result
+}
+
+/// Packs unmapped argument values into compact element storage when possible.
+/// Avoids heap Vec allocations for small integer and single-value argument lists.
+fn pack_arguments_elements(vm: &mut Vm, values: &[Value]) -> Option<crate::value::ElementsId> {
+    if values.is_empty() {
+        return None;
+    }
+    let kind = if values.len() <= 3 && values.iter().all(|v| v.is_i32()) {
+        let mut data = [0i32; 3];
+        for (slot, v) in data.iter_mut().zip(values) {
+            *slot = v.as_i32_unchecked();
+        }
+        ElementsKind::InlineI32 {
+            len: values.len() as u8,
+            data,
+        }
+    } else if values.len() == 1 && !values[0].is_empty() {
+        ElementsKind::InlineValue(values[0])
+    } else if values.iter().all(|v| v.is_i32()) {
+        let ints = values.iter().map(|v| v.as_i32_unchecked()).collect();
+        ElementsKind::PackedI32(ints)
+    } else {
+        ElementsKind::PackedValues(values.to_vec())
+    };
+    Some(vm.heap.alloc_elements(kind))
+}
+
+/// Builds an unmapped arguments object using the cached realm shape when available.
+/// Attaches elements after object allocation so gc_zeal never sweeps unattached storage.
+fn build_unmapped(vm: &mut Vm, frame: CallFrame, values: &[Value]) -> Result<Value, JsError> {
+    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+    let array_iter = vm
+        .intrinsics
+        .array_values
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let length = Value::from_i32(frame.argc() as i32);
+    let callee = Value::from_object(frame.closure());
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = vm.intrinsics.object_proto;
+    let id = if let Some(shape) = vm.intrinsics.unmapped_arguments_shape {
+        header.shape = shape;
+        let id = vm.rooted_alloc_object(SlabClass::Class2, header);
+        vm.heap.set_inline_value(id, 0, length);
+        vm.heap.set_inline_value(id, 1, callee);
+        vm.heap.set_inline_value(id, 2, array_iter);
+        id
+    } else {
+        let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+        let properties = [
+            (Atom::LENGTH, length),
+            (Atom::CALLEE, callee),
+            (iter_atom, array_iter),
+        ];
+        let id = object_with(vm, SlabClass::Class2, header, hidden, properties);
+        let shape = vm.heap.header(id).shape;
+        if shape != ShapeId::DICT
+            && vm
+                .heap
+                .shapes
+                .shape(shape)
+                .is_some_and(|s| s.prop_count() == 3)
+        {
+            vm.intrinsics.unmapped_arguments_shape = Some(shape);
+        }
+        id
+    };
+    if !values.is_empty() {
+        let elements = pack_arguments_elements(vm, values);
+        let mut h = vm.heap.header(id);
+        h.elements = elements;
+        vm.heap.set_header(id, &h);
+    }
+    Ok(Value::from_object(id))
 }
 
 /// Builds the arguments object from rooted register values and parameter mappings.
@@ -329,6 +453,11 @@ fn build(
     mapping: Vec<Option<UpvalId>>,
     restricted: bool,
 ) -> Result<Value, JsError> {
+    // Only the other two kinds need a dictionary: the strict one has an accessor, and the
+    // mapped one keeps attributes per index.
+    if !restricted && mapping.is_empty() {
+        return build_unmapped(vm, frame, &values);
+    }
     let argc = usize::from(frame.argc());
     let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     let array_iter = vm
@@ -343,17 +472,6 @@ fn build(
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.elements = elements;
     header.proto = vm.intrinsics.object_proto;
-    // Only the other two kinds need a dictionary: the strict one has an accessor, and the
-    // mapped one keeps attributes per index.
-    if !restricted && mapping.is_empty() {
-        let properties = [
-            (Atom::LENGTH, length),
-            (Atom::CALLEE, callee),
-            (iter_atom, array_iter),
-        ];
-        let id = object_with(vm, SlabClass::Class2, header, hidden, properties);
-        return Ok(Value::from_object(id));
-    }
     let mut dict = DictObject::new();
     dict.insert(Atom::LENGTH, hidden, length, Value::UNDEFINED);
     if restricted {
@@ -552,5 +670,86 @@ mod tests {
              })(1, 2)",
             "true,12",
         );
+    }
+
+    #[test]
+    fn unmapped_arguments_cached_shape_and_slice_fast_path() {
+        check(
+            "(() => {
+                function take() { return Array.prototype.slice.call(arguments, 1); }
+                function mutLen() {
+                    arguments.length = 1;
+                    return Array.prototype.slice.call(arguments, 0).join();
+                }
+                function accLen() {
+                    Object.defineProperty(arguments, 'length', { get: () => 2 });
+                    return Array.prototype.slice.call(arguments, 0).join();
+                }
+                function delLen() {
+                    delete arguments.length;
+                    return Array.prototype.slice.call(arguments, 0).length;
+                }
+                function mapped(a) {
+                    a = 9;
+                    return Array.prototype.slice.call(arguments, 0).join();
+                }
+                function strictTake() {
+                    'use strict';
+                    return Array.prototype.slice.call(arguments, 1).join();
+                }
+                return [
+                    take().length,
+                    take(1).length,
+                    take(1, 2).join(),
+                    take(1, 2, 3).join(),
+                    take(1, 2, 3, 4).join(),
+                    take(1, 2, 3, 4, 5, 6, 7, 8).join(),
+                    take(1, 2, 3, 4, 5, 6, 7, 8, 9).join(),
+                    take(1.5, 'a', { k: 2 }).map((v) => typeof v === 'object' ? v.k : v).join(),
+                    mutLen(10, 20, 30),
+                    accLen(10, 20, 30),
+                    delLen(10, 20),
+                    mapped(1, 2),
+                    strictTake(1, 2, 3),
+                ].join('|');
+            })()",
+            "0|0|2|2,3|2,3,4|2,3,4,5,6,7,8|2,3,4,5,6,7,8,9|a,2|10|10,20|0|9,2|2,3",
+        );
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("function take() { return Array.prototype.slice.call(arguments, 1); }")
+            .expect("setup");
+        let sliced = engine
+            .eval_value("take(1, 2, 3)")
+            .expect("sliced")
+            .as_object()
+            .expect("obj");
+        let header = engine.realm().vm.heap.header(sliced);
+        assert_eq!(header.elements, None);
+        assert_ne!(header.flags & crate::heap::FLAG_INLINE_ELEMENTS, 0);
+        assert_eq!(header.aux_u32, 2);
+
+        engine
+            .eval_script(
+                "var held = take('drop', { tag: 'a' }, 'str', { tag: 'b' }); \
+                 var heldMany = take(0, { t: 1 }, { t: 2 }, { t: 3 }, { t: 4 }, { t: 5 });",
+            )
+            .expect("gc setup");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "held.map(v => typeof v === 'object' ? v.tag : v).join() + '|' + \
+                     heldMany.map(v => v.t).join()"
+                )
+                .expect("gc check"),
+            "a,str,b|1,2,3,4,5"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
     }
 }

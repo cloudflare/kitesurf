@@ -524,3 +524,138 @@ fn flat_map_species_define_trap_collection_keeps_values() {
     })()";
     assert_eq!(eval(source), "64");
 }
+
+#[test]
+fn array_flat_and_flat_map_fast_paths_gc_and_zero_calls() {
+    let source = r#"(function() {
+        const nested = [[1, 2], [3, 4, 5], [], [6]];
+        const fDef = nested.flat().join();
+        const f0 = nested.flat(0).length;
+        const f1 = nested.flat(1).join();
+        const f2 = [1, [2, [3, [4]]]].flat(2).join();
+        const fInf = [1, [2, [3, [4]]]].flat(Infinity).join();
+        const fNeg = nested.flat(-1).length;
+        const fUndef = nested.flat(undefined).join();
+        const tiny = [0, 1, 2, 4, 8, 16].map((n) => {
+            const arr = [];
+            for (let i = 0; i < n; i++) arr.push([i]);
+            return arr.flat().length;
+        }).join(',');
+        const mixed = [[1, 2], 'a', { x: 1 }, [3.5, true]].flat().map((v) =>
+            typeof v === 'object' ? v.x : v
+        ).join();
+        const holesClean = [[1, , 2], , [3]].flat().join();
+        Array.prototype[0] = 'P0';
+        const holesProto = [[, 2], [3]].flat().join();
+        delete Array.prototype[0];
+        const proxInner = [new Proxy([7, 8], {})].flat().join();
+        const rev = Proxy.revocable([1], {});
+        rev.revoke();
+        let revFlatErr = '';
+        try { [rev.proxy].flat(); } catch (e) { revFlatErr = e.name; }
+        const cyc = []; cyc[0] = cyc;
+        const cycRes = cyc.flat(1)[0] === cyc;
+        class Sub extends Array {}
+        const sp = [[1, 2], [3]];
+        sp.constructor = { [Symbol.species]: Sub };
+        const fSpecies = sp.flat() instanceof Sub;
+        const origFlat = Array.prototype.flat;
+        Array.prototype.flat = function() { return 'patched-f'; };
+        const fPatched = nested.flat();
+        Array.prototype.flat = origFlat;
+
+        const fmInl = nested.flatMap((x) => x).join();
+        const arenaSrc = [[1, 2], [3, 4], [5], [6, 7], [8]];
+        const fmArena = arenaSrc.flatMap((x) => x).join();
+        const fmMix = [0, 1, 2, 3, 4].flatMap((i) =>
+            i === 0 ? [1, 2] : i === 1 ? [] : i === 2 ? 's' : i === 3 ? { k: 9 } : [10, 11, 12, 13, 14]
+        ).map((v) => typeof v === 'object' ? v.k : v).join();
+        const fmHoleClean = [0, 1].flatMap((i) => i === 0 ? [1, , 2] : [3]).join();
+        Array.prototype[1] = 'P1';
+        const fmHoleProto = [0].flatMap(() => [1, , 2]).join();
+        delete Array.prototype[1];
+        const fmProx = [0].flatMap(() => new Proxy([4, 5], {})).join();
+        let revFmErr = '';
+        try { [0].flatMap(() => rev.proxy); } catch (e) { revFmErr = e.name; }
+        let throwFm = '';
+        try {
+            [1, 2, 3].flatMap((x) => { if (x === 2) throw new RangeError('boom'); return [x]; });
+        } catch (e) { throwFm = e.name; }
+        const mut = [1, 2, 3, 4, 5];
+        const fmMut = mut.flatMap((x, i, arr) => { if (i === 1) arr.length = 2; return [x]; }).join();
+        const fmThis = [1, 2].flatMap(function(x) { return [x + this.b]; }, { b: 10 }).join();
+        const fmSp = [1, 2];
+        fmSp.constructor = { [Symbol.species]: Sub };
+        const fmSpecies = fmSp.flatMap((x) => [x]) instanceof Sub;
+        const origFm = Array.prototype.flatMap;
+        Array.prototype.flatMap = function() { return 'patched-fm'; };
+        const fmPatched = nested.flatMap((x) => x);
+        Array.prototype.flatMap = origFm;
+        return [
+            fDef, f0, f1, f2, fInf, fNeg, fUndef, tiny, mixed,
+            holesClean, holesProto, proxInner, revFlatErr, cycRes, fSpecies, fPatched,
+            fmInl, fmArena, fmMix, fmHoleClean, fmHoleProto, fmProx, revFmErr,
+            throwFm, fmMut, fmThis, fmSpecies, fmPatched,
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "1,2,3,4,5,6|4|1,2,3,4,5,6|1,2,3,4|1,2,3,4|4|1,2,3,4,5,6|0,1,2,4,8,16|\
+         1,2,a,1,3.5,true|1,2,3|P0,2,3|7,8|TypeError|true|true|patched-f|\
+         1,2,3,4,5,6|1,2,3,4,5,6,7,8|1,2,s,9,10,11,12,13,14|1,2,3|1,P1,2|4,5|TypeError|\
+         RangeError|1,2|11,12|true|patched-fm"
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var gFlat = [[{ a: 1 }, 'x'], [{ a: 2 }, 'y']].flat(); \
+             var gFm = [1, 2, 3, 4, 5].flatMap((i) => [{ a: i }, 's' + i]);",
+        )
+        .expect("gc setup");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                "gFlat.map(v => typeof v === 'object' ? v.a : v).join() + '|' + \
+                 gFm.map(v => typeof v === 'object' ? v.a : v).join()"
+            )
+            .expect("gc check"),
+        "1,x,2,y|1,s1,2,s2,3,s3,4,s4,5,s5"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+
+    engine
+        .eval_script(
+            "var bigNested = []; for (var i = 0; i < 400; i++) bigNested.push([i, i + 1]);",
+        )
+        .expect("fuel setup");
+    engine.realm_mut().vm.reset_fuel(1);
+    let err = engine.eval_script("bigNested.flat()").unwrap_err();
+    assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+    assert_eq!(engine.realm().vm.fuel, 0);
+
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var nested = [[1, 2], [3, 4, 5], [], [6]]; const id = (x) => x;")
+            .expect("loop setup");
+        let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+        let sum = engine
+            .eval_script(
+                "(function() { let s = 0; for (let i = 0; i < 30; i++) { \
+                 s += nested.flat().length + nested.flatMap(id).length; \
+                 } return s; })()",
+            )
+            .expect("loop");
+        assert_eq!(sum, "360");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+}

@@ -91,6 +91,68 @@ impl Heap {
         self.allocs_since_gc[idx] = self.allocs_since_gc[idx].saturating_add(1);
         Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
     }
+    /// Allocates a `Class2` unmapped arguments object with its cached shape and 3 inline slots.
+    /// Avoids full `ObjHeader` encoding and write-barrier traffic on brand-new young cells.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_unmapped_arguments_cell(
+        &mut self,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        elem_raw: u32,
+        length: Value,
+        callee: Value,
+        array_iter: Value,
+    ) -> Value {
+        let idx = SlabClass::Class2.index();
+        let head = self.free_heads[idx];
+        let start = head as usize;
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE)
+            | (u64::from(ObjectKind::Ordinary.as_u8()) << 16)
+            | (u64::from(SlabClass::Class2.inline_slots()) << 24);
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1, g2, g3]) = self.cells.get_mut(start..start + 4)
+        {
+            self.free_heads[idx] = g0[0] as u32;
+            *g0 = [word0, u64::from(elem_raw)];
+            *g1 = [0, word3];
+            *g2 = [length.0, callee.0];
+            *g3 = [array_iter.0, Value::EMPTY.0];
+            self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[idx] = self.allocs_since_gc[idx].saturating_add(1);
+            return Value::from_object(id);
+        }
+        self.alloc_unmapped_arguments_slow(word0, elem_raw, word3, length, callee, array_iter)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_unmapped_arguments_slow(
+        &mut self,
+        word0: u64,
+        elem_raw: u32,
+        word3: u64,
+        length: Value,
+        callee: Value,
+        array_iter: Value,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class2);
+        let start = granule as usize;
+        self.cells[start] = [word0, u64::from(elem_raw)];
+        self.cells[start + 1] = [0, word3];
+        self.cells[start + 2] = [length.0, callee.0];
+        self.cells[start + 3] = [array_iter.0, Value::EMPTY.0];
+        let idx = SlabClass::Class2.index();
+        self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[idx] = self.allocs_since_gc[idx].saturating_add(1);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
     #[inline(always)]
     pub(crate) fn alloc_inline_c1(
         &mut self,

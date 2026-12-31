@@ -392,6 +392,39 @@ impl super::Heap {
         self.elements.spares.take_match_buf(needed)
     }
 
+    /// Allocates an empty dense array backed by a pre-sized `PackedValues` buffer.
+    /// Avoids `InlineValue` promotion and early reallocations in `filter` and `flatMap`.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_growable_array(&mut self, hint: usize, proto: Option<ObjectId>) -> Value {
+        let buf = self.elements.spares.take_match_buf(hint);
+        let elem_raw = self.alloc_packed_values_slot(buf);
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        self.alloc_dense_array_cell_raw(elem_raw, proto)
+    }
+
+    /// Attaches a `PackedI32` element buffer initialized from `slice` to an empty array.
+    /// Keeps integer `flatMap` results packed without boxing or `InlineValue` churn.
+    #[inline(always)]
+    pub(crate) fn attach_i32_elements(&mut self, id: ObjectId, slice: &[i32]) {
+        #[cfg(not(feature = "gc_zeal"))]
+        let elements = {
+            let out = self.elements.spares.take_i32_slice(slice);
+            let raw = self.alloc_packed_i32_slot(out);
+            if self.elements.slots.has_grown() {
+                self.ask_for_look();
+            }
+            ElementsId::from_raw(raw)
+        };
+        #[cfg(feature = "gc_zeal")]
+        let elements = Some(self.alloc_elements(ElementsKind::PackedI32(slice.to_vec())));
+        let mut header = self.header(id);
+        header.elements = elements;
+        self.set_header(id, &header);
+    }
+
     /// Allocates a `Class2` match array and its `PackedValues` elements slot in one step.
     /// Callers guarantee `shape` is the 3-slot match shape and `gc_zeal` is disabled.
     #[cfg(not(feature = "gc_zeal"))]

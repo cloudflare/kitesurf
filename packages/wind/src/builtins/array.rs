@@ -16,7 +16,8 @@ mod ops;
 use alloc::format;
 use alloc::boxed::Box;
 
-pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys};
+pub(crate) use extra::flat_fast;
+pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys, splice_fast};
 mod sort_host;
 #[cfg(test)]
 mod callback_tests;

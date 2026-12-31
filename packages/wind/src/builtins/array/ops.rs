@@ -177,6 +177,321 @@ pub(super) fn append_join_element(
     Ok(())
 }
 
+enum EqualSpliceOutcome {
+    Small([Value; 4], usize),
+    Kind(ElementsKind),
+    Bail,
+    Fallback,
+}
+
+fn splice_equal_in_place(
+    vm: &mut Vm,
+    elements: ElementsId,
+    begin: usize,
+    end: usize,
+    delete_count: u32,
+    items: &[Value],
+) -> EqualSpliceOutcome {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+        return EqualSpliceOutcome::Bail;
+    };
+    match &mut *kind {
+        ElementsKind::PackedI32(data) if items.iter().all(|v| v.is_i32()) => {
+            let del = if delete_count <= 4 {
+                let mut buf = [Value::EMPTY; 4];
+                for (slot, &n) in buf.iter_mut().zip(&data[begin..end]) {
+                    *slot = Value::from_i32(n);
+                }
+                EqualSpliceOutcome::Small(buf, delete_count as usize)
+            } else {
+                EqualSpliceOutcome::Kind(ElementsKind::PackedI32(data[begin..end].to_vec()))
+            };
+            for (slot, &v) in data[begin..end].iter_mut().zip(items) {
+                *slot = v.as_i32_unchecked();
+            }
+            del
+        }
+        ElementsKind::PackedValues(data) => {
+            if data[begin..end].iter().any(|v| v.is_empty()) {
+                return EqualSpliceOutcome::Bail;
+            }
+            let del = if delete_count <= 4 {
+                let mut buf = [Value::EMPTY; 4];
+                buf[..delete_count as usize].copy_from_slice(&data[begin..end]);
+                EqualSpliceOutcome::Small(buf, delete_count as usize)
+            } else {
+                EqualSpliceOutcome::Kind(array_ops::kind_from_values(&data[begin..end]))
+            };
+            data[begin..end].copy_from_slice(items);
+            del
+        }
+        _ => EqualSpliceOutcome::Fallback,
+    }
+}
+
+#[inline(always)]
+fn splice_one_i32_fast(vm: &mut Vm, id: ObjectId, proto: ObjectId, window: usize) -> Option<Value> {
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let flag_mask = FLAG_EXTENSIBLE
+        | FLAG_FROZEN
+        | FLAG_SEALED
+        | FLAG_SHARED_ELEMENTS
+        | FLAG_IS_PROTO
+        | FLAG_INLINE_ELEMENTS;
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64
+        || word0 as u32 != ShapeId::DENSE_ARRAY.0
+        || (word0 >> 32) as u32 != proto.raw()
+        || (word3 as u16) & flag_mask != FLAG_EXTENSIBLE
+        || !array_species_is_default(vm)
+    {
+        return None;
+    }
+    let elements = ElementsId::from_raw(word1 as u32)?;
+    let &[arg0, arg1, item0] = vm.regs.get(window + 2..window + 5)? else {
+        return None;
+    };
+    if arg1.as_i32() != Some(1) || !item0.is_i32() {
+        return None;
+    }
+    let start_raw = if arg0.is_undefined() {
+        0
+    } else {
+        arg0.as_i32()?
+    };
+    let old = {
+        let mut kind = vm.heap.elements.get_mut(elements)?;
+        let ElementsKind::PackedI32(data) = &mut *kind else {
+            return None;
+        };
+        let len = data.len() as u32;
+        let begin = if start_raw < 0 {
+            (i64::from(len) + i64::from(start_raw)).max(0) as usize
+        } else {
+            (start_raw as usize).min(data.len())
+        };
+        if begin >= data.len() {
+            return None;
+        }
+        if vm.fuel != u64::MAX {
+            drop(kind);
+            if !vm.try_charge_work(2) {
+                return Some(Value::EMPTY);
+            }
+            let mut kind = vm.heap.elements.get_mut(elements)?;
+            let ElementsKind::PackedI32(data) = &mut *kind else {
+                return None;
+            };
+            let old = data[begin];
+            data[begin] = item0.as_i32_unchecked();
+            old
+        } else {
+            let old = data[begin];
+            data[begin] = item0.as_i32_unchecked();
+            old
+        }
+    };
+    Some(super::concat::alloc_inline_values(
+        vm,
+        proto,
+        &[Value::from_i32(old)],
+    ))
+}
+
+/// Direct shortcut for dense `Array.prototype.splice` with integer bounds and default species.
+/// Bails with `Value::EMPTY` on holes, non-i32 bounds, or custom protocols to run the generic path.
+#[inline(never)]
+pub(crate) fn splice_fast(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some(&this) = vm.regs.get(window + 1) else {
+        return Value::EMPTY;
+    };
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some(proto) = vm.intrinsics.array_proto else {
+        return Value::EMPTY;
+    };
+    if argc == 3
+        && let Some(out) = splice_one_i32_fast(vm, id, proto, window)
+    {
+        return out;
+    }
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != Some(proto)
+        || header.flags
+            & (FLAG_EXTENSIBLE | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS | FLAG_IS_PROTO)
+            != FLAG_EXTENSIBLE
+        || !array_species_is_default(vm)
+    {
+        return Value::EMPTY;
+    }
+    let is_inline = header.flags & FLAG_INLINE_ELEMENTS != 0;
+    let len = if is_inline {
+        header.aux_u32
+    } else if let Some(elements) = header.elements {
+        let Some(kind) = vm.heap.elements.get(elements) else {
+            return Value::EMPTY;
+        };
+        if matches!(kind, ElementsKind::Sparse(_)) {
+            return Value::EMPTY;
+        }
+        kind.len()
+    } else {
+        0
+    };
+    if argc == 0 {
+        return super::concat::alloc_empty_array(vm, proto);
+    }
+    let Some(&arg0) = vm.regs.get(window + 2) else {
+        return Value::EMPTY;
+    };
+    let start = if arg0.is_undefined() {
+        0
+    } else if let Some(n) = arg0.as_i32() {
+        if n < 0 {
+            (i64::from(len) + i64::from(n)).max(0) as u32
+        } else {
+            (n as u32).min(len)
+        }
+    } else {
+        return Value::EMPTY;
+    };
+    let delete_count = if argc < 2 {
+        len - start
+    } else {
+        let Some(&arg1) = vm.regs.get(window + 3) else {
+            return Value::EMPTY;
+        };
+        if arg1.is_undefined() {
+            0
+        } else if let Some(n) = arg1.as_i32() {
+            if n <= 0 {
+                0
+            } else {
+                (n as u32).min(len - start)
+            }
+        } else {
+            return Value::EMPTY;
+        }
+    };
+    let item_count = u32::from(argc.saturating_sub(2));
+    let new_len = u64::from(len - delete_count) + u64::from(item_count);
+    if new_len > u64::from(MAX_DENSE_ARRAY_LEN) {
+        return Value::EMPTY;
+    }
+    if new_len > u64::from(len) && !crate::vm::inherits_no_index(vm, Some(proto)) {
+        return Value::EMPTY;
+    }
+    let mut items_buf: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
+    if item_count > 0 {
+        let end_reg = window + 2 + usize::from(argc);
+        let Some(slice) = vm.regs.get(window + 4..end_reg) else {
+            return Value::EMPTY;
+        };
+        items_buf.extend_from_slice(slice);
+    }
+    let items: &[Value] = &items_buf;
+    let moved = if item_count == delete_count {
+        u64::from(delete_count) + u64::from(item_count)
+    } else {
+        u64::from(len - start) + u64::from(item_count)
+    };
+    if vm.fuel != u64::MAX && !vm.try_charge_work(moved.min(u64::from(u32::MAX)) as u32) {
+        return Value::EMPTY;
+    }
+    if item_count == 0 && delete_count == 0 {
+        return super::concat::alloc_empty_array(vm, proto);
+    }
+    let elements = if is_inline {
+        let check_end = if item_count == delete_count {
+            start + delete_count
+        } else {
+            len
+        };
+        for i in start..check_end {
+            if vm.heap.inline_value(id, i as u8).is_empty() {
+                return Value::EMPTY;
+            }
+        }
+        let Some(elements) = vm.heap.own_elements(id) else {
+            return Value::EMPTY;
+        };
+        elements
+    } else if let Some(elements) = header.elements {
+        elements
+    } else {
+        if item_count > 0 {
+            let kind = array_ops::kind_from_values(items);
+            let elements = vm.heap.alloc_elements(kind);
+            let mut h = vm.heap.header(id);
+            h.elements = Some(elements);
+            vm.heap.set_header(id, &h);
+        }
+        return super::concat::alloc_empty_array(vm, proto);
+    };
+    let begin = start as usize;
+    let end = (start + delete_count) as usize;
+    if item_count == delete_count {
+        match splice_equal_in_place(vm, elements, begin, end, delete_count, items) {
+            EqualSpliceOutcome::Small(buf, count) => {
+                return super::concat::alloc_inline_values(vm, proto, &buf[..count]);
+            }
+            EqualSpliceOutcome::Kind(deleted) => {
+                return array_from_kind(vm, deleted).unwrap_or(Value::EMPTY);
+            }
+            EqualSpliceOutcome::Bail => return Value::EMPTY,
+            EqualSpliceOutcome::Fallback => {}
+        }
+    }
+    let deleted = {
+        let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+            return Value::EMPTY;
+        };
+        match &*kind {
+            ElementsKind::PackedValues(data) => {
+                if data[begin..len as usize].iter().any(|v| v.is_empty()) {
+                    return Value::EMPTY;
+                }
+            }
+            ElementsKind::InlineValue(v) if begin == 0 && len == 1 && v.is_empty() => {
+                return Value::EMPTY;
+            }
+            _ => {}
+        }
+        let Some(deleted) =
+            array_ops::splice_dense(&mut kind, start, delete_count, items, u64::from(len))
+        else {
+            return Value::EMPTY;
+        };
+        deleted
+    };
+    let dlen = deleted.len() as usize;
+    if dlen <= 4 {
+        let mut buf = [Value::EMPTY; 4];
+        if let Some(dense) = deleted.as_dense() {
+            match dense {
+                crate::heap::DenseView::Empty => {}
+                crate::heap::DenseView::I32(data) => {
+                    for (slot, &n) in buf.iter_mut().zip(data) {
+                        *slot = Value::from_i32(n);
+                    }
+                }
+                crate::heap::DenseView::F64(data) => {
+                    for (slot, &f) in buf.iter_mut().zip(data) {
+                        *slot = Value::from_f64(f);
+                    }
+                }
+                crate::heap::DenseView::Values(data) => {
+                    buf[..data.len()].copy_from_slice(data);
+                }
+            }
+            return super::concat::alloc_inline_values(vm, proto, &buf[..dlen]);
+        }
+    }
+    array_from_kind(vm, deleted).unwrap_or(Value::EMPTY)
+}
+
 pub(super) fn splice(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

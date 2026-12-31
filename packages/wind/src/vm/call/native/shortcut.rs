@@ -186,6 +186,8 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_PAD_START: Self = Self(0xE2);
     pub(in crate::vm::call) const JOIN: Self = Self(0xE3);
     pub(in crate::vm::call) const ARRAY_FILL: Self = Self(0xE4);
+    pub(in crate::vm::call) const ARRAY_SPLICE: Self = Self(0xE5);
+    pub(in crate::vm::call) const ARRAY_FLAT: Self = Self(0xE6);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
