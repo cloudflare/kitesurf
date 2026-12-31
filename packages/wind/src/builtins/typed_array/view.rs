@@ -296,6 +296,9 @@ pub(crate) fn alloc_inline_typed(
     byte_len: u32,
     words: Option<&[u64; 8]>,
 ) -> ObjectId {
+    debug_assert!(
+        code <= crate::realm::TYPED_FLOAT64 && byte_len <= crate::heap::INLINE_TYPED_MAX_BYTES
+    );
     #[cfg(not(feature = "gc_zeal"))]
     {
         vm.heap

@@ -420,6 +420,7 @@ impl super::Heap {
         byte_len: u32,
         words: Option<&[u64; 8]>,
     ) -> ObjectId {
+        debug_assert!(code <= TYPED_FLOAT64 && byte_len <= INLINE_TYPED_MAX_BYTES);
         let class_idx = byte_len.div_ceil(16) as usize;
         let head = self.free_heads[class_idx];
         if let Some(id) = ObjectId::from_raw(head) {

@@ -197,17 +197,28 @@ fn encode_inline_numeric_array(
     encode_into(kind, items, &mut buf[..byte_len as usize], |value| {
         value.as_number_unchecked()
     });
-    let mut words = [0u64; 8];
-    for (i, chunk) in buf.chunks_exact(8).enumerate() {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(chunk);
-        words[i] = u64::from_le_bytes(word);
+    // Inline typed cells only support kind codes up to `TYPED_FLOAT64` (`Float16` reads
+    // reject inline storage), so return heap bytes when the kind or byte length cannot inline.
+    if kind.code() <= crate::realm::TYPED_FLOAT64 && byte_len <= crate::heap::INLINE_TYPED_MAX_BYTES
+    {
+        let mut words = [0u64; 8];
+        for (i, chunk) in buf.chunks_exact(8).enumerate() {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            words[i] = u64::from_le_bytes(word);
+        }
+        return Some(Ok(NumericArrayBytes::Inline {
+            len: len32,
+            byte_len,
+            words,
+        }));
     }
-    Some(Ok(NumericArrayBytes::Inline {
-        len: len32,
-        byte_len,
-        words,
-    }))
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(byte_len as usize).is_err() {
+        return Some(Err(re("ArrayBuffer allocation failed")));
+    }
+    bytes.extend_from_slice(&buf[..byte_len as usize]);
+    Some(Ok(NumericArrayBytes::Heap { len: len32, bytes }))
 }
 
 pub(crate) fn encode_plain_numeric_array(
@@ -522,6 +533,7 @@ fn make_typed_array_with(
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
     use alloc::string::String;
 
     fn run(source: &str) -> String {
@@ -1281,5 +1293,114 @@ mod tests {
         for (source, expected) in rows {
             assert_eq!(run(source), *expected, "{source}");
         }
+    }
+
+    #[test]
+    fn float16_inline_numeric_array_sources_use_heap_storage_and_read_elements() {
+        let mut engine = crate::Engine::new().expect("engine");
+        for source in [
+            "new Float16Array([1, 2])",
+            "new Float16Array([1, 2, 3])",
+            "new Float16Array([1, 2, 3, 4])",
+            "new Float16Array([1 / undefined, NaN, Number.NaN])",
+            "Float16Array.from([1, 2, 3])",
+        ] {
+            let value = engine.eval_value(source).expect(source);
+            let id = value.as_object().expect("object");
+            assert!(!engine.realm().vm.heap.is_inline_typed(id), "{source}");
+        }
+        let checks = [
+            "const a = new Float16Array([1, 2, 3]); \
+             return a[0] === 1 && a[1] === 2 && a[2] === 3;",
+            "const z = new Float16Array([0, -0]); \
+             return Object.is(z[0], 0) && Object.is(z[1], -0);",
+            "const n = new Float16Array([1 / undefined, NaN, Number.NaN]); \
+             return Number.isNaN(n[0]) && Number.isNaN(n[1]) && Number.isNaN(n[2]);",
+            "const n = new Float16Array([1 / undefined, NaN, Number.NaN]); \
+             const s = new Float16Array([1 / undefined, NaN, Number.NaN]).sort(); \
+             return Object.is(s[0], n[0]) && Object.is(s[1], n[1]) && Object.is(s[2], n[2]);",
+            "const f = new Float16Array([NaN, 1, 0, -0, -2, NaN]).sort(); \
+             return f[0] === -2 && Object.is(f[1], -0) && Object.is(f[2], 0) && f[3] === 1 \
+             && Number.isNaN(f[4]) && Number.isNaN(f[5]);",
+        ];
+        for check in checks {
+            let source = format!("(() => {{ {check} }})() ? 'ok' : 'bad'");
+            assert_eq!(run(&source), "ok", "{check}");
+        }
+    }
+
+    #[test]
+    fn small_inline_typed_arrays_sort_default_and_with_comparator_for_all_kinds() {
+        let mut engine = crate::Engine::new().expect("engine");
+        for ctor in [
+            "Int8Array",
+            "Uint8Array",
+            "Uint8ClampedArray",
+            "Int16Array",
+            "Uint16Array",
+            "Int32Array",
+            "Uint32Array",
+            "Float32Array",
+            "Float64Array",
+        ] {
+            let source = format!("new {ctor}([3, 1, 4, 2])");
+            let value = engine.eval_value(&source).expect(&source);
+            let id = value.as_object().expect("object");
+            assert!(engine.realm().vm.heap.is_inline_typed(id), "{source}");
+        }
+        let script = r#"(() => {
+            const base = [3, 1, 4, 0, 2, 6, 5, 7];
+            const names = [
+                ['Int8Array', false], ['Uint8Array', false],
+                ['Uint8ClampedArray', false], ['Int16Array', false],
+                ['Uint16Array', false], ['Int32Array', false],
+                ['Uint32Array', false], ['Float16Array', false],
+                ['Float32Array', false], ['Float64Array', false],
+                ['BigInt64Array', true], ['BigUint64Array', true],
+            ];
+            const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+            const desc = (x, y) => (x < y ? 1 : x > y ? -1 : 0);
+            for (const [name, isBig] of names) {
+                const Ctor = globalThis[name];
+                for (let len = 0; len <= 8; len++) {
+                    const raw = base.slice(0, len).reverse();
+                    const src = isBig ? raw.map((v) => BigInt(v)) : raw;
+                    const asc = src.slice().sort(cmp);
+                    const dsc = src.slice().sort(desc);
+                    const a = new Ctor(src);
+                    a.sort();
+                    if (a.length !== len) return 'bad';
+                    for (let i = 0; i < len; i++) {
+                        if (!Object.is(a[i], asc[i])) return 'bad';
+                    }
+                    const b = new Ctor(src);
+                    b.sort((x, y) => (x < y ? 1 : x > y ? -1 : 0));
+                    if (b.length !== len) return 'bad';
+                    for (let i = 0; i < len; i++) {
+                        if (!Object.is(b[i], dsc[i])) return 'bad';
+                    }
+                }
+            }
+            for (const name of ['Float16Array', 'Float32Array', 'Float64Array']) {
+                const Ctor = globalThis[name];
+                const s3 = new Ctor([NaN, 0, -0]).sort();
+                if (!Object.is(s3[0], -0) || !Object.is(s3[1], 0) || !Object.is(s3[2], NaN)) {
+                    return 'bad';
+                }
+                const s4 = new Ctor([1, NaN, 0, -0]).sort();
+                if (!Object.is(s4[0], -0) || !Object.is(s4[1], 0) || !Object.is(s4[2], 1)
+                    || !Object.is(s4[3], NaN)) {
+                    return 'bad';
+                }
+                const c = new Ctor([1, -2, 3, 0]);
+                c.sort((x, y) => (x < y ? 1 : x > y ? -1 : 0));
+                const expected = [3, 1, 0, -2];
+                for (let i = 0; i < expected.length; i++) {
+                    if (!Object.is(c[i], expected[i])) return 'bad';
+                }
+            }
+            return 'ok';
+        })()"#;
+        assert_eq!(engine.eval_script(script).expect("check"), "ok");
     }
 }
