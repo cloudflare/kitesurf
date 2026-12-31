@@ -14,10 +14,11 @@ use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
 use super::super::super::frame::{FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT};
 use super::super::super::ic::{
-    GETTER_SLOTS, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, accessor_target_at,
-    accessor_target_ordinary, is_absent_in_shape, may_have_accessor, note_getter_miss,
-    pic_accessor_slot, pic_get_accessor, pic_set_accessor, place, probe_ordinary_getter_set,
-    probe_shape_getter, proto_accessor, record_accessor, record_shape_getter,
+    FAST_NATIVE_GETTER, GETTER_SLOTS, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor,
+    accessor_target_at, accessor_target_ordinary, fast_native_getter_tag, is_absent_in_shape,
+    may_have_accessor, note_getter_miss, pic_accessor_slot, pic_get_accessor, pic_set_accessor,
+    place, probe_native_accessor, probe_or_search, probe_ordinary_getter_set, probe_shape_getter,
+    proto_accessor, record_accessor, record_proxy_forward_trap, record_shape_getter,
 };
 use super::super::super::property::atom_key_value;
 use super::super::super::{Vm, plain_object};
@@ -51,7 +52,7 @@ pub(crate) fn enter_prop_get_fast(
     if kind != ObjectKind::Ordinary as u64 {
         if kind == ObjectKind::Proxy as u64 {
             let atom = crate::vm::dispatch_cold::active_ic(vm, ic_index).atom;
-            return enter_proxy_get(vm, obj, g1[0] as u32, atom, dest, resume_pc);
+            return enter_proxy_get(vm, obj, g1[0] as u32, atom, dest, ic_index, aux, resume_pc);
         }
         return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
             let (atom, cache_shape) = {
@@ -624,6 +625,9 @@ pub(crate) fn reflect_get_packed(
         }
         return value.to_bits();
     }
+    if let Some(value) = reflect_get_collection(vm, id, atom, window, argc, first) {
+        return value.to_bits();
+    }
     let receiver = if argc >= 3 {
         vm.regs.get(window + 4).copied().unwrap_or(Value::UNDEFINED)
     } else {
@@ -635,6 +639,57 @@ pub(crate) fn reflect_get_packed(
     } else {
         Value::EMPTY.to_bits()
     }
+}
+
+/// Fast-paths `Reflect.get` on `Set` and `Map` targets, including cached `.size` getters.
+/// Avoids the general Reflect builtin and `get_on_object_with` on reactive collections.
+#[inline(never)]
+fn reflect_get_collection(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    window: usize,
+    argc: u8,
+    first: Value,
+) -> Option<Value> {
+    if is_private_atom(atom) {
+        return None;
+    }
+    let header = vm.heap.header(id);
+    if (header.kind != ObjectKind::Set && header.kind != ObjectKind::Map)
+        || header.elements.is_some()
+        || (header.shape != ShapeId::EMPTY && !header.shape.is_dynamic())
+    {
+        return None;
+    }
+    if header.shape.is_dynamic()
+        && let Some(slot) = place(vm, header.shape, atom)
+    {
+        if slot.flags.is_accessor() {
+            return None;
+        }
+        let val = super::super::super::property::read_own_slot(vm, id, header, slot.offset);
+        return (!val.is_empty()).then_some(val);
+    }
+    let Some(proto) = header.proto else {
+        return Some(Value::UNDEFINED);
+    };
+    let found = probe_or_search(vm, proto, atom);
+    if !found.is_empty() {
+        return Some(found);
+    }
+    let receiver = if argc >= 3 {
+        vm.regs.get(window + 4).copied().unwrap_or(Value::UNDEFINED)
+    } else {
+        first
+    };
+    let recv_id = receiver.as_object()?;
+    let native = probe_native_accessor(vm, proto, atom).or_else(|| {
+        fast_native_getter_tag(vm, proto, atom)?;
+        probe_native_accessor(vm, proto, atom)
+    })?;
+    let val = super::super::run_fast_getter(vm, native.magic, recv_id);
+    (!val.is_empty()).then_some(val)
 }
 
 fn enter_reflect_getter(
@@ -710,7 +765,6 @@ fn read_shape_overflow(vm: &Vm, word1: u64, index: u32) -> Value {
     vm.heap.outside_value_at(buffer, index)
 }
 
-#[cold]
 #[inline(never)]
 fn enter_own_shape_getter(
     vm: &mut Vm,
@@ -890,13 +944,51 @@ fn push_accessor_known_at(
     Resume::at_code(vm, &frame, target.code)
 }
 
+/// Installs a `TypedLength` IC entry for `ShapeId::PROXY` on forwarding or trap-less reads.
+/// Keeps `CallMethodIc` and already-populated sites untouched so only plain `GetPropIc` warms.
+#[cold]
 #[inline(never)]
+fn warm_proxy_forward_ic(vm: &mut Vm, ic_index: u8, atom: Atom) {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
+        return;
+    };
+    if let Some(body) = vm
+        .chunks
+        .get_mut(chunk)
+        .and_then(|entry| entry.as_verified_mut())
+    {
+        body.store_ic(
+            usize::from(ic_index),
+            crate::compiler::bytecode::InlineCache::with_fields(
+                atom,
+                ShapeId::PROXY,
+                0,
+                (IcKind::TypedLength as u32) | (FAST_NATIVE_GETTER << 8),
+            ),
+        );
+    }
+}
+
+/// Warms a plain `GetPropIc` site when a non-capturing trap matches `(t, k) => t[k]`.
+/// Kept cold so capturing traps never touch `ProtoCache::getters` on the hot proxy path.
+#[cold]
+#[inline(never)]
+fn maybe_warm_proxy_forward(vm: &mut Vm, ic_index: u8, atom: Atom, trap: Value, target: Target) {
+    if record_proxy_forward_trap(vm, trap, target) {
+        warm_proxy_forward_ic(vm, ic_index, atom);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn enter_proxy_get(
     vm: &mut Vm,
     proxy: Value,
     payload: u32,
     atom: Atom,
     dest: u16,
+    ic_index: u8,
+    aux: u32,
     resume_pc: u32,
 ) -> PackedResume {
     if is_private_atom(atom) {
@@ -917,7 +1009,13 @@ fn enter_proxy_get(
     if data.revoked || !answers_itself(vm, data.target) {
         return PackedResume::NONE;
     }
-    let Some(Some(trap)) = plain_object::read_get_trap(vm, payload, data) else {
+    let Some(trap_opt) = plain_object::read_get_trap(vm, payload, data) else {
+        return PackedResume::NONE;
+    };
+    let Some(trap) = trap_opt else {
+        if dest < crate::vm::frame::METHOD_GET_DST && aux == IcKind::Uninitialized as u32 {
+            warm_proxy_forward_ic(vm, ic_index, atom);
+        }
         return PackedResume::NONE;
     };
     let Some(trap_id) = trap.as_object() else {
@@ -926,9 +1024,16 @@ fn enter_proxy_get(
     let Some(target) = find_plain(vm, trap_id) else {
         return PackedResume::NONE;
     };
+    if dest < crate::vm::frame::METHOD_GET_DST
+        && aux == IcKind::Uninitialized as u32
+        && !target.entry.has(Entry::CAPTURES)
+        && target.entry.registers() <= 4
+    {
+        maybe_warm_proxy_forward(vm, ic_index, atom, trap, target);
+    }
     let key_value = atom_key_value(vm, atom);
     let base = below + NOTE;
-    if let Some(caller) = vm.frames.last_mut() {
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
         caller.set_reg_end(base as u32);
         caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }
@@ -990,7 +1095,7 @@ fn enter_proxy_set(
     };
     let key_value = atom_key_value(vm, atom);
     let base = below + NOTE;
-    if let Some(caller) = vm.frames.last_mut() {
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
         caller.set_reg_end(base as u32);
         caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }

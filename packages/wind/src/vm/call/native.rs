@@ -849,6 +849,31 @@ fn reflect_set(
             same_target,
         );
     }
+    if header.kind == ObjectKind::Ordinary
+        && header.shape.is_dynamic()
+        && header.elements.is_none()
+        && vm.global_object != Some(id)
+        && !super::super::call_cold::is_private_atom(atom)
+        && let Some(slot) = super::super::ic::place_inline(vm, header.shape, atom)
+    {
+        if !((same_target || super::trap::defines_on(vm, receiver, id))
+            && slot.flags.is_writable()
+            && !slot.flags.is_accessor())
+        {
+            return None;
+        }
+        if header.flags & crate::heap::FLAG_IS_PROTO == 0
+            && slot.offset < u16::from(header.inline_cap)
+        {
+            if value.is_gc_managed() {
+                vm.heap.set_inline_value(id, slot.offset as u8, value);
+            } else {
+                vm.heap.set_inline_primitive(id, slot.offset as u8, value);
+            }
+            return Some(Value::TRUE);
+        }
+        return plain_object::assign(vm, id, atom, value).then_some(Value::TRUE);
+    }
     let direct = same_target
         || (super::trap::defines_on(vm, receiver, id) && vm.atoms.index_of(atom).is_none());
     (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)

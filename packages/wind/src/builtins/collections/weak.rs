@@ -44,7 +44,7 @@ pub(super) fn weak_map_key_error() -> crate::error::JsError {
     err(ErrorKind::TypeError, "Invalid value used as weak map key")
 }
 
-pub(crate) const WEAK_MAP_CACHE_SLOTS: usize = 128;
+pub(crate) const WEAK_MAP_CACHE_SLOTS: usize = 1024;
 
 /// Caches WeakMap key lookups in a direct-mapped table so alternating reactive keys
 /// skip both FxHashMap probing and single-entry cache revision on every read.
@@ -73,7 +73,7 @@ fn weak_cache_tag(map: u32, key_raw: u32) -> u64 {
 #[inline(always)]
 fn weak_cache_slot(map: u32, key_raw: u32) -> usize {
     let mixed = key_raw.wrapping_mul(0x9E37_79B1) ^ map.wrapping_mul(0x85EB_CA6B);
-    ((mixed >> 20) as usize) & (WEAK_MAP_CACHE_SLOTS - 1)
+    ((mixed >> 18) as usize) & (WEAK_MAP_CACHE_SLOTS - 1)
 }
 
 pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
@@ -119,7 +119,24 @@ pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: 
     if data.last_key.to_bits() == key.to_bits() {
         return if has_only { TRUE } else { data.last_value };
     }
-    weak_map_shortcut_miss(vm, map, key, key_id.raw(), has_only)
+    let key_raw = key_id.raw();
+    let tag = weak_cache_tag(map, key_raw);
+    let slot = weak_cache_slot(map, key_raw);
+    if vm.proto_cache.weak_cache_gc == vm.heap.gc_count()
+        && let Some(table) = vm.proto_cache.weak_map_cache.as_deref()
+    {
+        let entry = table[slot];
+        if entry.tag == tag {
+            return if entry.value.is_empty() {
+                if has_only { FALSE } else { Value::UNDEFINED }
+            } else if has_only {
+                TRUE
+            } else {
+                entry.value
+            };
+        }
+    }
+    weak_map_shortcut_miss(vm, map, key, tag, slot, has_only)
 }
 
 #[inline(never)]
@@ -127,37 +144,41 @@ fn weak_map_shortcut_miss(
     vm: &mut Vm,
     map: u32,
     key: Value,
-    key_raw: u32,
+    tag: u64,
+    slot: usize,
     has_only: bool,
 ) -> Value {
-    let tag = weak_cache_tag(map, key_raw);
-    let slot = weak_cache_slot(map, key_raw);
-    let gc = vm.heap.gc_count();
-    if vm.proto_cache.weak_cache_gc == gc
-        && let Some(table) = vm.proto_cache.weak_map_cache.as_deref()
-    {
-        let entry = table[slot];
-        if entry.tag == tag && !entry.value.is_empty() {
-            return if has_only { TRUE } else { entry.value };
-        }
-    }
     let Some(data) = vm.heap.weak_maps.get_raw(map) else {
         return Value::EMPTY;
     };
     let found = data.entries.get(&key).copied();
-    let Some(value) = found else {
-        return if has_only { FALSE } else { Value::UNDEFINED };
-    };
+    let stored = found.unwrap_or(Value::EMPTY);
     let table = vm
         .proto_cache
         .weak_map_cache
         .get_or_insert_with(|| Box::new([WeakMapCacheEntry::EMPTY; WEAK_MAP_CACHE_SLOTS]));
+    let gc = vm.heap.gc_count();
     if vm.proto_cache.weak_cache_gc != gc {
         table.fill(WeakMapCacheEntry::EMPTY);
         vm.proto_cache.weak_cache_gc = gc;
     }
-    table[slot] = WeakMapCacheEntry { tag, value };
-    if has_only { TRUE } else { value }
+    table[slot] = WeakMapCacheEntry { tag, value: stored };
+    match found {
+        Some(value) => {
+            if has_only {
+                TRUE
+            } else {
+                value
+            }
+        }
+        None => {
+            if has_only {
+                FALSE
+            } else {
+                Value::UNDEFINED
+            }
+        }
+    }
 }
 
 /// Checks `WeakSet.prototype.has` for object keys without entering `call_native_slow`.

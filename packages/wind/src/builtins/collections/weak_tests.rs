@@ -306,3 +306,58 @@ fn weak_map_multi_key_cache_handles_updates_undefined_deletes_and_gc() {
     "#;
     assert_eq!(engine.eval_script(probe).expect("probe"), "0");
 }
+
+#[test]
+fn weak_map_negative_cache_tracks_set_delete_undefined_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var wm = new WeakMap();
+        var refMap = new Map();
+        var keys = Array.from({ length: 320 }, (_, i) => ({ i }));
+        function verifyAll() {
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                if (wm.has(k) !== refMap.has(k)) return "has:" + i;
+                if (wm.get(k) !== refMap.get(k)) return "get:" + i;
+            }
+            return "ok";
+        }
+        for (let r = 0; r < 2; r++) {
+            for (let i = 0; i < keys.length; i++) {
+                if (wm.has(keys[i]) || wm.get(keys[i]) !== undefined) {
+                    throw new Error("absent:" + i);
+                }
+            }
+        }
+        for (let i = 0; i < keys.length; i++) {
+            const val = i % 2 === 0 ? undefined : i * 3;
+            wm.set(keys[i], val);
+            refMap.set(keys[i], val);
+        }
+        if (verifyAll() !== "ok") throw new Error("after set:" + verifyAll());
+        for (let i = 0; i < keys.length; i += 3) {
+            if (wm.delete(keys[i]) !== refMap.delete(keys[i])) {
+                throw new Error("delete:" + i);
+            }
+        }
+        if (verifyAll() !== "ok") throw new Error("after delete:" + verifyAll());
+        for (let i = 0; i < keys.length; i += 6) {
+            wm.set(keys[i], i + 1000);
+            refMap.set(keys[i], i + 1000);
+        }
+        verifyAll();
+    "#;
+    assert_eq!(engine.eval_script(setup).expect("setup"), "ok");
+    collect(&mut engine);
+    assert_eq!(engine.eval_script("verifyAll()").expect("after gc"), "ok");
+    let absent = r#"(() => {
+        const fresh = Array.from({ length: 40 }, (_, i) => ({ fresh: i }));
+        for (let r = 0; r < 2; r++) {
+            for (let i = 0; i < fresh.length; i++) {
+                if (wm.has(fresh[i]) || wm.get(fresh[i]) !== undefined) return "bad";
+            }
+        }
+        return "ok";
+    })()"#;
+    assert_eq!(engine.eval_script(absent).expect("absent"), "ok");
+}

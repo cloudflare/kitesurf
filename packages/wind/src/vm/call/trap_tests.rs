@@ -893,3 +893,96 @@ fn reflect_get_has_dense_indices_and_equals_constant_short_long() {
         "#,
     );
 }
+
+#[test]
+fn reflect_set_inline_overwrite_and_trap_return_slow_checks() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            const t = { count: 0, box: null };
+            const p = new Proxy(t, {
+                set(target, key, val, receiver) {
+                    return Reflect.set(target, key, val, receiver);
+                },
+            });
+            function hot(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    Reflect.set(t, "count", i, p);
+                    Reflect.set(t, "box", { v: i + 1 }, p);
+                    sum += t.count + t.box.v;
+                }
+                return sum;
+            }
+            hot(3);
+            "#,
+        )
+        .expect("setup");
+    let before = total(Event::NestedRun);
+    assert_eq!(engine.eval_script("hot(20)").expect("loop"), "400");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - before, 1);
+    }
+    check(
+        r#"
+        const out = [];
+        const ov = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, count: 0 };
+        const pov = new Proxy(ov, { set: (t, k, v, r) => Reflect.set(t, k, v, r) });
+        out.push(String(Reflect.set(ov, "count", 77, pov)) + ":" + ov.count);
+
+        const proto = { count: 1 };
+        const child = Object.create(proto);
+        const pproto = new Proxy(proto, { set: (t, k, v, r) => Reflect.set(t, k, v, r) });
+        out.push(String(Reflect.set(proto, "count", 555, pproto)) + ":" + child.count);
+
+        const ro = Object.defineProperty({}, "ro", {
+            value: 1, writable: false, configurable: true,
+        });
+        const pro = new Proxy(ro, {});
+        out.push(String(Reflect.set(ro, "ro", 2, pro)) + ":" + ro.ro);
+
+        let accVal = 0;
+        const acc = Object.defineProperty({}, "a", {
+            get() { return accVal; }, set(v) { accVal = v * 2; }, configurable: true,
+        });
+        const pacc = new Proxy(acc, {});
+        out.push(String(Reflect.set(acc, "a", 6, pacc)) + ":" + accVal);
+
+        let defined = 0;
+        const dpTarget = { count: 0 };
+        const dpHandler = {};
+        const dpProxy = new Proxy(dpTarget, dpHandler);
+        Reflect.set(dpTarget, "count", 5, dpProxy);
+        dpHandler.defineProperty = (t, k, d) => { defined++; return Reflect.defineProperty(t, k, d); };
+        Reflect.set(dpTarget, "count", 99, dpProxy);
+        out.push(defined + ":" + dpTarget.count);
+
+        const frozen = Object.freeze({ x: 10 });
+        const pf = new Proxy(frozen, {
+            get: () => 10,
+            set: () => true,
+            has: () => false,
+        });
+        out.push(String(pf.x));
+        out.push(name(() => {
+            const bad = new Proxy(frozen, { get: () => 99 });
+            return bad.x;
+        }));
+        out.push(name(() => { pf.x = 20; return 1; }));
+        out.push(name(() => "x" in pf));
+
+        const ext = { x: 1 };
+        const pext = new Proxy(ext, { has: () => false });
+        out.push(String("x" in pext));
+
+        const falsy = new Proxy({ x: 1 }, { set: () => false });
+        falsy.x = 2;
+        out.push(String(falsy.x));
+        out.push(name(() => { "use strict"; falsy.x = 2; return 1; }));
+
+        return out.join("|") ===
+            "true:77|true:555|false:1|true:12|1:99|10|TypeError|TypeError|TypeError|false|1|TypeError";
+        "#,
+    );
+}

@@ -26,13 +26,14 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
-use accessors::{eval_accessor_fast, eval_own_pic, eval_proto_pic};
+use accessors::{eval_accessor_fast, eval_fast_proxy_get, eval_own_pic, eval_proto_pic};
 pub(crate) use accessors::{
-    Entered, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, cached_getter, cached_setter,
-    pic_accessor_slot, pic_get_accessor, pic_set_accessor, probe_shape_getter, record_shape_getter,
+    Entered, FAST_NATIVE_GETTER, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor,
+    cached_getter, cached_setter, fast_native_getter_tag, pic_accessor_slot, pic_get_accessor,
+    pic_set_accessor, probe_shape_getter, record_proxy_forward_trap, record_shape_getter,
     store_accessor_slot,
 };
-pub(super) use accessors::{fast_native_getter_tag, typed_length_fill};
+pub(super) use accessors::typed_length_fill;
 use accessors::{pic_typed_length, view_elsewhere};
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 pub(super) use proto_cache::NO_HOLDER;
@@ -40,8 +41,8 @@ pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, NATIVE_AB_BYTE_LENGTH, NATIVE_DV_BYTE_LENGTH, NATIVE_MAP_SIZE,
     NATIVE_SET_SIZE, ProtoCache, accessor as proto_accessor, accessor_target_at,
     accessor_target_ordinary, describe, find, inherited, is_absent_in_shape, lookup,
-    note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
-    probe_ordinary_getter_set, probe_place, record_accessor, watch,
+    note_getter_miss, place, place_inline, probe_has_on_proto, probe_native_accessor,
+    probe_or_search, probe_ordinary_getter_set, probe_place, record_accessor, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
@@ -814,6 +815,9 @@ fn view_pic_rest(
                 return Value::from_u32(length);
             }
             kind if kind == IcKind::TypedLength as u32 => {
+                if shape == ShapeId::PROXY.0 {
+                    return eval_fast_proxy_get(vm, atom, id);
+                }
                 let value = pic_typed_length(vm, cells, aux, atom, id);
                 if !value.is_empty() {
                     return value;

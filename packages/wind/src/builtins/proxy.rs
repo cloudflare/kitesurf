@@ -40,7 +40,7 @@ pub(crate) use checks::{
 };
 pub(crate) use array_like::stored_length;
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
-pub(crate) const PROXY_TRAP_SLOTS: usize = 16;
+pub(crate) const PROXY_TRAP_SLOTS: usize = 64;
 
 /// One direct-mapped cached handler trap. `shape_proto` matches `ObjHeader`'s first u64
 /// (handler shape + `[[Prototype]]`), and `epoch` guards mutations on the prototype chain.

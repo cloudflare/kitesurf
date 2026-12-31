@@ -17,7 +17,7 @@ use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::ic::{inherited, may_add, place, probe_has_on_proto, probe_place};
+use super::ic::{may_add, place, place_inline, probe_has_on_proto, probe_or_search, probe_place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
 use super::property_cold::convert_to_dict;
 
@@ -107,7 +107,7 @@ fn own_with_header_cached(
         let entry = vm.heap.dicts.get_raw(header.aux)?.get(atom)?;
         return Some((entry.flags, entry.value));
     }
-    let slot = place(vm, header.shape, atom)?;
+    let slot = place_inline(vm, header.shape, atom)?;
     Some((slot.flags, read_own_slot(vm, id, header, slot.offset)))
 }
 
@@ -148,7 +148,7 @@ fn read_dense_array(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<Value>
     let Some(proto) = header.proto else {
         return Some(Value::UNDEFINED);
     };
-    let found = inherited(vm, proto, atom);
+    let found = probe_or_search(vm, proto, atom);
     (!found.is_empty()).then_some(found)
 }
 
@@ -172,7 +172,7 @@ pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value
     let Some(proto) = header.proto else {
         return Some(Value::UNDEFINED);
     };
-    let found = inherited(vm, proto, atom);
+    let found = probe_or_search(vm, proto, atom);
     (!found.is_empty()).then_some(found)
 }
 
@@ -245,16 +245,15 @@ fn read_trap_slot(
     let handler_id = data.handler.as_object()?;
     let slot = data.trap_slot(idx);
     let g = handler_id.raw() as usize;
-    if let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
+    if let Some(cells) = vm.heap.cells.get(g..)
+        && let Some(&[hg0, hg1]) = cells.first_chunk::<2>()
         && ((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
     {
         let shape = ShapeId(hg0[0] as u32);
         if slot < TRAP_NO_DEFINE && shape.0 == data.handler_shape.0 {
             let slot = usize::from(slot);
-            let trap = vm
-                .heap
-                .cells
-                .get(g + 2 + (slot >> 1))
+            let trap = cells
+                .get(2 + (slot >> 1))
                 .map(|cell| Value::from_bits(cell[slot & 1]))?;
             return Some((!trap.is_nullish()).then_some(trap));
         }

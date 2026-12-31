@@ -32,6 +32,7 @@ pub(crate) fn type_error(message: &str) -> JsError {
 pub(crate) use super::ic::element_value_to_index as index_of_key;
 use super::property_errors;
 use super::reflect_api::nullish_error;
+#[inline]
 pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);

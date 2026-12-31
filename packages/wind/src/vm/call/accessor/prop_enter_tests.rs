@@ -888,3 +888,129 @@ fn push_closure_fast_natives_and_function_call_apply() {
 true|false|109|22|8|9|TypeError"
     );
 }
+
+#[test]
+fn forwarding_proxy_get_fast_path_covers_fresh_closures_mutations_and_revocation() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            function readA(p) { return p.a; }
+            function runFresh(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const p1 = new Proxy({ a: i }, { get: (t, k) => t[k] });
+                    const p2 = new Proxy({ a: i + 1 }, {});
+                    for (let j = 0; j < 4; j++) sum += readA(p1) + readA(p2);
+                }
+                return sum;
+            }
+            runFresh(3);
+            "#,
+        )
+        .expect("setup");
+    let before = total(Event::NestedRun);
+    assert_eq!(engine.eval_script("runFresh(20)").expect("loop"), "1600");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - before, 1);
+    }
+    let edges = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                const h = { get: (t, k) => t[k] };
+                const p = new Proxy({ a: 7 }, h);
+                out.push(String(readA(p)));
+                h.get = (t, k) => t[k] * 10;
+                out.push(String(readA(p)));
+                h.get = (t, k) => { let x = 1; return t[k] + x; };
+                out.push(String(readA(p)));
+                h.get = undefined;
+                out.push(String(readA(p)));
+                const rev = Proxy.revocable({ a: 9 }, { get: (t, k) => t[k] });
+                out.push(String(readA(rev.proxy)));
+                rev.revoke();
+                try { readA(rev.proxy); out.push("ok"); } catch (e) { out.push(e.name); }
+                const nc = Object.defineProperty({}, "a", {
+                    value: 11, writable: false, configurable: false,
+                });
+                out.push(String(readA(new Proxy(nc, { get: (t, k) => t[k] }))));
+                const ownGet = { get a() { return 13; } };
+                out.push(String(readA(new Proxy(ownGet, { get: (t, k) => t[k] }))));
+                const inh = Object.create({ a: 17 });
+                out.push(String(readA(new Proxy(inh, { get: (t, k) => t[k] }))));
+                const ov = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, a: 19 };
+                out.push(String(readA(new Proxy(ov, { get: (t, k) => t[k] }))));
+                out.push(String(readA(new Proxy({}, { get: (t, k) => t[k] }))));
+                const shared = (t, k) => t[k];
+                out.push(String(readA(new Proxy({ a: 23 }, { get: shared }))));
+                const obj = {};
+                Object.defineProperty(obj, "x", { get: shared });
+                try { void obj.x; out.push("ok"); } catch (e) { out.push(e.name); }
+                return out.join("|");
+            })()"#,
+        )
+        .expect("edges");
+    assert_eq!(
+        edges,
+        "7|70|8|7|9|TypeError|11|13|17|19|undefined|23|TypeError"
+    );
+}
+
+#[test]
+fn reflect_get_collection_fast_path_covers_set_map_size_shadowing_and_receiver_errors() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            const s = new Set([10, 20]);
+            const m = new Map([["k", 5], ["q", 6], ["r", 7]]);
+            function hot(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const sf = Reflect.get(s, "forEach", s);
+                    const mg = Reflect.get(m, "get", m);
+                    sum += Reflect.get(s, "size", s) + Reflect.get(m, "size", m)
+                        + (typeof sf === "function" ? 1 : 0)
+                        + (typeof mg === "function" ? 1 : 0);
+                }
+                return sum;
+            }
+            hot(3);
+            "#,
+        )
+        .expect("setup");
+    let before = total(Event::NestedRun);
+    assert_eq!(engine.eval_script("hot(25)").expect("loop"), "175");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - before, 1);
+    }
+    let edges = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                s.extra = 42;
+                out.push(String(Reflect.get(s, "extra", s)));
+                Object.defineProperty(s, "size", { value: 99, configurable: true });
+                out.push(String(Reflect.get(s, "size", s)));
+                delete s.size;
+                out.push(String(Reflect.get(s, "size", s)));
+                const desc = Object.getOwnPropertyDescriptor(Set.prototype, "size");
+                Object.defineProperty(Set.prototype, "size", {
+                    get() { return 777; }, configurable: true,
+                });
+                out.push(String(Reflect.get(s, "size", s)));
+                Object.defineProperty(Set.prototype, "size", desc);
+                out.push(String(Reflect.get(s, "size", s)));
+                try {
+                    Reflect.get(s, "size", new Proxy(s, {}));
+                    out.push("ok");
+                } catch (e) {
+                    out.push(e.name);
+                }
+                return out.join("|");
+            })()"#,
+        )
+        .expect("edges");
+    assert_eq!(edges, "42|99|2|777|2|TypeError");
+}

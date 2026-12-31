@@ -464,16 +464,49 @@ fn finish_trap_fast_inner(
 ) -> Option<Value> {
     let base = reg_base as usize;
     let target = *vm.regs.get(base.checked_sub(NOTE)?)?;
+    let answer = if argc == GET_ARGS {
+        if !plain_object::target_allows_any_get_set(vm, target) {
+            return finish_trap_slow_check(vm, caller_strict, base, target, argc, value);
+        }
+        value
+    } else if argc != HAS_ARGS {
+        if value.to_bits() == Value::TRUE.to_bits() || ops::to_boolean(vm, value) {
+            if !plain_object::target_allows_any_get_set(vm, target) {
+                return finish_trap_slow_check(vm, caller_strict, base, target, argc, value);
+            }
+            Value::UNDEFINED
+        } else {
+            return finish_trap_slow_check(vm, caller_strict, base, target, argc, value);
+        }
+    } else {
+        return finish_trap_slow_check(vm, caller_strict, base, target, argc, value);
+    };
+    if let [.., caller, _] = vm.frames.as_mut_slice() {
+        caller.set_reg_end(caller.reg_end() - NOTE as u32);
+    }
+    Some(answer)
+}
+
+/// Checks non-default proxy trap return invariants out of line so the hot return path stays tiny.
+/// Keeps `HAS_ARGS`, falsy `SET`, and non-plain target invariant checks out of `finish_trap_fast`.
+#[cold]
+#[inline(never)]
+fn finish_trap_slow_check(
+    vm: &mut Vm,
+    caller_strict: bool,
+    base: usize,
+    target: Value,
+    argc: u16,
+    value: Value,
+) -> Option<Value> {
     let answer = match argc {
         GET_ARGS => {
-            if !plain_object::target_allows_any_get_set(vm, target) {
-                let name = *vm.regs.get(base - 2)?;
-                let atom = Atom(name.as_i32().unwrap_or_default() as u32);
-                if !plain_object::allows_any_answer(vm, target, atom)
-                    && !(atom == Atom::LENGTH && plain_object::is_writable_dense_array(vm, target))
-                {
-                    return None;
-                }
+            let name = *vm.regs.get(base - 2)?;
+            let atom = Atom(name.as_i32().unwrap_or_default() as u32);
+            if !plain_object::allows_any_answer(vm, target, atom)
+                && !(atom == Atom::LENGTH && plain_object::is_writable_dense_array(vm, target))
+            {
+                return None;
             }
             value
         }
@@ -496,15 +529,12 @@ fn finish_trap_fast_inner(
         }
         _ => {
             if ops::to_boolean(vm, value) {
-                if !plain_object::target_allows_any_get_set(vm, target) {
-                    let name = *vm.regs.get(base - 2)?;
-                    let atom = Atom(name.as_i32().unwrap_or_default() as u32);
-                    if !plain_object::allows_any_answer(vm, target, atom)
-                        && !(atom == Atom::LENGTH
-                            && plain_object::is_writable_dense_array(vm, target))
-                    {
-                        return None;
-                    }
+                let name = *vm.regs.get(base - 2)?;
+                let atom = Atom(name.as_i32().unwrap_or_default() as u32);
+                if !plain_object::allows_any_answer(vm, target, atom)
+                    && !(atom == Atom::LENGTH && plain_object::is_writable_dense_array(vm, target))
+                {
+                    return None;
                 }
             } else if caller_strict {
                 return None;

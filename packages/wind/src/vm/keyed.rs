@@ -276,13 +276,25 @@ fn read_dynamic_miss(
         return read_slot_fast(vm, object, g, inline_cap, offset);
     }
     if let Some(atom) = vm.heap.strings.key_atom(text)
-        && let Some(slot) = place(vm, shape, atom)
+        && !is_private_atom(atom)
     {
-        if slot.flags.is_accessor() {
-            return Value::EMPTY;
+        if let Some(slot) = place_inline(vm, shape, atom) {
+            if slot.flags.is_accessor() {
+                return Value::EMPTY;
+            }
+            vm.heap.strings.text_places.insert(shape, text, slot.offset);
+            return read_slot_fast(vm, object, g, inline_cap, slot.offset);
+        } else if vm.global_object != Some(object) {
+            let proto = vm
+                .heap
+                .cells
+                .get(g)
+                .and_then(|cell| ObjectId::from_raw((cell[0] >> 32) as u32));
+            return match proto {
+                Some(proto) => probe_or_search(vm, proto, atom),
+                None => Value::UNDEFINED,
+            };
         }
-        vm.heap.strings.text_places.insert(shape, text, slot.offset);
-        return read_slot_fast(vm, object, g, inline_cap, slot.offset);
     }
     read_slow(vm, object, key)
 }

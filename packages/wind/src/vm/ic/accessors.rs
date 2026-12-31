@@ -20,7 +20,7 @@ use super::proto_cache::{self, Accessor, AccessorEntry, FastTarget};
 pub(crate) const ACCESSOR_TRIVIAL_BIT: u32 = 1 << 8;
 pub(crate) const OWN_ACCESSOR_PAIR_BIT: u32 = 1 << 8;
 const ACCESSOR_AUX_MASK: u64 = !((ACCESSOR_TRIVIAL_BIT as u64) << 32);
-const FAST_NATIVE_GETTER: u32 = 1;
+pub(crate) const FAST_NATIVE_GETTER: u32 = 1;
 const FAST_DV_BYTE_LENGTH: u32 = 2;
 
 /// Side-effect-free 1-to-4-word getter patterns evaluated without pushing a call frame.
@@ -36,6 +36,7 @@ pub(crate) enum TrivialGetter {
         shape: ShapeId,
         offset: u16,
     },
+    ProxyForward,
 }
 
 pub(super) const TRIVIAL_NONE: u8 = 0;
@@ -43,6 +44,7 @@ const TRIVIAL_CONST: u8 = 1;
 const TRIVIAL_THIS: u8 = 2;
 const TRIVIAL_UPVAL: u8 = 3;
 const TRIVIAL_OWN_FIELD: u8 = 4;
+const TRIVIAL_PROXY_FORWARD: u8 = 5;
 
 impl AccessorEntry {
     pub(super) const EMPTY: Self = Self {
@@ -131,6 +133,7 @@ impl TrivialGetter {
                     u64::from(atom.0) | (u64::from(shape16) << 32) | (u64::from(offset) << 48);
                 (TRIVIAL_OWN_FIELD, data)
             }
+            Self::ProxyForward => (TRIVIAL_PROXY_FORWARD, 0),
         }
     }
 
@@ -145,6 +148,7 @@ impl TrivialGetter {
                 shape: ShapeId(((data >> 32) & 0xFFFF) as u32),
                 offset: (data >> 48) as u16,
             },
+            TRIVIAL_PROXY_FORWARD => Self::ProxyForward,
             _ => Self::None,
         }
     }
@@ -165,6 +169,67 @@ pub(crate) fn probe_shape_getter(vm: &Vm, getter: Value) -> Option<crate::vm::ca
         return proto_cache::js_target(entry.target());
     }
     None
+}
+
+/// Checks whether `trap` is a `(t, k) => t[k]` closure, classifying fresh closures once.
+/// Lets repeated proxy constructions at a warmed IC site hit `eval_fast_proxy_get`.
+#[inline(always)]
+fn is_proxy_forward_trap(vm: &mut Vm, trap: Value) -> bool {
+    let bits = trap.to_bits();
+    let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
+    if let Some(entries) = vm.proto_cache.getters.as_deref() {
+        let entry = &entries[idx];
+        if entry.subject == bits
+            && entry.epoch == vm.heap.shapes.gc_object_epoch()
+            && entry.code_epoch() == vm.chunks.evictions()
+            && entry.flags() == proto_cache::ACCESSOR_SHAPE
+        {
+            return matches!(entry.trivial(), TrivialGetter::ProxyForward);
+        }
+    }
+    classify_proxy_forward_miss(vm, trap)
+}
+
+#[cold]
+#[inline(never)]
+fn classify_proxy_forward_miss(vm: &mut Vm, trap: Value) -> bool {
+    let Some(id) = trap.as_object() else {
+        return false;
+    };
+    let Some(target) = crate::vm::call::find_plain(vm, id) else {
+        return false;
+    };
+    matches!(
+        record_shape_getter(vm, trap, target),
+        TrivialGetter::ProxyForward
+    )
+}
+
+/// Classifies a non-capturing proxy `get` trap and records it in `ProtoCache::getters`.
+/// Returns `true` when the trap body is `(t, k) => t[k]` so the IC can warm for it.
+#[cold]
+#[inline(never)]
+pub(crate) fn record_proxy_forward_trap(
+    vm: &mut Vm,
+    trap: Value,
+    target: crate::vm::call::Target,
+) -> bool {
+    let bits = trap.to_bits();
+    let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
+    if let Some(entries) = vm.proto_cache.getters.as_deref() {
+        let entry = &entries[idx];
+        if entry.subject == bits
+            && entry.epoch == vm.heap.shapes.gc_object_epoch()
+            && entry.code_epoch() == vm.chunks.evictions()
+            && entry.flags() == proto_cache::ACCESSOR_SHAPE
+        {
+            return matches!(entry.trivial(), TrivialGetter::ProxyForward);
+        }
+    }
+    matches!(
+        record_shape_getter(vm, trap, target),
+        TrivialGetter::ProxyForward
+    )
 }
 
 /// Records a resolved plain `Target` for a shape-slot getter at the current GC/code epochs.
@@ -206,6 +271,29 @@ pub(crate) fn record_shape_getter(
     trivial
 }
 
+/// Matches `(t, k) => t[k]` (`GetElem dst, 1, 2; Return dst, 0`) with no prologue.
+/// Default, rest, destructured, async, or generator traps emit different entry words.
+fn is_forwarding_get_trap_body(body: &ChunkBody, entry: crate::compiler::bytecode::Entry) -> bool {
+    use crate::compiler::bytecode::{Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op};
+    if !entry.has(crate::compiler::bytecode::Entry::CALLS)
+        || entry.has(crate::compiler::bytecode::Entry::ASYNC_SYNC)
+        || entry.has(crate::compiler::bytecode::Entry::CAPTURES)
+        || body.code.len() < 2
+    {
+        return false;
+    }
+    let first = body.code[0];
+    let second = body.code[1];
+    let dst = decode_a(first);
+    decode_op(first) == Opcode::GetElem
+        && dst != 0
+        && decode_b(first) == 1
+        && decode_c(first) == 2
+        && decode_op(second) == Opcode::Return
+        && decode_bx(second) == 0
+        && decode_a(second) == dst
+}
+
 /// Binds the compile-time trivial getter pattern in `target.entry` to the values it returns.
 #[cold]
 #[inline(never)]
@@ -223,7 +311,13 @@ pub(super) fn bind_trivial(vm: &Vm, target: crate::vm::call::Target) -> TrivialG
     }
     let arg = entry.trivial_arg();
     match TrivialTag::from_raw(entry.trivial_tag()) {
-        TrivialTag::None => TrivialGetter::None,
+        TrivialTag::None => {
+            if is_forwarding_get_trap_body(body, entry) {
+                TrivialGetter::ProxyForward
+            } else {
+                TrivialGetter::None
+            }
+        }
         TrivialTag::Prim => trivial_prim(arg),
         TrivialTag::Smi => TrivialGetter::Const(Value::from_i32(i32::from(arg as i16))),
         TrivialTag::ConstIdx => match body.consts.get(usize::from(arg)).copied() {
@@ -361,7 +455,7 @@ fn eval_trivial(
     idx: usize,
 ) -> Value {
     match trivial {
-        TrivialGetter::None => Value::EMPTY,
+        TrivialGetter::None | TrivialGetter::ProxyForward => Value::EMPTY,
         TrivialGetter::Const(val) => val,
         TrivialGetter::This => recv,
         TrivialGetter::Upval(upval_raw) => read_upval(vm, upval_raw),
@@ -906,11 +1000,7 @@ pub(in super::super) fn typed_length_fill(vm: &mut Vm, id: ObjectId) -> bool {
 
 /// Classifies a cached stateless getter for `IcKind::TypedLength` metadata (`1` = generic,
 /// `2` = direct `DataView.prototype.byteLength` on `DataView.prototype`).
-pub(in super::super) fn fast_native_getter_tag(
-    vm: &mut Vm,
-    proto: ObjectId,
-    atom: Atom,
-) -> Option<u32> {
+pub(crate) fn fast_native_getter_tag(vm: &mut Vm, proto: ObjectId, atom: Atom) -> Option<u32> {
     let (callee, above) = proto_cache::probe_getter_entry(vm, proto, atom)?;
     let callee = callee.as_object()?;
     let magic = crate::vm::call::native_getter_magic(vm, callee)?;
@@ -987,6 +1077,80 @@ fn read_typed_length_slow(
     typed_length_slow(vm, id, proto)
 }
 
+/// Evaluates trap-less or `(t, k) => t[k]` proxy reads on plain targets without a frame.
+/// Returning an own target data property satisfies all proxy `[[Get]]` invariants.
+#[inline(never)]
+pub(super) fn eval_fast_proxy_get(vm: &mut Vm, atom: Atom, id: ObjectId) -> Value {
+    if crate::vm::call_cold::is_private_atom(atom) || vm.frames.len() >= vm.heap.call_limit() {
+        return Value::EMPTY;
+    }
+    let Some(&[_, g1]) = vm
+        .heap
+        .cells
+        .get(id.raw() as usize..)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return Value::EMPTY;
+    };
+    if ((g1[1] >> 16) & 0xFF) != ObjectKind::Proxy as u64 {
+        return Value::EMPTY;
+    }
+    let payload = g1[0] as u32;
+    let Some(&data) = vm.heap.proxies.get_raw(payload) else {
+        return Value::EMPTY;
+    };
+    if data.revoked {
+        return Value::EMPTY;
+    }
+    let Some(trap_opt) = crate::vm::plain_object::read_get_trap(vm, payload, data) else {
+        return Value::EMPTY;
+    };
+    if let Some(trap) = trap_opt
+        && !is_proxy_forward_trap(vm, trap)
+    {
+        return Value::EMPTY;
+    }
+    let Some(target_id) = data.target.as_object() else {
+        return Value::EMPTY;
+    };
+    if vm.global_object == Some(target_id) {
+        return Value::EMPTY;
+    }
+    let Some(&[tg0, tg1]) = vm
+        .heap
+        .cells
+        .get(target_id.raw() as usize..)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return Value::EMPTY;
+    };
+    if ((tg1[1] >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || (tg0[1] as u32) != 0 {
+        return Value::EMPTY;
+    }
+    let tshape = ShapeId(tg0[0] as u32);
+    if !tshape.is_dynamic() {
+        return Value::EMPTY;
+    }
+    let Some(slot) = proto_cache::place_inline(vm, tshape, atom) else {
+        return Value::EMPTY;
+    };
+    if slot.flags.is_accessor() {
+        return Value::EMPTY;
+    }
+    let inline_cap = ((tg1[1] >> 24) & 0xFF) as u16;
+    if slot.offset < inline_cap {
+        let off = usize::from(slot.offset);
+        vm.heap
+            .cells
+            .get(target_id.raw() as usize + 2 + (off >> 1))
+            .map_or(Value::EMPTY, |cell| Value::from_bits(cell[off & 1]))
+    } else {
+        vm.heap
+            .outside_value(target_id, u32::from(slot.offset) - u32::from(inline_cap))
+            .unwrap_or(Value::EMPTY)
+    }
+}
+
 #[inline(never)]
 pub(super) fn pic_typed_length(
     vm: &Vm,
@@ -1023,6 +1187,9 @@ pub(super) fn view_elsewhere(
         let word0 = super::header_word(cells, id, 0);
         if word0 as u32 != shape.0 {
             return Value::EMPTY;
+        }
+        if shape == ShapeId::PROXY {
+            return eval_fast_proxy_get(vm, atom, id);
         }
         let proto = ObjectId::from_raw((word0 >> 32) as u32);
         let meta = aux >> 8;
