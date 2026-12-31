@@ -510,3 +510,33 @@ fn install_bootstrap_realm_collects_with_real_host() {
     assert!(host.cached_object.is_none());
     assert!(host.swept_handles.contains(&handle));
 }
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+#[should_panic(expected = "stand-in host")]
+fn automatic_collect_rejects_stand_in_while_real_host_active() {
+    let mut realm = Realm::new().expect("realm");
+    while !realm.vm.heap.gc_due() {
+        realm
+            .vm
+            .alloc_plain_object(crate::heap::SlabClass::Class3, crate::value::ShapeId::EMPTY);
+    }
+    realm.vm.heap.ask_for_look();
+    let _scope = crate::host::enter_host_scope(true, &BridgeLikeHost::default());
+    realm.vm.safe_point(&mut crate::DefaultHost);
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn standalone_default_host_still_collects() {
+    let mut realm = Realm::new().expect("realm");
+    let result = realm
+        .vm
+        .eval_source(
+            "for (let i = 0; i < 80; i++) new Uint8Array(65536); 1",
+            &mut crate::DefaultHost,
+        )
+        .expect("eval");
+    assert_eq!(result.as_i32(), Some(1));
+    assert!(realm.vm.heap.gc_count() > 0);
+}

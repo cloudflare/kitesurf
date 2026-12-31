@@ -230,7 +230,12 @@ pub(crate) fn box_primitive(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, source: 
 }
 
 pub(super) struct BuiltinHost;
-impl HostHooks<Vm> for BuiltinHost {}
+impl HostHooks<Vm> for BuiltinHost {
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        true
+    }
+}
 
 /// Converts an argument to a number, with the common number case inlined.
 #[inline(always)]

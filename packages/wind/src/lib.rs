@@ -61,6 +61,11 @@ impl HostHooks<Vm> for DefaultHost {
     fn queues_microtasks(&self) -> bool {
         false
     }
+
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        true
+    }
 }
 
 /// A result waiting for its caller must survive collections during the checkpoint.

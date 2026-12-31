@@ -27,6 +27,10 @@ impl Vm {
     /// Does so because an embedder `asked`, or because it is due. The builtins are not complete
     /// while they are installed, so nothing is known about their code until then.
     pub(super) fn collect_all(&mut self, host: &mut dyn HostHooks<Vm>, asked: bool) -> GcStats {
+        #[cfg(any(test, debug_assertions))]
+        if !asked {
+            crate::host::assert_automatic_gc_host(host);
+        }
         host.before_gc(self);
         self.source_tables.drop_unused();
         crate::builtins::regexp_cache::sweep_parsed_literals();
@@ -94,6 +98,11 @@ impl Vm {
     /// evaluates a string may never run one, and leaves its code behind each time.
     #[inline(never)]
     pub(crate) fn collect_if_due(&mut self, host: &mut dyn HostHooks<Vm>, source_bytes: usize) {
+        #[cfg(any(test, debug_assertions))]
+        let _host_scope = crate::host::enter_host_scope(
+            self.frames.is_empty() && !self.installing_builtins,
+            host,
+        );
         if self.installing_builtins {
             return;
         }
