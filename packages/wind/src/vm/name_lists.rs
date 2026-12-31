@@ -893,8 +893,11 @@ fn push_shape_key(
     true
 }
 
+const NO_PLAIN_ASSIGN: u32 = u32::MAX;
+
 /// Returns the property count when every slot of `shape` can be copied onto an empty object
 /// with prototype `dest_proto` directly, without calling setters or changing key order.
+#[inline(always)]
 pub(crate) fn plain_assign_count(
     vm: &mut Vm,
     shape: ShapeId,
@@ -913,7 +916,21 @@ pub(crate) fn plain_assign_count(
     {
         return Some(entry.count);
     }
-    let count = check_plain_assign(vm, shape, dest_proto)?;
+    let raw = plain_assign_count_slow(vm, shape, dest_proto, slot);
+    (raw != NO_PLAIN_ASSIGN).then_some(raw as u16)
+}
+
+#[cold]
+#[inline(never)]
+fn plain_assign_count_slow(
+    vm: &mut Vm,
+    shape: ShapeId,
+    dest_proto: Option<ObjectId>,
+    slot: usize,
+) -> u32 {
+    let Some(count) = check_plain_assign(vm, shape, dest_proto) else {
+        return NO_PLAIN_ASSIGN;
+    };
     if let Some(proto) = dest_proto {
         watch(vm, proto, None);
     }
@@ -925,7 +942,7 @@ pub(crate) fn plain_assign_count(
         epoch,
         count,
     };
-    Some(count)
+    u32::from(count)
 }
 
 fn check_plain_assign(vm: &Vm, shape: ShapeId, dest_proto: Option<ObjectId>) -> Option<u16> {

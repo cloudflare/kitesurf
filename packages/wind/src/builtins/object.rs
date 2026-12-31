@@ -740,6 +740,140 @@ fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]
         })?; Ok(result)
     })
 }
+static DATA_DESC_SHAPE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ACCESSOR_DESC_SHAPE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[inline(always)]
+fn is_desc_shape(vm: &Vm, id: ShapeId, first: Atom, second: Atom) -> bool {
+    let shapes = &vm.heap.shapes;
+    let Some(s3) = shapes.shape(id) else { return false };
+    if s3.last_atom() != Atom::CONFIGURABLE || s3.last_slot().flags != DATA_DEFAULT {
+        return false;
+    }
+    let Some(s2) = s3.parent().and_then(|p| shapes.shape(p)) else { return false };
+    if s2.last_atom() != Atom::ENUMERABLE || s2.last_slot().flags != DATA_DEFAULT {
+        return false;
+    }
+    let Some(s1) = s2.parent().and_then(|p| shapes.shape(p)) else { return false };
+    if s1.last_atom() != second || s1.last_slot().flags != DATA_DEFAULT {
+        return false;
+    }
+    let Some(s0) = s1.parent().and_then(|p| shapes.shape(p)) else { return false };
+    s0.last_atom() == first
+        && s0.last_slot().flags == DATA_DEFAULT
+        && s0.parent() == Some(ShapeId::EMPTY)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_desc_shape(
+    vm: &mut Vm,
+    cache: &core::sync::atomic::AtomicU32,
+    first: Atom,
+    second: Atom,
+) -> ShapeId {
+    let mut shape = ShapeId::EMPTY;
+    for atom in [first, second, Atom::ENUMERABLE, Atom::CONFIGURABLE] {
+        shape = vm.heap.shapes.transition_engine(shape, atom, DATA_DEFAULT);
+    }
+    cache.store(shape.0, core::sync::atomic::Ordering::Relaxed);
+    shape
+}
+
+#[inline(always)]
+fn cached_desc_shape(
+    vm: &mut Vm,
+    cache: &core::sync::atomic::AtomicU32,
+    first: Atom,
+    second: Atom,
+) -> ShapeId {
+    let cached = ShapeId(cache.load(core::sync::atomic::Ordering::Relaxed));
+    if cached.0 != 0 && is_desc_shape(vm, cached, first, second) {
+        cached
+    } else {
+        resolve_desc_shape(vm, cache, first, second)
+    }
+}
+
+#[inline(always)]
+fn alloc_desc_fast(vm: &mut Vm, flags: PropertyFlags, value: Value, setter: Value) -> Value {
+    #[cfg(feature = "gc_zeal")]
+    {
+        entry_object(vm, OwnEntry { flags: flags.without_accessor_pair(), value, setter })
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        let e = if flags.contains(ENUM) { TRUE } else { FALSE };
+        let c = if flags.contains(CONF) { TRUE } else { FALSE };
+        let (shape, slot0, slot1) = if flags.is_accessor() {
+            let s = cached_desc_shape(vm, &ACCESSOR_DESC_SHAPE, Atom::GET, Atom::SET);
+            (s, value, setter)
+        } else {
+            let s = cached_desc_shape(vm, &DATA_DESC_SHAPE, Atom::VALUE, Atom::WRITABLE);
+            let w = if flags.is_writable() { TRUE } else { FALSE };
+            (s, value, w)
+        };
+        let obj = vm.heap.alloc_ordinary_empty_fast(SlabClass::Class2, vm.intrinsics.object_proto);
+        vm.heap.set_shape_admitted(obj, shape);
+        vm.heap.set_inline_fresh(obj, 0, slot0);
+        vm.heap.set_inline_fresh(obj, 1, slot1);
+        vm.heap.set_inline_fresh(obj, 2, e);
+        vm.heap.set_inline_fresh(obj, 3, c);
+        Value::from_object(obj)
+    }
+}
+
+// Handles ordinary objects with string or symbol keys directly without ToPropertyKey or
+// repeated shape-transition lookups, returning `Value::EMPTY` when the slow path is needed.
+#[inline(never)]
+pub(crate) fn get_own_property_descriptor_shortcut(
+    vm: &mut Vm,
+    target: Value,
+    key: Value,
+) -> Value {
+    let Some(id) = target.as_object() else { return Value::EMPTY };
+    if vm.global_object == Some(id) { return Value::EMPTY; }
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else { return Value::EMPTY };
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+        return Value::EMPTY;
+    }
+    let shape = ShapeId(word0 as u32);
+    if shape == ShapeId::PROXY { return Value::EMPTY; }
+    let atom = if let Some(str_id) = key.as_string() {
+        let Some(found) = crate::vm::ops::find_string_atom(vm, str_id) else {
+            return Value::UNDEFINED;
+        };
+        found
+    } else if let Some(sym) = key.as_symbol() {
+        Atom::from_symbol(sym)
+    } else {
+        return Value::EMPTY;
+    };
+    if shape == ShapeId::EMPTY { return Value::UNDEFINED; }
+    if shape == ShapeId::DICT {
+        let Some(dict) = vm.heap.dicts.get_raw((word1 >> 32) as u32) else { return Value::EMPTY };
+        let Some(entry) = dict.get(atom).copied() else { return Value::UNDEFINED };
+        return alloc_desc_fast(vm, entry.flags, entry.value, entry.setter);
+    }
+    let slot = match crate::vm::probe_place(vm, shape, atom) {
+        Some(found) => found,
+        None => crate::vm::place(vm, shape, atom),
+    };
+    let Some(slot) = slot else { return Value::UNDEFINED };
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    let raw = if slot.offset < inline_cap {
+        vm.heap.inline_value(id, slot.offset as u8)
+    } else {
+        crate::vm::property::read_own_slot(vm, id, vm.heap.header(id), slot.offset)
+    };
+    if slot.flags.is_accessor() {
+        let (getter, setter) = crate::vm::property::read_shaped_accessor(vm, slot.flags, raw);
+        alloc_desc_fast(vm, slot.flags, getter, setter)
+    } else {
+        alloc_desc_fast(vm, slot.flags, raw, Value::UNDEFINED)
+    }
+}
+
 #[optimize(size)]
 fn object_get_own_property_descriptor(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
@@ -992,9 +1126,9 @@ use proto::{ProtoStep, for_each_proto, object_proto_value, object_set_prototype_
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, b, builtin_tag, define_accessor,
-    define_data, define_own, get_global, install_stdlib_tags, is_callable, is_proxy_header,
-    key_kind, key_value, own_entry, own_enumerable_keys, parse_index_string, set_function_meta,
-    str_idx,
+    define_data, define_own, get_global, get_own_property_descriptor_shortcut, install_stdlib_tags,
+    is_callable, is_proxy_header, key_kind, key_value, own_entry, own_enumerable_keys,
+    parse_index_string, set_function_meta, str_idx,
 };
 pub use imp::property_key_atom;
 pub(crate) use integrity::typed_array_prevent_extensions_blocked;

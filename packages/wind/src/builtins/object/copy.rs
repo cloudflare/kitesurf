@@ -16,7 +16,7 @@ use crate::builtins::number::box_primitive;
 use crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN;
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty};
 use crate::builtins::{Host, R, arg, fresh_object, make_array, make_array_owned, with_roots};
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
+use crate::heap::{ElementsKind, FLAG_CLEAN, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
 use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
 use crate::string::StringArena;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -258,6 +258,74 @@ fn entries_fast_overflow(
         vm.heap
             .alloc_entry_arrays(&keys[..len], &vals[..len], vm.intrinsics.array_proto),
     )
+}
+
+// Copies inline property slots of a plain ordinary object directly into a dense array
+// once `find_own_keys` has verified the shape has no index keys, private slots, or accessors.
+#[inline(never)]
+pub(crate) fn values_shortcut(vm: &mut Vm, id: ObjectId) -> Value {
+    if vm.global_object == Some(id) {
+        return Value::EMPTY;
+    }
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+        return Value::EMPTY;
+    }
+    let shape = ShapeId(word0 as u32);
+    if shape == ShapeId::EMPTY {
+        return alloc_empty_keys_array(vm);
+    }
+    let Some(count) = vm.heap.shapes.plain_spread_count(shape) else {
+        return Value::EMPTY;
+    };
+    if find_own_keys(vm, shape).is_none() {
+        return Value::EMPTY;
+    }
+    let len = usize::from(count);
+    if len == 0 {
+        return alloc_empty_keys_array(vm);
+    }
+    let inline_cap = ((word3 >> 24) & 0xFF) as usize;
+    if len == 1 && inline_cap >= 1 {
+        let value = vm.heap.inline_value(id, 0);
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = vm.enter_roots();
+            vm.root_temp(value);
+            let array = new_array(vm, ElementsKind::InlineValue(value));
+            vm.exit_roots(base);
+            return array;
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            return new_array(vm, ElementsKind::InlineValue(value));
+        }
+    }
+    if len <= inline_cap {
+        let start = id.raw() as usize + 2;
+        let granules = len.div_ceil(2);
+        let Some(cells) = vm.heap.cells.get(start..start + granules) else {
+            return Value::EMPTY;
+        };
+        let mut out = Vec::with_capacity(len);
+        let pairs = len / 2;
+        for &[v0, v1] in &cells[..pairs] {
+            out.push(Value(v0));
+            out.push(Value(v1));
+        }
+        if len & 1 != 0 {
+            out.push(Value(cells[pairs][0]));
+        }
+        return finish_keys_array(vm, out);
+    }
+    let header = vm.heap.header(id);
+    let mut out = Vec::with_capacity(len);
+    for slot in 0..len {
+        out.push(read_own_slot(vm, id, header, slot as u16));
+    }
+    finish_keys_array(vm, out)
 }
 
 /// Builds `Object.fromEntries` for an intact plain `Map` or a small dense array of dense pairs.
@@ -571,7 +639,34 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         for key in keys.iter() {
             out.push(read_own_slot(vm, id, header, key.offset));
         }
-        return make_array_owned(vm, out).map(Some);
+        let result = make_array_owned(vm, out)?;
+        if vm.heap.shapes.plain_spread_count(header.shape).is_some()
+            && keys.len() <= MAX_SHARED_ELEMENTS_LEN
+            && find_own_keys(vm, header.shape).is_none()
+        {
+            vm.root_temp(result);
+            let mut cached_names = Vec::with_capacity(keys.len());
+            for key in keys.iter() {
+                let name = atom_key_value(vm, key.atom);
+                if name.as_string().is_some_and(StringId::is_gc_managed) {
+                    vm.root_temp(name);
+                }
+                cached_names.push(name);
+            }
+            let owner = alloc_shared_owner_empty(vm);
+            let kind = if cached_names.len() == 1 {
+                ElementsKind::InlineValue(cached_names[0])
+            } else {
+                ElementsKind::PackedValues(cached_names)
+            };
+            let elements = vm.heap.alloc_elements(kind);
+            vm.heap.elements.mark_shared(elements);
+            let mut owner_header = vm.heap.header(owner);
+            owner_header.elements = Some(elements);
+            vm.heap.set_header(owner, &owner_header);
+            insert_own_keys(vm, header.shape, owner, elements);
+        }
+        return Ok(Some(result));
     }
     let cache_keys = mode == 2
         && keys.len() <= MAX_SHARED_ELEMENTS_LEN
@@ -723,6 +818,9 @@ fn assign_plain(vm: &mut Vm, host: Host<'_>, target: Value, source: Value) -> R<
     if assign_empty_plain(vm, id, from) {
         return Ok(true);
     }
+    if assign_merge_plain(vm, id, from) {
+        return Ok(true);
+    }
     if let Some(keys) = plain_assign_keys(vm, id, from) {
         let mut called = false;
         for (index, &(atom, offset)) in keys.iter().enumerate() {
@@ -818,6 +916,317 @@ pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) 
     }
     vm.heap.set_shape(dest, src.shape);
     true
+}
+
+const MAX_BATCH_ASSIGN: usize = 16;
+
+// Computes target shape and destination slot offsets for merging `src_shape` onto `base_shape`
+// without mutating any object, so callers can bail out cleanly on non-writable overlaps or DICT.
+#[inline(always)]
+fn plan_shape_merge(
+    vm: &mut Vm,
+    base_shape: ShapeId,
+    base_count: u16,
+    src_shape: ShapeId,
+    src_count: u16,
+    dst_offsets: &mut [u16; MAX_BATCH_ASSIGN],
+) -> Option<(ShapeId, u16)> {
+    let len = usize::from(src_count);
+    if len > MAX_BATCH_ASSIGN {
+        return None;
+    }
+    let mut atoms = [Atom::INVALID; MAX_BATCH_ASSIGN];
+    let mut cursor = src_shape;
+    let mut pos = len;
+    while pos > 0 {
+        let node = vm.heap.shapes.shape(cursor)?;
+        pos -= 1;
+        atoms[pos] = node.last_atom();
+        cursor = node.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    let mut cur_shape = base_shape;
+    let mut next_offset = base_count;
+    for i in 0..len {
+        let atom = atoms[i];
+        if let Some(next) = vm
+            .heap
+            .shapes
+            .find_transition(cur_shape, atom, PropertyFlags::DEFAULT)
+        {
+            dst_offsets[i] = next_offset;
+            next_offset += 1;
+            cur_shape = next;
+        } else if let Some(existing) = vm.heap.shapes.lookup(cur_shape, atom) {
+            if !existing.flags.is_writable() || existing.flags.is_accessor() {
+                return None;
+            }
+            dst_offsets[i] = existing.offset;
+        } else {
+            let next = vm
+                .heap
+                .shapes
+                .transition_bounded(cur_shape, atom, PropertyFlags::DEFAULT);
+            if next == ShapeId::DICT {
+                return None;
+            }
+            dst_offsets[i] = next_offset;
+            next_offset += 1;
+            cur_shape = next;
+        }
+    }
+    Some((cur_shape, next_offset))
+}
+
+#[inline(always)]
+fn admit_dest_write(vm: &mut Vm, dest: ObjectId) {
+    if let Some(cell) = vm.heap.cells.get(dest.raw() as usize + 1)
+        && cell[1] & u64::from(FLAG_CLEAN) != 0
+    {
+        vm.heap.record_write(dest);
+    }
+}
+
+#[inline(always)]
+fn copy_plain_slots(
+    vm: &mut Vm,
+    dest: ObjectId,
+    dst_inline: u16,
+    from: ObjectId,
+    src_inline: u16,
+    count: u16,
+    dst_offsets: &[u16],
+) {
+    for offset in 0..count {
+        let value = if offset < src_inline {
+            vm.heap.inline_value(from, offset as u8)
+        } else {
+            read_own_slot(vm, from, vm.heap.header(from), offset)
+        };
+        let dst_off = dst_offsets[usize::from(offset)];
+        if dst_off < dst_inline {
+            vm.heap.set_inline_fresh(dest, dst_off as u8, value);
+        } else {
+            vm.heap
+                .set_outside_admitted(dest, u32::from(dst_off - dst_inline), value);
+        }
+    }
+}
+
+// Merges a plain dynamic source onto an extensible plain dynamic target with one shape plan,
+// one outside reservation, and one write-barrier check instead of per-property assignment.
+pub(crate) fn assign_merge_plain(vm: &mut Vm, dest: ObjectId, from: ObjectId) -> bool {
+    if vm.global_object == Some(dest) || vm.global_object == Some(from) {
+        return false;
+    }
+    let Some((dst_w0, dst_w1, dst_w3)) = vm.heap.array_header_words(dest) else {
+        return false;
+    };
+    let Some((src_w0, src_w1, src_w3)) = vm.heap.array_header_words(from) else {
+        return false;
+    };
+    if ((dst_w3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
+        || dst_w1 as u32 != 0
+        || ((dst_w3 as u16) & !FLAG_CLEAN) != FLAG_EXTENSIBLE
+        || ((src_w3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
+        || src_w1 as u32 != 0
+    {
+        return false;
+    }
+    let dst_shape = ShapeId(dst_w0 as u32);
+    let src_shape = ShapeId(src_w0 as u32);
+    if !dst_shape.is_dynamic() {
+        return false;
+    }
+    if src_shape == ShapeId::EMPTY {
+        return true;
+    }
+    let dst_proto = ObjectId::from_raw((dst_w0 >> 32) as u32);
+    let Some(src_count) = plain_assign_count(vm, src_shape, dst_proto) else {
+        return false;
+    };
+    if dest == from {
+        return true;
+    }
+    let Some(dst_count) = vm.heap.shapes.shape(dst_shape).map(|s| s.prop_count()) else {
+        return false;
+    };
+    let mut dst_offsets = [0u16; MAX_BATCH_ASSIGN];
+    let Some((final_shape, final_count)) = plan_shape_merge(
+        vm,
+        dst_shape,
+        dst_count,
+        src_shape,
+        src_count,
+        &mut dst_offsets,
+    ) else {
+        return false;
+    };
+    let dst_inline = ((dst_w3 >> 24) & 0xFF) as u16;
+    if final_count > dst_inline {
+        let needed = usize::from(final_count - dst_inline);
+        if needed > vm.heap.outside_room(dest)
+            && vm.heap.reserve_outside_exact(dest, needed).is_none()
+        {
+            return false;
+        }
+    }
+    admit_dest_write(vm, dest);
+    let src_inline = ((src_w3 >> 24) & 0xFF) as u16;
+    copy_plain_slots(
+        vm,
+        dest,
+        dst_inline,
+        from,
+        src_inline,
+        src_count,
+        &dst_offsets,
+    );
+    vm.heap.set_shape_admitted(dest, final_shape);
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn assign_single_plain(vm: &mut Vm, dest: ObjectId, from: ObjectId) -> bool {
+    assign_empty_plain(vm, dest, from) || assign_merge_plain(vm, dest, from)
+}
+
+// Validates both sources of 3-argument `Object.assign({}, s1, s2)` before mutating `dest`
+// so fallback to `object_assign` never observes a half-applied first source.
+fn assign_two_sources_plain(vm: &mut Vm, dest: ObjectId, s1: Value, s2: Value) -> bool {
+    if s1.is_nullish() {
+        if s2.is_nullish() {
+            return true;
+        }
+        return s2
+            .as_object()
+            .is_some_and(|from2| assign_single_plain(vm, dest, from2));
+    }
+    if s2.is_nullish() {
+        return s1
+            .as_object()
+            .is_some_and(|from1| assign_single_plain(vm, dest, from1));
+    }
+    let (Some(from1), Some(from2)) = (s1.as_object(), s2.as_object()) else {
+        return false;
+    };
+    if vm.global_object == Some(dest)
+        || vm.global_object == Some(from1)
+        || vm.global_object == Some(from2)
+    {
+        return false;
+    }
+    let Some((dst_w0, dst_w1, dst_w3)) = vm.heap.array_header_words(dest) else {
+        return false;
+    };
+    let Some((s1_w0, s1_w1, s1_w3)) = vm.heap.array_header_words(from1) else {
+        return false;
+    };
+    let Some((s2_w0, s2_w1, s2_w3)) = vm.heap.array_header_words(from2) else {
+        return false;
+    };
+    if ((dst_w3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
+        || dst_w1 as u32 != 0
+        || ((dst_w3 as u16) & !FLAG_CLEAN) != FLAG_EXTENSIBLE
+        || ((s1_w3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
+        || s1_w1 as u32 != 0
+        || ((s2_w3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
+        || s2_w1 as u32 != 0
+    {
+        return false;
+    }
+    let dst_shape = ShapeId(dst_w0 as u32);
+    let s1_shape = ShapeId(s1_w0 as u32);
+    let s2_shape = ShapeId(s2_w0 as u32);
+    if s1_shape == ShapeId::EMPTY {
+        return assign_single_plain(vm, dest, from2);
+    }
+    if s2_shape == ShapeId::EMPTY {
+        return assign_single_plain(vm, dest, from1);
+    }
+    if dst_shape != ShapeId::EMPTY || (dst_w1 >> 32) != 0 {
+        return false;
+    }
+    let dst_proto = ObjectId::from_raw((dst_w0 >> 32) as u32);
+    let Some(c1) = plain_assign_count(vm, s1_shape, dst_proto) else {
+        return false;
+    };
+    let Some(c2) = plain_assign_count(vm, s2_shape, dst_proto) else {
+        return false;
+    };
+    let mut dst_offsets = [0u16; MAX_BATCH_ASSIGN];
+    let Some((final_shape, final_count)) =
+        plan_shape_merge(vm, s1_shape, c1, s2_shape, c2, &mut dst_offsets)
+    else {
+        return false;
+    };
+    let dst_inline = ((dst_w3 >> 24) & 0xFF) as u16;
+    if final_count > dst_inline
+        && vm
+            .heap
+            .reserve_outside_exact(dest, usize::from(final_count - dst_inline))
+            .is_none()
+    {
+        return false;
+    }
+    admit_dest_write(vm, dest);
+    let s1_inline = ((s1_w3 >> 24) & 0xFF) as u16;
+    for offset in 0..c1 {
+        let value = if offset < s1_inline {
+            vm.heap.inline_value(from1, offset as u8)
+        } else {
+            read_own_slot(vm, from1, vm.heap.header(from1), offset)
+        };
+        if offset < dst_inline {
+            vm.heap.set_inline_fresh(dest, offset as u8, value);
+        } else {
+            vm.heap
+                .set_outside_admitted(dest, u32::from(offset - dst_inline), value);
+        }
+    }
+    let s2_inline = ((s2_w3 >> 24) & 0xFF) as u16;
+    copy_plain_slots(vm, dest, dst_inline, from2, s2_inline, c2, &dst_offsets);
+    vm.heap.set_shape_admitted(dest, final_shape);
+    true
+}
+
+// Handles non-empty 2-argument, nullish-source, and 3-argument `Object.assign` out of line
+// so the 2-argument empty-target path in `run_hot` pays no extra call or stack frame.
+#[inline(never)]
+pub(crate) fn assign_shortcut_slow(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    match argc {
+        2 => {
+            let Some(&[first, second]) = vm.regs.get(window + 2..window + 4) else {
+                return Value::EMPTY;
+            };
+            let Some(dest) = first.as_object() else {
+                return Value::EMPTY;
+            };
+            if second.is_nullish() {
+                return first;
+            }
+            if let Some(from) = second.as_object()
+                && assign_merge_plain(vm, dest, from)
+            {
+                return first;
+            }
+            Value::EMPTY
+        }
+        3 => {
+            let Some(&[first, second, third]) = vm.regs.get(window + 2..window + 5) else {
+                return Value::EMPTY;
+            };
+            let Some(dest) = first.as_object() else {
+                return Value::EMPTY;
+            };
+            if assign_two_sources_plain(vm, dest, second, third) {
+                first
+            } else {
+                Value::EMPTY
+            }
+        }
+        _ => Value::EMPTY,
+    }
 }
 
 fn assign_key(vm: &mut Vm, host: Host<'_>, target: Value, source: Value, key: KeyKind) -> R<()> {

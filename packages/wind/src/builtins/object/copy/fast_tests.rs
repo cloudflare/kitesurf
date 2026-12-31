@@ -1002,3 +1002,394 @@ fn dict_keys_shortcut_preserves_insertion_order_and_bails_on_index_and_private()
         .expect("mixed keys");
     assert_eq!(mixed, "0,2,b");
 }
+#[test]
+fn assign_three_arg_and_merge_shortcuts_preserve_edge_cases_and_bailouts() {
+    let out = run(r#"(() => {
+        const defaults = { color: 'red', size: 10, visible: true };
+        const user = { id: 1, name: 'Ann', email: 'a@b', age: 41, admin: false, tags: [1, 2] };
+        const disjoint = Object.assign({}, defaults, user);
+        const overlap = Object.assign({}, { a: 1, b: 2 }, { b: 20, c: 3 });
+        const target = { keep: 7 };
+        const merged = Object.assign(target, { extra: 8 });
+        const self = { a: 1, b: 2 };
+        const selfSame = Object.assign(self, self);
+        const a = { a: 1, b: 2 };
+        const selfThree = Object.assign({}, a, a);
+        const nullFirst = Object.assign({}, null, a);
+        const undefSecond = Object.assign({}, a, undefined);
+        const emptyFirst = Object.assign({}, {}, a);
+        const big = {};
+        for (let i = 0; i < 17; i++) big['p' + i] = i;
+        const bigTarget = Object.assign({}, { z: 0 }, big);
+        const bigMerge = Object.assign({ z: 0 }, big);
+        const nw = {};
+        Object.defineProperty(nw, 'a', { value: 1, writable: false });
+        let nwErr = '';
+        try { Object.assign(nw, { a: 2 }); } catch (e) { nwErr = e.name; }
+        let frozenErr = '';
+        try { Object.assign(Object.freeze({}), { a: 1 }); } catch (e) { frozenErr = e.name; }
+        let sealedErr = '';
+        try { Object.assign(Object.seal({}), { a: 1 }); } catch (e) { sealedErr = e.name; }
+        const proto = { y: 1 };
+        const child = Object.create(proto);
+        const before = child.x;
+        Object.assign(proto, { x: 42 });
+        const after = child.x;
+        let getterHits = 0;
+        const withGetter = Object.assign(
+            {},
+            { a: 1, b: 2 },
+            { c: 3, get b() { getterHits++; return 20; }, d: 4 },
+        );
+        let proxyOwnKeys = 0;
+        const proxied = new Proxy({ b: 2, c: 3 }, {
+            ownKeys(t) { proxyOwnKeys++; return Reflect.ownKeys(t); },
+        });
+        const withProxy = Object.assign({}, { a: 1 }, proxied);
+        const sym = Symbol('s');
+        const mixed = { b: 2, [sym]: 3, 0: 'zero' };
+        Object.defineProperty(mixed, 'hidden', { value: 4, enumerable: false });
+        const withMixed = Object.assign({}, { a: 1 }, mixed);
+        let setterSeen = 0;
+        Object.defineProperty(Object.prototype, 'z', {
+            configurable: true,
+            set(v) { setterSeen = v; },
+        });
+        const withSetter = Object.assign({}, { a: 1 }, { z: 9 });
+        delete Object.prototype.z;
+        const primitive = Object.assign(1, { a: 2 });
+        return [
+            disjoint.color + ':' + disjoint.size + ':' + disjoint.tags[1],
+            overlap.a + ':' + overlap.b + ':' + overlap.c,
+            merged.keep + ':' + merged.extra,
+            selfSame.a + ':' + selfSame.b,
+            selfThree.a + ':' + selfThree.b,
+            nullFirst.a + ':' + nullFirst.b,
+            undefSecond.a + ':' + undefSecond.b,
+            emptyFirst.a + ':' + emptyFirst.b,
+            Object.keys(bigTarget).length + ':' + bigTarget.z + ':' + bigTarget.p16,
+            Object.keys(bigMerge).length + ':' + bigMerge.p16,
+            nwErr + ':' + frozenErr + ':' + sealedErr,
+            String(before) + ':' + after,
+            getterHits + ':' + Object.keys(withGetter).join(',') + ':' + withGetter.b,
+            proxyOwnKeys + ':' + withProxy.a + ':' + withProxy.b + ':' + withProxy.c,
+            Object.keys(withMixed).join(',') + ':' + withMixed[0] + ':' + withMixed[sym]
+                + ':' + ('hidden' in withMixed),
+            setterSeen + ':' + ('z' in withSetter),
+            primitive.a,
+        ].join('|');
+    })()"#);
+    assert_eq!(
+        out,
+        "red:10:2|1:20:3|7:8|1:2|1:2|1:2|1:2|1:2|18:0:16|18:16|TypeError:TypeError:TypeError|undefined:42|1:a,b,c,d:20|1:1:2:3|0,a,b:zero:3:false|9:false|2"
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var assignSrc = { a: 1, b: 2, c: 3 }; \
+             var assignTarget = { keep: 4 }; \
+             var assignExtra = { extra: 5 }; \
+             var assignDefaults = { color: 'red', size: 10, visible: true }; \
+             var assignUser = { id: 1, name: 'Ann', email: 'a@b', age: 41, admin: false, tags: [1, 2] }; 0",
+        )
+        .expect("setup");
+    let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+    let sum = engine
+        .eval_script(
+            "let s = 0; for (let i = 0; i < 200; i++) { \
+                 s += Object.assign({}, assignSrc).c; \
+                 s += Object.assign(assignTarget, assignExtra).extra; \
+                 const m = Object.assign({}, assignDefaults, assignUser); \
+                 s += m.size + m.tags[1]; \
+             } s",
+        )
+        .expect("assign loop");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+    assert_eq!(sum, "4000");
+}
+#[test]
+fn assign_merge_and_three_arg_into_old_target_keep_young_values_alive() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var oldA = { a: 1, b: 2, c: 3, d: 4 }; \
+             delete oldA.d; delete oldA.c; delete oldA.b; delete oldA.a; \
+             var oldB = { a: 1 }; 0",
+        )
+        .expect("setup old targets");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine
+        .eval_script(
+            "var s1 = { a: { tag: 1 }, b: { tag: 2 }, c: { tag: 3 }, d: { tag: 4 } }; \
+             var s2 = { e: { tag: 5 }, f: { tag: 6 }, g: { tag: 7 }, h: { tag: 8 }, i: { tag: 9 } }; \
+             Object.assign(oldA, s1, s2); \
+             Object.assign(oldB, s2); \
+             s1 = null; s2 = null; 0",
+        )
+        .expect("assign young");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "[oldA.a.tag, oldA.b.tag, oldA.c.tag, oldA.d.tag, oldA.e.tag, oldA.f.tag, \
+              oldA.g.tag, oldA.h.tag, oldA.i.tag, oldB.a, oldB.e.tag, oldB.f.tag, \
+              oldB.g.tag, oldB.h.tag, oldB.i.tag].join(',')",
+        )
+        .expect("read old");
+    assert_eq!(out, "1,2,3,4,5,6,7,8,9,1,5,6,7,8,9");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+#[test]
+fn values_shortcut_handles_plain_sizes_mutations_edge_cases_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            r#"(() => {
+                const o0 = {};
+                const o1 = { a: 1 };
+                const o2 = { a: 1, b: 2 };
+                const o3 = { a: 1, b: 2, c: 3 };
+                const o6 = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+                const o10 = {
+                    a: 1, b: 2, c: 3, d: 4, e: 5,
+                    f: 6, g: 7, h: 8, i: 9, j: 10,
+                };
+                const v3 = Object.values(o3);
+                v3[0] = 99;
+                v3.push(4);
+                const v3b = Object.values(o3);
+                const sym = Symbol('s');
+                const withSym = { [sym]: 9, a: 1 };
+                const nonEnum = { a: 1 };
+                Object.defineProperty(nonEnum, 'hidden', { value: 2, enumerable: false });
+                const withIdx = { b: 2, 0: 'zero', a: 1, 2: 'two' };
+                const deleting = { get a() { delete this.b; return 1; }, b: 2, c: 3 };
+                let ownKeys = 0, gets = 0;
+                const proxied = new Proxy({ a: 1, b: 2 }, {
+                    ownKeys(t) { ownKeys++; return Reflect.ownKeys(t); },
+                    get(t, k) { gets++; return t[k]; },
+                });
+                const dict = {};
+                for (let i = 0; i < 80; i++) dict['k' + i] = i;
+                let nullErr = '', undefErr = '';
+                try { Object.values(null); } catch (e) { nullErr = e.name; }
+                try { Object.values(undefined); } catch (e) { undefErr = e.name; }
+                return [
+                    Object.values(o0).length,
+                    Object.values(o1).join(','),
+                    Object.values(o2).join(','),
+                    Object.values(o3).join(','),
+                    Object.values(o6).join(','),
+                    Object.values(o10).join(','),
+                    v3b.join(','),
+                    Object.values(withSym).join(','),
+                    Object.values(nonEnum).join(','),
+                    Object.values(withIdx).join(','),
+                    Object.values(deleting).join(','),
+                    Object.values(proxied).join(',') + ':' + ownKeys + ':' + gets,
+                    Object.values(dict).length + ':' + Object.values(dict)[0]
+                        + ':' + Object.values(dict)[79],
+                    Array.isArray(Object.values(globalThis)),
+                    Object.values('ab').join(','),
+                    nullErr + ':' + undefErr,
+                ].join('|');
+            })()"#,
+        )
+        .expect("values edges");
+    assert_eq!(
+        out,
+        "0|1|1,2|1,2,3|1,2,3,4,5,6|1,2,3,4,5,6,7,8,9,10|1,2,3|1|1|zero,two,2,1|1,3|1,2:1:2|80:0:79|true|a,b|TypeError:TypeError"
+    );
+    engine
+        .eval_script(
+            "var vUser = { id: 1, name: 'Ann', email: 'a@b', age: 41, admin: false, tags: [1] }; \
+             var vOne = { only: 7 }; \
+             Object.values(vUser); Object.values(vOne); 0",
+        )
+        .expect("warm values");
+    let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+    let sum = engine
+        .eval_script(
+            "let s = 0; for (let i = 0; i < 200; i++) { \
+                 s += Object.values(vUser).length; \
+                 s += Object.values(vOne)[0]; \
+             } s",
+        )
+        .expect("values loop");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+    assert_eq!(sum, "2600");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let after = engine
+        .eval_script(
+            "Object.values(vUser).join(',') + '|' + Object.values(vOne).join(',') + '|' \
+             + Object.values({ a: 1, b: 2, c: 3 }).join(',')",
+        )
+        .expect("values after gc");
+    assert_eq!(after, "1,Ann,a@b,41,false,1|7|1,2,3");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+#[test]
+fn get_own_property_descriptor_shortcut_handles_shapes_dicts_accessors_and_bailouts() {
+    let out = run(r#"(() => {
+        const data = { a: 1, b: 2, c: 3 };
+        const dInline = Object.getOwnPropertyDescriptor(data, 'a');
+        const wide = {
+            p0: 0, p1: 1, p2: 2, p3: 3, p4: 4,
+            p5: 5, p6: 6, p7: 7, p8: 8, p9: 9,
+        };
+        const dOutside = Object.getOwnPropertyDescriptor(wide, 'p9');
+        const custom = Object.defineProperty({}, 'x', {
+            value: 5, writable: false, enumerable: false, configurable: false,
+        });
+        const dCustom = Object.getOwnPropertyDescriptor(custom, 'x');
+        const getterOnly = { get a() { return 1; } };
+        const dGetter = Object.getOwnPropertyDescriptor(getterOnly, 'a');
+        const setterOnly = { set a(v) {} };
+        const dSetter = Object.getOwnPropertyDescriptor(setterOnly, 'a');
+        const bothAcc = { get a() { return 2; }, set a(v) {} };
+        const dBoth = Object.getOwnPropertyDescriptor(bothAcc, 'a');
+        const missingInterned = Object.getOwnPropertyDescriptor(data, 'missing');
+        const dynamicKey = 'miss' + 'ing2';
+        const missingDynamic = Object.getOwnPropertyDescriptor(data, dynamicKey);
+        const dEmpty = Object.getOwnPropertyDescriptor({}, 'a');
+        const dEmptyDynamic = Object.getOwnPropertyDescriptor({}, dynamicKey);
+        const sym = Symbol('s');
+        const symObj = { [sym]: 9 };
+        const dSym = Object.getOwnPropertyDescriptor(symObj, sym);
+        const dict = {};
+        for (let i = 0; i < 80; i++) dict['k' + i] = i;
+        Object.defineProperty(dict, 'acc', {
+            enumerable: true, configurable: true, get() { return 77; },
+        });
+        const dDict = Object.getOwnPropertyDescriptor(dict, 'k5');
+        const dDictAcc = Object.getOwnPropertyDescriptor(dict, 'acc');
+        const dDictMissing = Object.getOwnPropertyDescriptor(dict, 'absent');
+        let protoSetters = 0;
+        for (const name of ['value', 'writable', 'enumerable', 'configurable', 'get', 'set']) {
+            const setterDesc = Object.create(null);
+            setterDesc.configurable = true;
+            setterDesc.set = function () { protoSetters++; };
+            Object.defineProperty(Object.prototype, name, setterDesc);
+        }
+        const dProtoData = Object.getOwnPropertyDescriptor(data, 'b');
+        const dProtoAcc = Object.getOwnPropertyDescriptor(bothAcc, 'a');
+        for (const name of ['value', 'writable', 'enumerable', 'configurable', 'get', 'set']) {
+            delete Object.prototype[name];
+        }
+        let keyCalls = 0;
+        const keyObj = { toString() { keyCalls++; return 'a'; } };
+        const keyEmpty = Object.getOwnPropertyDescriptor({}, keyObj);
+        const keyHit = Object.getOwnPropertyDescriptor(data, keyObj);
+        const child = Object.create({ inherited: 42 });
+        const dInherited = Object.getOwnPropertyDescriptor(child, 'inherited');
+        const arr = [10, 20];
+        const dArr0 = Object.getOwnPropertyDescriptor(arr, '0');
+        const dArrLen = Object.getOwnPropertyDescriptor(arr, 'length');
+        const dStr0 = Object.getOwnPropertyDescriptor('ab', '0');
+        const dStrLen = Object.getOwnPropertyDescriptor('ab', 'length');
+        let nullErr = '', undefErr = '';
+        try { Object.getOwnPropertyDescriptor(null, 'a'); } catch (e) { nullErr = e.name; }
+        try { Object.getOwnPropertyDescriptor(undefined, 'a'); } catch (e) { undefErr = e.name; }
+        let proxyTrap = 0;
+        const proxy = new Proxy({ a: 1 }, {
+            getOwnPropertyDescriptor(t, k) {
+                proxyTrap++;
+                return { value: 7, writable: true, enumerable: true, configurable: true };
+            },
+        });
+        const dProxy = Object.getOwnPropertyDescriptor(proxy, 'a');
+        const dGlobal = Object.getOwnPropertyDescriptor(globalThis, 'Object');
+        return [
+            dInline.value + ':' + dInline.writable + ':' + dInline.enumerable + ':' + dInline.configurable,
+            dOutside.value,
+            dCustom.value + ':' + dCustom.writable + ':' + dCustom.enumerable + ':' + dCustom.configurable,
+            typeof dGetter.get + ':' + String(dGetter.set) + ':' + dGetter.enumerable + ':' + dGetter.configurable,
+            String(dSetter.get) + ':' + typeof dSetter.set + ':' + dSetter.enumerable,
+            typeof dBoth.get + ':' + typeof dBoth.set,
+            String(missingInterned) + ':' + String(missingDynamic) + ':' + String(dEmpty) + ':' + String(dEmptyDynamic),
+            dSym.value,
+            dDict.value + ':' + dDict.writable + ':' + typeof dDictAcc.get + ':' + dDictAcc.enumerable + ':' + String(dDictMissing),
+            protoSetters + ':' + dProtoData.value + ':' + (typeof dProtoAcc.get),
+            keyCalls + ':' + String(keyEmpty) + ':' + keyHit.value,
+            String(dInherited),
+            dArr0.value + ':' + dArr0.writable + ':' + dArr0.enumerable + ':' + dArr0.configurable,
+            dArrLen.value + ':' + dArrLen.writable + ':' + dArrLen.enumerable + ':' + dArrLen.configurable,
+            dStr0.value + ':' + dStr0.writable + ':' + dStr0.enumerable + ':' + dStr0.configurable,
+            dStrLen.value + ':' + dStrLen.writable + ':' + dStrLen.enumerable + ':' + dStrLen.configurable,
+            nullErr + ':' + undefErr,
+            dProxy.value + ':' + proxyTrap,
+            (dGlobal.value === Object),
+        ].join('|');
+    })()"#);
+    assert_eq!(
+        out,
+        "1:true:true:true|9|5:false:false:false|function:undefined:true:true|undefined:function:true|function:function|undefined:undefined:undefined:undefined|9|5:true:function:true:undefined|0:2:function|2:undefined:1|undefined|10:true:true:true|2:true:false:false|a:false:true:false|2:false:false:false|TypeError:TypeError|7:1|true"
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var gdData = { a: 1, b: 2 }; \
+             var gdAcc = { get a() { return 3; } }; \
+             var gdDict = {}; \
+             for (var i = 0; i < 80; i++) gdDict['k' + i] = i; \
+             var gdSym = Symbol('s'); \
+             var gdSymObj = { [gdSym]: 5 }; \
+             Object.getOwnPropertyDescriptor(gdData, 'a'); \
+             Object.getOwnPropertyDescriptor(gdAcc, 'a'); \
+             Object.getOwnPropertyDescriptor(gdDict, 'k5'); \
+             Object.getOwnPropertyDescriptor(gdSymObj, gdSym); \
+             Object.getOwnPropertyDescriptor(gdData, 'missing'); 0",
+        )
+        .expect("warm descriptors");
+    let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+    let sum = engine
+        .eval_script(
+            "let s = 0; for (let i = 0; i < 200; i++) { \
+                 s += Object.getOwnPropertyDescriptor(gdData, 'a').value; \
+                 s += Object.getOwnPropertyDescriptor(gdAcc, 'a').get ? 1 : 0; \
+                 s += Object.getOwnPropertyDescriptor(gdDict, 'k5').value; \
+                 s += Object.getOwnPropertyDescriptor(gdSymObj, gdSym).value; \
+                 if (Object.getOwnPropertyDescriptor(gdData, 'missing') === undefined) s += 1; \
+             } s",
+        )
+        .expect("descriptor loop");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+    assert_eq!(sum, "2600");
+    let mut realm = Realm::new().expect("realm");
+    let mut host = PageHost::default();
+    let page = realm.vm.alloc_host_object(HostHandle::new(1), false);
+    let atom = realm.vm.intern("page");
+    realm.vm.declare_global(atom, page, true);
+    let value = realm
+        .vm
+        .eval_source(
+            "const dk = Object.getOwnPropertyDescriptor(page, 'k'); \
+             const dv = Object.getOwnPropertyDescriptor(page, 'value'); \
+             const dm = Object.getOwnPropertyDescriptor(page, 'missing'); \
+             [dk.value, dk.writable, dk.enumerable, dk.configurable, dv.value, \
+              dm === undefined].join(',')",
+            &mut host,
+        )
+        .expect("host descriptor");
+    let text = ops::to_string_value_with_host(&mut realm.vm, &mut host, value).expect("str");
+    let id = text.as_string().expect("string");
+    assert_eq!(
+        realm.vm.heap.strings.to_rust_string_lossy(id),
+        "7,true,true,true,9,true"
+    );
+}
