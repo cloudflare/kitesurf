@@ -167,13 +167,14 @@ fn to_json_raw_json_and_errors() {
     );
 }
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use std::println;
 
 use crate::atom::AtomTable;
 use crate::builtins::json_codec::{MAX_JSON_DEPTH, json_parse_into_heap, json_stringify_value};
-use crate::heap::{ElementsKind, Heap, ObjHeader};
+use crate::heap::{ElementsKind, Heap, ObjHeader, SparseElements};
 use crate::shape::MAX_SHAPE_PROPS;
 struct Fixture {
     heap: Heap,
@@ -782,14 +783,13 @@ fn stringify_sparse_array_bounds_fuel_and_length() {
     assert_eq!(error.kind, ErrorKind::RangeError);
     assert_eq!(error.message, "Invalid string length");
     let stop = r#"(function () {
-        var a = [];
-        a[0] = { toJSON: function () { throw new TypeError("stop"); } };
+        var calls = 0, a = [];
+        a[0] = { toJSON: function () { calls++; throw new TypeError("stop"); } };
         a.length = 2**32 - 1;
-        return JSON.stringify(a);
+        try { JSON.stringify(a); } catch (e) { return e.name + ":" + e.message + ":" + calls; }
+        return "no";
     })()"#;
-    let error = crate::eval_fresh(stop).expect_err("toJSON stop");
-    assert_eq!(error.kind, ErrorKind::TypeError);
-    assert_eq!(error.message, "stop");
+    assert_eq!(eval(stop), "RangeError:Invalid string length:0");
     let proto = r#"(function () {
         var a = [];
         a[3] = "x";
@@ -872,4 +872,127 @@ fn stringify_sparse_replacer_list_skips_holes_and_bounds_fuel() {
         .eval_script(polluted)
         .expect_err("polluted replacer fuel");
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
+
+#[test]
+fn stringify_non_dense_array_length_limit_order() {
+    let order = r#"(function () {
+        var out = [], clean = function () { delete Array.prototype[1]; };
+        function t(make, c) {
+            var l = [], r;
+            try { r = "length " + JSON.stringify(make(l)).length; }
+            catch (e) { r = e.name + ": " + e.message; }
+            if (c) c(); out.push(r + " calls=" + l.length);
+        }
+        var th = function(l){return{toJSON:function(){l.push(1);throw new TypeError("stop");}};};
+        t(function (l) {
+            var a = []; a[0] = th(l); a.length = 4294967295; return a;
+        });
+        [4294967295, 268435456, 268435440].forEach(function (n) {
+            t(function (l) {
+                Array.prototype[1] = "x"; var a = []; a[0] = th(l); a.length = n; return a;
+            }, clean);
+        });
+        t(function (l) {
+            var a = []; Object.defineProperty(a, 0, { enumerable: true,
+                get: function () { l.push(1); throw new TypeError("stop"); } });
+            a.length = 4294967295; return a;
+        });
+        [4294967295, 268435440].forEach(function (n) {
+            t(function (l) {
+                return new Proxy(new Array(n), { get: function (o, k) {
+                    if (k === "0") { l.push(1); throw new TypeError("stop"); }
+                    return o[k];
+                } });
+            });
+        });
+        var args = [[], [null, 2], [function (k, v) { return v; }], [["a"]]];
+        function run(n, m) {
+            var l = [], r, p = new Proxy([], { get: function (o, k) {
+                if (k === "length") return n;
+                if (k === "0") { l.push(1); throw new TypeError("stop"); }
+                return o[k];
+            } });
+            try { r = "length " + JSON.stringify.apply(null, [p].concat(args[m])).length; }
+            catch (e) { r = e.name + ": " + e.message; }
+            out.push(r + " calls=" + l.length);
+        }
+        for (var m = 0; m < 4; m++) { run(268435444, m); run(268435445, m); }
+        run(9007199254740991, 0);
+        return out.join("|");
+    })()"#;
+    let re = "RangeError: Invalid string length calls=0";
+    let te = "TypeError: stop calls=1";
+    let mut exp = [re, re, re, te, re, re, te].to_vec();
+    exp.extend([te, re].repeat(4));
+    exp.push(re);
+    assert_eq!(eval(order), exp.join("|"));
+    let small = r#"(function () {
+        function run(n) {
+            var l = [], p = new Proxy([], { get: function (o, k) {
+                if (k === "length") return n;
+                if (k === "0") { l.push(1); throw new TypeError("stop"); }
+                return o[k];
+            } }), r;
+            try { r = JSON.stringify(p); }
+            catch (e) { r = e.name + ": " + e.message; }
+            return r + " calls=" + l.length;
+        }
+        return run(500) + "|" + run(501);
+    })()"#;
+    let expected = "TypeError: stop calls=1|RangeError: Invalid string length calls=0";
+    for limit in [1_000u32, 1_001] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        vm.heap.strings.set_max_string_units(limit);
+        assert_eq!(engine.eval_script(small).expect("limit"), expected);
+    }
+    let mut f = fixture();
+    let sparse = ElementsKind::Sparse(Box::new(SparseElements::with_len(u32::MAX)));
+    let elements = f.heap.alloc_elements(sparse);
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.elements = Some(elements);
+    let array = Value::from_object(f.heap.alloc_object(SlabClass::Class0, header));
+    let error = json_stringify_value(array, &f.heap, &f.atoms, None).expect_err("sparse");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+}
+
+mod rope_tests {
+    use crate::Engine;
+
+    fn engine_with(setup: &str) -> Engine {
+        let mut engine = Engine::new().expect("engine");
+        engine.eval_script(setup).expect("setup");
+        engine
+    }
+
+    #[test]
+    fn json_stringify_streams_ropes_and_boxed_strings() {
+        let mut engine = engine_with(
+            r#"var rope = '"'; rope = rope + '\\' + '\n'; var boxed = new String(rope);"#,
+        );
+        let expected = engine
+            .eval_script(r#"JSON.stringify('"\\\n')"#)
+            .expect("flat");
+        let expected_boxed = engine
+            .eval_script(r#"JSON.stringify(new String('"\\\n'))"#)
+            .expect("flat boxed");
+        assert_eq!(
+            engine.eval_script("JSON.stringify(rope)").expect("rope"),
+            expected
+        );
+        assert_eq!(
+            engine.eval_script("JSON.stringify(boxed)").expect("boxed"),
+            expected_boxed
+        );
+        let mut pair = Engine::new().expect("engine");
+        pair.eval_script(r#"var p = '\ud83d'; p = p + '\ude00';"#)
+            .expect("pair");
+        assert_eq!(
+            pair.eval_script("JSON.stringify(p)").expect("pair rope"),
+            pair.eval_script(r#"JSON.stringify('\ud83d\ude00')"#)
+                .expect("flat")
+        );
+    }
 }

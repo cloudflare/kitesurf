@@ -46,6 +46,47 @@ pub(crate) fn is_sparse_array(heap: &Heap, target: Value) -> bool {
     })
 }
 
+/// Reports whether `target` is a plain dense `Array` (never sparse, dict, or proxy),
+/// so JSON array-length prechecks leave dense arrays untouched.
+pub(crate) fn is_dense_array(heap: &Heap, target: Value) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = heap.header(id);
+    header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && header
+            .elements
+            .and_then(|eid| heap.elements.get(eid))
+            .is_none_or(|kind| kind.as_dense().is_some())
+}
+
+/// Rejects a non-dense JSON array length above half the heap string ceiling
+/// because every entry emits at least two characters (`x,` or `[]`).
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn check_json_array_length_heap(heap: &Heap, length: u64) -> R<()> {
+    if length > u64::from(heap.strings.max_string_units() / 2) {
+        return Err(invalid_string_length());
+    }
+    Ok(())
+}
+
+/// Rejects a non-dense JSON array exceeding half the string ceiling before element
+/// access, charging fuel up to that ceiling so tight budgets stop first.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn check_json_array_length(vm: &mut Vm, length: u64) -> R<()> {
+    let max_units = vm.heap.strings.max_string_units();
+    if length > u64::from(max_units / 2) {
+        vm.charge_work(u64::from(max_units))?;
+        return Err(invalid_string_length());
+    }
+    Ok(())
+}
+
 pub(crate) fn collect_sparse_keys(
     vm: &mut Vm,
     elements: ElementsId,
