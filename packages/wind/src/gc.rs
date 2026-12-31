@@ -18,7 +18,7 @@ pub(crate) use mark::{FilteredEdges, Work, revisit_generators};
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod burst_tests;
 #[cfg(test)]
-mod check;
+pub(crate) mod check;
 #[cfg(test)]
 pub(crate) use check::is_old;
 mod code;
@@ -258,7 +258,10 @@ enum Kind {
 
 /// Runs a full stop-the-world mark-sweep collection.
 pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
-    run(heap, extra_roots, host, Kind::FullAndTrim, None)
+    let stats = run(heap, extra_roots, host, Kind::FullAndTrim, None);
+    #[cfg(test)]
+    check::after_collection(heap, extra_roots);
+    stats
 }
 
 /// Runs a full collection because the heap has grown, and not because somebody asked for it.
@@ -267,7 +270,10 @@ pub(crate) fn collect_due<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
 ) -> GcStats {
-    run(heap, extra_roots, host, Kind::Full, None)
+    let stats = run(heap, extra_roots, host, Kind::Full, None);
+    #[cfg(test)]
+    check::after_collection(heap, extra_roots);
+    stats
 }
 
 /// Runs a full collection that frees code as well. `extra_roots` must leave out the constants,
@@ -280,7 +286,10 @@ pub(crate) fn collect_with_code<V>(
     code: Code<'_>,
 ) -> GcStats {
     let kind = if asked { Kind::FullAndTrim } else { Kind::Full };
-    run(heap, extra_roots, host, kind, Some(code))
+    let stats = run(heap, extra_roots, host, kind, Some(code));
+    #[cfg(test)]
+    check::after_collection(heap, extra_roots);
+    stats
 }
 
 /// Frees only what was created since the last collection, and keeps everything older. That is
@@ -292,7 +301,7 @@ pub(crate) fn collect_young<V>(
 ) -> GcStats {
     let stats = run(heap, extra_roots, host, Kind::Young, None);
     #[cfg(test)]
-    check::nothing_reachable_was_freed(heap, extra_roots);
+    check::after_collection(heap, extra_roots);
     stats
 }
 
@@ -309,14 +318,18 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
             Kind::FullAndTrim
         };
         run::<()>(heap, &[], host, kind, None);
+        #[cfg(test)]
+        if count % 32 == 0 {
+            check::after_collection(heap, &[]);
+        }
         return;
     }
     run::<()>(heap, &[], host, Kind::Young, None);
     // Reading the whole heap again each time would make the tests take twice as long. The check
     // of the writes runs every time, and finds a mistake before anything is freed.
     #[cfg(test)]
-    if count % 16 == 1 {
-        check::nothing_reachable_was_freed(heap, &[]);
+    if count % 32 == 1 {
+        check::after_collection(heap, &[]);
     }
 }
 

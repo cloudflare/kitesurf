@@ -39,6 +39,8 @@ impl Vm {
             } else {
                 crate::gc::collect_due(&mut self.heap, &roots, host)
             };
+            #[cfg(any(test, debug_assertions))]
+            self.assert_post_gc_registers();
             self.clear_collection_caches();
             return stats;
         }
@@ -50,6 +52,8 @@ impl Vm {
             frames: &self.frames,
         };
         let stats = collect_with_code(&mut self.heap, &roots, host, asked, code);
+        #[cfg(any(test, debug_assertions))]
+        self.assert_post_gc_registers();
         self.after_freed_code(&stats);
         self.adopt_texts();
         self.clear_collection_caches();

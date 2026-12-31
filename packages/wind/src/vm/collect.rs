@@ -239,9 +239,36 @@ impl Vm {
         });
         self.chunks.constants_are_marked();
         let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
+        #[cfg(any(test, debug_assertions))]
+        self.assert_post_gc_registers();
         self.adopt_texts();
         self.clear_collection_caches();
         stats
+    }
+
+    /// Verifies zero dead handles remain in `vm.regs` and open upvalues stay inside frames.
+    /// Runs only after completed sweeps in debug and test builds, with zero release cost.
+    #[cfg(any(test, debug_assertions))]
+    #[inline(never)]
+    pub(super) fn assert_post_gc_registers(&self) {
+        if self.heap.unswept.is_some() {
+            return;
+        }
+        for (slot, &value) in self.regs.iter().enumerate() {
+            assert!(
+                !value.is_gc_managed() || self.heap.exists(value),
+                "register slot {slot} holds dead handle {value:?} after collection",
+            );
+        }
+        for upvalue in &self.open_upvals {
+            let slot = upvalue.slot;
+            let owned = (slot as usize) < self.regs.len()
+                && self
+                    .frames
+                    .iter()
+                    .any(|frame| slot >= frame.reg_base() && slot < frame.reg_end());
+            assert!(owned, "open upvalue slot {slot} lies outside active frames");
+        }
     }
 
     /// All roots of a collection that does not look at code. Then every chunk counts as alive,

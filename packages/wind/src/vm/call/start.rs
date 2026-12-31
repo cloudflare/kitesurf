@@ -433,7 +433,7 @@ fn clear(vm: &mut Vm, from: usize, to: usize) {
 /// read it. A test that depends on more than that fails here, and not by chance on some page.
 #[cfg(test)]
 fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
-    super::rounds::poison_unwritten(&mut vm.regs, from, to);
+    super::rounds::poison_unwritten(&vm.heap, &mut vm.regs, from, to);
 }
 
 /// Lets the top frame start over with `argc` new arguments when its parameter count is known.
@@ -627,7 +627,66 @@ impl Vm {
         self.regs.truncate(covered);
         self.regs_limit = self.regs.len();
         #[cfg(any(test, debug_assertions))]
-        super::super::raw_check::note_regs_change(self);
+        {
+            self.assert_register_layout();
+            super::super::raw_check::note_regs_change(self);
+        }
+    }
+
+    /// Verifies monotonic frame ownership, cleared inter-frame gaps, and live handles in
+    /// `self.regs` right after `drop_unused_registers` finishes in debug and test builds.
+    #[cfg(any(test, debug_assertions))]
+    #[inline(never)]
+    fn assert_register_layout(&self) {
+        assert!(
+            self.parked_gen.is_none(),
+            "parked generator survived drop_unused_registers",
+        );
+        let regs_len = self.regs.len();
+        let mut prev_base = 0usize;
+        let mut prev_start = 0usize;
+        let mut covered = 0usize;
+        for (idx, frame) in self.frames.iter().enumerate() {
+            let base = frame.reg_base() as usize;
+            let end = frame.reg_end() as usize;
+            let generator = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
+            let start = base.saturating_sub(generator);
+            assert!(
+                base <= end,
+                "frame {idx} reg_base {base} exceeds reg_end {end}",
+            );
+            assert!(
+                prev_base <= base && prev_start <= start,
+                "frame {idx} reg window ({start}..{end}) precedes ({prev_start}, {prev_base})",
+            );
+            let gap_end = start.min(regs_len);
+            for slot in covered..gap_end {
+                assert!(
+                    self.regs[slot].is_undefined(),
+                    "unowned register slot {slot} holds {:?}",
+                    self.regs[slot],
+                );
+            }
+            prev_base = base;
+            prev_start = start;
+            covered = covered.max(end);
+        }
+        assert!(
+            regs_len <= covered,
+            "vm.regs len {regs_len} exceeds top covered register {covered}",
+        );
+        if self.heap.unswept.is_none()
+            && (!cfg!(feature = "gc_zeal")
+                || self.frames.len() <= 64
+                || self.heap.gc_count().is_multiple_of(16))
+        {
+            for (slot, &value) in self.regs.iter().enumerate() {
+                assert!(
+                    !value.is_gc_managed() || self.heap.exists(value),
+                    "register slot {slot} holds dead handle {value:?}",
+                );
+            }
+        }
     }
 
     /// Clears the registers of the running function that got no argument. A function that suspends
@@ -759,5 +818,66 @@ mod tests {
               Object.getPrototypeOf(r) === G.prototype, plain(), plain.call(f), new H().t === H].join()",
             "true,true,true,true,true,true,true,true,,,true",
         )]);
+    }
+
+    #[test]
+    #[should_panic(expected = "dead handle")]
+    fn poison_unwritten_panics_on_dead_handle_in_unwritten_slot() {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let dead = vm.heap.alloc_object(
+            crate::heap::SlabClass::Class0,
+            crate::heap::ObjHeader::new(crate::heap::ObjectKind::Ordinary),
+        );
+        vm.collect_garbage(&mut DefaultHost);
+        vm.heap.complete_sweep();
+        assert!(!vm.heap.is_live(dead));
+        vm.regs.push(crate::value::Value::from_object(dead));
+        super::leave_garbage(vm, 0, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "precedes")]
+    fn drop_unused_registers_panics_on_non_monotonic_frames() {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let value = vm
+            .eval_source(
+                "var __fn = function f() { return 1; }; __fn(); __fn",
+                &mut DefaultHost,
+            )
+            .expect("eval");
+        let closure = value.as_object().expect("closure");
+        let (_, chunk, _) = super::closure_parts(vm, closure).expect("parts");
+        vm.regs.resize(16, crate::value::Value::UNDEFINED);
+        vm.frames.push(super::CallFrame::new(
+            chunk,
+            closure,
+            0,
+            8,
+            0,
+            0,
+            0,
+            u16::MAX,
+            12,
+            0,
+            0,
+            0,
+        ));
+        vm.frames.push(super::CallFrame::new(
+            chunk,
+            closure,
+            0,
+            2,
+            0,
+            0,
+            0,
+            u16::MAX,
+            6,
+            0,
+            0,
+            0,
+        ));
+        vm.drop_unused_registers();
     }
 }

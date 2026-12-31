@@ -333,6 +333,10 @@ impl Heap {
             buffers,
             young_died,
         );
+        #[cfg(test)]
+        if !cfg!(feature = "lazy_sweep_zeal") || self.gc_count.is_multiple_of(16) {
+            crate::gc::check::arenas_are_consistent(self);
+        }
     }
     pub(super) fn is_condemned(&self, id: ObjectId) -> bool {
         let unswept = self.unswept.as_ref();

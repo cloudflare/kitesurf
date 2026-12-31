@@ -437,6 +437,7 @@ impl<T: BufferBytes> Arena<T> {
             && let Some(&raw) = self.meta.free.get(last)
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
+            debug_assert!(slot.is_none(), "arena free list returned live slot {raw}");
             self.meta.unused = last;
             *slot = Some(value);
             return raw;
@@ -519,6 +520,7 @@ impl<T: BufferBytes> Arena<T> {
         let last = self.meta.unused.checked_sub(1)?;
         let raw = *self.meta.free.get(last)?;
         let slot = self.slots.get_mut(raw as usize)?;
+        debug_assert!(slot.is_none(), "arena free list returned live slot {raw}");
         self.meta.unused = last;
         Some((raw, slot))
     }
@@ -530,6 +532,7 @@ impl<T: BufferBytes> Arena<T> {
         let last = self.meta.unused.checked_sub(1)?;
         let raw = *self.meta.free.get(last)?;
         let slot = self.slots.get_mut(raw as usize)?;
+        debug_assert!(slot.is_none(), "arena free list returned live slot {raw}");
         let value = build()?;
         let bytes = value.buffer_bytes();
         self.meta.unused = last;
@@ -546,6 +549,7 @@ impl<T: BufferBytes> Arena<T> {
         let last = self.meta.unused.checked_sub(1)?;
         let raw = *self.meta.free.get(last)?;
         let slot = self.slots.get_mut(raw as usize)?;
+        debug_assert!(slot.is_none(), "arena free list returned live slot {raw}");
         if slot.is_some() {
             return None;
         }
@@ -569,6 +573,7 @@ impl<T: BufferBytes> Arena<T> {
         let Some(slot) = self.slots.get_mut(raw as usize) else {
             return Err(value);
         };
+        debug_assert!(slot.is_none(), "arena free list returned live slot {raw}");
         if slot.is_some() {
             return Err(value);
         }

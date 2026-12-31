@@ -214,7 +214,7 @@ impl Edges for Reached<'_> {
     }
 }
 
-/// Runs after a young collection and before anything can take the place of what it freed. It
+/// Runs after a collection and before anything can take the place of what it freed. It
 /// follows all references like a full collection would, and also reads the weak ones.
 pub(super) fn nothing_reachable_was_freed(heap: &Heap, extra_roots: &[Value]) {
     let mut reached = Reached::new(heap);
@@ -228,6 +228,45 @@ pub(super) fn nothing_reachable_was_freed(heap: &Heap, extra_roots: &[Value]) {
         }
     }
     reached.run();
+}
+
+/// Verifies free-list uniqueness, disjointness, and `live_len` across every heap arena.
+/// Skips `strings.dynamic` while an incremental string sweep is still in progress.
+pub(crate) fn arenas_are_consistent(heap: &Heap) {
+    if heap.strings.unswept.is_none() {
+        heap.strings.dynamic.check_free_list_invariants("strings");
+    }
+    heap.symbols.check_free_list_invariants("symbols");
+    heap.bigints.check_free_list_invariants("bigints");
+    heap.elements.check_free_list_invariants("elements");
+    heap.dicts.check_free_list_invariants("dicts");
+    heap.closures.check_free_list_invariants("closures");
+    heap.upvalues.check_free_list_invariants("upvalues");
+    heap.array_buffers
+        .check_free_list_invariants("array_buffers");
+    heap.typed_arrays.check_free_list_invariants("typed_arrays");
+    heap.maps.check_free_list_invariants("maps");
+    heap.sets.check_free_list_invariants("sets");
+    heap.weak_maps.check_free_list_invariants("weak_maps");
+    heap.weak_sets.check_free_list_invariants("weak_sets");
+    heap.weak_refs.check_free_list_invariants("weak_refs");
+    heap.finalization_registries
+        .check_free_list_invariants("finalization_registries");
+    heap.proxies.check_free_list_invariants("proxies");
+    heap.promises.check_free_list_invariants("promises");
+    heap.native_slots.check_free_list_invariants("native_slots");
+    heap.generators.check_free_list_invariants("generators");
+    heap.arguments.check_free_list_invariants("arguments");
+    heap.stack_traces.check_free_list_invariants("stack_traces");
+}
+
+/// Checks arena invariants and post-collection reachability after young or full sweeps.
+/// Defers reachability when a lazy full sweep is still pending; `end_sweep` rechecks arenas.
+pub(super) fn after_collection(heap: &Heap, extra_roots: &[Value]) {
+    arenas_are_consistent(heap);
+    if heap.unswept.is_none() {
+        nothing_reachable_was_freed(heap, extra_roots);
+    }
 }
 
 /// Fails when the collector reaches an object that the gray graph does not cover.

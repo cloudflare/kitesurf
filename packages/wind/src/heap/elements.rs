@@ -845,4 +845,11 @@ impl ElementsArena {
         self.with_mut(id, ElementsKind::promote_to_values)
             .unwrap_or(false)
     }
+
+    /// Checks free-list uniqueness, handed-out disjointness, and exact `live_len`.
+    /// Omitted from non-test builds so release codegen pays zero overhead.
+    #[cfg(test)]
+    pub(crate) fn check_free_list_invariants(&self, name: &str) {
+        self.slots.check_free_list_invariants(name);
+    }
 }

@@ -131,6 +131,10 @@ impl BufferArena {
         if let Some(raw) = self.meta.take_free()
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
+            debug_assert!(
+                !self.occupied.contains(raw),
+                "buffer arena free list returned live slot {raw}",
+            );
             *slot = value;
             self.occupied.insert(raw);
             return raw;
@@ -472,6 +476,16 @@ impl BufferArena {
 
     pub fn recompute_bytes(&self) -> usize {
         self.slots.iter().map(BufferBytes::buffer_bytes).sum()
+    }
+
+    /// Checks free-list uniqueness, handed-out disjointness, and exact `live_len`.
+    /// Mirrors `Arena::check_free_list_invariants` using the separate `occupied` bitset.
+    #[cfg(test)]
+    pub(crate) fn check_free_list_invariants(&self, name: &str) {
+        self.meta
+            .check_free_list_invariants(name, self.slots.len(), |idx| {
+                self.occupied.contains(idx as u32)
+            });
     }
 }
 

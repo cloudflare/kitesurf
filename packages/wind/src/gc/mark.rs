@@ -774,6 +774,21 @@ fn prefetch_batch(cells: &[[u64; 2]], batch: &[u32], last_proto: u32) -> (u64, u
     (proto_diff >> 32, and3)
 }
 
+/// Verifies `raw` lies at a cell boundary on an active object slab page.
+/// Runs only under `debug_assertions` so release marking keeps zero extra branches.
+#[cfg(debug_assertions)]
+#[inline(always)]
+fn is_aligned_object_cell(page_class: &[u8], raw: u32) -> bool {
+    raw >= crate::heap::PAGE_GRANULES
+        && page_class
+            .get((raw >> crate::heap::PAGE_SHIFT) as usize)
+            .copied()
+            .and_then(crate::heap::SlabClass::from_u8)
+            .is_some_and(|class| {
+                (raw & (crate::heap::PAGE_GRANULES - 1)).is_multiple_of(class.granules_per_cell())
+            })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_marked_object<const FULL: bool>(
@@ -807,6 +822,11 @@ fn scan_marked_object<const FULL: bool>(
     };
     let word3 = second[1];
     debug_assert_ne!(((word3 >> 16) & 0xFF) as u8, ObjectKind::Free.as_u8());
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        is_aligned_object_cell(page_class, raw),
+        "marking unaligned or non-object granule {raw}",
+    );
     if !all_clean && word3 & u64::from(FLAG_CLEAN) == 0 {
         second[1] = word3 | u64::from(FLAG_CLEAN);
         *newly_old += 1;
@@ -1066,6 +1086,7 @@ fn mark_string_fast(strings: &mut StringArena, work: &mut Work, mut id: StringId
 }
 
 fn scan(heap: &mut Heap, work: &mut Work, id: ObjectId, header: &mut ObjHeader) {
+    debug_assert!(heap.is_live(id), "scanning non-live object {id:?}");
     work.visited += 1;
     // Nearly all objects share a few prototypes, so this one has most likely been seen. Queueing
     // it for each of them would double the work for small objects.
