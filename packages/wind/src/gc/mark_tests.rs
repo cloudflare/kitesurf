@@ -16,6 +16,8 @@ use crate::host::NoopHostHooks;
 
 #[path = "mark_async_tests.rs"]
 mod async_tests;
+#[path = "mark_root_tests.rs"]
+mod root_tests;
 
 #[test]
 fn drain_marks_fast_paths_wakes_lazy_weak_entries_and_restores_static_slot() {
@@ -187,6 +189,7 @@ fn filtered_edges_skip_settled_old_refs_and_keep_young_refs() {
         values.push(Value::from_string(young_text));
     }
     let mut work = Work::new();
+    heap.complete_sweep();
     add_roots(&mut heap, &mut work, &[]);
     assert_eq!(work.values.len(), 3);
     assert!(work.values.capacity() < 64);
@@ -239,6 +242,7 @@ fn add_roots_drains_at_threshold_to_bound_mark_stack() {
     assert!(heap.set_inline(arr1, 0, Value::from_object(young_obj)));
     assert!(heap.set_inline(arr2, 0, Value::from_object(young_obj)));
     let mut work = Work::new();
+    heap.complete_sweep();
     add_roots(&mut heap, &mut work, &[]);
     assert!(work.values.is_empty());
     assert!(heap.is_settled(Value::from_object(young_obj)));
@@ -902,6 +906,7 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
 
     let mut work = Work::new();
     work.full = true;
+    heap.complete_sweep();
     add_roots(&mut heap, &mut work, &[Value::from_object(root)]);
     work.wait_for_key(Value::from_object(dirty_leaf), Value::from_object(weak_val));
     super::drain_full_in(&mut heap, &mut work);
@@ -924,6 +929,7 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
 
     work.clear();
     work.full = true;
+    heap.complete_sweep();
     add_roots(&mut heap, &mut work, &[Value::from_object(root)]);
     super::drain_full_in(&mut heap, &mut work);
     assert_eq!(work.visited, 18);
