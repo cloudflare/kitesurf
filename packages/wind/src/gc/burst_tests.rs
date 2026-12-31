@@ -97,7 +97,12 @@ fn dead_wrappers_leave_no_room_behind_and_lead_to_a_collection_in_time() {
         vm.alloc_host_object(HostHandle::new(made), false);
     }
     assert_eq!(vm.heap.live_bytes() - bytes, made as usize * 96);
-    assert!((8_000..16_000).contains(&made), "{made}");
+    let range = if cfg!(target_arch = "wasm32") {
+        8_000..16_000
+    } else {
+        4_000..8_000
+    };
+    assert!(range.contains(&made), "{made}");
     let left = room(vm).saturating_sub(before);
     assert!(left < LEFT, "{left}");
     assert_eq!(vm.heap.live_bytes(), bytes);

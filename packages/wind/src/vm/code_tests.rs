@@ -648,7 +648,11 @@ fn pre_compile_collection_backs_off_when_it_frees_little() {
     assert_eq!(run(&mut engine, "eval(keep_src)"), "2");
     assert_eq!(run(&mut engine, "eval(keep_src)"), "3");
     assert_eq!(run(&mut engine, "eval(keep_src)"), "4");
-    assert_eq!(engine.realm().vm.heap.gc_count(), gc_before + 1);
+    let expected_collections = if cfg!(target_arch = "wasm32") { 1 } else { 2 };
+    assert_eq!(
+        engine.realm().vm.heap.gc_count(),
+        gc_before + expected_collections
+    );
     run(&mut engine, "kept_fns = []; keep_src = ''; 0");
     collect(&mut engine);
     run(
@@ -658,7 +662,10 @@ fn pre_compile_collection_backs_off_when_it_frees_little() {
     assert_eq!(run(&mut engine, "eval(drop_src)"), "9");
     let after_one = engine.realm().vm.heap.gc_count();
     assert_eq!(run(&mut engine, "eval(drop_src)"), "9");
-    assert_eq!(engine.realm().vm.heap.gc_count(), after_one + 1);
+    assert_eq!(
+        engine.realm().vm.heap.gc_count(),
+        after_one + expected_collections
+    );
 }
 
 #[cfg(not(feature = "gc_zeal"))]
