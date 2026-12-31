@@ -151,7 +151,6 @@ fn push<const N: usize>(
     let below = vm.register_top();
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.set_reg_end(base as u32);
         caller.set_pc(answer.resume_pc);
     }
     let place = Place {
@@ -162,6 +161,9 @@ fn push<const N: usize>(
     start::push(vm, &target, place);
     if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
         *saved = note;
+    }
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
+        caller.set_reg_end(base as u32);
     }
     start::pass(vm, base, data.handler, &args);
     Some(OpResult::Caught)

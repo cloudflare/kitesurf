@@ -148,4 +148,101 @@ impl ArenaMeta {
         }
         self.unused = at + 1;
     }
+
+    /// Verifies free-list uniqueness, handed-out disjointness, and live slot accounting.
+    /// Shared across `Arena<T>` and `BufferArena` to avoid monomorphizing test checks.
+    #[cfg(test)]
+    pub(in crate::heap) fn check_free_list_invariants(
+        &self,
+        name: &str,
+        slots_len: usize,
+        is_live: impl Fn(usize) -> bool,
+    ) {
+        if slots_len == 0 {
+            assert_eq!(self.unused, 0, "{name}: placeholder arena has unused slots");
+            assert!(
+                self.free.is_empty(),
+                "{name}: placeholder arena has free entries",
+            );
+            return;
+        }
+        assert!(!is_live(0), "{name}: sentinel slot 0 must stay empty");
+        assert!(
+            self.swept_len <= slots_len,
+            "{name}: swept_len {} exceeds slots len {slots_len}",
+            self.swept_len,
+        );
+        assert!(
+            self.unused <= self.free.len(),
+            "{name}: unused {} exceeds free len {}",
+            self.unused,
+            self.free.len(),
+        );
+        if self.free.is_empty() {
+            let live_count = (1..slots_len).filter(|&idx| is_live(idx)).count();
+            assert_eq!(
+                live_count,
+                slots_len - 1,
+                "{name}: empty free list with {} unallocated slots",
+                (slots_len - 1) - live_count,
+            );
+            assert_eq!(self.live_len(slots_len), live_count);
+            return;
+        }
+        let mut seen_free = BitSet::with_len(slots_len);
+        for &raw in &self.free[..self.unused] {
+            let idx = raw as usize;
+            assert!(
+                idx > 0 && idx < slots_len,
+                "{name}: free slot {raw} out of bounds (len {slots_len})",
+            );
+            assert!(!is_live(idx), "{name}: free slot {raw} is still live");
+            assert!(
+                !seen_free.contains(raw),
+                "{name}: duplicate free slot {raw}",
+            );
+            seen_free.insert(raw);
+        }
+        let mut seen_used = BitSet::with_len(slots_len);
+        for &raw in &self.free[self.unused..] {
+            let idx = raw as usize;
+            assert!(
+                idx > 0 && idx < slots_len,
+                "{name}: handed-out slot {raw} out of bounds (len {slots_len})",
+            );
+            assert!(is_live(idx), "{name}: handed-out slot {raw} is empty");
+            assert!(
+                !seen_free.contains(raw),
+                "{name}: slot {raw} is in both free and handed-out lists",
+            );
+            assert!(
+                !seen_used.contains(raw),
+                "{name}: duplicate handed-out slot {raw}",
+            );
+            seen_used.insert(raw);
+        }
+        let live_count = (1..slots_len).filter(|&idx| is_live(idx)).count();
+        let none_count = slots_len - 1 - live_count;
+        assert_eq!(
+            self.unused, none_count,
+            "{name}: unused {} != empty slot count {none_count}",
+            self.unused,
+        );
+        assert_eq!(
+            self.live_len(slots_len),
+            live_count,
+            "{name}: live_len {} != actual live slot count {live_count}",
+            self.live_len(slots_len),
+        );
+    }
+}
+
+#[cfg(test)]
+impl<T: BufferBytes> Arena<T> {
+    /// Checks free-list uniqueness, handed-out disjointness, and exact `live_len`.
+    /// Omitted from non-test builds so release codegen pays zero overhead.
+    pub(crate) fn check_free_list_invariants(&self, name: &str) {
+        self.meta
+            .check_free_list_invariants(name, self.slots.len(), |idx| self.slots[idx].is_some());
+    }
 }

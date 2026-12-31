@@ -69,12 +69,24 @@ pub(super) fn commit_round(
     }
 }
 
+/// Verifies unwritten callee slots hold no dead GC handles before poisoning them in tests.
+/// Guarded by `unswept.is_none()` so incremental lazy sweeps never false-trip on pending pages.
 #[cfg(test)]
 #[inline]
-pub(super) fn poison_unwritten(regs: &mut [Value], from: usize, to: usize) {
-    if let Some(unwritten) = regs.get_mut(from..to) {
-        unwritten.fill(Value::from_i32(-559_038_737));
+pub(super) fn poison_unwritten(heap: &Heap, regs: &mut [Value], from: usize, to: usize) {
+    let Some(unwritten) = regs.get_mut(from..to) else {
+        return;
+    };
+    if heap.unswept.is_none() {
+        for (offset, &value) in unwritten.iter().enumerate() {
+            assert!(
+                !value.is_gc_managed() || heap.exists(value),
+                "unwritten register slot {} holds dead handle {value:?}",
+                from + offset,
+            );
+        }
     }
+    unwritten.fill(Value::from_i32(-559_038_737));
 }
 
 /// What a built-in does with the answers of its function. The number is also its shortcut, and

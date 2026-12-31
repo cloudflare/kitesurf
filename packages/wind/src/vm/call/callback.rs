@@ -703,7 +703,7 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     #[cfg(test)]
     {
         let end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
-        super::rounds::poison_unwritten(&mut vm.regs, base + 3 + extra, end);
+        super::rounds::poison_unwritten(&vm.heap, &mut vm.regs, base + 3 + extra, end);
     }
     true
 }

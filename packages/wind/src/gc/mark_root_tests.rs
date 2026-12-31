@@ -151,3 +151,73 @@ fn add_roots_debug_asserts_when_sweep_is_incomplete() {
     work.full = true;
     add_roots(&mut heap, &mut work, &[]);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "unaligned")]
+fn drain_debug_asserts_on_unaligned_non_root_object_edge() {
+    let mut heap = Heap::new();
+    let mut hooks = NoopHostHooks;
+    let (first, second, holder, anchor) = {
+        let mut scope = RootScope::new(&mut heap);
+        let first = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(first);
+        let second = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(second);
+        let holder = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(holder);
+        let anchor = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(anchor);
+        (first, second, holder, anchor)
+    };
+    collect(
+        &mut heap,
+        &[Value::from_object(holder), Value::from_object(anchor)],
+        &mut hooks,
+    );
+    heap.complete_sweep();
+    assert!(!heap.is_live(first) && !heap.is_live(second));
+
+    let reused = {
+        let mut scope = RootScope::new(&mut heap);
+        scope.root_obj(holder);
+        scope.root_obj(anchor);
+        let reused = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(reused);
+        for slot in 0..4 {
+            assert!(
+                scope
+                    .heap_mut()
+                    .set_inline(reused, slot, Value::from_i32(65536))
+            );
+        }
+        reused
+    };
+    assert_eq!(reused.raw(), first.raw());
+    assert_eq!(second.raw(), reused.raw() + 2);
+    assert!(heap.set_inline(holder, 0, Value::from_object(second)));
+    heap.complete_sweep();
+
+    let mut work = Work::new();
+    work.full = true;
+    add_roots(
+        &mut heap,
+        &mut work,
+        &[
+            Value::from_object(holder),
+            Value::from_object(anchor),
+            Value::from_object(reused),
+        ],
+    );
+    drain(&mut heap, &mut work);
+}

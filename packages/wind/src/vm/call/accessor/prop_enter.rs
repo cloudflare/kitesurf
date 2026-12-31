@@ -866,7 +866,6 @@ fn enter_proxy_get(
     let key_value = atom_key_value(vm, atom);
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.set_reg_end(base as u32);
         caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }
     let place = Place {
@@ -885,6 +884,9 @@ fn enter_proxy_get(
             key_value,
             proxy,
         ];
+    }
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
+        caller.set_reg_end(base as u32);
     }
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
@@ -928,7 +930,6 @@ fn enter_proxy_set(
     let key_value = atom_key_value(vm, atom);
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.set_reg_end(base as u32);
         caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }
     let place = Place {
@@ -948,6 +949,9 @@ fn enter_proxy_set(
             value,
             proxy,
         ];
+    }
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
+        caller.set_reg_end(base as u32);
     }
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }

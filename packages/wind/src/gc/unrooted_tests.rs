@@ -1212,3 +1212,142 @@ fn nested_generators_and_async_loops_clear_inter_frame_register_gaps() {
     assert_eq!(run(&mut engine, async_script), "0");
     assert_eq!(run(&mut engine, "asyncOut"), "0,0,0,0|0,0,0,0");
 }
+
+#[test]
+fn seeded_cross_class_generator_headroom_gc_stress() {
+    let mut engine = engine_with_reg_check();
+    run(&mut engine, &leave_forty_js());
+    let rounds: u32 = if cfg!(feature = "gc_zeal") { 4 } else { 24 };
+    let burst: u32 = if cfg!(feature = "gc_zeal") { 16 } else { 600 };
+    let script = r#"
+        var stressOut = 'pending';
+        let seed = 0x51a73c21 >>> 0;
+        const nextRand = (n) => {
+            seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+            return (seed >>> 8) % n;
+        };
+        const pickMode = () => (nextRand(2) === 0 ? 'young' : 'full');
+        function primeClass0(n) {
+            let last = null;
+            for (let i = 0; i < n; i++) last = {};
+            return last !== null ? 1 : 0;
+        }
+        function makeSentinel(cls, tag) {
+            if (cls === 0) return { a: 65536, b: 65536 };
+            if (cls === 1) return { a: 65536, b: 65536, c: 65536, d: 65536 };
+            if (cls === 2) {
+                return { a: 65536, b: 65536, c: 65536, d: 65536, e: 1.5, f: 't' + tag };
+            }
+            return {
+                a: 65536, b: 65536, c: 65536, d: 65536,
+                e: 65536, f: 1.5, g: 's' + tag, h: { tag },
+            };
+        }
+        function checkSentinel(obj, cls, tag) {
+            if (obj.a !== 65536 || obj.b !== 65536) return false;
+            if (cls >= 1 && (obj.c !== 65536 || obj.d !== 65536)) return false;
+            if (cls === 2 && (obj.e !== 1.5 || obj.f !== 't' + tag)) return false;
+            if (cls === 3 && (obj.e !== 65536 || obj.g !== 's' + tag || obj.h.tag !== tag)) {
+                return false;
+            }
+            return true;
+        }
+        function bodyAlloc(cls, tag, mode) {
+            const p = makeSentinel(cls, tag);
+            const q = makeSentinel(1, tag + 1);
+            if (checkRegs(mode) !== 0) throw new Error('dead:' + mode + ':' + tag);
+            if (!checkSentinel(p, cls, tag) || !checkSentinel(q, 1, tag + 1)) {
+                throw new Error('corrupt:' + cls + ':' + tag);
+            }
+            return p;
+        }
+        function spreadProbe(...items) {
+            let total = 0;
+            for (let i = 0; i < items.length; i++) total += items[i].a;
+            return total;
+        }
+        function* stepGen(m0, m1) {
+            yield checkRegs(m0);
+            yield checkRegs(m1);
+            yield checkRegs(pickMode());
+        }
+        function* innerGen(mode) {
+            yield checkRegs(mode);
+            yield checkRegs(pickMode());
+        }
+        function* delegateGen(mode) {
+            yield* innerGen(mode);
+            yield checkRegs(mode);
+        }
+        async function* asyncStepGen(mode) {
+            yield checkRegs(mode);
+            await Promise.resolve(1);
+            yield checkRegs(pickMode());
+        }
+        async function runStress() {
+            const kept = [];
+            for (let r = 0; r < ROUNDS; r++) {
+                leave();
+                primeClass0(BURST);
+                const mode = pickMode();
+                const shape = nextRand(4);
+                const cls = nextRand(4);
+                if (shape === 0) {
+                    let step = 0;
+                    for (const dead of stepGen(mode, pickMode())) {
+                        if (dead !== 0) throw new Error('step:' + r + ':' + step);
+                        const obj = bodyAlloc(cls, r * 10 + step, pickMode());
+                        if (step === 1) kept.push([obj, cls, r * 10 + step]);
+                        step++;
+                    }
+                } else if (shape === 1) {
+                    let step = 0;
+                    for (const dead of delegateGen(mode)) {
+                        if (dead !== 0) throw new Error('deleg:' + r + ':' + step);
+                        bodyAlloc(1, r * 10 + step, pickMode());
+                        step++;
+                    }
+                } else if (shape === 2) {
+                    const batch = [];
+                    for (const dead of stepGen(mode, pickMode())) {
+                        if (dead !== 0) throw new Error('claim:' + r);
+                        batch.push(bodyAlloc(1, r * 10 + batch.length, pickMode()));
+                        const mapped = batch.map((item, idx) => bodyAlloc(cls, r + idx, mode));
+                        if (spreadProbe(...mapped) !== mapped.length * 65536) {
+                            throw new Error('spread:' + r);
+                        }
+                    }
+                } else {
+                    for (const dead of stepGen(mode, pickMode())) {
+                        if (dead !== 0) throw new Error('syncInAsync:' + r);
+                        bodyAlloc(1, r * 10, pickMode());
+                        await Promise.resolve(dead);
+                    }
+                    leave();
+                    primeClass0(BURST);
+                    for await (const dead of asyncStepGen(pickMode())) {
+                        if (dead !== 0) throw new Error('asyncGen:' + r);
+                        bodyAlloc(cls, r * 10 + 7, pickMode());
+                    }
+                }
+                if (kept.length > 16) kept.shift();
+                for (let i = 0; i < kept.length; i++) {
+                    const [obj, kcls, ktag] = kept[i];
+                    if (!checkSentinel(obj, kcls, ktag)) throw new Error('kept:' + r + ':' + i);
+                }
+            }
+            return 'ok:' + kept.length;
+        }
+        runStress().then(
+            (res) => { stressOut = res; },
+            (err) => { stressOut = 'ERR:' + err; },
+        );
+        0
+    "#
+    .replace("ROUNDS", &format!("{rounds}"))
+    .replace("BURST", &format!("{burst}"));
+    assert_eq!(run(&mut engine, &script), "0");
+    let out = run(&mut engine, "stressOut");
+    assert!(out.starts_with("ok:"), "unexpected stress output: {out}");
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}

@@ -827,7 +827,10 @@ impl Heap {
             && known(&self.stack_traces, self.stack_trace_of(id, header))
             && payload_known
     }
+}
 
+#[cfg(any(test, debug_assertions))]
+impl Heap {
     /// Whether `value` still exists. Its id can only be trusted right after a collection, as it
     /// can name something else once there have been allocations.
     pub(crate) fn exists(&self, value: Value) -> bool {

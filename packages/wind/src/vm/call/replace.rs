@@ -385,7 +385,7 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     #[cfg(test)]
     {
         let reg_end = frames.last().map_or(0, |frame| frame.reg_end() as usize);
-        super::super::rounds::poison_unwritten(regs, end_reg, reg_end);
+        super::super::rounds::poison_unwritten(heap, regs, end_reg, reg_end);
     }
     true
 }
