@@ -160,6 +160,92 @@ fn is_plain_handoff_object(vm: &mut Vm, id: ObjectId) -> bool {
 }
 
 #[inline(always)]
+fn can_clear_slot(vm: &Vm, reg_base: u32, slot: usize) -> bool {
+    vm.open_upvals_top <= reg_base || vm.open_for_slot.get(slot).is_none_or(Option::is_none)
+}
+
+#[inline(always)]
+fn clear_dead_regs(vm: &mut Vm, reg_base: u32, from: usize, end: usize) {
+    if vm.open_upvals_top <= reg_base {
+        if let Some(tail) = vm.regs.get_mut(from..end) {
+            tail.fill(Value::UNDEFINED);
+        }
+        return;
+    }
+    for slot in from..end {
+        if vm.open_for_slot.get(slot).is_none_or(Option::is_none)
+            && let Some(cell) = vm.regs.get_mut(slot)
+        {
+            *cell = Value::UNDEFINED;
+        }
+    }
+}
+
+/// Continues a resumed async frame in place when no other microtask is queued.
+/// Handles primitives and plain fulfilled promises without parking or leaving `run_u32`.
+#[inline(never)]
+pub(crate) fn try_solo_await(vm: &mut Vm, word: u32, payload: u32) -> Option<i32> {
+    if vm.await_fast_steps == 0
+        || vm.frames.len() as u32 != vm.await_fast_depth
+        || !vm.microtasks.is_empty()
+        || vm.heap.call_limit() == 0
+        || vm.is_terminated()
+        || vm.pending_error.is_some()
+        || (vm.fuel != u64::MAX && vm.fuel <= 1)
+    {
+        return None;
+    }
+    let frame = *vm.frames.last()?;
+    let reg_base = frame.reg_base();
+    let base = reg_base as usize;
+    let reg_end = frame.reg_end() as usize;
+    let source = usize::from(payload as u8);
+    let dest = usize::from(decode_bx(word) as u8);
+    let in_use = usize::from((payload >> 8) as u8);
+    let value = *vm.regs.get(base + source)?;
+    let resolved = if !value.is_object() {
+        value
+    } else {
+        let id = value.as_object()?;
+        let proto = vm.intrinsics.promise.proto?;
+        if !crate::builtins::promise::protocol_is_intact(vm) {
+            return None;
+        }
+        let index = id.raw() as usize;
+        let cells = vm.heap.cells.get(index..index + 2)?;
+        let [first, second] = [cells[0], cells[1]];
+        let expected = u64::from(crate::value::ShapeId::EMPTY.0) | (u64::from(proto.raw()) << 32);
+        if first[0] != expected
+            || ((second[1] >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+            || (second[1] >> 32) as u32 != PROMISE_INLINE_FULFILLED
+        {
+            return None;
+        }
+        Value::from_bits(second[0])
+    };
+    if vm.fuel != u64::MAX {
+        vm.fuel -= 1;
+    }
+    vm.await_fast_steps -= 1;
+    if source != dest
+        && can_clear_slot(vm, reg_base, base + source)
+        && let Some(slot) = vm.regs.get_mut(base + source)
+    {
+        *slot = Value::UNDEFINED;
+    }
+    if in_use != 0 {
+        let clear_from = base + in_use;
+        if clear_from < reg_end {
+            clear_dead_regs(vm, reg_base, clear_from, reg_end);
+        }
+    }
+    if let Some(slot) = vm.regs.get_mut(base + dest) {
+        *slot = resolved;
+    }
+    Some(2)
+}
+
+#[inline(always)]
 fn try_handoff_to_await(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -216,6 +302,35 @@ fn try_handoff_to_await(
     }
     let in_use = (payload >> 8) as u8;
     if caller_flags & FRAME_IS_INVOKE != 0 {
+        if vm.await_fast_steps != 0
+            && vm.frames.len() as u32 == vm.await_fast_depth
+            && vm.microtasks.is_empty()
+            && vm.heap.call_limit() != 0
+            && !vm.is_terminated()
+            && vm.pending_error.is_none()
+            && (vm.fuel == u64::MAX || vm.fuel > 1)
+        {
+            if vm.fuel != u64::MAX {
+                vm.fuel -= 1;
+            }
+            vm.await_fast_steps -= 1;
+            vm.regs[dst] = Value::UNDEFINED;
+            let reg_end = vm.frames.last().map_or(0, |f| f.reg_end() as usize);
+            let in_use_usize = usize::from(in_use);
+            if in_use_usize != 0 {
+                let clear_from = base as usize + in_use_usize;
+                if clear_from < reg_end {
+                    clear_dead_regs(vm, base, clear_from, reg_end);
+                }
+            }
+            if let Some(slot) = vm.regs.get_mut(base as usize + usize::from(dest_reg)) {
+                *slot = value;
+            }
+            if let Some(top) = vm.frames.last_mut() {
+                top.set_pc(pc as u32 + 2);
+            }
+            return Some(crate::vm::ReturnOutcome::Resumed);
+        }
         vm.regs[dst] = Value::UNDEFINED;
         if let Some(top) = vm.frames.last_mut() {
             top.set_pc(pc as u32 + 2);
@@ -939,6 +1054,7 @@ fn waiting_at_top(vm: &mut Vm) -> Option<Waiting> {
 /// Continues a function whose awaited promise settled. The job that calls this has opened
 /// a root frame that holds everything in its reaction.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resume_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -947,16 +1063,17 @@ pub(crate) fn resume_async_fn(
     rejected: bool,
     result: Value,
     guarded: bool,
-) {
+    fast_budget: usize,
+) -> usize {
     if !guarded {
         let outcome = if rejected { Err(result) } else { Ok(result) };
         resume_async_fn_unguarded(vm, host, record, promise, outcome);
-        return;
+        return 0;
     }
     let task = Task { record, promise };
     if vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH {
         settle_stack_overflow(vm, host, task);
-        return;
+        return 0;
     }
     let callers = vm.frames.len();
     let index = vm.heap.kind_payload_of(record).1;
@@ -964,7 +1081,7 @@ pub(crate) fn resume_async_fn(
         Some(packed) => ((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as u16),
         None => {
             settle_unpark_error(vm, host, task);
-            return;
+            return 0;
         }
     };
     if !rejected {
@@ -972,32 +1089,44 @@ pub(crate) fn resume_async_fn(
         write_resume_value(&mut vm.regs, base, end, reg, result);
     } else if !inject_throw(vm, result) {
         settle_failure(vm, host, Some(task), callers);
-        return;
+        return 0;
     }
     // Guarded resumes run inside `with_microtask_drain`, which already holds
     // `with_active_frame_guard`, so skipping `ActiveFrameGuard` here is sound.
+    let prev_depth = vm.await_fast_depth;
+    let prev_steps = vm.await_fast_steps;
+    if fast_budget != 0 {
+        vm.await_fast_depth = (callers + 1) as u32;
+        vm.await_fast_steps = fast_budget;
+    } else {
+        vm.await_fast_depth = 0;
+        vm.await_fast_steps = 0;
+    }
     let value = loop {
         if let RunStep::Return(v) = vm.run_bytecode_unguarded(host) {
             break v;
         }
     };
+    let extra = fast_budget.saturating_sub(vm.await_fast_steps);
+    vm.await_fast_depth = prev_depth;
+    vm.await_fast_steps = prev_steps;
     let packed = core::mem::replace(&mut vm.await_suspend, 0);
     if vm.has_failure() {
         settle_failure(vm, host, Some(task), callers);
-        return;
+        return extra;
     }
     if vm.frames.len() <= callers {
         if !value.is_object() && !vm.is_terminated() {
             recycle_or_complete_record(vm, record);
             settle_fulfilled_inline(vm, host, promise, value);
-            return;
+            return extra;
         }
         finish_settled(vm, host, Some(task), Ok(value));
-        return;
+        return extra;
     }
     if packed & FOR_AWAIT_SUSPEND != 0 {
         resume_for_await(vm, host, task, packed);
-        return;
+        return extra;
     }
     let Some((reg_base, reg_end, closure, pc, argc)) = vm.frames.last().map(|frame| {
         (
@@ -1009,7 +1138,7 @@ pub(crate) fn resume_async_fn(
         )
     }) else {
         settle_failure(vm, host, Some(task), callers);
-        return;
+        return extra;
     };
     let base = reg_base as usize;
     let (source, dest, in_use) = if (packed >> 16) as u8 != 0 {
@@ -1021,7 +1150,7 @@ pub(crate) fn resume_async_fn(
     } else {
         let Some(waiting) = waiting_at_top(vm) else {
             settle_failure(vm, host, Some(task), callers);
-            return;
+            return extra;
         };
         (waiting.source, waiting.dest, waiting.in_use)
     };
@@ -1063,6 +1192,7 @@ pub(crate) fn resume_async_fn(
     } else {
         subscribe_await(vm, host, operand, record, promise);
     }
+    extra
 }
 
 /// Calls an async function: runs it to its first `await` and returns its promise.

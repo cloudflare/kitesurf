@@ -269,12 +269,16 @@ struct ActiveJobGuard<'a> {
     vm: &'a mut Vm,
     prev: Option<Job>,
     prev_skip: bool,
+    prev_await_depth: u32,
+    prev_await_steps: usize,
 }
 
 impl Drop for ActiveJobGuard<'_> {
     fn drop(&mut self) {
         self.vm.active_job = self.prev;
         self.vm.skip_host_microtask = self.prev_skip;
+        self.vm.await_fast_depth = self.prev_await_depth;
+        self.vm.await_fast_steps = self.prev_await_steps;
     }
 }
 
@@ -314,10 +318,14 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
 pub fn run_job(vm: &mut Vm, host: Host<'_>, job: Job) -> R<()> {
     let prev = vm.active_job;
     let prev_skip = vm.skip_host_microtask;
+    let prev_await_depth = vm.await_fast_depth;
+    let prev_await_steps = vm.await_fast_steps;
     let guard = ActiveJobGuard {
         vm,
         prev,
         prev_skip,
+        prev_await_depth,
+        prev_await_steps,
     };
     guard.vm.active_job = Some(job);
     with_roots(guard.vm, |vm| run_job_inner(vm, host, job, false))
@@ -477,6 +485,7 @@ fn resolve_derived_cold(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn run_react(
     vm: &mut Vm,
     host: Host<'_>,
@@ -485,6 +494,8 @@ fn run_react(
     result: Value,
     root_base: usize,
     cache: &mut crate::vm::ReactionChunkCache,
+    count: &mut usize,
+    max_steps: usize,
 ) -> R<()> {
     match reaction {
         Reaction::Adopt(promise) => {
@@ -511,7 +522,14 @@ fn run_react(
         }
         Reaction::Await { frame, promise } => {
             vm.charge_one_step()?;
-            run_await_job(vm, host, frame, promise, rejected, result, root_base);
+            let budget = if vm.skip_host_microtask {
+                max_steps.saturating_sub(*count + 1)
+            } else {
+                0
+            };
+            *count += run_await_job(
+                vm, host, frame, promise, rejected, result, root_base, budget,
+            );
         }
         Reaction::AsyncGenerator { generator, stage } => {
             vm.charge_one_step()?;
@@ -726,6 +744,7 @@ fn run_handlers_other(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_await_job(
     vm: &mut Vm,
     host: Host<'_>,
@@ -734,14 +753,17 @@ fn run_await_job(
     rejected: bool,
     result: Value,
     root_base: usize,
-) {
+    budget: usize,
+) -> usize {
     vm.root_temp(Value::from_object(frame));
     vm.root_temp(Value::from_object(promise));
     if result.is_gc_managed() {
         vm.root_temp(result);
     }
-    crate::vm::resume_async_fn(vm, host, frame, promise, rejected, result, true);
+    let extra =
+        crate::vm::resume_async_fn(vm, host, frame, promise, rejected, result, true, budget);
     vm.heap.roots.truncate(root_base);
+    extra
 }
 
 fn run_async_generator_job(
@@ -945,58 +967,62 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
             break;
         }
         vm.safe_point(host);
-        let is_call_then = matches!(
-            vm.microtasks.front().map(|job| &job.0),
-            Some(Kind::CallThen { .. })
-        );
-        if is_call_then && vm.skip_host_microtask {
-            let before = count;
-            drain_call_then_wave(vm, &mut count, max_steps)?;
-            if count != before {
-                continue;
-            }
-        }
-        let is_adopt = matches!(
-            vm.microtasks.front().map(|job| &job.0),
-            Some(Kind::React {
-                reaction: Reaction::Adopt(_),
-                rejected: false,
-                result,
-            }) if !result.is_object()
-        );
-        if is_adopt && vm.skip_host_microtask {
-            let before = count;
-            drain_adopt_wave(vm, &mut count, max_steps)?;
-            if count != before {
-                continue;
-            }
-        }
-        let Some(front) = vm.microtasks.front() else {
+        let Some(&front) = vm.microtasks.front() else {
             break;
         };
-        match &front.0 {
+        match front.0 {
             Kind::CallThen {
                 promise,
                 thenable,
                 then,
             } => {
-                let (promise, thenable, then) = (*promise, *thenable, *then);
+                if vm.skip_host_microtask {
+                    let before = count;
+                    drain_call_then_wave(vm, &mut count, max_steps)?;
+                    if count != before {
+                        continue;
+                    }
+                }
                 let _ = vm.microtasks.pop_front();
                 call_then_job(vm, host, promise, thenable, then, root_base)?;
+            }
+            Kind::React {
+                reaction: Reaction::Adopt(promise),
+                rejected: false,
+                result,
+            } if !result.is_object() && vm.skip_host_microtask => {
+                let before = count;
+                drain_adopt_wave(vm, &mut count, max_steps)?;
+                if count != before {
+                    continue;
+                }
+                let _ = vm.microtasks.pop_front();
+                run_react(
+                    vm,
+                    host,
+                    Reaction::Adopt(promise),
+                    false,
+                    result,
+                    root_base,
+                    &mut cache,
+                    &mut count,
+                    max_steps,
+                )?;
             }
             Kind::React {
                 reaction,
                 rejected,
                 result,
             } => {
-                let (reaction, rejected, result) = (*reaction, *rejected, *result);
                 let _ = vm.microtasks.pop_front();
-                run_react(vm, host, reaction, rejected, result, root_base, &mut cache)?;
+                run_react(
+                    vm, host, reaction, rejected, result, root_base, &mut cache, &mut count,
+                    max_steps,
+                )?;
             }
             Kind::Callback(_) | Kind::ReportRejection(_) => {
-                let job = *front;
                 let _ = vm.microtasks.pop_front();
-                run_cold_job(vm, host, job, root_base)?;
+                run_cold_job(vm, host, front, root_base)?;
             }
         }
         if vm.is_terminated() || vm.pending_error.is_some() {
@@ -1025,11 +1051,15 @@ pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usiz
     crate::vm::with_microtask_drain(vm, host, |vm, host, guarded| {
         let prev = vm.active_job;
         let prev_skip = vm.skip_host_microtask;
+        let prev_await_depth = vm.await_fast_depth;
+        let prev_await_steps = vm.await_fast_steps;
         vm.skip_host_microtask = !host.queues_microtasks();
         let guard = ActiveJobGuard {
             vm,
             prev,
             prev_skip,
+            prev_await_depth,
+            prev_await_steps,
         };
         if guarded && core::ptr::eq(guard.vm, crate::vm::slot::addr()) {
             drain_slot(guard.vm, host, max_steps)

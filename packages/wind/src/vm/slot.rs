@@ -263,6 +263,8 @@ fn empty_placeholder() -> Vm {
         active_job: None,
         skip_host_microtask: false,
         await_suspend: 0,
+        await_fast_depth: 0,
+        await_fast_steps: 0,
         pending_error: None,
         pending_throw: None,
         pending_rejection: None,

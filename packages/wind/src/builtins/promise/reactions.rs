@@ -399,7 +399,7 @@ pub(super) fn run(
                 Ok(value) => (false, value),
                 Err(reason) => (true, reason),
             };
-            resume_async_fn(vm, host, frame, promise, rejected, result, guarded);
+            let _ = resume_async_fn(vm, host, frame, promise, rejected, result, guarded, 0);
             Ok(())
         }
         Reaction::AsyncGenerator { generator, stage } => {

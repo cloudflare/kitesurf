@@ -82,6 +82,8 @@ impl Clone for Vm {
             active_job: self.active_job,
             skip_host_microtask: false,
             await_suspend: 0,
+            await_fast_depth: 0,
+            await_fast_steps: 0,
             pending_error: self.pending_error.clone(),
             pending_throw: self.pending_throw,
             pending_rejection: self.pending_rejection,

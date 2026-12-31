@@ -129,6 +129,7 @@ pub(super) fn fast_step(
             pin.set_reg(usize::from(decode_bx(word) as u8), value);
             Some(2)
         }
+        ExtOp::Await if vm.await_fast_depth != 0 => iter::try_solo_await(vm, word, payload),
         _ => None,
     }
 }
