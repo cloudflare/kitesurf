@@ -1159,3 +1159,98 @@ fn try_rem_small_sub_covers_close_modulus_and_fallbacks() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fn check_cached_barrett_modulus(
+    scratch: &mut DivisionScratch,
+    rng: &mut XorShift,
+    m_limbs: &[u64],
+    y_id: u32,
+) {
+    let n = m_limbs.len();
+    let m = BigInt::from_u64_slice(Sign::Plus, m_limbs);
+    let mut x_lens = vec![n, n + 1, 2 * n - 1, 2 * n];
+    if n == 16 {
+        x_lens.extend([13, 14, 15]);
+    } else if n == 32 {
+        x_lens.extend([22, 27, 31]);
+    }
+    for (step, &x_len) in x_lens.iter().enumerate() {
+        let mut x_limbs = random_limbs(rng, x_len);
+        x_limbs[x_len - 1] |= 1;
+        let x_sign = if step % 2 == 0 {
+            Sign::Plus
+        } else {
+            Sign::Minus
+        };
+        let x = BigInt::from_u64_slice(x_sign, &x_limbs);
+        let expected = x.checked_rem(&m).unwrap();
+        let got = try_rem_fast(scratch, &x, &m, y_id, 7)
+            .unwrap()
+            .unwrap_or_else(|| x.clone());
+        assert_eq!(got, expected, "cached rem n={n} x_len={x_len}");
+        let y_len = if n == 16 {
+            13 + (step % 4)
+        } else if n == 32 {
+            22 + (step % 11)
+        } else {
+            n
+        };
+        let mut y_limbs = random_limbs(rng, y_len);
+        y_limbs[y_len - 1] |= 1;
+        let y = BigInt::from_u64_slice(Sign::Plus, &y_limbs);
+        let same = step % 2 == 0;
+        let (rhs, prod_rem) = if same {
+            (&x, (&x * &x).checked_rem(&m).unwrap())
+        } else {
+            (&y, (&x * &y).checked_rem(&m).unwrap())
+        };
+        if let Some(got_mm) = try_mul_mod_fast(scratch, &x, rhs, &m, y_id, 7, same).unwrap() {
+            assert_eq!(got_mm, prod_rem, "cached mul_mod n={n} same={same}");
+        }
+    }
+    let mut alt_limbs = random_limbs(rng, n);
+    alt_limbs[n - 1] |= 1u64 << 63;
+    let alt_m = BigInt::from_u64_slice(Sign::Plus, &alt_limbs);
+    let mut x_limbs = random_limbs(rng, 2 * n);
+    x_limbs[2 * n - 1] |= 1;
+    let x = BigInt::from_u64_slice(Sign::Plus, &x_limbs);
+    let got = try_rem_fast(scratch, &x, &alt_m, y_id, 8)
+        .unwrap()
+        .unwrap_or_else(|| x.clone());
+    assert_eq!(got, x.checked_rem(&alt_m).unwrap(), "gc invalidate n={n}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_barrett_9_32_cached_and_small_odd_reciprocals_match_knuth() {
+    for d in (3u64..1024).step_by(2) {
+        let d_norm = d << d.leading_zeros();
+        assert_eq!(
+            SMALL_ODD_RECIPROCALS[(d >> 1) as usize],
+            reciprocal_u64(d_norm),
+            "small odd reciprocal d={d}"
+        );
+    }
+    let mut rng = XorShift(0x517c_c1b7_2722_0a95);
+    let mut scratch = DivisionScratch::default();
+    let mut m9_one = random_limbs(&mut rng, 9);
+    m9_one[8] = 1;
+    let mut m32_one = random_limbs(&mut rng, 32);
+    m32_one[31] = 1;
+    let mut m32_max = random_limbs(&mut rng, 32);
+    m32_max[31] = u64::MAX;
+    let moduli: Vec<Vec<u64>> = vec![
+        limbs_with_top(&mut rng, 6),
+        limbs_with_top(&mut rng, 8),
+        limbs_with_top(&mut rng, 9),
+        m9_one,
+        limbs_with_top(&mut rng, 16),
+        limbs_with_top(&mut rng, 32),
+        m32_one,
+        m32_max,
+    ];
+    for (idx, m_limbs) in moduli.iter().enumerate() {
+        check_cached_barrett_modulus(&mut scratch, &mut rng, m_limbs, (idx + 1) as u32);
+    }
+}

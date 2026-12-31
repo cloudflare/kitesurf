@@ -542,3 +542,72 @@ fn inline_slice_construction_and_zero_combine_are_canonical() {
         check_canonical(&sum);
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fn check_wide_mul_sqr<const N: usize, const N2: usize>(
+    mul_fn: fn(&[u64; N], &[u64; N], &mut [u64; N2]),
+    sqr_fn: fn(&[u64; N], &mut [u64; N2]),
+) {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+    let half = N / 2;
+    let mut cases: Vec<[u64; N]> = vec![
+        [0u64; N],
+        [u64::MAX; N],
+        core::array::from_fn(|i| if i % 2 == 0 { 0 } else { u64::MAX }),
+        core::array::from_fn(|i| if i < half { 0 } else { u64::MAX }),
+        core::array::from_fn(|i| if i < half { u64::MAX } else { 0 }),
+    ];
+    let mut top_one = [0u64; N];
+    top_one[N - 1] = 1;
+    cases.push(top_one);
+    let mut top_max = [0u64; N];
+    top_max[N - 1] = u64::MAX;
+    cases.push(top_max);
+    for (i, a) in cases.iter().enumerate() {
+        let mut got_sq = [0u64; N2];
+        let mut exp_sq = [0u64; N2];
+        sqr_fn(a, &mut got_sq);
+        super::arith::sqr_schoolbook_into_portable(a, &mut exp_sq);
+        assert_eq!(got_sq, exp_sq, "sqr_{N} edge={i}");
+        for (j, b) in cases.iter().enumerate() {
+            let mut got = [0u64; N2];
+            let mut exp = [0u64; N2];
+            mul_fn(a, b, &mut got);
+            super::arith::mul_schoolbook_into_portable(a, b, &mut exp);
+            assert_eq!(got, exp, "mul_{N} edge={i},{j}");
+        }
+    }
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ N as u64);
+    for case in 0..30 {
+        let a: [u64; N] = core::array::from_fn(|_| rng.next());
+        let b: [u64; N] = core::array::from_fn(|_| rng.next());
+        let mut got = [0u64; N2];
+        let mut exp = [0u64; N2];
+        mul_fn(&a, &b, &mut got);
+        super::arith::mul_schoolbook_into_portable(&a, &b, &mut exp);
+        assert_eq!(got, exp, "mul_{N} random={case}");
+        let mut got_sq = [0u64; N2];
+        let mut exp_sq = [0u64; N2];
+        sqr_fn(&a, &mut got_sq);
+        super::arith::sqr_schoolbook_into_portable(&a, &mut exp_sq);
+        assert_eq!(got_sq, exp_sq, "sqr_{N} random={case}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_wide_mul_9_16_32_and_sqr_match_schoolbook() {
+    check_wide_mul_sqr::<9, 18>(super::wide::mul_9x9_into, super::wide::sqr_9_into);
+    check_wide_mul_sqr::<16, 32>(super::wide::mul_16x16_into, super::wide::sqr_16_into);
+    check_wide_mul_sqr::<32, 64>(super::wide::mul_32x32_into, super::wide::sqr_32_into);
+}

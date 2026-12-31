@@ -780,6 +780,18 @@ pub(super) fn shl_limbs(limbs: &[u64], shift: u64) -> Result<Vec<u64>, BigIntOve
     let word_shift = (shift / 64) as usize;
     let bit_shift = (shift % 64) as u32;
     let top_carry = bit_shift != 0 && (limbs[limbs.len() - 1] >> (64 - bit_shift)) != 0;
+    if word_shift == 0 && bit_shift != 0 {
+        let mut out = try_vec_with_capacity(limbs.len() + usize::from(top_carry))?;
+        let mut carry = 0u64;
+        for &limb in limbs {
+            out.push((limb << bit_shift) | carry);
+            carry = limb >> (64 - bit_shift);
+        }
+        if top_carry {
+            out.push(carry);
+        }
+        return Ok(out);
+    }
     let mut out = try_vec_zeroed(word_shift + limbs.len() + usize::from(top_carry))?;
     if bit_shift == 0 {
         out[word_shift..word_shift + limbs.len()].copy_from_slice(limbs);
@@ -809,9 +821,12 @@ pub(super) fn shr_limbs(limbs: &[u64], shift: u64) -> Vec<u64> {
     }
     let out_len = src.len() - usize::from((src[src.len() - 1] >> bit_shift) == 0);
     let mut out = Vec::with_capacity(out_len);
-    for (i, &limb) in src[..out_len].iter().enumerate() {
-        let high = src.get(i + 1).map_or(0, |&next| next << (64 - bit_shift));
-        out.push((limb >> bit_shift) | high);
+    let inv = 64 - bit_shift;
+    for i in 0..src.len() - 1 {
+        out.push((src[i] >> bit_shift) | (src[i + 1] << inv));
+    }
+    if out_len == src.len() {
+        out.push(src[src.len() - 1] >> bit_shift);
     }
     out
 }

@@ -342,3 +342,76 @@ return [sOld, s, dOld, d, oOld, o, pOld, p, log, bOld, b, cOld, c].join(",");
         "5,6,5,4,4,5,4,3,vw,1,2,1,0",
     )]);
 }
+
+#[test]
+fn bigint_fast_bitwise_and_shifts_match_ecma() {
+    eval_cases(&[
+        (
+            r#"(function(){
+var b10 = (1n << 600n) | 0x123456789abcdef5n;
+var b16 = (1n << 1000n) | 0xfedcba9876543211n;
+return [
+(b10 & 1n) === 1n,
+(1n & b10) === 1n,
+(b16 & 1n) === 1n,
+(1n & b16) === 1n,
+(b10 & 0xffn) === 0xf5n,
+(0xffn & b10) === 0xf5n,
+(b16 & 0xffn) === 0x11n,
+(0xffn & b16) === 0x11n,
+(b10 & 0n) === 0n,
+(0n & b16) === 0n,
+((-b10) & 1n) === 1n,
+((-b10) & (-3n)) === -(b10 + 2n),
+(b10 | 2n) === b10 + 2n,
+(b10 ^ 1n) === b10 - 1n
+].map(String).join(",");
+})()"#,
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true",
+        ),
+        (
+            r#"(function(){
+var t = 0n;
+for (var i = 1; i <= 96; i++) {
+  t = (t << 8n) + BigInt(i);
+}
+var ok = (t & 0xffn) === 96n && ((t >> 8n) & 0xffn) === 95n;
+var dropTop = (1n << 512n) >> 1n;
+var keepTop = ((3n << 512n) | 0xabn) >> 1n;
+var sh7 = ((1n << 520n) | 0xffn) >> 7n;
+var sh63 = ((1n << 512n) | (1n << 63n)) >> 63n;
+var sh64 = ((1n << 512n) | (1n << 64n)) >> 64n;
+var sh70 = ((1n << 520n) | (1n << 70n)) >> 70n;
+return [
+ok,
+dropTop === (1n << 511n),
+keepTop === ((3n << 511n) | 0x55n),
+sh7 === ((1n << 513n) | 1n),
+sh63 === ((1n << 449n) | 1n),
+sh64 === ((1n << 448n) | 1n),
+sh70 === ((1n << 450n) | 1n)
+].map(String).join(",");
+})()"#,
+            "true,true,true,true,true,true,true",
+        ),
+        (
+            r#"(function(){
+var big = (1n << 700n) | 0x5a5an;
+var ushrErr = (function(){ try { return 1n >>> 1n; } catch (e) { return e.name; } })();
+return [
+(0n << (1n << 100n)) === 0n,
+(0n >> (1n << 100n)) === 0n,
+(big << 0n) === big,
+(big >> 0n) === big,
+((big << 5n) >> 5n) === big,
+(16n << -2n) === 4n,
+(4n >> -2n) === 16n,
+(-5n >> 1n) === -3n,
+(-1n >> (1n << 100n)) === -1n,
+ushrErr === "TypeError"
+].map(String).join(",");
+})()"#,
+            "true,true,true,true,true,true,true,true,true,true",
+        ),
+    ]);
+}

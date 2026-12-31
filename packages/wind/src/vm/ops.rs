@@ -726,6 +726,9 @@ pub(crate) fn bitwise_slow(
     right: Value,
     pc: u32,
 ) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::bitwise(vm, op, left, right, pc);
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,

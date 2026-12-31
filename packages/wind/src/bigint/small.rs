@@ -676,6 +676,39 @@ fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
     Ordering::Equal
 }
 
+// Outlines multi-limb product dispatch so ops::mul_slow stays compact instead of
+// inlining repeated limb-slice construction across every branch.
+#[cfg(target_pointer_width = "64")]
+#[inline(never)]
+fn mul_small_multi(sign: Sign, a: &[u64], b: &[u64], same: bool) -> BigInt {
+    if same {
+        if a.len() == 4 {
+            let buf = sqr_4([a[0], a[1], a[2], a[3]]);
+            return finish_bigint(sign, &buf, 8);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if a.len() == 6 {
+            let buf = super::wide::sqr_6([a[0], a[1], a[2], a[3], a[4], a[5]]);
+            return finish_bigint(sign, &buf, 12);
+        }
+        let (buf, len) = sqr_small_slices(a);
+        return finish_bigint(sign, &buf, len);
+    }
+    if a.len() == 4 && b.len() == 4 {
+        let buf = mul_4x4([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]);
+        return finish_bigint(sign, &buf, 8);
+    }
+    if a.len() == 6 && b.len() == 6 {
+        let buf = mul_6x6(
+            [a[0], a[1], a[2], a[3], a[4], a[5]],
+            [b[0], b[1], b[2], b[3], b[4], b[5]],
+        );
+        return finish_bigint(sign, &buf, 12);
+    }
+    let (buf, len) = mul_small_slices(a, b);
+    finish_bigint(sign, &buf, len)
+}
+
 impl BigInt {
     #[cfg(not(target_pointer_width = "64"))]
     #[inline(always)]
@@ -810,34 +843,12 @@ impl BigInt {
         if b_len == 1 {
             return Some(mul_small_by_u64(sign, &a_buf[..a_len], b_buf[0]));
         }
-        let a = &a_buf[..a_len];
-        let b = &b_buf[..b_len];
-        if core::ptr::eq(self, rhs) {
-            if a.len() == 4 {
-                let buf = sqr_4([a[0], a[1], a[2], a[3]]);
-                return Some(finish_bigint(sign, &buf, 8));
-            }
-            #[cfg(target_arch = "x86_64")]
-            if a.len() == 6 {
-                let buf = super::wide::sqr_6([a[0], a[1], a[2], a[3], a[4], a[5]]);
-                return Some(finish_bigint(sign, &buf, 12));
-            }
-            let (buf, len) = sqr_small_slices(a);
-            return Some(finish_bigint(sign, &buf, len));
-        }
-        if a.len() == 4 && b.len() == 4 {
-            let buf = mul_4x4([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]);
-            return Some(finish_bigint(sign, &buf, 8));
-        }
-        if a.len() == 6 && b.len() == 6 {
-            let buf = mul_6x6(
-                [a[0], a[1], a[2], a[3], a[4], a[5]],
-                [b[0], b[1], b[2], b[3], b[4], b[5]],
-            );
-            return Some(finish_bigint(sign, &buf, 12));
-        }
-        let (buf, len) = mul_small_slices(a, b);
-        Some(finish_bigint(sign, &buf, len))
+        Some(mul_small_multi(
+            sign,
+            &a_buf[..a_len],
+            &b_buf[..b_len],
+            core::ptr::eq(self, rhs),
+        ))
     }
 
     pub(crate) fn cmp_fast(&self, other: &BigInt) -> Ordering {

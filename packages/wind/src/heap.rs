@@ -901,8 +901,34 @@ impl Heap {
             .then(|| id.0 - SymbolId::WELL_KNOWN_COUNT + 1)
     }
 
-    /// Allocates a BigInt value.
+    /// Allocates a BigInt slot, reusing a `None` free-list entry without `Drop` glue.
+    /// Falls back to `alloc_bigint_slow` when the free list is empty or `gc_zeal` is on.
+    #[cfg_attr(target_pointer_width = "64", inline)]
     pub fn alloc_bigint(&mut self, value: BigInt) -> BigIntId {
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let bytes = value.magnitude().limb_bytes();
+            match self.bigints.try_alloc_free_with_bytes(value, bytes) {
+                Ok(raw) => {
+                    if self.bigints.has_grown() {
+                        self.ask_for_look();
+                    }
+                    BigIntId::new(
+                        core::num::NonZeroU32::new(raw).expect("arena slots are one-based"),
+                    )
+                }
+                Err(value) => self.alloc_bigint_slow(value),
+            }
+        }
+        #[cfg(feature = "gc_zeal")]
+        {
+            self.alloc_bigint_slow(value)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_bigint_slow(&mut self, value: BigInt) -> BigIntId {
         let raw = self.bigints.alloc_id(value);
         if self.bigints.has_grown() {
             self.ask_for_look();

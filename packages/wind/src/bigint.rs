@@ -742,8 +742,14 @@ impl BigUint {
         if shift == 0 || self.is_zero() {
             return Ok(self.clone());
         }
-        check_bits(self.bits().checked_add(shift).ok_or(BigIntOverflow)?)?;
         let limbs = self.as_limbs();
+        let fits_by_limbs = (limbs.len() as u64)
+            .saturating_mul(64)
+            .saturating_add(shift)
+            <= MAX_BIGINT_BITS;
+        if !fits_by_limbs {
+            check_bits(self.bits().checked_add(shift).ok_or(BigIntOverflow)?)?;
+        }
         let word_shift = (shift / 64) as usize;
         let bit_shift = (shift % 64) as u32;
         let top_carry = bit_shift != 0 && (limbs[limbs.len() - 1] >> (64 - bit_shift)) != 0;
@@ -810,9 +816,12 @@ impl BigUint {
             if bit_shift == 0 {
                 out[..out_len].copy_from_slice(src);
             } else {
-                for i in 0..out_len {
-                    let high = src.get(i + 1).map_or(0, |&next| next << (64 - bit_shift));
-                    out[i] = (src[i] >> bit_shift) | high;
+                let inv = 64 - bit_shift;
+                for i in 0..src.len() - 1 {
+                    out[i] = (src[i] >> bit_shift) | (src[i + 1] << inv);
+                }
+                if out_len == src.len() {
+                    out[src.len() - 1] = src[src.len() - 1] >> bit_shift;
                 }
             }
             return Ok(BigUint {
@@ -1108,6 +1117,7 @@ impl BigInt {
         };
         Ok(BigInt::from_biguint(sign, self.mag.checked_mul(&rhs.mag)?))
     }
+    #[cfg_attr(target_pointer_width = "64", inline)]
     pub fn checked_shl(&self, shift: u64) -> Result<BigInt, BigIntOverflow> {
         if self.sign == Sign::Zero || shift == 0 {
             return Ok(self.clone());
@@ -1115,6 +1125,7 @@ impl BigInt {
         let mag = self.mag.checked_shl(shift)?;
         Ok(BigInt::from_biguint(self.sign, mag))
     }
+    #[cfg_attr(target_pointer_width = "64", inline)]
     pub fn checked_shr(&self, shift: u64) -> Result<BigInt, BigIntOverflow> {
         if self.sign == Sign::Zero || shift == 0 {
             return Ok(self.clone());
@@ -1153,6 +1164,12 @@ impl BigInt {
         }
     }
     pub fn checked_bitand(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {
+        if self.sign != Sign::Minus
+            && rhs.sign != Sign::Minus
+            && (self.mag.to_u64().is_some() || rhs.mag.to_u64().is_some())
+        {
+            return Ok(BigInt::from(self.mag.low_u64() & rhs.mag.low_u64()));
+        }
         self.checked_bitwise(rhs, |a, b| a & b)
     }
     pub fn checked_bitor(&self, rhs: &BigInt) -> Result<BigInt, BigIntOverflow> {

@@ -253,6 +253,7 @@ pub(super) fn div(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
     OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(res)))
 }
 
+#[inline(never)]
 pub(super) fn mul_mod(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -291,6 +292,58 @@ pub(super) fn mul_mod(
         }
     }
     mul_mod_slow(vm, host, a, b, m, is_pow2, pc)
+}
+
+#[inline]
+pub(super) fn bitwise(vm: &mut Vm, op: Opcode, left: Value, right: Value, pc: u32) -> OpResult {
+    let res = {
+        let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
+            return mix_error(vm, pc);
+        };
+        match op {
+            Opcode::BitAnd => a
+                .checked_bitand(b)
+                .map_err(|_| bigint_ops::overflow_error()),
+            Opcode::BitOr => a.checked_bitor(b).map_err(|_| bigint_ops::overflow_error()),
+            Opcode::BitXor => a
+                .checked_bitxor(b)
+                .map_err(|_| bigint_ops::overflow_error()),
+            Opcode::Shl => {
+                if a.is_zero() || b.is_zero() {
+                    return OpResult::Value(left);
+                }
+                if b.sign() == crate::bigint::Sign::Plus
+                    && let Some(shift) = b.magnitude().to_u64()
+                {
+                    a.checked_shl(shift)
+                        .map_err(|_| bigint_ops::overflow_error())
+                } else {
+                    bigint_ops::shl(a, b)
+                }
+            }
+            Opcode::Shr => {
+                if a.is_zero() || b.is_zero() {
+                    return OpResult::Value(left);
+                }
+                if b.sign() == crate::bigint::Sign::Plus
+                    && let Some(shift) = b.magnitude().to_u64()
+                {
+                    a.checked_shr(shift)
+                        .map_err(|_| bigint_ops::overflow_error())
+                } else {
+                    bigint_ops::shr(a, b)
+                }
+            }
+            _ => Err(JsError::new(
+                ErrorKind::TypeError,
+                "unsigned shift is not supported for BigInt",
+            )),
+        }
+    };
+    match res {
+        Ok(big) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
+        Err(err) => exception::raise_error(vm, pc, err),
+    }
 }
 
 #[cold]
