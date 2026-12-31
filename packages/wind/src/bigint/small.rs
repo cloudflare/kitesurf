@@ -31,17 +31,6 @@ fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
     }
 }
 
-#[cfg(target_pointer_width = "64")]
-#[inline(always)]
-fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
-    match &mag.limbs {
-        Limbs::Inline { limbs, len } if *len <= 4 => {
-            Some(([limbs[0], limbs[1], limbs[2], limbs[3]], usize::from(*len)))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
@@ -56,15 +45,6 @@ fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
             [a0, a1, a2, a3, a4, a5] => Some(([*a0, *a1, *a2, *a3, *a4, *a5], 6)),
             _ => None,
         },
-    }
-}
-
-#[cfg(target_pointer_width = "64")]
-#[inline(always)]
-fn read_small_6(mag: &BigUint) -> Option<([u64; 6], usize)> {
-    match &mag.limbs {
-        Limbs::Inline { limbs, len } => Some((*limbs, usize::from(*len))),
-        Limbs::Heap(_) => None,
     }
 }
 
@@ -265,69 +245,110 @@ fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -
 
 #[cfg(target_pointer_width = "64")]
 fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -> Option<BigInt> {
+    let (
+        Limbs::Inline {
+            limbs: a,
+            len: a_len,
+        },
+        Limbs::Inline {
+            limbs: b,
+            len: b_len,
+        },
+    ) = (&a_mag.limbs, &b_mag.limbs)
+    else {
+        return None;
+    };
     if a_sign == Sign::Zero {
-        return Some(BigInt {
-            sign: b_sign,
-            mag: b_mag.clone(),
+        return Some(if b_sign == Sign::Zero {
+            BigInt::ZERO
+        } else {
+            BigInt {
+                sign: b_sign,
+                mag: BigUint {
+                    limbs: Limbs::Inline {
+                        limbs: *b,
+                        len: *b_len,
+                    },
+                },
+            }
         });
     }
     if b_sign == Sign::Zero {
         return Some(BigInt {
             sign: a_sign,
-            mag: a_mag.clone(),
+            mag: BigUint {
+                limbs: Limbs::Inline {
+                    limbs: *a,
+                    len: *a_len,
+                },
+            },
         });
     }
-    if let (
-        Limbs::Inline {
-            limbs: a_limbs,
-            len: 1,
-        },
-        Limbs::Inline {
-            limbs: b_limbs,
-            len: 1,
-        },
-    ) = (&a_mag.limbs, &b_mag.limbs)
-    {
-        let a = a_limbs[0];
-        let b = b_limbs[0];
+    let a_len = usize::from(*a_len);
+    let b_len = usize::from(*b_len);
+    if a_len == 1 && b_len == 1 {
+        let av = a[0];
+        let bv = b[0];
         if a_sign == b_sign {
-            let (lo, carry) = a.overflowing_add(b);
-            let mag = BigUint::from_u64_pair(lo, u64::from(carry));
-            return Some(BigInt { sign: a_sign, mag });
+            let (lo, carry) = av.overflowing_add(bv);
+            return Some(BigInt {
+                sign: a_sign,
+                mag: BigUint::from_u64_pair(lo, u64::from(carry)),
+            });
         }
-        return Some(match a.cmp(&b) {
+        return Some(match av.cmp(&bv) {
             Ordering::Equal => BigInt::ZERO,
             Ordering::Greater => BigInt {
                 sign: a_sign,
-                mag: BigUint::from(a - b),
+                mag: BigUint::from(av - bv),
             },
             Ordering::Less => BigInt {
                 sign: b_sign,
-                mag: BigUint::from(b - a),
+                mag: BigUint::from(bv - av),
             },
         });
     }
-    if let (Some((a, a_len)), Some((b, b_len))) = (read_small(a_mag), read_small(b_mag)) {
+    if a_len <= 4 && b_len <= 4 {
+        let a4 = [a[0], a[1], a[2], a[3]];
+        let b4 = [b[0], b[1], b[2], b[3]];
         if a_sign == b_sign {
-            let buf = add_4(a, b);
-            return Some(finish_bigint(a_sign, &buf, a_len.max(b_len) + 1));
+            let s = add_4(a4, b4);
+            return Some(BigInt::from_inline_limbs(
+                a_sign,
+                [s[0], s[1], s[2], s[3], s[4], 0],
+            ));
         }
-        return Some(match cmp_4(&a, &b) {
+        return Some(match cmp_4(&a4, &b4) {
             Ordering::Equal => BigInt::ZERO,
-            Ordering::Greater => finish_bigint(a_sign, &sub_4(a, b), a_len),
-            Ordering::Less => finish_bigint(b_sign, &sub_4(b, a), b_len),
+            Ordering::Greater => {
+                let d = sub_4(a4, b4);
+                BigInt::from_inline_limbs(a_sign, [d[0], d[1], d[2], d[3], 0, 0])
+            }
+            Ordering::Less => {
+                let d = sub_4(b4, a4);
+                BigInt::from_inline_limbs(b_sign, [d[0], d[1], d[2], d[3], 0, 0])
+            }
         });
     }
-    let (a, a_len) = read_small_6(a_mag)?;
-    let (b, b_len) = read_small_6(b_mag)?;
     if a_sign == b_sign {
-        let buf = add_6(a, b);
-        return Some(finish_bigint(a_sign, &buf, a_len.max(b_len) + 1));
+        let buf = add_6(*a, *b);
+        if buf[6] == 0 {
+            return Some(BigInt::from_inline_limbs(
+                a_sign,
+                [buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]],
+            ));
+        }
+        return Some(BigInt {
+            sign: a_sign,
+            mag: BigUint {
+                limbs: Limbs::from_heap_slice(&buf),
+            },
+        });
     }
-    match cmp_6(&a, &b) {
+    match cmp_6(a, b) {
         Ordering::Equal => Some(BigInt::ZERO),
-        Ordering::Greater => Some(finish_bigint(a_sign, &sub_6(a, b), a_len)),
-        Ordering::Less => Some(finish_bigint(b_sign, &sub_6(b, a), b_len)),
+        Ordering::Greater => Some(BigInt::from_inline_limbs(a_sign, sub_6(*a, *b))),
+        Ordering::Less => Some(BigInt::from_inline_limbs(b_sign, sub_6(*b, *a))),
     }
 }
 

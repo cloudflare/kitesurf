@@ -6,7 +6,7 @@
 //! $1 \le c < 2^{64}$) over plain 64-bit limb slices without heap scratch or bulk-memory clears.
 
 use arrayvec::ArrayVec;
-use crate::bigint::{BigInt, Sign, mul_wide};
+use crate::bigint::{BigInt, BigUint, Sign, mul_wide};
 
 const MAX_MODULUS_LIMBS: usize = 10;
 
@@ -165,6 +165,141 @@ pub(crate) fn reduce_slices(
     true
 }
 
+// Unrolls 4-limb pseudo-Mersenne reduction into scalar registers without ArrayVec
+// loops or per-limb bounds checks for 255/256-bit elliptic-curve moduli.
+fn rem_slices_4(
+    x_sign: Sign,
+    x_buf: &[u64],
+    y: [u64; 4],
+) -> Result<Option<BigInt>, crate::bigint::BigIntOverflow> {
+    let m0 = y[0];
+    let top = y[3];
+    if m0 == 0 || y[1] != u64::MAX || y[2] != u64::MAX || top == 0 || top & top.wrapping_add(1) != 0
+    {
+        return Ok(None);
+    }
+    let x_len = x_buf
+        .iter()
+        .rposition(|&limb| limb != 0)
+        .map_or(0, |last| last + 1);
+    if x_len == 0 {
+        return Ok(Some(BigInt::ZERO));
+    }
+    let shift = top.leading_zeros();
+    if shift != 0 {
+        let bits = 256 - shift as usize;
+        let x_bits = (x_len - 1) * 64 + (64 - x_buf[x_len - 1].leading_zeros() as usize);
+        if x_bits > 2 * bits {
+            return Ok(None);
+        }
+    }
+    let c = 0u64.wrapping_sub(m0);
+    let x0 = x_buf[0];
+    let x1 = if x_len > 1 { x_buf[1] } else { 0 };
+    let x2 = if x_len > 2 { x_buf[2] } else { 0 };
+    let x3 = if x_len > 3 { x_buf[3] } else { 0 };
+    let x4 = if x_len > 4 { x_buf[4] } else { 0 };
+    let x5 = if x_len > 5 { x_buf[5] } else { 0 };
+    let x6 = if x_len > 6 { x_buf[6] } else { 0 };
+    let x7 = if x_len > 7 { x_buf[7] } else { 0 };
+    let (r0, r1, r2, r3, top_mask) = if shift == 0 {
+        let (p0_hi, p0_lo) = mul_wide(x4, c);
+        let (r0, c0) = x0.overflowing_add(p0_lo);
+        let carry = p0_hi + u64::from(c0);
+        let (p1_hi, p1_lo) = mul_wide(x5, c);
+        let (s1, c1a) = x1.overflowing_add(p1_lo);
+        let (r1, c1b) = s1.overflowing_add(carry);
+        let carry = p1_hi + u64::from(c1a) + u64::from(c1b);
+        let (p2_hi, p2_lo) = mul_wide(x6, c);
+        let (s2, c2a) = x2.overflowing_add(p2_lo);
+        let (r2, c2b) = s2.overflowing_add(carry);
+        let carry = p2_hi + u64::from(c2a) + u64::from(c2b);
+        let (p3_hi, p3_lo) = mul_wide(x7, c);
+        let (s3, c3a) = x3.overflowing_add(p3_lo);
+        let (r3, c3b) = s3.overflowing_add(carry);
+        let t1 = p3_hi + u64::from(c3a) + u64::from(c3b);
+        let (q_hi, q_lo) = mul_wide(t1, c);
+        let (r0, c0) = r0.overflowing_add(q_lo);
+        let (s1, c1a) = r1.overflowing_add(q_hi);
+        let (r1, c1b) = s1.overflowing_add(u64::from(c0));
+        let (r2, c2) = r2.overflowing_add(u64::from(c1a) + u64::from(c1b));
+        let (r3, c3) = r3.overflowing_add(u64::from(c2));
+        let (mut r0, mut r1, mut r2, mut r3) = (r0, r1, r2, r3);
+        if c3 {
+            let (s0, k0) = r0.overflowing_add(c);
+            r0 = s0;
+            let (s1, k1) = r1.overflowing_add(u64::from(k0));
+            r1 = s1;
+            let (s2, k2) = r2.overflowing_add(u64::from(k1));
+            r2 = s2;
+            r3 = r3.wrapping_add(u64::from(k2));
+        }
+        (r0, r1, r2, r3, u64::MAX)
+    } else {
+        let rshift = 64 - shift;
+        let top_mask = u64::MAX >> shift;
+        let h0 = (x3 >> rshift) | (x4 << shift);
+        let h1 = (x4 >> rshift) | (x5 << shift);
+        let h2 = (x5 >> rshift) | (x6 << shift);
+        let h3 = (x6 >> rshift) | (x7 << shift);
+        let (p0_hi, p0_lo) = mul_wide(h0, c);
+        let (r0, c0) = x0.overflowing_add(p0_lo);
+        let carry = p0_hi + u64::from(c0);
+        let (p1_hi, p1_lo) = mul_wide(h1, c);
+        let (s1, c1a) = x1.overflowing_add(p1_lo);
+        let (r1, c1b) = s1.overflowing_add(carry);
+        let carry = p1_hi + u64::from(c1a) + u64::from(c1b);
+        let (p2_hi, p2_lo) = mul_wide(h2, c);
+        let (s2, c2a) = x2.overflowing_add(p2_lo);
+        let (r2, c2b) = s2.overflowing_add(carry);
+        let carry = p2_hi + u64::from(c2a) + u64::from(c2b);
+        let (p3_hi, p3_lo) = mul_wide(h3, c);
+        let (s3, c3a) = (x3 & top_mask).overflowing_add(p3_lo);
+        let (r3, c3b) = s3.overflowing_add(carry);
+        let carry = p3_hi + u64::from(c3a) + u64::from(c3b);
+        let t1 = (r3 >> rshift) | (carry << shift);
+        let r3 = r3 & top_mask;
+        let (q_hi, q_lo) = mul_wide(t1, c);
+        let (r0, c0) = r0.overflowing_add(q_lo);
+        let (s1, c1a) = r1.overflowing_add(q_hi);
+        let (r1, c1b) = s1.overflowing_add(u64::from(c0));
+        let (r2, c2) = r2.overflowing_add(u64::from(c1a) + u64::from(c1b));
+        let (r3, c3) = r3.overflowing_add(u64::from(c2));
+        let t2 = (r3 >> rshift) | (u64::from(c3) << shift);
+        let (mut r0, mut r1, mut r2, mut r3) = (r0, r1, r2, r3 & top_mask);
+        if t2 != 0 {
+            debug_assert_eq!(t2, 1);
+            let (s0, k0) = r0.overflowing_add(c);
+            r0 = s0;
+            let (s1, k1) = r1.overflowing_add(u64::from(k0));
+            r1 = s1;
+            let (s2, k2) = r2.overflowing_add(u64::from(k1));
+            r2 = s2;
+            r3 = r3.wrapping_add(u64::from(k2));
+        }
+        (r0, r1, r2, r3, top_mask)
+    };
+    if r3 == top_mask && r2 == u64::MAX && r1 == u64::MAX && r0 >= m0 {
+        let low = r0 - m0;
+        return Ok(Some(if low == 0 {
+            BigInt::ZERO
+        } else {
+            BigInt::from_biguint(x_sign, BigUint::from(low))
+        }));
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        Ok(Some(BigInt::from_inline_limbs(
+            x_sign,
+            [r0, r1, r2, r3, 0, 0],
+        )))
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        Ok(Some(BigInt::try_from_u64_slice(x_sign, &[r0, r1, r2, r3])?))
+    }
+}
+
 #[inline(never)]
 pub(crate) fn rem_slices(
     x_sign: Sign,
@@ -173,6 +308,9 @@ pub(crate) fn rem_slices(
 ) -> Result<Option<BigInt>, crate::bigint::BigIntOverflow> {
     if x_buf.len() > 2 * y_buf.len() {
         return Ok(None);
+    }
+    if y_buf.len() == 4 {
+        return rem_slices_4(x_sign, x_buf, [y_buf[0], y_buf[1], y_buf[2], y_buf[3]]);
     }
     let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
     if !reduce_slices(x_buf, y_buf, &mut out) {
@@ -210,7 +348,7 @@ pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
     use crate::bigint::{BigUint, Sign};
     use crate::builtins::bigint_div::{self, DivisionScratch};
 
@@ -372,5 +510,88 @@ mod tests {
                 check_rem_all_signs(&x, &m, true);
             }
         }
+    }
+
+    #[test]
+    fn rem_slices_4_matches_bigint_across_shifts_and_edges() {
+        let moduli = [
+            (
+                biguint_from_u64(&[0xffff_fffe_ffff_fc2f, u64::MAX, u64::MAX, u64::MAX]),
+                0u32,
+            ),
+            (biguint_from_u64(&[u64::MAX; 4]), 0),
+            (biguint_from_u64(&[1, u64::MAX, u64::MAX, u64::MAX]), 0),
+            (
+                biguint_from_u64(&[
+                    0xffff_ffff_ffff_ffed,
+                    u64::MAX,
+                    u64::MAX,
+                    0x7fff_ffff_ffff_ffff,
+                ]),
+                1,
+            ),
+            (
+                biguint_from_u64(&[1, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff]),
+                1,
+            ),
+            (
+                biguint_from_u64(&[0xffff_ffff_ffff_fffb, u64::MAX, u64::MAX, 0x1_ffff_ffff]),
+                31,
+            ),
+        ];
+        let mut rng = XorShift(0x3c6e_f372_fe94_f82b);
+        for (m, shift) in &moduli {
+            let m_limbs = m.to_u64_digits();
+            assert_eq!(m_limbs.len(), 4);
+            let bits = 256 - *shift as usize;
+            let m_bi = BigInt::from_biguint(Sign::Plus, m.clone());
+            let max_x = (BigUint::from(1u64) << (2 * bits)) - &BigUint::ONE;
+            let mut xs: Vec<BigUint> = vec![
+                BigUint::ZERO,
+                m.clone(),
+                m - &BigUint::ONE,
+                m + &BigUint::ONE,
+                max_x,
+            ];
+            for _ in 0..100 {
+                xs.push(random_below_2b(&mut rng, bits));
+            }
+            for x_mag in &xs {
+                let x_limbs = x_mag.to_u64_digits();
+                for sign in [Sign::Plus, Sign::Minus, Sign::Zero] {
+                    let x_bi = BigInt::from_biguint(sign, x_mag.clone());
+                    let expected = &x_bi % &m_bi;
+                    let got = rem_slices(sign, &x_limbs, &m_limbs)
+                        .unwrap()
+                        .expect("rem_slices_4 hit");
+                    assert_eq!(got, expected, "m={m} shift={shift} x={x_mag} sign={sign:?}");
+                }
+            }
+            let edge_slices: &[&[u64]] = &[&[], &[0, 0, 0, 0], &[42, 0, 0, 0, 0]];
+            for &slice in edge_slices {
+                for sign in [Sign::Plus, Sign::Minus, Sign::Zero] {
+                    let x_bi = BigInt::from_biguint(sign, biguint_from_u64(slice));
+                    let expected = &x_bi % &m_bi;
+                    let got = rem_slices(sign, slice, &m_limbs)
+                        .unwrap()
+                        .expect("rem_slices_4 edge hit");
+                    assert_eq!(
+                        got, expected,
+                        "m={m} shift={shift} slice={slice:?} sign={sign:?}"
+                    );
+                }
+            }
+            if *shift > 0 {
+                let too_wide = BigUint::from(1u64) << (2 * bits);
+                let x_limbs = too_wide.to_u64_digits();
+                assert_eq!(
+                    rem_slices(Sign::Plus, &x_limbs, &m_limbs).unwrap(),
+                    None,
+                    "m={m} shift={shift} too wide"
+                );
+            }
+        }
+        let bad_m = [1u64, 2, u64::MAX, u64::MAX];
+        assert_eq!(rem_slices(Sign::Plus, &[5], &bad_m).unwrap(), None);
     }
 }

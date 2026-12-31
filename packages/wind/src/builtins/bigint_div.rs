@@ -9,7 +9,8 @@ use core::cmp::Ordering;
 use alloc::vec::Vec;
 
 use crate::bigint::{
-    BigInt, BigIntOverflow, BigUint, Sign, mul_schoolbook_into, sqr_schoolbook_into, trim_slice,
+    BigInt, BigIntOverflow, BigUint, Sign, mul_schoolbook_into, sqr_schoolbook_into,
+    try_vec_with_capacity, trim_slice,
 };
 #[cfg(any(not(target_arch = "x86_64"), test))]
 use crate::bigint::mul_wide;
@@ -176,11 +177,13 @@ fn div_or_rem_fast(
                 }));
             }
             return Ok(Some(div_by_pow2_u64(
-                scratch,
                 x_slice,
                 d.trailing_zeros(),
                 quotient_sign(x, y),
             )?));
+        }
+        if !want_quotient && d == 10 {
+            return Ok(Some(rem_by_10(x.sign(), x_slice)));
         }
         let result = if want_quotient {
             div_by_u64(scratch, quotient_sign(x, y), x_slice, d)?
@@ -217,6 +220,13 @@ fn div_or_rem_fast(
             }));
         }
         Ordering::Greater => {}
+    }
+    if !want_quotient
+        && divisor_len <= 6
+        && x_slice.len() <= divisor_len + 1
+        && let Some(rem) = try_rem_small_sub(x.sign(), x_slice, y_slice)?
+    {
+        return Ok(Some(rem));
     }
     if divisor_len > MAX_DIVISOR_LIMBS {
         let value = if want_quotient {
@@ -277,6 +287,91 @@ fn from_u64_word(sign: Sign, value: u64) -> BigInt {
         return BigInt::ZERO;
     }
     BigInt::from_biguint(sign, BigUint::from(value))
+}
+
+#[inline(always)]
+fn bigint_from_stack_6(sign: Sign, buf: [u64; 6], len: usize) -> Result<BigInt, BigIntOverflow> {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let _ = len;
+        Ok(BigInt::from_inline_limbs(sign, buf))
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        BigInt::try_from_u64_slice(sign, &buf[..len])
+    }
+}
+
+// Every base-2^64 place value above limb 0 is congruent to 6 mod 10 (6^k == 6),
+// avoiding reciprocal division on hot decimal trailing-zero checks.
+#[inline]
+fn rem_by_10(x_sign: Sign, x_slice: &[u64]) -> BigInt {
+    let mut sum = 0u64;
+    let mut carry = 0u64;
+    for &limb in &x_slice[1..] {
+        let (s, c) = sum.overflowing_add(limb);
+        sum = s;
+        carry += u64::from(c);
+    }
+    let rem = (x_slice[0] % 10 + 6 * (sum % 10) + 6 * (carry % 10)) % 10;
+    from_u64_word(x_sign, rem)
+}
+
+// Field additions often land in [y, 3y), where 1-2 stack subtractions avoid full
+// Barrett or pseudo-Mersenne reduction without touching DivisionScratch.
+#[inline]
+fn try_rem_small_sub(x_sign: Sign, x: &[u64], y: &[u64]) -> Result<Option<BigInt>, BigIntOverflow> {
+    let n = y.len();
+    let x_len = x.len();
+    if x_len == n {
+        if (x[n - 1] >> 1) > y[n - 1] {
+            return Ok(None);
+        }
+        let mut buf = [0u64; 6];
+        let mut borrow = false;
+        for i in 0..n {
+            let (d1, b1) = x[i].overflowing_sub(y[i]);
+            let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+            buf[i] = d2;
+            borrow = b1 || b2;
+        }
+        debug_assert!(!borrow);
+        match cmp_slices(&buf[..n], y) {
+            Ordering::Less => return Ok(Some(bigint_from_stack_6(x_sign, buf, n)?)),
+            Ordering::Equal => return Ok(Some(BigInt::ZERO)),
+            Ordering::Greater => {}
+        }
+        let mut borrow = false;
+        for i in 0..n {
+            let (d1, b1) = buf[i].overflowing_sub(y[i]);
+            let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+            buf[i] = d2;
+            borrow = b1 || b2;
+        }
+        debug_assert!(!borrow);
+        return match cmp_slices(&buf[..n], y) {
+            Ordering::Less => Ok(Some(bigint_from_stack_6(x_sign, buf, n)?)),
+            Ordering::Equal => Ok(Some(BigInt::ZERO)),
+            Ordering::Greater => Ok(None),
+        };
+    }
+    if x_len == n + 1 && x[n] == 1 && x[n - 1] < y[n - 1] {
+        let mut buf = [0u64; 6];
+        let mut borrow = false;
+        for i in 0..n {
+            let (d1, b1) = x[i].overflowing_sub(y[i]);
+            let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+            buf[i] = d2;
+            borrow = b1 || b2;
+        }
+        debug_assert!(borrow);
+        return match cmp_slices(&buf[..n], y) {
+            Ordering::Less => Ok(Some(bigint_from_stack_6(x_sign, buf, n)?)),
+            Ordering::Equal => Ok(Some(BigInt::ZERO)),
+            Ordering::Greater => Ok(None),
+        };
+    }
+    Ok(None)
 }
 
 /// Computes `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63` in two 32-bit steps so
@@ -360,21 +455,102 @@ fn rem_by_u64(scratch: &mut DivisionScratch, x_sign: Sign, x_slice: &[u64], d: u
     let shift = d.leading_zeros();
     let d_norm = d << shift;
     let reciprocal = scratch.u64_reciprocal_for(d_norm);
-    let mut iter = x_slice.iter().rev().copied();
-    let mut cur = iter.next().unwrap_or(0);
-    let mut rem = if shift == 0 { 0 } else { cur >> (64 - shift) };
-    for next in iter {
-        let shifted = if shift == 0 {
-            cur
+    let mut i = x_slice.len() - 1;
+    let mut cur = x_slice[i];
+    if shift == 0 {
+        let mut rem = if cur < d {
+            let r = cur;
+            i -= 1;
+            cur = x_slice[i];
+            r
         } else {
-            (cur << shift) | (next >> (64 - shift))
+            0
         };
-        let (_, next_rem) = div_by_reciprocal_u64(rem, shifted, d_norm, reciprocal);
+        while i > 0 {
+            let (_, next_rem) = div_by_reciprocal_u64(rem, cur, d_norm, reciprocal);
+            rem = next_rem;
+            i -= 1;
+            cur = x_slice[i];
+        }
+        let (_, final_rem) = div_by_reciprocal_u64(rem, cur, d_norm, reciprocal);
+        return from_u64_word(x_sign, final_rem);
+    }
+    let inv = 64 - shift;
+    let mut rem = if cur < d {
+        let next = x_slice[i - 1];
+        let r = (cur << shift) | (next >> inv);
+        cur = next;
+        i -= 1;
+        r
+    } else {
+        cur >> inv
+    };
+    while i > 0 {
+        let next = x_slice[i - 1];
+        let (_, next_rem) =
+            div_by_reciprocal_u64(rem, (cur << shift) | (next >> inv), d_norm, reciprocal);
         rem = next_rem;
         cur = next;
+        i -= 1;
     }
     let (_, final_rem) = div_by_reciprocal_u64(rem, cur << shift, d_norm, reciprocal);
     from_u64_word(x_sign, final_rem >> shift)
+}
+
+#[inline(always)]
+fn div_by_u64_into(
+    x_slice: &[u64],
+    d: u64,
+    d_norm: u64,
+    shift: u32,
+    reciprocal: u64,
+    out: &mut [u64],
+) {
+    let mut i = x_slice.len() - 1;
+    let mut cur = x_slice[i];
+    if shift == 0 {
+        let mut rem = if cur < d {
+            out[i] = 0;
+            let r = cur;
+            i -= 1;
+            cur = x_slice[i];
+            r
+        } else {
+            0
+        };
+        while i > 0 {
+            let (q, next_rem) = div_by_reciprocal_u64(rem, cur, d_norm, reciprocal);
+            out[i] = q;
+            rem = next_rem;
+            i -= 1;
+            cur = x_slice[i];
+        }
+        let (q0, _) = div_by_reciprocal_u64(rem, cur, d_norm, reciprocal);
+        out[0] = q0;
+        return;
+    }
+    let inv = 64 - shift;
+    let mut rem = if cur < d {
+        out[i] = 0;
+        let next = x_slice[i - 1];
+        let r = (cur << shift) | (next >> inv);
+        cur = next;
+        i -= 1;
+        r
+    } else {
+        cur >> inv
+    };
+    while i > 0 {
+        let next = x_slice[i - 1];
+        let (q, next_rem) =
+            div_by_reciprocal_u64(rem, (cur << shift) | (next >> inv), d_norm, reciprocal);
+        out[i] = q;
+        rem = next_rem;
+        cur = next;
+        i -= 1;
+    }
+    let (q0, _) = div_by_reciprocal_u64(rem, cur << shift, d_norm, reciprocal);
+    out[0] = q0;
 }
 
 #[inline(never)]
@@ -388,36 +564,25 @@ fn div_by_u64(
     let shift = d.leading_zeros();
     let d_norm = d << shift;
     let reciprocal = scratch.u64_reciprocal_for(d_norm);
-    ensure_len(&mut scratch.quotient, x_len);
-    let quotient = &mut scratch.quotient[..x_len];
-    let mut iter = x_slice.iter().rev().copied();
-    let mut cur = iter.next().unwrap_or(0);
-    let mut rem = if shift == 0 { 0 } else { cur >> (64 - shift) };
-    let mut idx = x_len - 1;
-    for next in iter {
-        let shifted = if shift == 0 {
-            cur
-        } else {
-            (cur << shift) | (next >> (64 - shift))
-        };
-        let (q, next_rem) = div_by_reciprocal_u64(rem, shifted, d_norm, reciprocal);
-        quotient[idx] = q;
-        rem = next_rem;
-        cur = next;
-        idx -= 1;
+    if x_len <= 6 {
+        let mut q_buf = [0u64; 6];
+        div_by_u64_into(x_slice, d, d_norm, shift, reciprocal, &mut q_buf[..x_len]);
+        return bigint_from_stack_6(q_sign, q_buf, x_len);
     }
-    let (q0, _) = div_by_reciprocal_u64(rem, cur << shift, d_norm, reciprocal);
-    quotient[0] = q0;
-    BigInt::try_from_u64_slice(q_sign, &quotient[..x_len])
+    ensure_len(&mut scratch.quotient, x_len);
+    div_by_u64_into(
+        x_slice,
+        d,
+        d_norm,
+        shift,
+        reciprocal,
+        &mut scratch.quotient[..x_len],
+    );
+    BigInt::try_from_u64_slice(q_sign, &scratch.quotient[..x_len])
 }
 
 #[inline(never)]
-fn div_by_pow2_u64(
-    scratch: &mut DivisionScratch,
-    x_slice: &[u64],
-    shift: u32,
-    q_sign: Sign,
-) -> Result<BigInt, BigIntOverflow> {
+fn div_by_pow2_u64(x_slice: &[u64], shift: u32, q_sign: Sign) -> Result<BigInt, BigIntOverflow> {
     let x_len = x_slice.len();
     let inv = 64 - shift;
     let out_len = x_len - usize::from((x_slice[x_len - 1] >> shift) == 0);
@@ -425,16 +590,24 @@ fn div_by_pow2_u64(
         let word = (x_slice[0] >> shift) | (x_slice[1] << inv);
         return Ok(from_u64_word(q_sign, word));
     }
-    ensure_len(&mut scratch.quotient, out_len);
+    if out_len <= 6 {
+        let mut buf = [0u64; 6];
+        for i in 0..x_len - 1 {
+            buf[i] = (x_slice[i] >> shift) | (x_slice[i + 1] << inv);
+        }
+        if out_len == x_len {
+            buf[x_len - 1] = x_slice[x_len - 1] >> shift;
+        }
+        return bigint_from_stack_6(q_sign, buf, out_len);
+    }
+    let mut out = try_vec_with_capacity(out_len)?;
     for i in 0..x_len - 1 {
-        scratch.quotient[i] = (x_slice[i] >> shift) | (x_slice[i + 1] << inv);
+        out.push((x_slice[i] >> shift) | (x_slice[i + 1] << inv));
     }
     if out_len == x_len {
-        scratch.quotient[x_len - 1] = x_slice[x_len - 1] >> shift;
+        out.push(x_slice[x_len - 1] >> shift);
     }
-    let result = BigInt::try_from_u64_slice(q_sign, &scratch.quotient[..out_len]);
-    scratch.release_large_buffers();
-    result
+    Ok(BigInt::from_biguint(q_sign, BigUint::from_u64_vec(out)))
 }
 
 pub(crate) fn try_mul_mod_fast(
@@ -802,7 +975,7 @@ fn rem_barrett_slices(
         let m: [u64; 6] = scratch.divisor_raw[..6].try_into().unwrap();
         let mu: [u64; 7] = scratch.barrett_mu[..7].try_into().unwrap();
         let rem = crate::bigint::wide::barrett_reduce_6(x_slice, &m, &mu);
-        return BigInt::try_from_u64_slice(x_sign, &rem);
+        return Ok(BigInt::from_inline_limbs(x_sign, rem));
     }
     if n == 8 {
         let m: [u64; 8] = scratch.divisor_raw[..8].try_into().unwrap();
@@ -848,7 +1021,7 @@ fn rem_barrett_product(
         let m: [u64; 6] = divisor_raw[..6].try_into().unwrap();
         let mu: [u64; 7] = barrett_mu[..7].try_into().unwrap();
         let rem = crate::bigint::wide::barrett_reduce_6(&product[..x_len], &m, &mu);
-        return BigInt::try_from_u64_slice(x_sign, &rem);
+        return Ok(BigInt::from_inline_limbs(x_sign, rem));
     }
     if n == 8 {
         let DivisionScratch {

@@ -139,17 +139,40 @@ impl Limbs {
     fn from_heap_slice(trimmed: &[u64]) -> Self {
         Limbs::Heap(Box::from(trimmed))
     }
-    #[inline]
+    // Explicit 0..=6 matching writes inline limbs in registers instead of emitting
+    // runtime-length libc memset and memcpy calls for every small BigInt result.
+    #[inline(always)]
     fn from_trimmed_slice(trimmed: &[u64]) -> Self {
-        if trimmed.len() <= INLINE_LIMBS {
-            let mut limbs = [0u64; INLINE_LIMBS];
-            limbs[..trimmed.len()].copy_from_slice(trimmed);
-            Limbs::Inline {
-                limbs,
-                len: trimmed.len() as u8,
-            }
-        } else {
-            Limbs::from_heap_slice(trimmed)
+        match *trimmed {
+            [] => Limbs::Inline {
+                limbs: [0; INLINE_LIMBS],
+                len: 0,
+            },
+            [a0] => Limbs::Inline {
+                limbs: [a0, 0, 0, 0, 0, 0],
+                len: 1,
+            },
+            [a0, a1] => Limbs::Inline {
+                limbs: [a0, a1, 0, 0, 0, 0],
+                len: 2,
+            },
+            [a0, a1, a2] => Limbs::Inline {
+                limbs: [a0, a1, a2, 0, 0, 0],
+                len: 3,
+            },
+            [a0, a1, a2, a3] => Limbs::Inline {
+                limbs: [a0, a1, a2, a3, 0, 0],
+                len: 4,
+            },
+            [a0, a1, a2, a3, a4] => Limbs::Inline {
+                limbs: [a0, a1, a2, a3, a4, 0],
+                len: 5,
+            },
+            [a0, a1, a2, a3, a4, a5] => Limbs::Inline {
+                limbs: [a0, a1, a2, a3, a4, a5],
+                len: 6,
+            },
+            _ => Limbs::from_heap_slice(trimmed),
         }
     }
     fn from_vec(mut digits: Vec<u64>) -> Self {
@@ -919,11 +942,57 @@ impl BigInt {
     pub fn new(sign: Sign, digits: Vec<u32>) -> BigInt {
         BigInt::from_biguint(sign, BigUint::new(digits))
     }
-    pub(crate) fn try_from_u64_slice(sign: Sign, limbs: &[u64]) -> Result<BigInt, BigIntOverflow> {
-        Ok(BigInt::from_biguint(
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(crate) fn from_inline_limbs(sign: Sign, limbs: [u64; INLINE_LIMBS]) -> BigInt {
+        if sign == Sign::Zero {
+            return BigInt::ZERO;
+        }
+        let mut len = INLINE_LIMBS;
+        while len > 0 && limbs[len - 1] == 0 {
+            len -= 1;
+        }
+        if len == 0 {
+            return BigInt::ZERO;
+        }
+        BigInt {
             sign,
-            BigUint::try_from_u64_slice(limbs)?,
-        ))
+            mag: BigUint {
+                limbs: Limbs::Inline {
+                    limbs,
+                    len: len as u8,
+                },
+            },
+        }
+    }
+    #[cfg_attr(target_pointer_width = "64", inline)]
+    pub(crate) fn try_from_u64_slice(sign: Sign, limbs: &[u64]) -> Result<BigInt, BigIntOverflow> {
+        if sign == Sign::Zero {
+            return Ok(BigInt::ZERO);
+        }
+        let trimmed = arith::trim_slice(limbs);
+        if trimmed.is_empty() {
+            return Ok(BigInt::ZERO);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            Ok(BigInt {
+                sign,
+                mag: BigUint {
+                    limbs: Limbs::from_trimmed_slice(trimmed),
+                },
+            })
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let mag = match trimmed {
+                &[v] => BigUint::from(v),
+                _ => BigUint {
+                    limbs: Limbs::Heap(Box::from(trimmed)),
+                },
+            };
+            Ok(BigInt { sign, mag })
+        }
     }
     #[cfg(test)]
     pub(crate) fn from_u64_slice(sign: Sign, limbs: &[u64]) -> BigInt {

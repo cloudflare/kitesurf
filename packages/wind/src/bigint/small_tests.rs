@@ -489,3 +489,56 @@ fn x86_wide_mul_8x8_and_sqr_8_match_portable() {
         assert_eq!(super::wide::sqr_8(a), expected_sq, "sqr_8 random={case}");
     }
 }
+
+#[test]
+fn inline_slice_construction_and_zero_combine_are_canonical() {
+    let slices: &[&[u64]] = &[
+        &[],
+        &[0],
+        &[0, 0, 0],
+        &[7],
+        &[7, 0, 0],
+        &[1, 2],
+        &[1, 2, 3],
+        &[1, 2, 3, 4],
+        &[1, 2, 3, 4, 5],
+        &[1, 2, 3, 4, 5, 6],
+        &[1, 2, 3, 4, 5, 6, 0],
+        &[1, 2, 3, 4, 5, 6, 7],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+    ];
+    for &limbs in slices {
+        for sign in [Sign::Zero, Sign::Plus, Sign::Minus] {
+            let got = BigInt::try_from_u64_slice(sign, limbs).unwrap();
+            let expected = BigInt::from_biguint(sign, BigUint::from_u64_vec(limbs.to_vec()));
+            assert_eq!(got, expected, "slice {limbs:?} sign {sign:?}");
+            check_canonical(&got);
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let arrays = [
+            [0u64; 6],
+            [5, 0, 0, 0, 0, 0],
+            [1, 2, 3, 4, 0, 0],
+            [u64::MAX; 6],
+        ];
+        for arr in arrays {
+            for sign in [Sign::Zero, Sign::Plus, Sign::Minus] {
+                let got = BigInt::from_inline_limbs(sign, arr);
+                let expected = from_limbs(sign, &arr);
+                assert_eq!(got, expected, "array {arr:?} sign {sign:?}");
+                check_canonical(&got);
+            }
+        }
+        let big7 = from_limbs(Sign::Plus, &[1, 0, 0, 0, 0, 0, 1]);
+        assert!(BigInt::ZERO.try_add_small(&big7).is_none());
+        assert!(big7.try_add_small(&BigInt::ZERO).is_none());
+        assert!(BigInt::ZERO.try_sub_small(&big7).is_none());
+        let sum = from_limbs(Sign::Plus, &[u64::MAX; 6])
+            .try_add_small(&BigInt::ONE)
+            .expect("6-limb carry");
+        assert_eq!(sum, from_limbs(Sign::Plus, &[0, 0, 0, 0, 0, 0, 1]));
+        check_canonical(&sum);
+    }
+}

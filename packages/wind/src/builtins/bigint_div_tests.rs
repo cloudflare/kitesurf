@@ -934,3 +934,228 @@ fn x86_barrett_reduction_matches_knuth_division() {
     barrett_test_rem();
     barrett_test_mul_mod();
 }
+
+#[test]
+fn rem_by_10_matches_checked_rem_across_limb_shapes() {
+    let mut magnitudes: Vec<BigInt> = Vec::new();
+    let fixed_slices: &[&[u64]] = &[
+        &[0, 1],
+        &[u64::MAX, u64::MAX],
+        &[u64::MAX; 6],
+        &[u64::MAX; 9],
+    ];
+    for &limbs in fixed_slices {
+        magnitudes.push(BigInt::from_u64_slice(Sign::Plus, limbs));
+    }
+    let ten = BigInt::from(10u64);
+    let ten20 = ten.pow(20);
+    let ten40 = ten.pow(40);
+    magnitudes.push(ten20.clone());
+    magnitudes.push(&ten20 + &BigInt::from(7u64));
+    magnitudes.push(&ten40 - &BigInt::ONE);
+    magnitudes.push(ten40.clone());
+    for len in 2..=9usize {
+        let limbs: Vec<u64> = (0..len)
+            .map(|index| if index % 2 == 0 { 0 } else { u64::MAX })
+            .collect();
+        magnitudes.push(BigInt::from_u64_slice(Sign::Plus, &limbs));
+    }
+    let divisors = [BigInt::from(10u64), BigInt::from(-10i64)];
+    for mag in &magnitudes {
+        for sign in [Sign::Plus, Sign::Minus] {
+            let x = BigInt::from_biguint(sign, mag.magnitude().clone());
+            for y in &divisors {
+                let expected = x.checked_rem(y).unwrap();
+                let mut scratch = DivisionScratch::default();
+                assert_eq!(
+                    try_rem(&mut scratch, &x, y).unwrap(),
+                    expected,
+                    "rem {x} % {y}"
+                );
+                assert_eq!(
+                    try_rem_fast(&mut scratch, &x, y, 0, 0)
+                        .unwrap()
+                        .expect("fast rem"),
+                    expected,
+                    "fast rem {x} % {y}"
+                );
+            }
+        }
+    }
+    let mut rng = XorShift(0x6a09_e667_f3bc_c908);
+    for _ in 0..60 {
+        let len = (rng.next() as usize % 7) + 2;
+        let mut limbs = random_limbs(&mut rng, len);
+        limbs[len - 1] |= 1;
+        let sign = if rng.next() & 1 == 0 {
+            Sign::Plus
+        } else {
+            Sign::Minus
+        };
+        let x = BigInt::from_u64_slice(sign, &limbs);
+        for y in &divisors {
+            let expected = x.checked_rem(y).unwrap();
+            let mut scratch = DivisionScratch::default();
+            assert_eq!(
+                try_rem(&mut scratch, &x, y).unwrap(),
+                expected,
+                "random rem {x} % {y}"
+            );
+            assert_eq!(
+                try_rem_fast(&mut scratch, &x, y, 0, 0)
+                    .unwrap()
+                    .expect("random fast rem"),
+                expected,
+                "random fast rem {x} % {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn u64_div_rem_and_pow2_cover_top_skip_shift_zero_and_stack_paths() {
+    let divisors = [
+        2u64,
+        3,
+        4,
+        10,
+        1u64 << 31,
+        10_000_000_000,
+        (1u64 << 63) - 1,
+        1u64 << 63,
+        (1u64 << 63) + 7,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let lengths = [2usize, 3, 6, 7, 9];
+    let mut scratch = DivisionScratch::default();
+    for &d in &divisors {
+        let tops = [1u64, d.saturating_sub(1).max(1), d, u64::MAX];
+        for &top in &tops {
+            for &len in &lengths {
+                let mut limbs = Vec::with_capacity(len);
+                for index in 0..len - 1 {
+                    limbs.push(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(index as u64 + 1) | 1);
+                }
+                limbs.push(top);
+                for (x_sign, y_sign) in [
+                    (Sign::Plus, Sign::Plus),
+                    (Sign::Plus, Sign::Minus),
+                    (Sign::Minus, Sign::Plus),
+                    (Sign::Minus, Sign::Minus),
+                ] {
+                    let x = BigInt::from_u64_slice(x_sign, &limbs);
+                    let y = BigInt::from_biguint(y_sign, BigUint::from(d));
+                    let expected_q = x.checked_div(&y).unwrap();
+                    let expected_r = x.checked_rem(&y).unwrap();
+                    assert_eq!(
+                        try_div(&mut scratch, &x, &y).unwrap(),
+                        expected_q,
+                        "div {x} / {y}"
+                    );
+                    assert_eq!(
+                        try_rem(&mut scratch, &x, &y).unwrap(),
+                        expected_r,
+                        "rem {x} % {y}"
+                    );
+                    assert_eq!(
+                        try_div_fast(&mut scratch, &x, &y, 0, 0).unwrap(),
+                        expected_q,
+                        "fast div {x} / {y}"
+                    );
+                    assert_eq!(
+                        try_rem_fast(&mut scratch, &x, &y, 0, 0)
+                            .unwrap()
+                            .expect("fast rem"),
+                        expected_r,
+                        "fast rem {x} % {y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn try_rem_small_sub_covers_close_modulus_and_fallbacks() {
+    let moduli = [
+        BigInt::from_u64_slice(
+            Sign::Plus,
+            &[
+                0xb9fe_ffff_ffff_aaab,
+                0x1eab_fffe_b153_ffff,
+                0x6730_d2a0_f6b0_f624,
+                0x6477_4b84_f385_12bf,
+                0x4b1b_a7b6_434b_acd7,
+                0x1a01_11ea_397f_e69a,
+            ],
+        ),
+        BigInt::from_u64_slice(
+            Sign::Plus,
+            &[
+                0xffff_ffff_ffff_ffed,
+                u64::MAX,
+                u64::MAX,
+                0x7fff_ffff_ffff_ffff,
+            ],
+        ),
+        BigInt::from_u64_slice(
+            Sign::Plus,
+            &[0xffff_fffe_ffff_fc2f, u64::MAX, u64::MAX, u64::MAX],
+        ),
+        BigInt::from_u64_slice(Sign::Plus, &[5, 0, 0, 1]),
+        BigInt::from_u64_slice(Sign::Plus, &[0, 0, 0, 1 << 63]),
+        BigInt::from_u64_slice(Sign::Plus, &[1, 0, 0, 1 << 62]),
+    ];
+    let mut scratch = DivisionScratch::default();
+    for (index, m) in moduli.iter().enumerate() {
+        let two_m = m + m;
+        let three_m = &two_m + m;
+        let mut xs = vec![
+            m + &BigInt::ONE,
+            &two_m - &BigInt::ONE,
+            two_m.clone(),
+            &two_m + &BigInt::ONE,
+            &three_m - &BigInt::ONE,
+            three_m.clone(),
+            &three_m + &BigInt::ONE,
+        ];
+        if index == 4 {
+            xs.push(BigInt::from_u64_slice(
+                Sign::Plus,
+                &[1, 0, 0, (1 << 63) - 1, 1],
+            ));
+        }
+        if index == 5 {
+            xs.push(BigInt::from_u64_slice(
+                Sign::Plus,
+                &[5, 0, 0, (1 << 62) - 1, 1],
+            ));
+        }
+        for x_mag in &xs {
+            for (x_sign, y_sign) in [
+                (Sign::Plus, Sign::Plus),
+                (Sign::Plus, Sign::Minus),
+                (Sign::Minus, Sign::Plus),
+                (Sign::Minus, Sign::Minus),
+            ] {
+                let x = BigInt::from_biguint(x_sign, x_mag.magnitude().clone());
+                let y = BigInt::from_biguint(y_sign, m.magnitude().clone());
+                let expected = x.checked_rem(&y).unwrap();
+                let got = try_rem_fast(&mut scratch, &x, &y, 0, 0)
+                    .unwrap()
+                    .unwrap_or_else(|| x.clone());
+                assert_eq!(got, expected, "fast rem {x} % {y} modulus {index}");
+                let direct = try_rem_small_sub(
+                    x.sign(),
+                    x.magnitude().multi_limbs().unwrap(),
+                    y.magnitude().multi_limbs().unwrap(),
+                )
+                .unwrap();
+                if let Some(rem) = direct {
+                    assert_eq!(rem, expected, "small sub {x} % {y} modulus {index}");
+                }
+            }
+        }
+    }
+}
