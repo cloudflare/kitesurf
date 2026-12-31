@@ -867,9 +867,8 @@ fn assign_plain(vm: &mut Vm, host: Host<'_>, target: Value, source: Value) -> R<
     Ok(true)
 }
 
-/// Copies all own slots and the shape of `source` onto an empty ordinary `dest`.
-/// Returns false when prototypes, flags or keys require property-by-property assignment.
-pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
+#[inline(always)]
+fn assign_empty_plain_inner(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
     if vm.global_object == Some(dest) || vm.global_object == Some(source) {
         return false;
     }
@@ -916,6 +915,13 @@ pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) 
     }
     vm.heap.set_shape(dest, src.shape);
     true
+}
+
+/// Copies all own slots and the shape of `source` onto an empty ordinary `dest`.
+/// Returns false when prototypes, flags or keys require property-by-property assignment.
+#[inline(never)]
+pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
+    assign_empty_plain_inner(vm, dest, source)
 }
 
 const MAX_BATCH_ASSIGN: usize = 16;
@@ -1014,6 +1020,7 @@ fn copy_plain_slots(
 
 // Merges a plain dynamic source onto an extensible plain dynamic target with one shape plan,
 // one outside reservation, and one write-barrier check instead of per-property assignment.
+#[inline(never)]
 pub(crate) fn assign_merge_plain(vm: &mut Vm, dest: ObjectId, from: ObjectId) -> bool {
     if vm.global_object == Some(dest) || vm.global_object == Some(from) {
         return false;
@@ -1093,7 +1100,8 @@ fn assign_single_plain(vm: &mut Vm, dest: ObjectId, from: ObjectId) -> bool {
 
 // Validates both sources of 3-argument `Object.assign({}, s1, s2)` before mutating `dest`
 // so fallback to `object_assign` never observes a half-applied first source.
-fn assign_two_sources_plain(vm: &mut Vm, dest: ObjectId, s1: Value, s2: Value) -> bool {
+#[inline(always)]
+fn assign_two_sources_inner(vm: &mut Vm, dest: ObjectId, s1: Value, s2: Value) -> bool {
     if s1.is_nullish() {
         if s2.is_nullish() {
             return true;
@@ -1190,43 +1198,48 @@ fn assign_two_sources_plain(vm: &mut Vm, dest: ObjectId, s1: Value, s2: Value) -
     true
 }
 
-// Handles non-empty 2-argument, nullish-source, and 3-argument `Object.assign` out of line
-// so the 2-argument empty-target path in `run_hot` pays no extra call or stack frame.
 #[inline(never)]
-pub(crate) fn assign_shortcut_slow(vm: &mut Vm, window: usize, argc: u8) -> Value {
-    match argc {
-        2 => {
-            let Some(&[first, second]) = vm.regs.get(window + 2..window + 4) else {
-                return Value::EMPTY;
-            };
-            let Some(dest) = first.as_object() else {
-                return Value::EMPTY;
-            };
-            if second.is_nullish() {
-                return first;
-            }
-            if let Some(from) = second.as_object()
-                && assign_merge_plain(vm, dest, from)
-            {
-                return first;
-            }
-            Value::EMPTY
-        }
-        3 => {
-            let Some(&[first, second, third]) = vm.regs.get(window + 2..window + 5) else {
-                return Value::EMPTY;
-            };
-            let Some(dest) = first.as_object() else {
-                return Value::EMPTY;
-            };
-            if assign_two_sources_plain(vm, dest, second, third) {
-                first
-            } else {
-                Value::EMPTY
-            }
-        }
-        _ => Value::EMPTY,
+fn assign_two_sources_plain(vm: &mut Vm, dest: ObjectId, s1: Value, s2: Value) -> Value {
+    if assign_two_sources_inner(vm, dest, s1, s2) {
+        Value::from_object(dest)
+    } else {
+        Value::EMPTY
     }
+}
+
+// Dispatches 2- and 3-argument `Object.assign` from `run_hot` with empty targets inline
+// so `call_known_slot` keeps one call and non-empty or 3-arg merges stay out of line.
+#[inline(never)]
+pub(crate) fn assign_shortcut(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    if argc == 2 {
+        let Some(&[first, second]) = vm.regs.get(window + 2..window + 4) else {
+            return Value::EMPTY;
+        };
+        let Some(dest) = first.as_object() else {
+            return Value::EMPTY;
+        };
+        if let Some(from) = second.as_object() {
+            if assign_empty_plain_inner(vm, dest, from) || assign_merge_plain(vm, dest, from) {
+                return first;
+            }
+            return Value::EMPTY;
+        }
+        return if second.is_nullish() {
+            first
+        } else {
+            Value::EMPTY
+        };
+    }
+    if argc == 3 {
+        let Some(&[first, second, third]) = vm.regs.get(window + 2..window + 5) else {
+            return Value::EMPTY;
+        };
+        let Some(dest) = first.as_object() else {
+            return Value::EMPTY;
+        };
+        return assign_two_sources_plain(vm, dest, second, third);
+    }
+    Value::EMPTY
 }
 
 fn assign_key(vm: &mut Vm, host: Host<'_>, target: Value, source: Value, key: KeyKind) -> R<()> {

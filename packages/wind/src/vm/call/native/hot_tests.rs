@@ -944,3 +944,57 @@ fn hot_parse_int_fast_path_and_fallbacks_match_v8() {
         "NaN|42|42|42|42|42|-2147483648|0|NaN|7|NaN|16|0|-42|1000000000|42|5|99|123"
     );
 }
+
+#[test]
+fn object_create_map_and_assign_hot_shortcuts_cover_dispatch_and_monkey_patching() {
+    let source = r#"(() => {
+      const errName = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+      const proto = { tag: 9 };
+      const cDet = Object.create, aDet = Object.assign;
+      const n0 = Object.create(null), f0 = Object.create(proto);
+      const d0 = Object.create(proto, { x: { value: 4, enumerable: true } });
+      const t = { k: 1 };
+      const res = [
+        Object.getPrototypeOf(n0) === null, f0.tag, d0.x, d0.tag,
+        Object.getPrototypeOf(cDet(null)) === null, cDet(proto).tag,
+        Object.create.call(Object, proto).tag,
+        Object.getPrototypeOf(Object.create.apply(Object, [null])) === null,
+        errName(() => Object.create()), errName(() => Object.create(123)),
+        Object.assign(t, null) === t, Object.assign(t, undefined) === t,
+        aDet({}, { a: 2 }).a, aDet({}, { a: 1 }, { b: 3 }).b,
+        Object.assign.call(Object, {}, { a: 5 }).a, errName(() => Object.assign(null, {})),
+      ];
+      for (let i = 0; i < 64; i++) { Object.create(null); Object.assign({}, proto); }
+      const origCreate = Object.create, origAssign = Object.assign;
+      Object.create = () => 77; Object.assign = () => 88;
+      res.push(Object.create(null), Object.assign({}, proto));
+      Object.create = origCreate; Object.assign = origAssign;
+      return res.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "true|9|4|9|true|9|9|true|TypeError|TypeError|true|true|2|3|5|TypeError|77|88"
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var proto = { tag: 9 }, src = { a: 1, b: 2 }, tgt = { k: 0 }, extra = { c: 3 };\
+             function spin(n) {\
+               let s = 0;\
+               for (let i = 0; i < n; i++) {\
+                 if (Object.getPrototypeOf(Object.create(null)) === null) s++;\
+                 s += Object.create(proto).tag;\
+                 s += Object.assign({}, src).b + Object.assign(tgt, extra).c;\
+                 s += Object.assign({}, src, extra).c;\
+               }\
+               return s;\
+             } spin(20);",
+        )
+        .expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(200)").expect("spin"), "3600");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}

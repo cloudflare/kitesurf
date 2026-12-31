@@ -119,7 +119,6 @@ impl Shortcut {
     pub(in crate::vm::call) const SYMBOL_FOR: Self = Self(0x100);
     pub(in crate::vm::call) const IS_PROTOTYPE_OF: Self = Self(0x101);
     pub(in crate::vm::call) const GET_OWN_PROPERTY_SYMBOLS: Self = Self(0x102);
-    pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(0x103);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTIES: Self = Self(0x104);
     pub(in crate::vm::call) const TA_SUBARRAY: Self = Self(0x118);
     pub(in crate::vm::call) const TA_SET: Self = Self(0x119);
@@ -187,6 +186,7 @@ impl Shortcut {
     pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(0xD3);
     pub(in crate::vm::call) const OBJECT_VALUES: Self = Self(0xD4);
     pub(in crate::vm::call) const OBJECT_GET_OWN_PROPERTY_DESCRIPTOR: Self = Self(0xD5);
+    pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(0xD6);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
