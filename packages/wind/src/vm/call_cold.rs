@@ -391,7 +391,8 @@ pub(super) fn rooted_construct(
     new_target: Value,
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
-    let Some(guard) = super::NativeCallGuard::enter(vm) else {
+    let Some(guard) = super::NativeCallGuard::enter_weighted(vm, super::DEFAULT_CALL_STACK_WEIGHT)
+    else {
         return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
     };
     let vm = &mut *guard.vm;

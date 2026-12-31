@@ -63,7 +63,8 @@ fn array_from_array_like_charges_native_stack_units() {
         .heap
         .strings
         .to_rust_string_lossy(text.as_string().expect("string"));
-    assert_eq!(text, format!("{}:0", super::ARRAY_LIKE_WEIGHT));
+    let expected = super::ARRAY_LIKE_WEIGHT - 1 + crate::vm::DEFAULT_CALL_STACK_WEIGHT;
+    assert_eq!(text, format!("{expected}:0"));
 }
 
 #[test]

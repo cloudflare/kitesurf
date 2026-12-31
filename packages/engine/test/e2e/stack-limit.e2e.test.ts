@@ -90,6 +90,58 @@ const CASES: Case[] = [
     body: `const o = { toString() { d++; return String(o); } }; String(o);`,
   },
   {
+    name: "template-toString",
+    body: `const o = { toString() { d++; return \`\${this}\`; } }; \`\${o}\`;`,
+  },
+  {
+    name: "array-join-toString",
+    body: `const o = { toString() { d++; return [this].join(); } }; [o].join();`,
+  },
+  {
+    name: "ge-valueOf",
+    body: `const o = { valueOf() { d++; return this >= 1; } }; o >= 1;`,
+  },
+  {
+    name: "loose-eq-valueOf",
+    body: `const o = { valueOf() { d++; return this == 1; } }; o == 1;`,
+  },
+  {
+    name: "regexp-test-toString",
+    body: `const o = { toString() { d++; return /a/.test(this); } }; /a/.test(o);`,
+  },
+  {
+    name: "pow-valueOf",
+    body: `const o = { valueOf() { d++; return this ** 2; } }; o ** 2;`,
+  },
+  {
+    name: "define-property-key-toString",
+    body: `const o = { toString() { d++; Object.defineProperty({}, this, {}); return "a"; } }; Object.defineProperty({}, o, {});`,
+  },
+  {
+    name: "template-toPrimitive",
+    body: `const o = { [Symbol.toPrimitive]() { d++; return \`\${this}\`; } }; \`\${o}\`;`,
+  },
+  {
+    name: "pow-toPrimitive",
+    body: `const o = { [Symbol.toPrimitive]() { d++; return this ** 2; } }; o ** 2;`,
+  },
+  {
+    name: "bigint-valueOf",
+    body: `const o = { valueOf() { d++; return BigInt(this); } }; BigInt(o);`,
+  },
+  {
+    name: "computed-key-toString",
+    body: `const o = { toString() { d++; return o[this]; } }; o[o];`,
+  },
+  {
+    name: "mixed-conversion",
+    body: `const o = { toString() { d++; return Number(this); }, valueOf() { d++; return \`\${this}\`; } }; \`\${o}\`;`,
+  },
+  {
+    name: "regexp-exec-custom",
+    body: `const r = { exec() { d++; return /a/.test.call(r, "a"); } }; /a/.test.call(r, "a");`,
+  },
+  {
     name: "setter",
     body: `const o = { set x(v) { d++; o.x = v; } }; o.x = 1;`,
   },
