@@ -29,12 +29,12 @@ test("cookie-passthrough-demo", async ({ page }) => {
     url: "http://127.0.0.1:8787/__fixtures/echo-headers.html",
   });
   await page.evaluate(
-    () => (globalThis as { __ks_fetch_ready?: Promise<unknown> }).__ks_fetch_ready,
+    () => (globalThis as { __test_fetch_ready?: Promise<unknown> }).__test_fetch_ready,
   );
 
   const seen = await page.evaluate(() => ({
-    doc: globalThis.__ks_doc_headers || null,
-    fetch: globalThis.__ks_fetch_headers || null,
+    doc: globalThis.__test_doc_headers || null,
+    fetch: globalThis.__test_fetch_headers || null,
   }));
 
   expect(

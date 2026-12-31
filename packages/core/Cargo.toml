@@ -40,6 +40,7 @@ cssparser = "0.38"
 url = "2"
 encoding_rs = "0.8"
 smallvec = { workspace = true }
+talc = { workspace = true }
 rustc-hash = "2"
 foldhash = "0.2"
 
@@ -133,10 +134,9 @@ image = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = "0.4"
 js-sys = { workspace = true }
-# Boa runs page `Runtime.evaluate` expressions in the core wasm.
-boa_engine = { workspace = true }
-# boa pulls getrandom 0.2; on wasm32-unknown-unknown it needs the `js`
-# feature to source entropy from crypto.getRandomValues at runtime.
+# Wind runs page JS and CDP evaluations in the core wasm.
+wind = { path = "../wind", default-features = false, features = ["annex-b", "host-delegation"] }
+# getrandom 0.2 on wasm32-unknown-unknown sources entropy through crypto.getRandomValues.
 getrandom = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }

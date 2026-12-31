@@ -29,8 +29,9 @@ test("Object.defineProperty from boa reaches the real V8 object", async ({ page 
     })();
     r.accIn = "acc" in o;
     r.accHasInV8 = g.__ksHasFromV8("acc");
-    const boundMethod = o.readReceiver;
-    r.boundMethodReceiver = boundMethod();
+    r.methodReceiver = o.readReceiver();
+    const bareMethod = o.readReceiver;
+    r.bareMethodReceiver = String(bareMethod());
 
     Object.defineProperty(o, "dat", { enumerable: true, value: 7 });
     r.datFromBoa = o.dat;
@@ -85,7 +86,8 @@ test("Object.defineProperty from boa reaches the real V8 object", async ({ page 
   expect(out.accDescInBoa, "descriptor kind in boa").toBe("get:function enum:true");
   expect(out.accIn, "'acc' in obj from boa").toBe(true);
   expect(out.accHasInV8, "'acc' in obj from V8").toBe(true);
-  expect(out.boundMethodReceiver, "bound V8 method receiver").toBe("v8-object");
+  expect(out.methodReceiver, "receiver of a V8 method call").toBe("v8-object");
+  expect(out.bareMethodReceiver, "a bare V8 method has lost its object").toBe("undefined");
 
   expect(out.datFromBoa, "data value in boa").toBe(7);
   expect(out.datFromV8, "data value in V8").toBe(7);

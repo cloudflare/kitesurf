@@ -941,7 +941,7 @@ export function extractClassicDynamicSeeds(
   const binding = `\nfunction ${callee}(s, o) { return __ks_import(s, ${ref}, o); }`;
   // The helper is a bundle-scope function, so a script the page inserts later cannot see it, and
   // renaming `import` inside a string the page builds a script from would leave that script calling
-  // a name it cannot reach. Publish the helper on globalThis, which boa shares with the page realm,
+  // a name it cannot reach. Publish the helper on globalThis, which Wind and the page realm share,
   // so the inserted script calls it and reaches `__ks_import`, which refuses file:///bundle/.
   const publish = `globalThis.${callee} ??= ${callee};\n`;
   // The declaration is hoisted, so the publish can precede it. It goes after any directive

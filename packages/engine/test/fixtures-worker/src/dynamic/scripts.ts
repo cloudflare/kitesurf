@@ -101,7 +101,11 @@ scripts.all("/corp-script.js", (c) => {
   const policy = c.req.query("policy");
   const headers: Record<string, string> = { "content-type": JS };
   if (policy !== undefined) headers["cross-origin-resource-policy"] = policy;
-  return c.body("globalThis.__ks_corp_ran = (globalThis.__ks_corp_ran || 0) + 1;", 200, headers);
+  return c.body(
+    "globalThis.__test_corp_ran = (globalThis.__test_corp_ran || 0) + 1;",
+    200,
+    headers,
+  );
 });
 
 scripts.all("/corp-script-page.html", (c) => {
@@ -117,7 +121,9 @@ scripts.all("/corp-script-page.html", (c) => {
 const SLOW_PROBE_MS = 6000;
 // Learned on the first hit as a benign body, then served hostile on later hits so the
 // speculative bake and the runtime fetch see the same bytes.
-const HOSTILE_PROBE = `window.__insertedNative = typeof Error.captureStackTrace === "function";
+// Only a script that V8 runs has the frames of the engine's bundle below its own.
+const HOSTILE_PROBE = `window.__insertedNative =
+  new Error().stack.indexOf("file:///bundle/") !== -1;
 window.__insertedRuns = 1;
 window.__hostileResult = "pending";
 import("file:///bundle/internal-state.js").then(function (ns) {

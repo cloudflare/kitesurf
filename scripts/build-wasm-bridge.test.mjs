@@ -10,6 +10,20 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const GLUE = "export function import1(a,b,c,d){globalThis.__ks_state.fetchResource(a,b,c,d)}";
+
+test("ksInternals never exposes wasm linear memory", () => {
+  for (const path of [
+    "../packages/page-script/src/internal-state.ts",
+    "../packages/page-script/src/internals.ts",
+    "../packages/page-script/src/globals.ts",
+    "./hotpath/bridge-cases.mjs",
+  ]) {
+    const text = readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.ok(!/wasm\.memory/.test(text), `${path}: no wasm.memory reference`);
+    assert.ok(!/\bmemory\b/.test(text), `${path}: no memory field exposed to the bridge`);
+  }
+});
+
 test("the generated import calls the private bridge directly", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "build-wasm-bridge-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -1,9 +1,49 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@rules_python//python:defs.bzl", "py_test")
 load(":defs.bzl", "test262_results")
 
 test262_results(
     name = "results",
+    quick_shards = 8,
+    revision = "d86b2294eb0a17eaa281ff12c73c473ec864c72f",
     shards = 128,
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "quick_results",
+    srcs = [":results"],
+    output_group = "quick",
+    tags = ["manual"],
+)
+
+# A sample of the suite for checking one change. Run `gate` before a release.
+py_test(
+    name = "quick_gate",
+    size = "small",
+    srcs = ["gate.py"],
+    args = ["--sample", "$(rootpath expectations.txt)", "$(rootpaths :quick_results)"],
+    data = ["expectations.txt", ":quick_results"],
+    main = "gate.py",
+    tags = ["manual"],
+)
+
+# Runs the 14 deep-source shapes in the built Wasm, where recursive frames match production.
+# Tagged manual like quick_gate so wildcard test runs do not trigger a fat-LTO Wasm build.
+js_test(
+    name = "nesting",
+    size = "small",
+    args = [
+        "$(rootpath //packages/wind/bench:pkg/wind_bench.js)",
+        "$(rootpath //packages/wind/bench:pkg/wind_bench_bg.wasm)",
+    ],
+    data = [
+        "//packages/engine/test/e2e:deep_source_shapes",
+        "//packages/wind/bench:pkg/wind_bench.js",
+        "//packages/wind/bench:pkg/wind_bench_bg.wasm",
+    ],
+    entry_point = "nesting.mjs",
+    node_options = ["--experimental-wasm-exnref"],
     tags = ["manual"],
 )
 

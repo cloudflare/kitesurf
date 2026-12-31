@@ -10,7 +10,7 @@ test("cookies-demo", async ({ page }) => {
 
   await page.goto(URL1, { timeout: 15000 });
 
-  const initialDocCookie = await page.evaluate(() => globalThis.__ks_initial_cookie);
+  const initialDocCookie = await page.evaluate(() => globalThis.__test_initial_cookie);
   expect(
     initialDocCookie.includes("server_cookie=hello"),
     `page 1 sees server_cookie: expected server_cookie=hello, got ${initialDocCookie}`,
@@ -20,7 +20,7 @@ test("cookies-demo", async ({ page }) => {
     `page 1 sees session_only: expected session_only=keep, got ${initialDocCookie}`,
   ).toBeTruthy();
 
-  const afterSetDocCookie = await page.evaluate(() => globalThis.__ks_after_set_cookie);
+  const afterSetDocCookie = await page.evaluate(() => globalThis.__test_after_set_cookie);
   expect(
     afterSetDocCookie.includes("page_set=v1"),
     `page 1 sees page_set after write: expected page_set=v1, got ${afterSetDocCookie}`,
@@ -34,7 +34,7 @@ test("cookies-demo", async ({ page }) => {
 
   await page.goto(URL2, { timeout: 15000 });
 
-  const initial2 = await page.evaluate(() => globalThis.__ks_initial_cookie);
+  const initial2 = await page.evaluate(() => globalThis.__test_initial_cookie);
   for (const want of ["server_cookie=hello", "session_only=keep", "page_set=v1"]) {
     expect(
       initial2.includes(want),

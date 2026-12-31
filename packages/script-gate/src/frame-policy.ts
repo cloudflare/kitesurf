@@ -8,6 +8,40 @@
 
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 import { defaultPortForScheme, parseCspPolicies, schemeMatches, type CspPolicy } from "./csp.ts";
+import {
+  arrayEvery,
+  arrayJoin,
+  arrayPop,
+  arraySome,
+  mapGet,
+  NativeNumber,
+  NativeSet,
+  NativeURL,
+  nativeDecodeURIComponent,
+  regExpExec,
+  setAdd,
+  setHas,
+  setSize,
+  setToArray,
+  stringEndsWith,
+  stringIndexOf,
+  stringLastIndexOf,
+  stringSlice,
+  stringSplit,
+  stringStartsWith,
+  stringToLowerCase,
+  stringTrim,
+  urlHostname,
+  urlOrigin,
+  urlPathname,
+  urlPort,
+  urlProtocol,
+} from "./intrinsics.ts";
+
+const SCHEME_PART_RE = /^[a-z][a-z0-9+.-]*$/i;
+const SCHEME_SOURCE_RE = /^[a-z][a-z0-9+.-]*:$/i;
+const DIGITS_RE = /^\d+$/;
+const HOST_LABEL_RE = /^[a-z0-9-]+$/i;
 
 export interface EmbeddingPolicyInput {
   /** Enforced CSP header values; report-only and meta policies are excluded. */
@@ -32,9 +66,10 @@ export type EmbeddingPolicyVerdict =
 /** The committed origin of a URL. A URL that serializes an opaque origin keeps a distinct id. */
 export function committedOriginOfUrl(url: string, opaqueId: string): CommittedOrigin {
   try {
-    const parsed = new URL(url);
-    if (parsed.origin === "null") return { kind: "opaque", id: opaqueId };
-    return { kind: "tuple", origin: parsed.origin };
+    const parsed = new NativeURL(url);
+    const origin = urlOrigin(parsed);
+    if (origin === "null") return { kind: "opaque", id: opaqueId };
+    return { kind: "tuple", origin };
   } catch {
     return { kind: "opaque", id: opaqueId };
   }
@@ -50,7 +85,7 @@ export function sameCommittedOrigin(a: CommittedOrigin, b: CommittedOrigin): boo
 function tupleUrl(origin: CommittedOrigin): URL | null {
   if (origin.kind !== "tuple") return null;
   try {
-    return new URL(origin.origin);
+    return new NativeURL(origin.origin);
   } catch {
     return null;
   }
@@ -58,21 +93,22 @@ function tupleUrl(origin: CommittedOrigin): URL | null {
 
 function schemeOf(origin: CommittedOrigin): string | null {
   const url = tupleUrl(origin);
-  return url ? url.protocol.slice(0, -1) : null;
+  return url ? stringSlice(urlProtocol(url), 0, -1) : null;
 }
 
 function numericDefaultPort(scheme: string): number | null {
   const port = defaultPortForScheme(`${scheme}:`);
-  return port === "" ? null : Number(port);
+  return port === "" ? null : NativeNumber(port);
 }
 
 function portNumber(url: URL): number | null {
-  return url.port === "" ? null : Number(url.port);
+  const port = urlPort(url);
+  return port === "" ? null : NativeNumber(port);
 }
 
 // CSP3 §6.7.2.9, expressed without the trailing colon.
 function schemePartMatches(sourceScheme: string, urlScheme: string): boolean {
-  return schemeMatches(`${sourceScheme.toLowerCase()}:`, `${urlScheme.toLowerCase()}:`);
+  return schemeMatches(`${stringToLowerCase(sourceScheme)}:`, `${stringToLowerCase(urlScheme)}:`);
 }
 
 // CSP3 §6.7.2.11. Chrome also treats a host-part "*" as matching every host, including an IP
@@ -80,27 +116,30 @@ function schemePartMatches(sourceScheme: string, urlScheme: string): boolean {
 // Chrome for http://*:port on IPv4 and IPv6 origins.
 function portPartMatches(sourcePort: string | undefined, url: URL): boolean {
   if (sourcePort === "*") return true;
-  const urlPort = portNumber(url);
-  const defaultPort = numericDefaultPort(url.protocol.slice(0, -1));
-  if (sourcePort === undefined) return urlPort === null || urlPort === defaultPort;
-  return urlPort === null ? Number(sourcePort) === defaultPort : Number(sourcePort) === urlPort;
+  const port = portNumber(url);
+  const defaultPort = numericDefaultPort(stringSlice(urlProtocol(url), 0, -1));
+  if (sourcePort === undefined) return port === null || port === defaultPort;
+  return port === null
+    ? NativeNumber(sourcePort) === defaultPort
+    : NativeNumber(sourcePort) === port;
 }
 
 function hostPartMatches(pattern: string, url: URL): boolean {
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const hostname = stringToLowerCase(urlHostname(url));
+  const host = stringEndsWith(hostname, ".") ? stringSlice(hostname, 0, -1) : hostname;
   if (!host) return false;
   if (pattern === "*") return true;
-  const normalized = pattern.toLowerCase();
-  if (normalized.startsWith("*.")) {
-    const suffix = normalized.slice(1);
-    return host.endsWith(suffix) && host.length > suffix.length;
+  const normalized = stringToLowerCase(pattern);
+  if (stringStartsWith(normalized, "*.")) {
+    const suffix = stringSlice(normalized, 1);
+    return stringEndsWith(host, suffix) && host.length > suffix.length;
   }
   return normalized === host;
 }
 
 function decodePathPiece(piece: string): string {
   try {
-    return decodeURIComponent(piece);
+    return nativeDecodeURIComponent(piece);
   } catch {
     return piece;
   }
@@ -110,12 +149,12 @@ function decodePathPiece(piece: string): string {
 function pathPartMatches(sourcePath: string, urlPath: string): boolean {
   if (sourcePath === "") return true;
   if (sourcePath === "/" && urlPath === "") return true;
-  const exact = !sourcePath.endsWith("/");
-  const sourcePieces = sourcePath.split("/");
-  const urlPieces = urlPath.split("/");
+  const exact = !stringEndsWith(sourcePath, "/");
+  const sourcePieces = stringSplit(sourcePath, "/");
+  const urlPieces = stringSplit(urlPath, "/");
   if (sourcePieces.length > urlPieces.length) return false;
   if (exact && sourcePieces.length !== urlPieces.length) return false;
-  if (!exact) sourcePieces.pop();
+  if (!exact) arrayPop(sourcePieces);
   for (let index = 0; index < sourcePieces.length; index++) {
     if (decodePathPiece(sourcePieces[index]!) !== decodePathPiece(urlPieces[index]!)) return false;
   }
@@ -132,33 +171,34 @@ interface HostSource {
 function hostSourceOf(expression: string): HostSource | null {
   let rest = expression;
   let scheme: string | null = null;
-  const schemeSeparator = rest.indexOf("://");
+  const schemeSeparator = stringIndexOf(rest, "://");
   if (schemeSeparator >= 0) {
-    const candidate = rest.slice(0, schemeSeparator);
-    if (!/^[a-z][a-z0-9+.-]*$/i.test(candidate)) return null;
-    scheme = candidate.toLowerCase();
-    rest = rest.slice(schemeSeparator + 3);
+    const candidate = stringSlice(rest, 0, schemeSeparator);
+    if (regExpExec(SCHEME_PART_RE, candidate) === null) return null;
+    scheme = stringToLowerCase(candidate);
+    rest = stringSlice(rest, schemeSeparator + 3);
   }
   let path: string | undefined;
-  const pathStart = rest.indexOf("/");
+  const pathStart = stringIndexOf(rest, "/");
   if (pathStart >= 0) {
-    path = rest.slice(pathStart);
-    rest = rest.slice(0, pathStart);
+    path = stringSlice(rest, pathStart);
+    rest = stringSlice(rest, 0, pathStart);
   }
   // host-char excludes ":" and "[", so an IPv6 literal is not a valid host-source and matches
   // nothing. A host with a port is split on its final colon.
   let port: string | undefined;
-  const portSeparator = rest.lastIndexOf(":");
+  const portSeparator = stringLastIndexOf(rest, ":");
   if (portSeparator >= 0) {
-    port = rest.slice(portSeparator + 1);
-    rest = rest.slice(0, portSeparator);
-    if (port !== "*" && !/^\d+$/.test(port)) return null;
+    port = stringSlice(rest, portSeparator + 1);
+    rest = stringSlice(rest, 0, portSeparator);
+    if (port !== "*" && regExpExec(DIGITS_RE, port) === null) return null;
   }
   if (rest === "") return null;
   const host = rest;
   if (host !== "*") {
-    const body = host.startsWith("*.") ? host.slice(2) : host;
-    if (body === "" || !body.split(".").every((label) => /^[a-z0-9-]+$/i.test(label))) {
+    const body = stringStartsWith(host, "*.") ? stringSlice(host, 2) : host;
+    const labels = stringSplit(body, ".");
+    if (body === "" || !arrayEvery(labels, (label) => regExpExec(HOST_LABEL_RE, label) !== null)) {
       return null;
     }
   }
@@ -166,20 +206,26 @@ function hostSourceOf(expression: string): HostSource | null {
 }
 
 function selfMatches(ancestor: URL, destination: CommittedOrigin): boolean {
-  if (ancestor.protocol === "blob:") return false;
+  const ancestorProtocol = urlProtocol(ancestor);
+  if (ancestorProtocol === "blob:") return false;
   if (destination.kind !== "tuple") return false;
   const self = tupleUrl(destination);
   if (!self) return false;
-  if (self.origin === ancestor.origin) return true;
-  const selfPort = portNumber(self) ?? numericDefaultPort(self.protocol.slice(0, -1));
-  const ancestorPort = portNumber(ancestor) ?? numericDefaultPort(ancestor.protocol.slice(0, -1));
+  if (urlOrigin(self) === urlOrigin(ancestor)) return true;
+  const selfScheme = stringSlice(urlProtocol(self), 0, -1);
+  const ancestorScheme = stringSlice(ancestorProtocol, 0, -1);
+  const selfPort = portNumber(self) ?? numericDefaultPort(selfScheme);
+  const ancestorPort = portNumber(ancestor) ?? numericDefaultPort(ancestorScheme);
   const portsCompatible =
     selfPort === ancestorPort ||
-    (selfPort === numericDefaultPort(self.protocol.slice(0, -1)) &&
-      ancestorPort === numericDefaultPort(ancestor.protocol.slice(0, -1)));
-  if (self.hostname !== ancestor.hostname || !portsCompatible) return false;
-  if (ancestor.protocol === "https:" || ancestor.protocol === "wss:") return true;
-  if (self.protocol === "http:" && (ancestor.protocol === "http:" || ancestor.protocol === "ws:")) {
+    (selfPort === numericDefaultPort(selfScheme) &&
+      ancestorPort === numericDefaultPort(ancestorScheme));
+  if (urlHostname(self) !== urlHostname(ancestor) || !portsCompatible) return false;
+  if (ancestorProtocol === "https:" || ancestorProtocol === "wss:") return true;
+  if (
+    urlProtocol(self) === "http:" &&
+    (ancestorProtocol === "http:" || ancestorProtocol === "ws:")
+  ) {
     return true;
   }
   return false;
@@ -190,20 +236,21 @@ function sourceExpressionMatches(
   ancestor: URL,
   destination: CommittedOrigin,
 ): boolean {
-  const lowercase = expression.toLowerCase();
+  const lowercase = stringToLowerCase(expression);
+  const ancestorProtocol = urlProtocol(ancestor);
   if (lowercase === "*") {
-    if (ancestor.protocol === "http:" || ancestor.protocol === "https:") return true;
+    if (ancestorProtocol === "http:" || ancestorProtocol === "https:") return true;
     const destinationScheme = schemeOf(destination);
-    return destinationScheme !== null && destinationScheme === ancestor.protocol.slice(0, -1);
+    return destinationScheme !== null && destinationScheme === stringSlice(ancestorProtocol, 0, -1);
   }
   if (lowercase === "'self'") return selfMatches(ancestor, destination);
-  if (lowercase.startsWith("'")) return false;
-  if (/^[a-z][a-z0-9+.-]*:$/i.test(expression)) {
-    return schemePartMatches(expression.slice(0, -1), ancestor.protocol.slice(0, -1));
+  if (stringStartsWith(lowercase, "'")) return false;
+  const ancestorScheme = stringSlice(ancestorProtocol, 0, -1);
+  if (regExpExec(SCHEME_SOURCE_RE, expression) !== null) {
+    return schemePartMatches(stringSlice(expression, 0, -1), ancestorScheme);
   }
   const source = hostSourceOf(expression);
   if (!source) return false;
-  const ancestorScheme = ancestor.protocol.slice(0, -1);
   if (source.scheme !== null) {
     if (!schemePartMatches(source.scheme, ancestorScheme)) return false;
   } else {
@@ -214,7 +261,9 @@ function sourceExpressionMatches(
   }
   if (!hostPartMatches(source.host, ancestor)) return false;
   if (!portPartMatches(source.port, ancestor)) return false;
-  if (source.path !== undefined && !pathPartMatches(source.path, ancestor.pathname)) return false;
+  if (source.path !== undefined && !pathPartMatches(source.path, urlPathname(ancestor))) {
+    return false;
+  }
   return true;
 }
 
@@ -226,40 +275,47 @@ function sourceListAllowsAncestor(
   const url = tupleUrl(ancestor);
   // An opaque ancestor has no URL to match; no source expression, including "*", admits it.
   if (!url) return false;
-  return sourceList.some((expression) => sourceExpressionMatches(expression, url, destination));
+  return arraySome(sourceList, (expression) =>
+    sourceExpressionMatches(expression, url, destination),
+  );
 }
 
 function frameAncestorsAllows(sourceList: readonly string[], input: EmbeddingPolicyInput): boolean {
   if (input.ancestorOrigins.length === 0) return true;
-  if (sourceList.length === 1 && sourceList[0]!.toLowerCase() === "'none'") return false;
+  if (sourceList.length === 1 && stringToLowerCase(sourceList[0]!) === "'none'") return false;
   // An empty source list is equivalent to 'none'. "'none'" next to other expressions has no
   // effect, so those expressions are still evaluated.
   if (sourceList.length === 0) return false;
-  return input.ancestorOrigins.every((ancestor) =>
+  return arrayEvery(input.ancestorOrigins, (ancestor) =>
     sourceListAllowsAncestor(sourceList, ancestor, input.destinationOrigin),
   );
 }
 
 function policyFrameAncestors(policy: CspPolicy): string[] | undefined {
-  return policy.directives.get("frame-ancestors");
+  return mapGet(policy.directives, "frame-ancestors");
 }
 
 function xFrameOptionsAllows(input: EmbeddingPolicyInput): boolean {
   if (input.ancestorOrigins.length === 0) return true;
-  const values = new Set<string>();
-  for (const value of input.xFrameOptions ?? []) {
+  const values = new NativeSet<string>();
+  const headers = input.xFrameOptions ?? [];
+  for (let headerIndex = 0; headerIndex < headers.length; headerIndex++) {
+    const value = headers[headerIndex];
     if (value === null || value === undefined) continue;
     // Fetch "get, decode, and split" preserves empty comma elements, so "SAMEORIGIN," blocks.
-    for (const part of value.split(",")) values.add(part.trim().toLowerCase());
+    const parts = stringSplit(value, ",");
+    for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+      setAdd(values, stringToLowerCase(stringTrim(parts[partIndex]!)));
+    }
   }
-  if (values.size > 1) {
+  if (setSize(values) > 1) {
     // Any attempt to combine a valid value with another value blocks.
-    return !(values.has("deny") || values.has("allowall") || values.has("sameorigin"));
+    return !(setHas(values, "deny") || setHas(values, "allowall") || setHas(values, "sameorigin"));
   }
-  const [only] = values;
+  const only = setToArray(values)[0];
   if (only === "deny") return false;
   if (only === "sameorigin") {
-    return input.ancestorOrigins.every((ancestor) =>
+    return arrayEvery(input.ancestorOrigins, (ancestor) =>
       sameCommittedOrigin(ancestor, input.destinationOrigin),
     );
   }
@@ -270,7 +326,8 @@ function xFrameOptionsAllows(input: EmbeddingPolicyInput): boolean {
 export function embeddingPolicyVerdict(input: EmbeddingPolicyInput): EmbeddingPolicyVerdict {
   const policies = parseCspPolicies(input.cspHeaders);
   let sawFrameAncestors = false;
-  for (const policy of policies) {
+  for (let policyIndex = 0; policyIndex < policies.length; policyIndex++) {
+    const policy = policies[policyIndex]!;
     const sourceList = policyFrameAncestors(policy);
     if (sourceList === undefined) continue;
     sawFrameAncestors = true;
@@ -279,7 +336,7 @@ export function embeddingPolicyVerdict(input: EmbeddingPolicyInput): EmbeddingPo
         allowed: false,
         reason: "frame-ancestors",
         policyText: policy.text,
-        directive: `frame-ancestors ${sourceList.join(" ")}`.trim(),
+        directive: stringTrim(`frame-ancestors ${arrayJoin(sourceList, " ")}`),
       };
     }
   }

@@ -26,10 +26,10 @@ test("null/undefined property access names the key", async ({ page }) => {
   expect(out).toStrictEqual({
     primitiveRead: 3,
     primitiveCall: "5.0",
-    undefRead: "TypeError: cannot read properties of undefined (reading 'foo')",
-    nullRead: "TypeError: cannot read properties of null (reading 'foo')",
-    undefComputed: "TypeError: cannot read properties of undefined (reading 'bar')",
-    undefWrite: "TypeError: cannot set properties of undefined (setting 'mode')",
-    nullWriteComputed: "TypeError: cannot set properties of null (setting 'k')",
+    undefRead: "TypeError: Cannot read properties of undefined (reading 'foo')",
+    nullRead: "TypeError: Cannot read properties of null (reading 'foo')",
+    undefComputed: "TypeError: Cannot read properties of undefined (reading 'bar')",
+    undefWrite: "TypeError: Cannot set properties of undefined (setting 'mode')",
+    nullWriteComputed: "TypeError: Cannot set properties of null (setting 'k')",
   });
 });

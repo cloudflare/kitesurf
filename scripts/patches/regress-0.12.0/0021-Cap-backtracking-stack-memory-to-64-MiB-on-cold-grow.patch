@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 15:15:32 +0000
+Subject: [PATCH] Cap backtracking stack memory to 64 MiB on cold growth
+
+Bound MatchScratch::bts and saved_groups to MAX_BACKTRACK_STACK_BYTES (64 MiB)
+computed from entry sizes. Check the limit only in the cold growth path
+(len == capacity) using try_reserve_exact so pushes that fit incur no extra cost.
+---
+ src/classicalbacktrack.rs | 166 +++++++++++++++++++++++++++-----------
+ src/types.rs              |   3 +
+ 2 files changed, 122 insertions(+), 47 deletions(-)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 969a57e..cba5bd2 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -16,7 +16,7 @@ use crate::scm;
+ #[cfg(feature = "utf16")]
+ use crate::scm::LoopBody;
+ use crate::scm::SingleCharMatcher;
+-use crate::types::{CaptureGroupID, IP, LoopID, MAX_CAPTURE_GROUPS};
++use crate::types::{CaptureGroupID, IP, LoopID, MAX_BACKTRACK_STACK_BYTES, MAX_CAPTURE_GROUPS};
+ use crate::util::DebugCheckIndex;
+ #[cfg(not(feature = "std"))]
+ use alloc::vec::Vec;
+@@ -120,6 +120,9 @@ const MAX_SCRATCH_BTS: usize = 256;
+ const MAX_SCRATCH_LOOPS: usize = 64;
+ const MAX_SCRATCH_GROUPS: usize = 128;
+ const MAX_SCRATCH_SAVED_GROUPS: usize = 64;
++const MAX_BT_ENTRIES: usize = MAX_BACKTRACK_STACK_BYTES / core::mem::size_of::<BacktrackInsn>();
++const MAX_SAVED_GROUP_ENTRIES: usize =
++    MAX_BACKTRACK_STACK_BYTES / core::mem::size_of::<SavedGroup>();
+
+ /// Reusable backtracking state and capture buffer kept across match attempts.
+ #[derive(Debug, Default)]
+@@ -165,13 +168,28 @@ impl MatchScratch {
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn grow_bt(&mut self) -> bool {
++        let cap = self.bts.capacity();
++        if cap >= MAX_BT_ENTRIES {
++            return false;
++        }
++        let grow = cap.max(16).min(MAX_BT_ENTRIES - cap);
++        self.bts.try_reserve_exact(grow).is_ok()
++    }
++
+     #[inline(always)]
+-    pub(crate) fn push_bt(&mut self, bt: BacktrackInsn) {
++    pub(crate) fn push_bt(&mut self, bt: BacktrackInsn) -> bool {
++        if self.bts.len() == self.bts.capacity() && !self.grow_bt() {
++            return false;
++        }
+         self.dirty = true;
+         self.bts.push(bt);
+         if self.bts.len() > MAX_SCRATCH_BTS {
+             self.needs_trim = true;
+         }
++        true
+     }
+
+     #[inline(always)]
+@@ -264,8 +282,12 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+     }
+
+     #[inline(always)]
+-    fn push_backtrack(&mut self, bt: BacktrackInsn) {
+-        self.scratch.push_bt(bt)
++    fn push_backtrack(&mut self, bt: BacktrackInsn) -> bool {
++        if !self.scratch.push_bt(bt) {
++            self.exhausted = true;
++            return false;
++        }
++        true
+     }
+
+     #[inline(always)]
+@@ -284,13 +306,16 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         pos: usize,
+         loop_fields: &LoopFields,
+         loop_data: &mut SavedLoop,
+-    ) {
+-        scratch.push_bt(BacktrackInsn::SetLoopData {
++    ) -> bool {
++        if !scratch.push_bt(BacktrackInsn::SetLoopData {
+             id: loop_fields.loop_id,
+             data: *loop_data,
+-        });
++        }) {
++            return false;
++        }
+         loop_data.iters += 1;
+         loop_data.entry = pos;
++        true
+     }
+
+     fn run_loop<Dir: Direction>(
+@@ -330,10 +355,12 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             };
+             let left = pos_to_off(input, pos).abs_diff(pos_to_off(input, end));
+             if loop_fields.min_iters.saturating_sub(iteration) > left + 1 {
+-                self.scratch.push_bt(BacktrackInsn::SetLoopData {
++                if !self.push_backtrack(BacktrackInsn::SetLoopData {
+                     id: loop_fields.loop_id,
+                     data: loop_data,
+-                });
++                }) {
++                    return None;
++                }
+                 loop_data.iters = loop_fields.min_iters - (left + 1);
+             }
+         }
+@@ -357,38 +384,45 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             }
+             (true, false) => {
+                 // Only entering is viable.
+-                Self::prepare_to_enter_loop(
++                if !Self::prepare_to_enter_loop(
+                     &mut self.scratch,
+                     pos_to_off(input, pos),
+                     loop_fields,
+                     &mut loop_data,
+-                );
++                ) {
++                    self.exhausted = true;
++                    return None;
++                }
+                 Some(loop_taken_ip)
+             }
+             (true, true) if !loop_fields.greedy => {
+                 // Both arms are viable; backtrack into the loop.
+                 let orig_pos = loop_data.entry;
+                 loop_data.entry = pos_to_off(input, pos);
+-                self.scratch.push_bt(BacktrackInsn::EnterNonGreedyLoop {
++                if !self.push_backtrack(BacktrackInsn::EnterNonGreedyLoop {
+                     ip,
+                     orig_pos,
+                     data: loop_data,
+-                });
++                }) {
++                    return None;
++                }
+                 Some(loop_not_taken_ip)
+             }
+             (true, true) => {
+                 debug_assert!(loop_fields.greedy, "Should be greedy");
+                 // Both arms are viable; backtrack out of the loop.
+-                self.scratch.push_bt(BacktrackInsn::SetPosition {
++                if !self.push_backtrack(BacktrackInsn::SetPosition {
+                     ip: loop_not_taken_ip,
+                     pos: pos_to_off(input, pos),
+-                });
+-                Self::prepare_to_enter_loop(
++                }) || !Self::prepare_to_enter_loop(
+                     &mut self.scratch,
+                     pos_to_off(input, pos),
+                     loop_fields,
+                     &mut loop_data,
+-                );
++                ) {
++                    self.exhausted = true;
++                    return None;
++                }
+                 Some(loop_taken_ip)
+             }
+         };
+@@ -686,7 +720,9 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     max: pos_to_off(input, max_pos),
+                 }
+             };
+-            self.scratch.push_bt(bti);
++            if !self.push_backtrack(bti) {
++                return None;
++            }
+         }
+
+         // Start at the max (min) if greedy (nongreedy).
+@@ -824,11 +860,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+             };
+             *pos = last?;
+             if *pos != min_pos && !apart {
+-                self.push_backtrack(BacktrackInsn::GreedyLoop1Char {
++                if !self.push_backtrack(BacktrackInsn::GreedyLoop1Char {
+                     continuation,
+                     min: pos_to_off(input, min_pos),
+                     max: pos_to_off(input, *pos),
+-                });
++                }) {
++                    return None;
++                }
+             }
+             return Some(continuation);
+         }
+@@ -839,11 +877,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         let (stop, left) = stop?;
+         *pos = stop;
+         if left > 0 && !apart {
+-            self.push_backtrack(BacktrackInsn::LazyLoop1Char {
++            if !self.push_backtrack(BacktrackInsn::LazyLoop1Char {
+                 ip,
+                 pos: pos_to_off(input, stop),
+                 left,
+-            });
++            }) {
++                return None;
++            }
+         }
+         Some(continuation)
+     }
+@@ -871,6 +911,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         }
+         let saved_base = self.scratch.saved_groups.len();
+         if !range.is_empty() {
++            let needed = range.len();
++            if saved_base.saturating_add(needed) > MAX_SAVED_GROUP_ENTRIES
++                || self.scratch.saved_groups.try_reserve(needed).is_err()
++            {
++                self.exhausted = true;
++                return false;
++            }
+             self.scratch.dirty = true;
+             self.scratch
+                 .saved_groups
+@@ -885,11 +932,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         let base = self.scratch.bts.len();
+         let matched = self.try_at_pos(*input, ip, pos, Dir::new()).is_some();
+         self.scratch.bts.truncate(base);
+-
+-        // If we are a positive lookahead that successfully matched, retain the
+-        // capture groups (but we need to set up backtracking). Otherwise restore
+-        // them.
+-        if !self.charge(1 + groups / 8) {
++        if self.exhausted || !self.charge(1 + groups / 8) {
+             self.scratch.saved_groups.truncate(saved_base);
+             return false;
+         }
+@@ -899,10 +942,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                 for idx in 0..count {
+                     debug_assert!(idx + (start_group as usize) < MAX_CAPTURE_GROUPS);
+                     let data = self.scratch.saved_groups[saved_base + idx];
+-                    self.scratch.push_bt(BacktrackInsn::SetCaptureGroup {
++                    if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
+                         id: (idx as CaptureGroupID) + start_group,
+                         data,
+-                    });
++                    }) {
++                        self.scratch.saved_groups.truncate(saved_base);
++                        return false;
++                    }
+                 }
+             } else {
+                 self.scratch.groups[range]
+@@ -923,6 +969,10 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+         #[cfg_attr(not(feature = "utf16"), allow(unused_variables))] dir: Dir,
+         base: usize,
+     ) -> bool {
++        if self.exhausted {
++            self.scratch.bts.truncate(base);
++            return false;
++        }
+         loop {
+             if self.scratch.bts.len() <= base {
+                 return false;
+@@ -971,12 +1021,16 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         },
+                     };
+                     loop_data = data;
+-                    Self::prepare_to_enter_loop(
++                    if !Self::prepare_to_enter_loop(
+                         &mut self.scratch,
+                         data.entry,
+                         loop_fields,
+                         &mut loop_data,
+-                    );
++                    ) {
++                        self.exhausted = true;
++                        self.scratch.bts.truncate(base);
++                        return false;
++                    }
+                     self.scratch.loops[loop_id] = loop_data;
+                     return true;
+                 }
+@@ -1027,12 +1081,15 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     let Some((stop, left)) = more else {
+                         continue;
+                     };
+-                    if left > 0 {
+-                        self.push_backtrack(BacktrackInsn::LazyLoop1Char {
++                    if left > 0
++                        && !self.push_backtrack(BacktrackInsn::LazyLoop1Char {
+                             ip: loop_ip,
+                             pos: pos_to_off(input, stop),
+                             left,
+-                        });
++                        })
++                    {
++                        self.scratch.bts.truncate(base);
++                        return false;
+                     }
+                     *pos = stop;
+                     *ip = loop_ip + 2;
+@@ -1252,10 +1309,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+
+                     &Insn::BeginCaptureGroup(cg_idx) => {
+                         let data = *self.scratch.groups.mat(cg_idx as usize);
+-                        self.scratch.push_bt(BacktrackInsn::SetCaptureGroup {
++                        if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
+                             id: cg_idx,
+                             data,
+-                        });
++                        }) {
++                            self.scratch.bts.truncate(base);
++                            return None;
++                        }
+                         let cg = self.scratch.groups.mat(cg_idx as usize);
+                         if Dir::FORWARD {
+                             cg.start = pos_to_off(input, pos);
+@@ -1276,10 +1336,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     &Insn::EndCaptureGroup(cg_idx) => {
+                         let data = *self.scratch.groups.mat(cg_idx as usize);
+                         // A backreference inside this group must see it open again after backtracking.
+-                        self.scratch.push_bt(BacktrackInsn::SetCaptureGroup {
++                        if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
+                             id: cg_idx,
+                             data,
+-                        });
++                        }) {
++                            self.scratch.bts.truncate(base);
++                            return None;
++                        }
+                         let cg = self.scratch.groups.mat(cg_idx as usize);
+                         if Dir::FORWARD {
+                             debug_assert!(
+@@ -1301,10 +1364,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         let data = *self.scratch.groups.mat(cg_idx as usize);
+                         // In the first iteration of a loop there is nothing to reset or restore.
+                         if data.start_matched() || data.end_matched() {
+-                            self.scratch.push_bt(BacktrackInsn::SetCaptureGroup {
++                            if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
+                                 id: cg_idx,
+                                 data,
+-                            });
++                            }) {
++                                self.scratch.bts.truncate(base);
++                                return None;
++                            }
+                             self.scratch.groups.mat(cg_idx as usize).reset();
+                         }
+                         next_or_bt!(true)
+@@ -1393,11 +1459,14 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                             first = choice.inside.allows(next);
+                             second = choice.after.allows(next);
+                         }
+-                        if first && second {
+-                            self.push_backtrack(BacktrackInsn::SetPosition {
++                        if first && second
++                            && !self.push_backtrack(BacktrackInsn::SetPosition {
+                                 ip: secondary as IP,
+                                 pos: pos_to_off(input, pos),
+-                            });
++                            })
++                        {
++                            self.scratch.bts.truncate(base);
++                            return None;
+                         }
+                         if !first && second {
+                             // A long list of alternatives is passed over one by one.
+@@ -1417,10 +1486,13 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                         // Entering a loop, not re-entering it. Backtracking into an earlier round of
+                         // an outer loop needs the count that this loop had there.
+                         let data = *self.scratch.loops.mat(fields.loop_id as usize);
+-                        self.push_backtrack(BacktrackInsn::SetLoopData {
++                        if !self.push_backtrack(BacktrackInsn::SetLoopData {
+                             id: fields.loop_id,
+                             data,
+-                        });
++                        }) {
++                            self.scratch.bts.truncate(base);
++                            return None;
++                        }
+                         self.scratch.loops.mat(fields.loop_id as usize).iters = 0;
+                         match self.run_loop::<Dir>(input, fields, pos, ip) {
+                             Some(next_ip) => {
+@@ -1592,7 +1664,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                     }
+                     return Some(self.finish_match(&input, pos, end));
+                 }
+-                if !self.charge(1) || self.re.flags.sticky {
++                if self.exhausted || !self.charge(1) || self.re.flags.sticky {
+                     return None;
+                 }
+                 // Didn't find it at this position, try the next one. If a leading char loop
+@@ -1640,7 +1712,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+                 }
+                 return Some(self.finish_match(&input, pos, end));
+             }
+-            if !self.charge(1) || self.re.flags.sticky {
++            if self.exhausted || !self.charge(1) || self.re.flags.sticky {
+                 return None;
+             }
+             // Didn't find it at this position, try the next one. If a leading char loop
+diff --git a/src/types.rs b/src/types.rs
+index cdcd264..e1fcdb2 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -28,6 +28,9 @@ pub const MAX_PATTERN_LENGTH: usize = 2_097_152;
+ /// Shared budget for emitted instructions, unrolled nodes, and heavy parse work.
+ pub const MAX_COMPILE_BUDGET: usize = 2_097_152;
+
++/// Maximum backtracking stack memory in bytes per match attempt (64 MiB).
++pub const MAX_BACKTRACK_STACK_BYTES: usize = 64 * 1024 * 1024;
++
+ #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+ pub enum CharacterClassType {
+     Digits,

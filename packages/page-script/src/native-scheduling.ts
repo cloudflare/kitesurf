@@ -8,6 +8,9 @@ const nativeClearTimeoutRaw = globalThis.clearTimeout;
 
 export const NativePromise: PromiseConstructor = globalThis.Promise;
 
+// Captured at load: a page that replaces Date must not move or stop the engine's own clock.
+export const nativeDateNow = Date.now.bind(Date);
+
 export const nativeSetTimeout: typeof setTimeout =
   typeof nativeSetTimeoutRaw === "function"
     ? nativeSetTimeoutRaw.bind(globalThis)

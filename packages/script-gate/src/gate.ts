@@ -3,9 +3,30 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Applies shared CSP, mixed-content, MIME, and SRI rules. The engine prefetchers, module walker,
-// inserted scripts and boa's module fallback all call it, so a refusal cannot be refetched.
+// inserted scripts and Wind's module fallback all call it, so a refusal cannot be refetched.
 
 import { cspAllowsScript, inlineHashAlgorithms, parseCspPolicies, type CspPolicy } from "./csp.ts";
+import {
+  arrayConcat,
+  arrayFilter,
+  arrayIncludes,
+  arrayPush,
+  arraySome,
+  awaitable,
+  mapHas,
+  nullPrototype,
+  NativeTextEncoder,
+  NativeURL,
+  stringEndsWith,
+  stringStartsWith,
+  stringToLowerCase,
+  textEncoderEncode,
+  urlHostname,
+  urlOrigin,
+  urlProtocol,
+  urlProtocolSet,
+  urlToString,
+} from "./intrinsics.ts";
 import {
   blockedByNosniff,
   blockedScriptMime,
@@ -36,7 +57,7 @@ export interface ScriptGateDecision {
   moduleType?: ModuleType;
 }
 
-const ALLOWED: ScriptGateDecision = { allowed: true };
+const ALLOWED: ScriptGateDecision = nullPrototype({ allowed: true });
 
 export interface ScriptGateContext {
   documentUrl: string;
@@ -60,13 +81,13 @@ export function buildScriptGateContext(
   sources: ScriptGateSources = {},
 ): ScriptGateContext {
   // Meta CSP is one policy per tag; its commas must not be split into extra policies.
-  const policies = [
-    ...parseCspPolicies(sources.cspHeaders ?? []),
-    ...parseCspPolicies(sources.metaCsp ?? [], false),
-  ];
+  const policies = arrayConcat(
+    parseCspPolicies(sources.cspHeaders ?? []),
+    parseCspPolicies(sources.metaCsp ?? [], false),
+  );
   const reportOnlyPolicies = parseCspPolicies(sources.cspReportOnlyHeaders ?? []);
-  const upgradeInsecureRequests = policies.some((policy) =>
-    policy.directives.has("upgrade-insecure-requests"),
+  const upgradeInsecureRequests = arraySome(policies, (policy) =>
+    mapHas(policy.directives, "upgrade-insecure-requests"),
   );
   return {
     documentUrl,
@@ -80,7 +101,7 @@ export function scriptGateIsNoop(ctx: ScriptGateContext): boolean {
   return (
     ctx.policies.length === 0 &&
     ctx.reportOnlyPolicies.length === 0 &&
-    !ctx.documentUrl.startsWith("https:")
+    !stringStartsWith(ctx.documentUrl, "https:")
   );
 }
 
@@ -99,16 +120,17 @@ export interface ScriptGateRequest {
 }
 
 function isPotentiallyTrustworthy(url: URL): boolean {
-  if (url.protocol === "https:" || url.protocol === "wss:") return true;
-  if (url.protocol === "file:" || url.protocol === "data:") return true;
-  if (url.protocol === "blob:") {
-    const origin = parseOrNull(url.origin);
+  const protocol = urlProtocol(url);
+  if (protocol === "https:" || protocol === "wss:") return true;
+  if (protocol === "file:" || protocol === "data:") return true;
+  if (protocol === "blob:") {
+    const origin = parseOrNull(urlOrigin(url));
     return origin !== null && isPotentiallyTrustworthy(origin);
   }
-  const host = url.hostname.toLowerCase();
+  const host = stringToLowerCase(urlHostname(url));
   return (
     host === "localhost" ||
-    host.endsWith(".localhost") ||
+    stringEndsWith(host, ".localhost") ||
     host === "127.0.0.1" ||
     host === "[::1]" ||
     host === "::1"
@@ -118,7 +140,7 @@ function isPotentiallyTrustworthy(url: URL): boolean {
 function parseOrNull(value: string | null | undefined): URL | null {
   if (!value) return null;
   try {
-    return new URL(value);
+    return new NativeURL(value);
   } catch {
     return null;
   }
@@ -140,35 +162,35 @@ export async function checkScriptBeforeFetch(
     if (
       documentUrl &&
       target &&
-      documentUrl.protocol === "https:" &&
+      urlProtocol(documentUrl) === "https:" &&
       !isPotentiallyTrustworthy(target)
     ) {
-      if (ctx.upgradeInsecureRequests && target.protocol === "http:") {
-        target.protocol = "https:";
-        url = target.toString();
+      if (ctx.upgradeInsecureRequests && urlProtocol(target) === "http:") {
+        urlProtocolSet(target, "https:");
+        url = urlToString(target);
         upgradedTo = url;
       } else {
-        return {
+        return nullPrototype({
           allowed: false,
           reason: "mixed-content",
           message:
             `Mixed Content: the page at ${ctx.documentUrl} was loaded over ` +
             `HTTPS, but requested an insecure script ${request.url}. ` +
             `This request has been blocked; the content must be served over HTTPS.`,
-        };
+        });
       }
     }
   }
 
   if (ctx.policies.length === 0 && ctx.reportOnlyPolicies.length === 0) {
-    return upgradedTo === null ? ALLOWED : { allowed: true, upgradeTo: upgradedTo };
+    return upgradedTo === null ? ALLOWED : nullPrototype({ allowed: true, upgradeTo: upgradedTo });
   }
 
   const enforcedHashAlgorithms =
     url === null && request.body ? inlineHashAlgorithms(ctx.policies) : [];
   let inlineHashes: string[] = [];
   if (url === null && request.body) {
-    inlineHashes = await inlineBodyHashes(request.body, enforcedHashAlgorithms);
+    inlineHashes = await awaitable(inlineBodyHashes(request.body, enforcedHashAlgorithms));
   }
 
   const verdict = cspAllowsScript(
@@ -184,7 +206,7 @@ export async function checkScriptBeforeFetch(
   );
   const scriptDescription = url === null ? "inline script" : `script from '${url}'`;
   if (!verdict.allowed) {
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "csp",
       message:
@@ -193,7 +215,7 @@ export async function checkScriptBeforeFetch(
         (url === null
           ? "Either the 'unsafe-inline' keyword, a hash, or a nonce is required to enable inline execution."
           : ""),
-    };
+    });
   }
 
   if (ctx.reportOnlyPolicies.length > 0) {
@@ -202,11 +224,14 @@ export async function checkScriptBeforeFetch(
       const reportOnlyAlgorithms = inlineHashAlgorithms(ctx.reportOnlyPolicies);
       const algorithmsToCompute =
         inlineHashes.length > 0
-          ? reportOnlyAlgorithms.filter((algorithm) => !enforcedHashAlgorithms.includes(algorithm))
+          ? arrayFilter(
+              reportOnlyAlgorithms,
+              (algorithm) => !arrayIncludes(enforcedHashAlgorithms, algorithm),
+            )
           : reportOnlyAlgorithms;
-      const additionalHashes = await inlineBodyHashes(request.body, algorithmsToCompute);
+      const additionalHashes = await awaitable(inlineBodyHashes(request.body, algorithmsToCompute));
       if (additionalHashes.length > 0) {
-        reportOnlyHashes = [...inlineHashes, ...additionalHashes];
+        reportOnlyHashes = arrayConcat(inlineHashes, additionalHashes);
       }
     }
     const reportOnlyVerdict = cspAllowsScript(
@@ -221,18 +246,18 @@ export async function checkScriptBeforeFetch(
       reportOnlyHashes,
     );
     if (!reportOnlyVerdict.allowed) {
-      return {
+      return nullPrototype({
         allowed: true,
         reportOnly:
           `[Report Only] Refused to execute ${scriptDescription} because it violates ` +
           `the following Content Security Policy directive: ` +
           `"${reportOnlyVerdict.directive}".`,
         ...(upgradedTo === null ? {} : { upgradeTo: upgradedTo }),
-      };
+      });
     }
   }
 
-  return upgradedTo === null ? ALLOWED : { allowed: true, upgradeTo: upgradedTo };
+  return upgradedTo === null ? ALLOWED : nullPrototype({ allowed: true, upgradeTo: upgradedTo });
 }
 
 /** Rechecks an external script's source list for a redirect target before it is fetched.
@@ -246,19 +271,24 @@ export function checkScriptRedirect(
   let upgradedTo: string | null = null;
   const documentUrl = parseOrNull(ctx.documentUrl);
   const target = parseOrNull(redirectUrl);
-  if (documentUrl?.protocol === "https:" && target && !isPotentiallyTrustworthy(target)) {
-    if (ctx.upgradeInsecureRequests && target.protocol === "http:") {
-      target.protocol = "https:";
-      url = target.toString();
+  if (
+    documentUrl &&
+    urlProtocol(documentUrl) === "https:" &&
+    target &&
+    !isPotentiallyTrustworthy(target)
+  ) {
+    if (ctx.upgradeInsecureRequests && urlProtocol(target) === "http:") {
+      urlProtocolSet(target, "https:");
+      url = urlToString(target);
       upgradedTo = url;
     } else {
-      return {
+      return nullPrototype({
         allowed: false,
         reason: "mixed-content",
         message:
           `Mixed Content: the page at ${ctx.documentUrl} was loaded over HTTPS, but a ` +
           `script redirected to the insecure ${redirectUrl}. This request has been blocked.`,
-      };
+      });
     }
   }
   const verdict = cspAllowsScript(ctx.policies, {
@@ -270,15 +300,15 @@ export function checkScriptRedirect(
     redirected: true,
   });
   if (verdict.allowed)
-    return upgradedTo === null ? ALLOWED : { allowed: true, upgradeTo: upgradedTo };
-  return {
+    return upgradedTo === null ? ALLOWED : nullPrototype({ allowed: true, upgradeTo: upgradedTo });
+  return nullPrototype({
     allowed: false,
     reason: "csp",
     message:
       `Refused to load the script '${url}' (a redirect of '${request.url ?? ""}') ` +
       `because it violates the following Content Security Policy directive: ` +
       `"${verdict.directive}".`,
-  };
+  });
 }
 
 async function inlineBodyHashes(
@@ -286,9 +316,13 @@ async function inlineBodyHashes(
   algorithms: readonly SriAlgorithm[],
 ): Promise<string[]> {
   if (algorithms.length === 0) return [];
-  const bytes = new TextEncoder().encode(body);
-  const digests = await Promise.all(algorithms.map((algorithm) => digestBase64(bytes, algorithm)));
-  return digests.filter((digest): digest is string => digest !== null);
+  const bytes = textEncoderEncode(new NativeTextEncoder(), body);
+  const digests: string[] = [];
+  for (let index = 0; index < algorithms.length; index++) {
+    const digest = await awaitable(digestBase64(bytes, algorithms[index]!));
+    if (digest !== null) arrayPush(digests, digest);
+  }
+  return digests;
 }
 
 export interface ScriptResponseFacts {
@@ -323,26 +357,26 @@ export async function checkScriptResponse(
   // A dynamic import's requested type must match the response, before any body is used: a JSON
   // request must never receive a JavaScript module. A text request accepts any Content-Type.
   if (request.expectedModuleType !== undefined && request.expectedModuleType !== moduleType) {
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "mime",
       message:
         `Failed to load module script: expected a ` +
         `${moduleTypeLabel(request.expectedModuleType)} module script but the ` +
         `server responded with a MIME type of "${mimeEssence(response.contentType)}" for '${url}'.`,
-    };
+    });
   }
 
   // A script destination never executes image, audio, video or CSV data, nosniff or not. A text
   // module ignores its Content-Type, so this refusal does not apply to it.
   if (moduleType !== "text" && blockedScriptMime(response.contentType)) {
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "mime",
       message:
         `Refused to execute script from '${url}' because its MIME type ` +
         `('${mimeEssence(response.contentType)}') is not executable.`,
-    };
+    });
   }
 
   if (
@@ -350,36 +384,36 @@ export async function checkScriptResponse(
     blockedByNosniff(response.contentType, response.contentTypeOptions)
   ) {
     const essence = mimeEssence(response.contentType);
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "nosniff",
       message:
         `Refused to execute script from '${url}' because its MIME type ` +
         `('${essence}') is not executable, and strict MIME type checking ` +
         `is enabled.`,
-    };
+    });
   }
 
   if (request.module === true && !isModuleMime(moduleType, response.contentType)) {
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "mime",
       message:
         `Failed to load module script: expected a JavaScript-or-wasm ` +
         `module script but the server responded with a MIME type of ` +
         `"${mimeEssence(response.contentType)}" for '${url}'.`,
-    };
+    });
   }
 
   const allowed: ScriptGateDecision =
-    request.module === true ? { allowed: true, moduleType } : ALLOWED;
+    request.module === true ? nullPrototype({ allowed: true, moduleType }) : ALLOWED;
 
   const metadata = parseIntegrity(request.integrity);
   const strongest = metadata[0];
   if (!strongest) return allowed;
 
   if (response.opaque === true) {
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "sri-opaque",
       message:
@@ -387,30 +421,30 @@ export async function checkScriptResponse(
         `resource '${url}' with computed SHA-256 integrity '<opaque>'. ` +
         `The resource has been blocked: an integrity check requires a ` +
         `CORS-enabled fetch, so the element needs a 'crossorigin' attribute.`,
-    };
+    });
   }
 
   const bytes = response.bytes;
   if (!bytes) {
-    return {
+    return nullPrototype({
       allowed: false,
       reason: "sri-no-bytes",
       message:
         `Refused to execute script from '${url}': its 'integrity' ` +
         `attribute could not be checked because the response body was ` +
         `not available for hashing.`,
-    };
+    });
   }
 
-  if (await integrityMatches(bytes, metadata)) return allowed;
+  if (await awaitable(integrityMatches(bytes, metadata))) return allowed;
 
-  const actual = await digestBase64(bytes, strongest.algorithm);
-  return {
+  const actual = await awaitable(digestBase64(bytes, strongest.algorithm));
+  return nullPrototype({
     allowed: false,
     reason: "sri-mismatch",
     message:
       `Failed to find a valid digest in the 'integrity' attribute for ` +
       `resource '${url}' with computed integrity '${actual ?? "<unavailable>"}'. ` +
       `The resource has been blocked.`,
-  };
+  });
 }

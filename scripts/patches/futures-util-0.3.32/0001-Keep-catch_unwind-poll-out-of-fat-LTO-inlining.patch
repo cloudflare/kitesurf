@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 18 Dec 2026 16:06:19 +0000
+Subject: [PATCH] Keep catch_unwind poll out of fat-LTO inlining
+
+LLVM 22.1.4 miscompiles catch_unwind inlined into js-sys's future_to_promise async state machine under fat LTO, emitting an invalid catch_all_ref label type that wasm-bindgen, wasm-tools and V8 reject. Mark CatchUnwind::poll inline(never) so the try_table stays in its own function, as it does in the non-LTO build.
+---
+ src/future/future/catch_unwind.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/future/future/catch_unwind.rs b/src/future/future/catch_unwind.rs
+index ed49e31..02a5db9 100644
+--- a/src/future/future/catch_unwind.rs
++++ b/src/future/future/catch_unwind.rs
+@@ -32,6 +32,9 @@ where
+ {
+     type Output = Result<Fut::Output, Box<dyn Any + Send>>;
+ 
++    // Keep catch_unwind out of the enclosing async state machine: fat LTO in LLVM 22.1.4
++    // miscompiles the inlined try_table and emits an invalid catch_all_ref label type.
++    #[inline(never)]
+     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+         let f = self.project().future;
+         catch_unwind(AssertUnwindSafe(|| f.poll(cx)))?.map(Ok)
+-- 
+2.51.0
+

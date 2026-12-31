@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 14:32:16 +0000
+Subject: [PATCH] compare case as the specification does without the unicode
+ flag
+
+Without the u or v flag, characters are equal if they have the same uppercase
+form, and a character outside ASCII never becomes an ASCII one. Classes used
+the case folding of the unicode mode, and /\u212a/i matched "k".
+
+In unicode mode a group that ends in a high surrogate matched the first half of
+a pair when referred to again.
+---
+ src/indexing.rs |  8 +++++++-
+ src/parse.rs    | 20 ++++++++++++++------
+ src/unicode.rs  | 43 +++++++++++++++++++++++++++++++++++++++----
+ 3 files changed, 60 insertions(+), 11 deletions(-)
+
+diff --git a/src/indexing.rs b/src/indexing.rs
+index 44a80d5..fdd1c3e 100644
+--- a/src/indexing.rs
++++ b/src/indexing.rs
+@@ -1105,7 +1105,13 @@ impl<'a> InputIndexer for Utf16Input<'a> {
+         let new_range = &self.input[self.pos_to_offset(start)..self.pos_to_offset(end)];
+         let old_range = &self.input[self.pos_to_offset(range.start)..self.pos_to_offset(range.end)];
+
+-        new_range == old_range
++        // The group may end in a high surrogate, which must not match half of a pair.
++        let at = self.pos_to_offset(*pos);
++        let splits_pair = at > 0
++            && at < self.input.len()
++            && self.input[at - 1] & 0xFC00 == 0xD800
++            && self.input[at] & 0xFC00 == 0xDC00;
++        new_range == old_range && !splits_pair
+     }
+
+     fn match_bytes<const N: usize, Dir: Direction>(
+diff --git a/src/parse.rs b/src/parse.rs
+index 075d417..82eba50 100644
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -74,7 +74,7 @@ impl ClassSet {
+
+     fn node(self, icase: bool, negate_set: bool) -> ir::Node {
+         let codepoints = if icase {
+-            unicode::add_icase_code_points(self.codepoints)
++            unicode::add_icase_code_points(self.codepoints, true)
+         } else {
+             self.codepoints
+         };
+@@ -339,11 +339,16 @@ fn codepoints_from_class(ct: CharacterClassType, positive: bool) -> CodePointSet
+
+ /// \return a Bracket for a given character escape (positive or negative).
+ /// For icase mode, we expand the positive set first, then invert if needed.
+-fn make_bracket_class(ct: CharacterClassType, positive: bool, icase: bool) -> ir::Node {
++fn make_bracket_class(
++    ct: CharacterClassType,
++    positive: bool,
++    icase: bool,
++    unicode: bool,
++) -> ir::Node {
+     // Get the positive (non-inverted) set, perform any icase expansion, then maybe invert.
+     let mut cps = codepoints_from_class_positive(ct);
+     if icase {
+-        cps = unicode::add_icase_code_points(cps);
++        cps = unicode::add_icase_code_points(cps, unicode);
+     }
+     if !positive {
+         cps = cps.inverted();
+@@ -847,7 +852,7 @@ where
+                 Some(']') => {
+                     self.consume(']');
+                     if self.flags.icase {
+-                        result.cps = unicode::add_icase_code_points(result.cps);
++                        result.cps = unicode::add_icase_code_points(result.cps, self.flags.unicode);
+                     }
+                     return Ok(ir::Node::Bracket(result));
+                 }
+@@ -1599,6 +1604,7 @@ where
+                     CharacterClassType::Digits,
+                     c == 'd' as u32,
+                     self.flags.icase,
++                    self.flags.unicode,
+                 ))
+             }
+
+@@ -1608,6 +1614,7 @@ where
+                     CharacterClassType::Spaces,
+                     c == 's' as u32,
+                     self.flags.icase,
++                    self.flags.unicode,
+                 ))
+             }
+
+@@ -1617,6 +1624,7 @@ where
+                     CharacterClassType::Words,
+                     c == 'w' as u32,
+                     self.flags.icase,
++                    self.flags.unicode,
+                 ))
+             }
+
+@@ -1634,9 +1642,9 @@ where
+                             // For \P (inverted): complement before expansion so that case
+                             // variants of the complement are included (existential quantifier).
+                             if negate {
+-                                cps = unicode::add_icase_code_points(cps.inverted());
++                                cps = unicode::add_icase_code_points(cps.inverted(), true);
+                             } else {
+-                                cps = unicode::add_icase_code_points(cps);
++                                cps = unicode::add_icase_code_points(cps, true);
+                             }
+                             Ok(ir::Node::Bracket(BracketContents { invert: false, cps }))
+                         } else {
+diff --git a/src/unicode.rs b/src/unicode.rs
+index 6d8a6bd..a99c1fa 100644
+--- a/src/unicode.rs
++++ b/src/unicode.rs
+@@ -185,7 +185,9 @@ fn uppercase(cu: u32) -> u32 {
+         } else {
+             TO_UPPERCASE.get(index).expect("Invalid index")
+         };
+-        fr.apply(cu)
++        let upper = fr.apply(cu);
++        // A character outside ASCII never becomes an ASCII one: `/\u212a/i` does not match "k".
++        if cu >= 128 && upper < 128 { cu } else { upper }
+     } else {
+         cu
+     }
+@@ -311,7 +313,7 @@ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
+             continue;
+         }
+         for cp in tr.transformed_from().codepoints() {
+-            let tcp = tr.apply(cp);
++            let tcp = uppercase(cp);
+             if tcp == fcp {
+                 res.push(cp);
+             }
+@@ -335,7 +337,10 @@ pub(crate) fn expand_code_point(c: u32, icase: bool, unicode: bool) -> Vec<u32>
+ }
+
+ // Fold every character in \p input, then find all the prefolds.
+-pub fn add_icase_code_points(mut input: CodePointSet) -> CodePointSet {
++pub fn add_icase_code_points(mut input: CodePointSet, unicode: bool) -> CodePointSet {
++    if !unicode {
++        return add_uppercase_code_points(input);
++    }
+     let mut folded = input.clone();
+     for iv in input.intervals() {
+         fold_interval(*iv, &mut folded)
+@@ -349,6 +354,36 @@ pub fn add_icase_code_points(mut input: CodePointSet) -> CodePointSet {
+     input
+ }
+
++/// Adds every character with the same uppercase form as one in \p input.
++fn add_uppercase_code_points(input: CodePointSet) -> CodePointSet {
++    let overlaps =
++        |set: &CodePointSet, range: Interval| set.intervals().iter().any(|iv| iv.overlaps(range));
++    let contains = |set: &CodePointSet, cp: u32| set.intervals().iter().any(|iv| iv.contains(cp));
++    let mut upper = input.clone();
++    for tr in TO_UPPERCASE.iter() {
++        if !overlaps(&input, tr.transformed_from()) {
++            continue;
++        }
++        for cp in tr.transformed_from().codepoints() {
++            if contains(&input, cp) {
++                upper.add_one(uppercase(cp));
++            }
++        }
++    }
++    let mut result = upper.clone();
++    for tr in TO_UPPERCASE.iter() {
++        if !overlaps(&upper, tr.transformed_to()) {
++            continue;
++        }
++        for cp in tr.transformed_from().codepoints() {
++            if contains(&upper, uppercase(cp)) {
++                result.add_one(cp);
++            }
++        }
++    }
++    result
++}
++
+ pub(crate) enum PropertyEscapeKind {
+     CharacterClass(&'static [Interval]),
+     StringSet(&'static [&'static [u32]]),
+@@ -549,7 +584,7 @@ mod tests {
+                 }
+                 let mut input = CodePointSet::new();
+                 input.add(Interval { first, last });
+-                let folded = add_icase_code_points(input);
++                let folded = add_icase_code_points(input, true);
+                 assert_eq!(folded, expected);
+                 from = last;
+             }

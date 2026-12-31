@@ -13,8 +13,8 @@ const ECHO = "https://ks.invalid/__fixtures/echo-headers.html";
 // Polls the URL, not the page: an evaluate's reply would carry the pending writes to the jar.
 async function documentCookie(page: Page): Promise<string> {
   await expect.poll(() => page.url(), { timeout: 15_000 }).toBe(ECHO);
-  await page.waitForFunction("globalThis.__ks_doc_headers !== undefined", { timeout: 15_000 });
-  return (await page.evaluate("globalThis.__ks_doc_headers.cookie ?? ''")) as string;
+  await page.waitForFunction("globalThis.__test_doc_headers !== undefined", { timeout: 15_000 });
+  return (await page.evaluate("globalThis.__test_doc_headers.cookie ?? ''")) as string;
 }
 
 async function click(page: Page, cdp: CDPSession, selector: string): Promise<void> {

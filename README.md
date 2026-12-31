@@ -155,11 +155,11 @@ Set these environment variables with `docker run -e`:
   `8787`.
 - `KITESURF_NATIVE_EVAL` is `1` by default in the image. Then CDP evaluation,
   such as Playwright's and Puppeteer's `evaluate` and their locators, and page
-  `eval` and `new Function` run on V8. On Cloudflare, they run on boa, a
-  JavaScript interpreter in the engine's WebAssembly, which is slower. The
+  `eval` and `new Function` run on V8. On Cloudflare, they run on Wind, the
+  JavaScript engine in the engine's WebAssembly, which is slower. The
   variable also lets pages compile WebAssembly at run time, which Cloudflare
   blocks, so a test that does so can pass in the image and fail on Cloudflare.
-  Set the variable to an empty value to use boa, as on Cloudflare.
+  Set the variable to an empty value to use Wind, as on Cloudflare.
 - `KITESURF_ALLOW_PRIVATE_NETWORK=1` lets public pages send requests to
   loopback and private addresses. The engine blocks these requests by default.
   A page that you open on a private address can load its own resources without

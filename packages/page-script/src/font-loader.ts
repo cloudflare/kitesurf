@@ -21,6 +21,7 @@ import {
   uaFontProfile,
 } from "./wasm-glue.js";
 import { NativePromise } from "./native-scheduling.ts";
+import { responseArrayBuffer, responseOk, responseStatus } from "./native-http.ts";
 import {
   startupFontDefer,
   startupFontProfile,
@@ -47,6 +48,7 @@ import {
   SYMBOL_SCAN,
 } from "./source-scan.ts";
 import type { SourceFontScan, SourceOutlineGroups } from "@kitesurf/jsrpc-types/page-script";
+import { nativeDateNow } from "./internals.ts";
 
 let pending: Promise<void> | null = null;
 
@@ -315,10 +317,12 @@ async function fetchBytes(path: string): Promise<Uint8Array> {
     return new Uint8Array(inlined);
   }
   const response = await fetch(ASSET_HOST + path);
-  if (!response.ok) {
-    throw new Error(`[kitesurf-fonts] ${path}: HTTP ${response.status} ${response.statusText}`);
+  if (!responseOk(response)) {
+    throw new Error(
+      `[kitesurf-fonts] ${path}: HTTP ${responseStatus(response)} ${response.statusText}`,
+    );
   }
-  return new Uint8Array(await response.arrayBuffer());
+  return new Uint8Array(await responseArrayBuffer(response));
 }
 
 function shapingVariant(path: string): string {
@@ -538,7 +542,7 @@ export function upgradeToFullFonts(): Promise<void> | null {
   }
   upgradePending = (async () => {
     const startedAt =
-      typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+      typeof performance !== "undefined" && performance.now ? performance.now() : nativeDateNow();
     let totalPaths = 0;
     let swappedCount = 0;
     let finished = false;
@@ -596,7 +600,7 @@ export function upgradeToFullFonts(): Promise<void> | null {
       upgradePending = null;
     }
     const finishedAt =
-      typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+      typeof performance !== "undefined" && performance.now ? performance.now() : nativeDateNow();
     console.log(
       `[kitesurf-fonts] upgraded ${swappedCount}/${totalPaths} faces to full in ${(finishedAt - startedAt).toFixed(1)}ms`,
     );
@@ -614,7 +618,7 @@ function registerCjkIfNeeded(): Promise<void> {
   cjkPending = (async () => {
     try {
       const startedAt =
-        typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+        typeof performance !== "undefined" && performance.now ? performance.now() : nativeDateNow();
       const registered = await loadShapingFace(
         CJK_FONT_PATH,
         CJK_SHAPING_PATH,
@@ -630,7 +634,7 @@ function registerCjkIfNeeded(): Promise<void> {
       );
       if (registered < 0) return;
       const finishedAt =
-        typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+        typeof performance !== "undefined" && performance.now ? performance.now() : nativeDateNow();
       console.log(
         `[kitesurf-fonts] registered CJK font (${registered} bytes) in ${(finishedAt - startedAt).toFixed(1)}ms`,
       );
@@ -856,7 +860,7 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
   if (!pending) {
     pending = (async () => {
       const startedAt =
-        typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+        typeof performance !== "undefined" && performance.now ? performance.now() : nativeDateNow();
       try {
         // Only the sans pair is required; any other face settles empty and its generics use sans.
         const fetchCore = (path: string): Promise<Uint8Array> =>
@@ -879,7 +883,9 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
         registerUaFaces(core, mono);
 
         const completedAt =
-          typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+          typeof performance !== "undefined" && performance.now
+            ? performance.now()
+            : nativeDateNow();
         const faces = [...core, mono].filter((bytes) => bytes.byteLength > 0);
         const totalBytes = faces.reduce((sum, bytes) => sum + bytes.byteLength, 0);
         console.log(

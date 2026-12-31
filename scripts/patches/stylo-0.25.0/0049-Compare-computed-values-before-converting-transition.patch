@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 19:58:20 +0000
+Subject: [PATCH] Compare computed values before converting transition values
+
+start_transitions_if_applicable converted the old and new computed value of every property of transition-property: all into AnimationValue, compared them, and dropped them, although nearly all of them were unchanged. With no existing transition, a property whose computed value is equal cannot start one, so compare the computed values first and skip the conversion. The gate compares effective_zoom and the font size, the two style fields to_animated_value reads.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ servo/animation.rs | 31 ++++++++++++++++++++++++++++---
+ 1 file changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/servo/animation.rs b/servo/animation.rs
+index 6271648..dae8606 100644
+--- a/servo/animation.rs
++++ b/servo/animation.rs
+@@ -20,7 +20,7 @@ use crate::properties::longhands::animation_fill_mode::computed_value::single_va
+ use crate::properties::longhands::animation_play_state::computed_value::single_value::T as AnimationPlayState;
+ use crate::properties::{
+     ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
+-    PropertyDeclarationIdSet,
++    PropertyDeclarationIdSet, TransitionPropertyIteration,
+ };
+ use crate::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags, StrongRuleNode};
+ use crate::selector_parser::PseudoElement;
+@@ -1964,17 +1964,38 @@ pub fn start_transitions_if_applicable(
+     let mut transition_properties = new_style.transition_properties().collect::<Vec<_>>();
+     transition_properties.reverse();
+
++    // to_animated_value reads effective_zoom and the font size from the style it converts
++    // (length.rs, length_percentage.rs, text.rs), so equal computed values only give equal
++    // animated values while those two agree.
++    let comparable = old_style.effective_zoom == new_style.effective_zoom
++        && old_style.get_font().font_size.computed_size()
++            == new_style.get_font().font_size.computed_size();
++    // A transition pushed inside this loop is keyed by another property (duplicates are skipped
++    // below), so a snapshot taken before the loop is still exact for each property.
++    let no_existing = animation_state.transitions.is_empty();
++
+     let mut properties_that_transition = PropertyDeclarationIdSet::default();
+-    for transition in transition_properties {
++    let mut start = |transition: TransitionPropertyIteration,
++                     properties_that_transition: &mut PropertyDeclarationIdSet| {
+         let physical_property = transition
+             .property
+             .as_borrowed()
+             .to_physical(new_style.writing_mode);
+         if properties_that_transition.contains(physical_property) {
+-            continue;
++            return;
+         }
+
+         properties_that_transition.insert(physical_property);
++        // With no transition on this property, equal computed values cannot start one, and
++        // converting both sides is what the loop spends its time on. Gecko compares the
++        // computed values for the same decision (gecko/wrapper.rs,
++        // needs_transitions_update_per_property).
++        if no_existing
++            && comparable
++            && !AnimationValue::is_different_for(physical_property, old_style, new_style)
++        {
++            return;
++        }
+         animation_state.start_transition_if_applicable(
+             context,
+             &physical_property,
+@@ -1982,6 +2003,10 @@ pub fn start_transitions_if_applicable(
+             old_style,
+             new_style,
+         );
++    };
++
++    for transition in transition_properties {
++        start(transition, &mut properties_that_transition);
+     }
+
+     properties_that_transition

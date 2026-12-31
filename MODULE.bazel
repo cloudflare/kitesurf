@@ -144,28 +144,25 @@ cargo_workspaces.patched(
             "3e2899b9d1f52a9e96654b14b81a7ccef6cd8ba7a7d2b1e878ca1d8ca5bcb324",
         "blitz-traits-0.3.0-beta.7":
             "b07bc550cfc2fd2adfef0099f5b9d2e188337ae94b3ad0ef479d5e868020223c",
-        "boa_ast-0.22.0": "9221b0a090572b4a118b46c5874c0781fe4bc9546b85f0a615b8bfb609ca4ed7",
-        "boa_engine-0.22.0": "5d6aaf7fdc4299df68adb67e1a5440a51d34630a1f5271b9698fd74bc97b60d9",
-        "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
-        "boa_interner-0.22.0": "317c631e791f5cb7d0017e43c0a758b0eaffd40c34c4c360e2a6be7752b78cd1",
-        "boa_parser-0.22.0": "641e81b3c8cbb7a2140547fb3ea534e9edf210b4e8c920b5fa864a919e11fbcf",
-        "boa_string-0.22.0": "30bf86c2bcff5bf2547acbfc516c5d3108ca527cb131511d749bf6fbef762c0e",
         "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
         "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
         "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
         "parley-0.14.0": "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73",
         "parley_engine-0.14.0": "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9",
         "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
+        "regress-0.12.0": "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1",
         "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
         "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
         "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
         "stylo_taffy-0.3.0-beta.7":
             "5dd6b776d102f11412332558d977f16ee2fd212f5d1c98a597ffebb5e550f25d",
         "taffy-0.16.1": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
+        "talc-4.4.3": "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
         "usvg-0.51.0": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
         "vello_common-0.5.0": "174bb29766b3db7ed643b6355331752d1efc22c196f809120a963dd9d4ec0764",
         "vello_cpu-0.5.0": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
         "js-sys-0.3.107": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
+        "futures-util-0.3.32": "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6",
         "wasm-bindgen-0.2.130": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
         "wasm-bindgen-cli-support-0.2.130":
             "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
@@ -176,7 +173,15 @@ cargo_workspaces.patched(
 cargo_workspaces.workspace(
     name = "cargo_ws_core",
     lockfile = "//:Cargo.lock",
-    members = {"packages/core": "//packages/core:Cargo.toml"},
+    members = {
+        "packages/core": "//packages/core:Cargo.toml",
+        "packages/wind": "//packages/wind:Cargo.toml",
+    },
+)
+cargo_workspaces.workspace(
+    name = "cargo_ws_wind",
+    lockfile = "//:Cargo.lock",
+    members = {"packages/wind": "//packages/wind:Cargo.toml"},
 )
 cargo_workspaces.workspace(
     name = "cargo_ws_renderer",
@@ -205,17 +210,12 @@ cargo_workspaces.vendor(
     name = "cargo_vendor",
     lockfile = "//:Cargo.lock",
 )
-cargo_workspaces.boa_tester(
-    name = "boa_tester",
-    revision = "337a3668a0dc86dd401ea20906e782249a64a228",
-    sha256 = "af7132a18b78846b23ac0b4de62251016415fefd948faacdd9d713b0e61195fd",
-)
 use_repo(
     cargo_workspaces,
-    "boa_tester",
     "cargo_vendor",
     "cargo_ws_memprof",
     "cargo_ws_core",
+    "cargo_ws_wind",
     "cargo_ws_renderer",
     "cargo_ws_scene_host",
     "cargo_ws_wasm_bindgen",
@@ -227,6 +227,14 @@ crate.from_cargo(
     cargo_lockfile = "@cargo_ws_core//:Cargo.lock",
     host_tools = "@rust_tools",
     manifests = ["@cargo_ws_core//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
+)
+crate.from_cargo(
+    name = "crates_wind",
+    cargo_lockfile = "@cargo_ws_wind//:Cargo.lock",
+    host_tools = "@rust_tools",
+    manifests = ["@cargo_ws_wind//:Cargo.toml"],
     skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
 )
@@ -358,12 +366,11 @@ use_repo(
     "crates_rust_check",
     "crates_scene_host",
     "crates_wasm_bindgen",
+    "crates_wind",
 )
 use_repo(
     crate,
     "crates_hotpath__hotpath-macros-0.34.0",
-    "crates__boa_gc-0.22.0",
-    "crates__boa_interner-0.22.0",
     "crates__slotmap-1.1.1",
     "crates__taffy-0.16.1",
     "crates__vello_common-0.5.0",
@@ -499,6 +506,46 @@ http_file(
     urls = ["https://codeload.github.com/tc39/test262/tar.gz/d86b2294eb0a17eaa281ff12c73c473ec864c72f"],
 )
 
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "jetstream",
+    build_file = "//bazel:jetstream.BUILD",
+    sha256 = "c980bd44483fa3592ba74b78dabbcb9311b3a552b171f0e2a31da60ec1614a75",
+    strip_prefix = "JetStream-19027ebd82a40f3a39ab2b3c1ef5ad87118d4147",
+    type = "tar.gz",
+    url = "https://codeload.github.com/WebKit/JetStream/tar.gz/19027ebd82a40f3a39ab2b3c1ef5ad87118d4147",
+)
+
+http_archive(
+    name = "octane",
+    build_file = "//bazel:octane.BUILD",
+    sha256 = "c355dd9a37df421826f3d8028d89e8c8b58faa12a49da88fa2641788f9482fe7",
+    strip_prefix = "octane-570ad1ccfe86e3eecba0636c8f932ac08edec517",
+    type = "tar.gz",
+    url = "https://codeload.github.com/chromium/octane/tar.gz/570ad1ccfe86e3eecba0636c8f932ac08edec517",
+)
+
+# Only packages/wind/bench/workerd runs this one, for its `bench` command. The engine keeps the
+# older version that its own packages ask for.
+http_archive(
+    name = "workerd_linux_x64",
+    build_file = "//bazel:workerd.BUILD",
+    sha256 = "dc141e1b0548178d7e4fdd01839d7b5114650033dc60646cabb14593b644521f",
+    strip_prefix = "package",
+    type = "tar.gz",
+    url = "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/workerd-linux-64-1.20261217.1.tgz",
+)
+
+http_archive(
+    name = "speedometer",
+    build_file = "//bazel:speedometer.BUILD",
+    sha256 = "b6a248ae7cc18f2a904fadbe3094d10e4b23c21477b70a988655303993d99385",
+    strip_prefix = "Speedometer-a9ba16a2e6536c0d0aa44d3af271154d96ba12d0",
+    type = "tar.gz",
+    url = "https://codeload.github.com/WebKit/Speedometer/tar.gz/a9ba16a2e6536c0d0aa44d3af271154d96ba12d0",
+)
+
 wpt = use_repo_rule("//bazel:wpt.bzl", "wpt")
 wpt(name = "wpt_corpus", pin = "//:tests/wpt-revision.json")
 
@@ -530,8 +577,6 @@ http_file(
     sha256 = "31e9770f7dc71119a58509353b27917557aaf0ac9b5ef1a0465ee7d8ec67ae75",
     downloaded_file_path = "npm.tgz",
 )
-
-http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 # GitHub Desktop's dugite 3.3.4 pins these in script/embedded-git.json. Fixtures only
 # need local repositories, submodules and file:// transfers, not HTTP or credential helpers.
@@ -576,31 +621,31 @@ http_archive(
 http_archive(
     name = "binaryen_linux_x86_64",
     build_file_content = 'exports_files(glob(["bin/wasm-opt", "lib/*"]))',
-    sha256 = "7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4",
-    strip_prefix = "binaryen-version_125",
+    sha256 = "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489",
+    strip_prefix = "binaryen-version_133",
     url = (
-        "https://github.com/WebAssembly/binaryen/releases/download/version_125/" +
-        "binaryen-version_125-x86_64-linux.tar.gz"
+        "https://github.com/WebAssembly/binaryen/releases/download/version_133/" +
+        "binaryen-version_133-x86_64-linux.tar.gz"
     ),
 )
 http_archive(
     name = "binaryen_linux_aarch64",
     build_file_content = 'exports_files(glob(["bin/wasm-opt", "lib/*"]))',
-    sha256 = "d0382de3c189a7cbb9fdda93e2966f4557f6a00f201e2c4937c27ca01cead4fc",
-    strip_prefix = "binaryen-version_125",
+    sha256 = "89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8",
+    strip_prefix = "binaryen-version_133",
     url = (
-        "https://github.com/WebAssembly/binaryen/releases/download/version_125/" +
-        "binaryen-version_125-aarch64-linux.tar.gz"
+        "https://github.com/WebAssembly/binaryen/releases/download/version_133/" +
+        "binaryen-version_133-aarch64-linux.tar.gz"
     ),
 )
 http_archive(
     name = "binaryen_macos_aarch64",
     build_file_content = 'exports_files(glob(["bin/wasm-opt", "lib/*"]))',
-    sha256 = "28bab047c4ce845c5c1da111222ffee5fafcec0bbedd046ad8b3dcae0fd57076",
-    strip_prefix = "binaryen-version_125",
+    sha256 = "ad66da82ac13f163e424b1643f16c6dfcccc98b5966296b43e52d3cab04f84a8",
+    strip_prefix = "binaryen-version_133",
     url = (
-        "https://github.com/WebAssembly/binaryen/releases/download/version_125/" +
-        "binaryen-version_125-arm64-macos.tar.gz"
+        "https://github.com/WebAssembly/binaryen/releases/download/version_133/" +
+        "binaryen-version_133-arm64-macos.tar.gz"
     ),
 )
 http_archive(
@@ -728,6 +773,15 @@ bazelflare_profiles.profile(
     },
 )
 bazelflare_profiles.profile(
+    name = "rust_lto",
+    exec_properties = {
+        "idle-ms": "120000",
+        "instance": "standard-4",
+        "max-vcpu": "400",
+        "slots": "1",
+    },
+)
+bazelflare_profiles.profile(
     name = "e2e",
     exec_properties = {
         "idle-ms": "60000",
@@ -763,3 +817,6 @@ bazelflare_profiles.profile(
         "slots": "1",
     },
 )
+
+include("//bazel/miri:miri.MODULE.bazel")
+include("//bazel/kani:kani.MODULE.bazel")

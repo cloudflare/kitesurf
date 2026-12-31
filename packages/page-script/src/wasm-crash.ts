@@ -5,9 +5,11 @@
 // A trap poisons the wasm module and every later call throws "Module terminated". Report the trap
 // once and have the engine end the page, as Chrome ends a page whose renderer died.
 
+import { stringSlice } from "@kitesurf/script-gate/intrinsics";
 import { __setOnTerminated } from "./wasm-glue.js";
 import { noteWasmTerminated, reportEngineError } from "./engine-error.ts";
 import { sendUpstreamEvent } from "./internal-state.js";
+import { nativeSetTimeout } from "./native-scheduling.ts";
 
 const MAX_TRAP_MESSAGE_CHARS = 200;
 let terminated = false;
@@ -18,10 +20,20 @@ export function installWasmTerminatedHandler(): void {
     terminated = true;
     reportEngineError("wasm", err, "wasm module terminated");
     noteWasmTerminated();
-    const message = err instanceof Error ? err.message : String(err);
-    sendUpstreamEvent({
-      event: "kitesurf.wasmTerminated",
-      params: { message: message.slice(0, MAX_TRAP_MESSAGE_CHARS) },
-    });
+    let message = "";
+    try {
+      const raw = err instanceof Error ? err.message : String(err);
+      message = stringSlice(raw, 0, MAX_TRAP_MESSAGE_CHARS);
+    } catch {
+      message = "";
+    }
+    const event = {
+      event: "kitesurf.wasmTerminated" as const,
+      params: { message },
+    };
+    if (!sendUpstreamEvent(event)) {
+      // The stack can be exhausted when the trap fires, so retry once from a fresh task.
+      nativeSetTimeout(() => sendUpstreamEvent(event), 0);
+    }
   });
 }

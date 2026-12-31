@@ -4,17 +4,31 @@
 
 // Hashes UTF-16 script-source code units for baked-script identity checks.
 
+import {
+  awaitable,
+  captureSubtleDigest,
+  NativeUint8Array,
+  NativeUint16Array,
+  stringCharAt,
+  stringCharCodeAt,
+} from "./intrinsics.ts";
+
+const HEX_DIGITS = "0123456789abcdef";
+const subtleDigest = captureSubtleDigest();
+
 export async function scriptSourceDigest(source: string): Promise<string> {
-  const SCRIPT_DIGEST_HEX_RADIX = 16;
-  const SCRIPT_DIGEST_HEX_BYTE_WIDTH = 2;
-  const units = new Uint16Array(source.length);
-  for (let codeUnitIndex = 0; codeUnitIndex < source.length; codeUnitIndex++) {
-    units[codeUnitIndex] = source.charCodeAt(codeUnitIndex);
+  if (subtleDigest === null) {
+    throw new TypeError("script-gate: SubtleCrypto.prototype.digest unavailable at load");
   }
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", units));
+  const units = new NativeUint16Array(source.length);
+  for (let codeUnitIndex = 0; codeUnitIndex < source.length; codeUnitIndex++) {
+    units[codeUnitIndex] = stringCharCodeAt(source, codeUnitIndex);
+  }
+  const hash = new NativeUint8Array(await awaitable(subtleDigest("SHA-256", units)));
   let hex = "";
-  for (const byte of hash) {
-    hex += byte.toString(SCRIPT_DIGEST_HEX_RADIX).padStart(SCRIPT_DIGEST_HEX_BYTE_WIDTH, "0");
+  for (let byteIndex = 0; byteIndex < hash.length; byteIndex++) {
+    const byte = hash[byteIndex] ?? 0;
+    hex += stringCharAt(HEX_DIGITS, byte >> 4) + stringCharAt(HEX_DIGITS, byte & 0xf);
   }
   return hex;
 }

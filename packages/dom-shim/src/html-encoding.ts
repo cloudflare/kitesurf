@@ -5,7 +5,24 @@
 // Decodes HTML bytes using a BOM, response charset, and meta charset sniffing.
 
 const NativeTextDecoder = TextDecoder;
+const decoderProto = NativeTextDecoder.prototype;
+const nativeTextDecoderDecode = decoderProto.decode;
+const nativeTextDecoderEncoding = Object.getOwnPropertyDescriptor(decoderProto, "encoding")?.get;
+const nativeSetHas = Set.prototype.has;
+const nativeStringTrim = String.prototype.trim;
+const nativeStringToLowerCase = String.prototype.toLowerCase;
+const nativeRegExpExec = RegExp.prototype.exec;
+const CHARSET_IN_CONTENT_TYPE = /charset\s*=\s*"?([^\s;"]+)"?/i;
 const META_CHARSET_SNIFF_BYTES = 1024;
+
+function decodeText(decoder: TextDecoder, bytes: Uint8Array): string {
+  return Reflect.apply(nativeTextDecoderDecode, decoder, [bytes]) as string;
+}
+
+function decoderEncoding(decoder: TextDecoder): string {
+  if (typeof nativeTextDecoderEncoding !== "function") throw new Error("no encoding getter");
+  return Reflect.apply(nativeTextDecoderEncoding, decoder, []) as string;
+}
 const REPLACEMENT_LABELS = new Set([
   "csiso2022kr",
   "hz-gb-2312",
@@ -26,7 +43,7 @@ export interface DecodedHtmlBytes {
 export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): DecodedHtmlBytes {
   const decode = (label: string, body: Uint8Array) => {
     const decoder = new NativeTextDecoder(label);
-    return { html: decoder.decode(body), charset: decoder.encoding };
+    return { html: decodeText(decoder, body), charset: decoderEncoding(decoder) };
   };
 
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
@@ -59,17 +76,21 @@ export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): Decoded
 }
 
 function getEncoding(label: string): string | null {
-  const trimmed = label.trim().toLowerCase();
-  if (REPLACEMENT_LABELS.has(trimmed)) return "replacement";
+  const trimmed = Reflect.apply(
+    nativeStringToLowerCase,
+    Reflect.apply(nativeStringTrim, label, []),
+    [],
+  );
+  if (Reflect.apply(nativeSetHas, REPLACEMENT_LABELS, [trimmed])) return "replacement";
   try {
-    return new NativeTextDecoder(trimmed).encoding;
+    return decoderEncoding(new NativeTextDecoder(trimmed));
   } catch {
     return null;
   }
 }
 
 function parseCharsetFromContentType(contentType: string): string | null {
-  const match = contentType.match(/charset\s*=\s*"?([^\s;"]+)"?/i);
+  const match = Reflect.apply(nativeRegExpExec, CHARSET_IN_CONTENT_TYPE, [contentType]);
   return match?.[1] ?? null;
 }
 
@@ -81,7 +102,8 @@ export function encodingFromContentType(contentType: string): string | null {
 }
 
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
-  const prefix = new NativeTextDecoder("latin1").decode(
+  const prefix = decodeText(
+    new NativeTextDecoder("latin1"),
     bytes.subarray(0, META_CHARSET_SNIFF_BYTES),
   );
   for (const tag of prefix.matchAll(/<meta(?=[\s/])([^>]*)/gi)) {

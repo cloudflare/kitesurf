@@ -8,6 +8,7 @@ import { installWindow, type ShimWindow } from "../src/window.js";
 
 type Bag = Record<PropertyKey, unknown>;
 
+const realmGlobal = globalThis;
 const GLOBALS = [
   "fetch",
   "Headers",
@@ -121,4 +122,20 @@ it("still writes through the window and a transparent Proxy over it", () => {
   const view = new Proxy(win, {});
   view.proxiedProbe = "proxy";
   expect(Reflect.get(globalThis, "proxiedProbe")).toBe("proxy");
+});
+
+it("keeps an assignment to window.globalThis off the realm global", () => {
+  const saved = Object.getOwnPropertyDescriptor(realmGlobal, "globalThis");
+  try {
+    Reflect.set(win, "globalThis", win);
+    expect(Reflect.get(realmGlobal, "globalThis")).toBe(realmGlobal);
+    expect((win as Bag).globalThis).toBe(win);
+    expect("windowGlobalThisMissing" in win).toBe(false);
+    expect(Reflect.has(win, "windowGlobalThisMissing")).toBe(false);
+    expect("globalThis" in win).toBe(true);
+  } finally {
+    if (saved) Object.defineProperty(realmGlobal, "globalThis", saved);
+    else Reflect.deleteProperty(realmGlobal, "globalThis");
+    Reflect.deleteProperty(win, "globalThis");
+  }
 });

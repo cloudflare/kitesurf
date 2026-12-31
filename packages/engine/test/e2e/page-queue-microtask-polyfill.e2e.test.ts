@@ -9,15 +9,11 @@ import { setContent } from "./set-content";
 
 const ANSWER_MS = 10_000;
 
-// core-js 3's web.queue-microtask over internals/microtask, as storefront bundles ship it. With
-// no visible native, queueMicrotask becomes a text-node toggle that waits on observer delivery.
+// core-js 3's web.queue-microtask over internals/microtask, as storefront bundles ship it, in a
+// realm where it finds no native: queueMicrotask is a text-node toggle that waits on an observer.
 const CORE_JS_QUEUE_MICROTASK = `(function () {
-  var fails = function (exec) { try { return !!exec(); } catch (e) { return true; } };
-  var WRONG_ARITY = fails(function () {
-    return Object.getOwnPropertyDescriptor(globalThis, "queueMicrotask").value.length !== 1;
-  });
-  var descriptor = Object.getOwnPropertyDescriptor(globalThis, "queueMicrotask");
-  var microtask = descriptor && descriptor.value;
+  var WRONG_ARITY = true;
+  var microtask;
   var path = "native";
   if (!microtask) {
     path = "mutation-observer";

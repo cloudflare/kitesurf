@@ -11,15 +11,15 @@ https://opensource.org/licenses/Apache-2.0
   <title>kitesurf external scripts fixture</title>
   <script>
     // Bootstrap order tracker before any external script loads.
-    globalThis.__ks_order = [];
-    globalThis.__ks_log = (id) => globalThis.__ks_order.push(id);
-    __ks_log("inline-1");
+    globalThis.__test_order = [];
+    globalThis.__test_log = (id) => globalThis.__test_order.push(id);
+    __test_log("inline-1");
   </script>
   <script src="/__fixtures/defer.js" defer></script>
   <script src="/__fixtures/async.js" async></script>
   <script src="/__fixtures/regular.js"></script>
   <script>
-    __ks_log("inline-2");
+    __test_log("inline-2");
   </script>
 </head>
 <body>

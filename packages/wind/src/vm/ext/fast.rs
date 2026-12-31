@@ -1,0 +1,990 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Tier-2 fast paths of `Ext` instructions: one dense jump table of everything that finishes
+//! inside the running frame without a root scope. `None` leaves the state untouched for the
+//! family helpers in `vm::ext`.
+
+use core::num::NonZeroI32;
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::{
+    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
+    REST_MATERIALIZE, decode_bx,
+};
+use crate::heap::{
+    CompiledHandle, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED,
+    ObjectKind,
+};
+use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::vm::dispatch_cold::Pin;
+use crate::vm::{Vm, iter, keyed, ops, upvalue};
+
+use super::skip_empty_scope_step;
+
+const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
+
+/// Runs the extended instructions that finish without a root scope. Returns the distance to the
+/// next instruction, `None` when a family helper has to take over with nothing changed yet.
+#[inline(always)]
+pub(super) fn fast_step(
+    vm: &mut Vm,
+    pin: Pin,
+    op_byte: u8,
+    word: u32,
+    payload: u32,
+    instr_pc: u32,
+) -> Option<i32> {
+    let op = crate::vm::decode_extop(op_byte)?;
+    match op {
+        ExtOp::In => keyed::in_op_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
+        ExtOp::DeleteElem => delete_elem_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
+        ExtOp::IterStepPair => Some(iter::builtin::step_pair_fast(vm, pin, word, payload).get()),
+        ExtOp::UnpackArray => {
+            iter::builtin::unpack_array_fast(vm, pin, word, payload).map(NonZeroI32::get)
+        }
+        ExtOp::IterOpen => {
+            iter::builtin::open_array_fast(vm, pin, word, payload).map(NonZeroI32::get)
+        }
+        ExtOp::IterSkipClose => {
+            iter::builtin::skip_close_array_fast(vm, pin, word, payload).map(NonZeroI32::get)
+        }
+        ExtOp::NewArray => Some(new_array_in_loop(vm, pin, word, payload).get()),
+        ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),
+        ExtOp::DefineComputedProp => define_computed_prop_in_loop(vm, pin, payload).then_some(2),
+        ExtOp::GetSuperProp => get_super_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
+        ExtOp::AppendLocal => {
+            let base = vm.top_reg_base();
+            append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8)
+                .map(NonZeroI32::get)
+        }
+        ExtOp::SealTail => {
+            vm.heap.strings.seal_tail();
+            Some(2)
+        }
+        ExtOp::NewConstArray => {
+            let base = vm.top_reg_base();
+            new_const_array_in_loop(vm, pin, base, word, payload).map(NonZeroI32::get)
+        }
+        ExtOp::AsyncIterOpen => {
+            let base = vm.top_reg_base();
+            Some(iter::builtin::open_async_iter_fast(vm, base, word, payload).get())
+        }
+        ExtOp::NewClosure => {
+            let base = vm.top_reg_base();
+            upvalue::new_closure_in_loop(vm, pin, base, word, payload).then_some(2)
+        }
+        ExtOp::CloseUpvals => {
+            let base = vm.top_reg_base();
+            upvalue::close_scope_upvalues(vm, base as u32, decode_bx(word) as u8, payload);
+            Some(2)
+        }
+        ExtOp::NewRegExp => {
+            let base = vm.top_reg_base();
+            new_regexp_in_loop(vm, base, word, payload).then_some(2)
+        }
+        ExtOp::RestParams => rest_in_loop(vm, word, payload).then_some(2),
+        ExtOp::BitNot => {
+            let value = pin.reg(usize::from(payload as u8));
+            let int = if value.is_i32() {
+                value.as_i32_unchecked()
+            } else if value.is_f64() {
+                crate::builtins::number_ops::to_int32(value.as_f64_unchecked())
+            } else {
+                return None;
+            };
+            pin.set_reg(usize::from(decode_bx(word) as u8), Value::from_i32(!int));
+            Some(2)
+        }
+        ExtOp::FindScope => {
+            let base = vm.top_reg_base();
+            skip_empty_scope_step(vm, base, word, payload).map(NonZeroI32::get)
+        }
+        ExtOp::ToAddPrim => {
+            let val = pin.reg(usize::from(payload as u8));
+            (!val.is_object() && !val.is_symbol()).then_some(2)
+        }
+        ExtOp::TemplateConcat => {
+            let base = vm.top_reg_base();
+            iter::short_template(vm, base, payload as u8, (payload >> 8) as u8)
+                .and_then(|value| put_reg(vm, base, decode_bx(word) as u8, value))
+        }
+        ExtOp::AddJoin => {
+            let base = vm.top_reg_base();
+            iter::short_add_join(vm, base, payload as u8, (payload >> 8) as u8)
+                .and_then(|value| put_reg(vm, base, decode_bx(word) as u8, value))
+        }
+        ExtOp::Throw => throw_in_loop(vm, pin, word, payload, instr_pc).map(NonZeroI32::get),
+        ExtOp::DeleteProp => delete_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
+        ExtOp::TypeOf => {
+            let value = ops::typeof_value(vm, pin.reg(usize::from(payload as u8)));
+            pin.set_reg(usize::from(decode_bx(word) as u8), value);
+            Some(2)
+        }
+        ExtOp::GetNewTarget => {
+            let value = vm
+                .frames
+                .last()
+                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));
+            pin.set_reg(usize::from(decode_bx(word) as u8), value);
+            Some(2)
+        }
+        _ => None,
+    }
+}
+
+/// Writes a register and reports the two-word instruction length.
+#[inline(always)]
+fn put_reg(vm: &mut Vm, base: usize, dst: u8, value: Value) -> Option<i32> {
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
+        *slot = value;
+    }
+    Some(2)
+}
+
+/// Resolves `super.prop` from the running closure's home prototype through `ProtoCache`.
+/// Accessors, missing home/prototype, proxies, and exotic targets bail to `cold_step`.
+#[inline(never)]
+fn get_super_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let closure = vm.frames.last()?.closure();
+    let home = upvalue::closure_home(vm, closure)?;
+    let start = vm.heap.header(home).proto?;
+    let atom = *pin
+        .body(vm)
+        .atoms()
+        .get(usize::from((payload >> 8) as u16))?;
+    let value = crate::vm::ic::inherited(vm, start, atom);
+    if value.is_empty() {
+        return None;
+    }
+    pin.set_reg(usize::from(decode_bx(word) as u8), value);
+    Some(STEP_TWO)
+}
+
+#[inline(never)]
+fn new_array_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI32 {
+    let first = payload as u8;
+    let count = (payload >> 8) as u8;
+    #[cfg(not(feature = "gc_zeal"))]
+    let result = new_array_fast(vm, pin, first, count);
+    #[cfg(feature = "gc_zeal")]
+    let result = new_array_slow(vm, first, count);
+    pin.set_reg(usize::from(decode_bx(word) as u8), result);
+    STEP_TWO
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn new_array_fast(vm: &mut Vm, pin: Pin, first: u8, count: u8) -> Value {
+    let start = usize::from(first);
+    let proto = vm.intrinsics.array_proto;
+    let elem_raw = if count == 0 {
+        0
+    } else if count <= 3 {
+        let v0 = pin.reg(start);
+        let (d0, d1, d2) = match count {
+            1 if v0.is_i32() => (v0.as_i32_unchecked(), 0, 0),
+            1 if !v0.is_empty() => return vm.heap.alloc_inline_value_array(v0, proto),
+            2 => {
+                let v1 = pin.reg(start + 1);
+                if !v0.is_i32() || !v1.is_i32() {
+                    return new_array_slow(vm, first, count);
+                }
+                (v0.as_i32_unchecked(), v1.as_i32_unchecked(), 0)
+            }
+            3 => {
+                let v1 = pin.reg(start + 1);
+                let v2 = pin.reg(start + 2);
+                if !v0.is_i32() || !v1.is_i32() || !v2.is_i32() {
+                    return new_array_slow(vm, first, count);
+                }
+                (
+                    v0.as_i32_unchecked(),
+                    v1.as_i32_unchecked(),
+                    v2.as_i32_unchecked(),
+                )
+            }
+            _ => return new_array_slow(vm, first, count),
+        };
+        vm.heap.alloc_inline_i32_slot(count, d0, d1, d2)
+    } else {
+        return new_array_slow(vm, first, count);
+    };
+    vm.heap.alloc_dense_array_cell_raw(elem_raw, proto)
+}
+
+#[inline(never)]
+fn new_array_slow(vm: &mut Vm, first: u8, count: u8) -> Value {
+    let base = vm.top_reg_base();
+    iter::array_from_window(vm, base, first, count)
+}
+
+#[inline(always)]
+fn new_const_array_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    let chunk = vm.frames.last()?.chunk();
+    let result = if let Some((owner, elements)) =
+        crate::vm::name_lists::find_const_array(vm, chunk, payload)
+    {
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            vm.heap
+                .alloc_shared_class0(owner, elements, vm.intrinsics.array_proto)
+        }
+        #[cfg(feature = "gc_zeal")]
+        {
+            crate::builtins::shared::alloc_shared_array(vm, owner, elements)
+        }
+    } else {
+        new_const_array_miss(vm, pin, chunk, payload)?
+    };
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
+        *slot = result;
+    }
+    Some(STEP_TWO)
+}
+
+#[cold]
+#[inline(never)]
+fn new_const_array_miss(vm: &mut Vm, pin: Pin, chunk: ChunkId, payload: u32) -> Option<Value> {
+    let entry = pin.body(vm).const_arrays().get(payload as usize)?;
+    if entry.len() > crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN || vm.fuel < 4 {
+        return None;
+    }
+    let kind = entry.to_elements_kind();
+    if !crate::vm::name_lists::mark_const_array_seen(vm, chunk, payload) {
+        return Some(iter::new_array(vm, kind));
+    }
+    let owner = crate::builtins::shared::alloc_shared_owner_empty(vm);
+    let elements = vm.heap.alloc_elements(kind);
+    let mut owner_header = vm.heap.header(owner);
+    owner_header.elements = Some(elements);
+    vm.heap.set_header(owner, &owner_header);
+    let result = crate::builtins::shared::alloc_shared_array(vm, owner, elements);
+    crate::vm::name_lists::insert_const_array(vm, chunk, payload, owner, elements);
+    Some(result)
+}
+
+fn append_local_in_loop(vm: &mut Vm, base: usize, dst: u8, rhs: u8) -> Option<NonZeroI32> {
+    let left = vm.regs.get(base + usize::from(dst)).copied()?;
+    let right = vm.regs.get(base + usize::from(rhs)).copied()?;
+    if let (Some(l), Some(r)) = (left.as_string(), right.as_string()) {
+        let out = vm.heap.strings.append_local(l, r).ok()?;
+        if out != l {
+            vm.regs[base + usize::from(dst)] = Value::from_string(out);
+        }
+        return Some(STEP_TWO);
+    }
+    if left.is_i32() && right.is_i32() {
+        let sum = i64::from(left.as_i32_unchecked()) + i64::from(right.as_i32_unchecked());
+        vm.regs[base + usize::from(dst)] = Value::from_number(sum as f64);
+        return Some(STEP_TWO);
+    }
+    None
+}
+
+#[inline(never)]
+fn throw_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    instr_pc: u32,
+) -> Option<NonZeroI32> {
+    if payload != 0 || vm.is_terminated() {
+        return None;
+    }
+    let value = pin.reg(usize::from(decode_bx(word) as u8));
+    if value.is_undefined() {
+        return None;
+    }
+    let body = pin.body(vm);
+    let mut selected: Option<ExceptionHandler> = None;
+    for handler in body.handlers() {
+        if instr_pc < handler.try_start || instr_pc >= handler.try_end {
+            continue;
+        }
+        let better = selected.is_none_or(|current| {
+            handler.try_start > current.try_start
+                || (handler.try_start == current.try_start && handler.try_end < current.try_end)
+        });
+        if better {
+            selected = Some(*handler);
+        }
+    }
+    let handler = selected.filter(|h| !h.is_finally)?;
+    if vm.pending_throw.is_some() || vm.pending_error.is_some() || vm.pending_thrown_error.is_some()
+    {
+        vm.clear_pending();
+    }
+    pin.set_reg(usize::from(handler.catch_reg), value);
+    vm.heap.strings.seal_tail();
+    NonZeroI32::new(handler.handler_pc.wrapping_sub(instr_pc) as i32)
+}
+
+#[inline(never)]
+fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let target = pin.reg(usize::from(payload as u8));
+    let id = target.as_object()?;
+    let atom = *pin
+        .body(vm)
+        .atoms()
+        .get(usize::from((payload >> 8) as u16))?;
+    delete_inline_cached(vm, pin, word, id, atom)
+}
+
+#[inline(never)]
+fn delete_elem_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let target = pin.reg(usize::from(payload as u8));
+    let key = pin.reg(usize::from((payload >> 8) as u8));
+    let id = target.as_object()?;
+    let text = key.as_string()?;
+    let atom = vm.heap.strings.key_atom(text)?;
+    delete_inline_cached(vm, pin, word, id, atom)
+}
+
+#[inline(always)]
+fn delete_inline_cached(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    id: ObjectId,
+    atom: Atom,
+) -> Option<NonZeroI32> {
+    if vm.global_object == Some(id) {
+        return None;
+    }
+    let g = id.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(g..)?.first_chunk::<2>()?;
+    let word0 = g0[0];
+    let shape = ShapeId(word0 as u32);
+    let elements = g0[1] as u32;
+    let word3 = g1[1];
+    let flags = word3 as u16;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind != ObjectKind::Ordinary as u8
+        || elements != 0
+        || flags & (FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED) != 0
+        || !shape.is_dynamic()
+    {
+        return None;
+    }
+    let entry = vm.name_lists.find_delete(shape, atom)?;
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    if entry.last >= inline_cap {
+        return None;
+    }
+    if flags & FLAG_CLEAN != 0 {
+        vm.heap.record_write(id);
+    }
+    let cell_granules = 2 + usize::from(inline_cap).div_ceil(2);
+    let cell = vm.heap.cells.get_mut(g..g + cell_granules)?;
+    cell[0][0] = (word0 & !0xFFFF_FFFF) | u64::from(entry.next.0);
+    for s in usize::from(entry.offset)..usize::from(entry.last) {
+        let next_s = s + 1;
+        cell[2 + (s >> 1)][s & 1] = cell[2 + (next_s >> 1)][next_s & 1];
+    }
+    let last = usize::from(entry.last);
+    cell[2 + (last >> 1)][last & 1] = Value::UNDEFINED.to_bits();
+    pin.set_reg(usize::from(decode_bx(word) as u8), Value::TRUE);
+    Some(STEP_TWO)
+}
+#[inline(never)]
+fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bool {
+    let bx = decode_bx(word);
+    let dst_reg = usize::from(bx as u8);
+    let mode = (bx >> 8) as u8;
+    let source = pin.reg(usize::from(payload as u8));
+    if mode != 0 {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let _ = (dst_reg, source);
+            return false;
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let Some(class) = crate::heap::SlabClass::from_u8(mode - 1) else {
+                return false;
+            };
+            let result = crate::vm::property::spread::alloc_spread_plain_fast(vm, class, source);
+            if result.is_empty() {
+                return false;
+            }
+            pin.set_reg(dst_reg, result);
+            return true;
+        }
+    }
+    let dest = pin.reg(dst_reg);
+    let Some(dest_id) = dest.as_object() else {
+        return false;
+    };
+    if source.is_nullish() {
+        return true;
+    }
+    let Some(src_id) = source.as_object() else {
+        return !source.is_string();
+    };
+    let excl_reg = (payload >> 8) as u8;
+    if excl_reg != 0 {
+        let Some(excl_id) = pin.reg(usize::from(excl_reg)).as_object() else {
+            return false;
+        };
+        return crate::vm::property::spread::copy_plain_excluding(
+            vm,
+            dest_id,
+            src_id,
+            Some(excl_id),
+        );
+    }
+    crate::vm::property::spread::copy_plain_fast(vm, dest_id, src_id)
+}
+
+// Defines a string-keyed own data property inline when the shape transition already exists.
+// Existing properties, missing transitions, overflow slots and exotic targets fall back.
+#[inline(never)]
+fn define_computed_prop_in_loop(vm: &mut Vm, pin: Pin, payload: u32) -> bool {
+    if (payload >> 24) as u8 != 0 {
+        return false;
+    }
+    let Some(id) = pin.reg(usize::from(payload as u8)).as_object() else {
+        return false;
+    };
+    let Some(key_id) = pin.reg(usize::from((payload >> 8) as u8)).as_string() else {
+        return false;
+    };
+    let Some((w0, _, w3)) = vm.heap.array_header_words(id) else {
+        return false;
+    };
+    let plain = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Ordinary.as_u8()) << 16);
+    let mask = u64::from(!FLAG_CLEAN) | (0xFF << 16);
+    if (w3 & mask) != plain {
+        return false;
+    }
+    let shape = ShapeId(w0 as u32);
+    if shape != ShapeId::EMPTY && !shape.is_dynamic() {
+        return false;
+    }
+    let atom = crate::vm::string_key::string_to_atom(vm, key_id);
+    let Some(next) = vm
+        .heap
+        .shapes
+        .find_transition(shape, atom, PropertyFlags::DEFAULT)
+    else {
+        return false;
+    };
+    let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
+        return false;
+    };
+    let cap = ((w3 >> 24) & 0xFF) as u16;
+    if offset >= cap {
+        return false;
+    }
+    let value = pin.reg(usize::from((payload >> 16) as u8));
+    vm.heap.set_shape(id, next);
+    vm.heap.set_inline_value(id, offset as u8, value);
+    true
+}
+
+fn reg_at(vm: &Vm, index: usize) -> Value {
+    vm.regs.get(index).copied().unwrap_or(Value::UNDEFINED)
+}
+
+#[inline(never)]
+fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {
+    let bx = decode_bx(word);
+    let dst = bx as u8;
+    let mode = (bx >> 8) as u8;
+    let (source, flags_bits) = {
+        let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
+            return false;
+        };
+        let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+            return false;
+        };
+        let Some(source) = body
+            .consts
+            .get((payload & 0xFFFF) as usize)
+            .and_then(|value| value.as_string())
+        else {
+            return false;
+        };
+        (source, (payload >> 16) as u16)
+    };
+    let dst_index = base + usize::from(dst);
+    if mode == 0 {
+        let id = crate::builtins::regexp_cache::alloc_regexp(
+            vm,
+            source,
+            flags_bits,
+            CompiledHandle::default(),
+            vm.intrinsics.regexp_proto,
+        );
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = Value::from_object(id);
+        }
+        return true;
+    }
+    if mode == REGEXP_REPLACE_LIT {
+        let callee = reg_at(vm, base + usize::from(dst));
+        let recv = reg_at(vm, base + usize::from(dst) + 1);
+        let repl = reg_at(vm, base + usize::from(dst) + 3);
+        let (Some(input), Some(template)) = (recv.as_string(), repl.as_string()) else {
+            return false;
+        };
+        if !crate::vm::call::is_string_replace(vm, callee) {
+            return false;
+        }
+        let result = crate::builtins::regexp::replace_literal_direct(
+            vm, source, flags_bits, input, template,
+        );
+        if result.is_empty() {
+            return false;
+        }
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = result;
+        }
+        return true;
+    }
+    if mode == REGEXP_TEST_LIT {
+        let arg = reg_at(vm, base + usize::from(dst) + 2);
+        let Some(input) = arg.as_string() else {
+            return false;
+        };
+        let result = crate::builtins::regexp::test_literal_direct(vm, source, flags_bits, input);
+        if result.is_empty() {
+            return false;
+        }
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = result;
+        }
+        return true;
+    }
+    false
+}
+
+fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
+    let bx = decode_bx(word);
+    let mode = (bx >> 8) as u8;
+    if mode == 0 {
+        return false;
+    }
+    let Some(frame) = vm.frames.last().copied() else {
+        return false;
+    };
+    let slot = frame.reg_base() as usize + usize::from(bx as u8);
+    if mode == REST_LENGTH_ONLY {
+        let len = frame.argc().saturating_sub(payload as u16) as i32;
+        if let Some(reg) = vm.regs.get_mut(slot) {
+            *reg = Value::from_i32(len);
+        }
+        return true;
+    }
+    if mode == REST_MATERIALIZE {
+        return vm.regs.get(slot).is_some_and(|v| !v.is_undefined());
+    }
+    if frame.argc() <= u16::from(mode) {
+        if let Some(reg) = vm.regs.get_mut(slot) {
+            *reg = Value::UNDEFINED;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bit_not_fast_and_fallback_values() {
+        let source = r#"
+            function bnot(v) { return ~v; }
+            var vals = [
+                0, -1, 42, -2147483648, -0, 1.5, -1.9, NaN, Infinity, -Infinity,
+                2147483648, 4294967296, "42", "", "abc", true, false, null, undefined,
+                { valueOf() { return 7; } }
+            ];
+            var r1 = vals.map(bnot).join(",");
+            var r2 = [
+                ~0n, ~1n, ~(-1n), ~123456789012345678901234567890n,
+                bnot({ valueOf() { return 5n; } })
+            ].map(String).join(",");
+            var symErr = "";
+            try { bnot(Symbol("s")); } catch (e) { symErr = e.name; }
+            var throwErr = "";
+            try { bnot({ valueOf() { throw new RangeError("boom"); } }); }
+            catch (e) { throwErr = e.name + ":" + e.message; }
+            [r1, r2, symErr, throwErr].join("|")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("bit_not"),
+            "-1,0,-43,2147483647,-1,-2,0,-1,-1,-1,2147483647,-1,-43,-1,-1,-2,-1,-1,-1,-8\
+             |-1,-2,0,-123456789012345678901234567891,-6|TypeError|RangeError:boom"
+        );
+    }
+
+    #[test]
+    fn new_regexp_in_loop_and_non_global_last_index() {
+        let source = r#"(() => {
+            let prev = null;
+            const seen = [];
+            for (let i = 0; i < 3; i++) {
+                const r = /a/g;
+                seen.push(r.lastIndex);
+                r.lastIndex = i + 5;
+                if (i > 0) seen.push(r === prev);
+                prev = r;
+            }
+            const flags = [/a/, /a/d, /a/g, /a/i, /a/m, /a/s, /a/u, /a/v, /a/y, /a/dgimsuy]
+                .map((r) => r.flags)
+                .join(",");
+            let badFlag = "";
+            try { new RegExp("a", "x"); } catch (e) { badFlag = e.name; }
+            const emptyFlags = new RegExp("a", "").flags;
+            const ng = /^[a-z]+\d$/;
+            const liOut = [];
+            for (const v of [NaN, Infinity, -5, 1e30, 0]) {
+                ng.lastIndex = v;
+                liOut.push(ng.test("hello5") + ":" + Object.is(ng.lastIndex, v));
+            }
+            return [seen.join(","), flags, badFlag, emptyFlags, liOut.join(",")].join(" | ");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("new_regexp_in_loop"),
+            "0,0,false,0,false | ,d,g,i,m,s,u,v,y,dgimsuy | SyntaxError |  | \
+             true:true,true:true,true:true,true:true,true:true"
+        );
+    }
+
+    #[test]
+    fn throw_in_loop_and_fallbacks() {
+        let source = r#"(() => {
+            const out = [];
+            for (const v of [1, "a", true, null, NaN]) {
+                try { throw v; } catch (e) { out.push(Object.is(e, v)); }
+            }
+            try { throw undefined; } catch (e) { out.push(e === undefined); }
+            let sum = 0;
+            for (let i = 0; i < 10; i++) { try { throw i; } catch (e) { sum += e; } }
+            out.push(sum);
+            const fin = [];
+            try { try { throw 7; } finally { fin.push("f1"); } } catch (e) { fin.push(e); }
+            try { try { throw 1; } finally { throw 2; } } catch (e) { fin.push(e); }
+            try { try { throw 3; } catch (e) { throw e + 10; } } catch (e) { fin.push(e); }
+            const cross = () => { throw "out"; };
+            try { cross(); } catch (e) { fin.push(e); }
+            let known = "";
+            try { const c = 1; c = 2; } catch (e) { known += e.name; }
+            try { (() => { let x = y; let y = 1; return x; })(); }
+            catch (e) { known += ":" + e.name; }
+            const sentinel = { tag: 1 };
+            try { String({ toString() { throw sentinel; } }); } catch (e) {}
+            try { throw 42; } catch (e) {}
+            let after = "";
+            try { Object.keys(null); } catch (e) { after = e.name + ":" + (e !== sentinel); }
+            return [out.join(","), fin.join(","), known, after].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("throw_in_loop"),
+            "true,true,true,true,true,true,45|f1,7,2,13,out|TypeError:ReferenceError|TypeError:true"
+        );
+    }
+
+    #[test]
+    fn delete_prop_in_loop_and_fallbacks() {
+        let source = r#"(() => {
+            let firstSum = 0, midSum = 0, lastSum = 0, onlyOk = true, missOk = true;
+            for (let i = 0; i < 6; i++) {
+                const o1 = { a: 1, b: 2 + i };
+                const d1 = delete o1.a;
+                firstSum += (d1 ? o1.b : -1) + (Object.keys(o1).join("") === "b" ? 0 : 1000);
+                const o2 = { a: 1, b: 2, c: 3, d: 4 };
+                const d2 = delete o2.b;
+                midSum += (d2 ? o2.a + o2.c + o2.d : -1)
+                    + (Object.keys(o2).join("") === "acd" ? 0 : 1000);
+                const o3 = { a: 5, b: 6 };
+                const d3 = delete o3.b;
+                lastSum += (d3 ? o3.a : -1) + (Object.keys(o3).join("") === "a" ? 0 : 1000);
+                const o4 = { a: 9 };
+                onlyOk = onlyOk && delete o4.a && !("a" in o4) && Object.keys(o4).length === 0;
+                const o5 = { a: 1, b: 2 };
+                missOk = missOk && delete o5.z && o5.a === 1 && o5.b === 2;
+            }
+            const big = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9 };
+            const bigRes = delete big.p0 && delete big.p9 && big.p1 === 1 && big.p8 === 8
+                && !("p0" in big);
+            const withElem = { a: 1, b: 2 };
+            withElem[0] = 99;
+            const elemRes = delete withElem.a && withElem.b === 2 && withElem[0] === 99;
+            const proto = { a: 10, b: 20 };
+            const child = Object.create(proto);
+            const readChild = (x) => x.a;
+            const beforeProto = readChild(child) + readChild(child);
+            delete proto.a;
+            const afterProto = readChild(child);
+            const nc = {};
+            Object.defineProperty(nc, "a", { value: 7, configurable: false, writable: true });
+            const sloppyNc = delete nc.a;
+            let strictNc = "";
+            try { (function() { "use strict"; delete nc.a; })(); } catch (e) { strictNc = e.name; }
+            const roProto = {};
+            Object.defineProperty(roProto, "a", { value: 3, writable: false, configurable: true });
+            const roChild = Object.create(roProto);
+            const roBefore = roChild.a;
+            const roDel = delete roProto.a;
+            const roAfter = roChild.a;
+            const acc = { get a() { return 5; }, b: 2 };
+            const accDel = delete acc.a && !("a" in acc) && acc.b === 2;
+            const sealed = Object.seal({ a: 1, b: 2 });
+            const frozen = Object.freeze({ a: 1, b: 2 });
+            const sf = [delete sealed.a, delete frozen.a, sealed.a, frozen.a].join(",");
+            globalThis.delGlob = 123;
+            const gDel = delete globalThis.delGlob && typeof delGlob === "undefined";
+            return [
+                firstSum, midSum, lastSum, onlyOk, missOk, bigRes, elemRes,
+                beforeProto + ":" + afterProto, sloppyNc + ":" + strictNc + ":" + nc.a,
+                roBefore + ":" + roDel + ":" + roAfter, accDel, sf, gDel
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("delete_prop_in_loop"),
+            "27|48|30|true|true|true|true|20:undefined|false:TypeError:7|3:true:undefined\
+             |true|false,false,1,1|true"
+        );
+    }
+
+    #[test]
+    fn delete_prop_in_loop_marks_old_object_before_young_gc() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var oldObj = { a: 1, b: { tag: 9 } };
+                 function dropA(o) { return delete o.a; }
+                 dropA({ a: 1, b: 2 });",
+            )
+            .expect("setup");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let result = engine
+            .eval_script(
+                "String(dropA(oldObj)) + ':' + String('a' in oldObj) + ':' + String(oldObj.b.tag)",
+            )
+            .expect("delete old");
+        assert_eq!(result, "true:false:9");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let after_gc = engine
+            .eval_script("String(oldObj.b.tag)")
+            .expect("after gc");
+        assert_eq!(after_gc, "9");
+    }
+
+    #[test]
+    fn new_array_in_loop_fast_and_fallback_paths() {
+        let source = r#"(() => {
+            const x = 7, a = 1, b = 2, c = 3, d = 4;
+            const s = "hi", o = { k: 9 }, u = undefined, nz = -0;
+            const e0 = [];
+            e0.push(5);
+            const i1 = [x];
+            const v1s = [s];
+            const v1o = [o];
+            const v1u = [u];
+            const v1nz = [nz];
+            const h1 = [,];
+            const i2 = [a, b];
+            const m2s = [a, "x"];
+            const m2nz = [a, nz];
+            const m2f = [a, 1.5];
+            const h2 = [, a];
+            const i3 = [a, b, c];
+            i3[1] = 99;
+            i3.push(40);
+            const m3s = [a, b, "z"];
+            const m3nz = [a, nz, c];
+            const h3 = [a, , c];
+            const i4 = [a, b, c, d];
+            const wrap = ((...args) => args.join(","))(x, ...[a, b]);
+            return [
+                Array.isArray(e0) + ":" + e0.join(","),
+                i1.length + ":" + i1[0],
+                v1s[0] + ":" + v1o[0].k + ":" + (v1u[0] === undefined) + ":"
+                + Object.is(v1nz[0], -0),
+                (0 in h1) + ":" + h1.length,
+                i2.join(",") + ":" + m2s.join(",") + ":" + Object.is(m2nz[1], -0) + ":" + m2f[1],
+                (0 in h2) + ":" + h2[1],
+                i3.join(",") + ":" + m3s.join(",") + ":" + Object.is(m3nz[1], -0) + ":" + (1 in h3),
+                i4.join(","),
+                wrap
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("new_array_in_loop"),
+            "true:5|1:7|hi:9:true:true|false:1|1,2:1,x:true:1.5|false:1|1,99,3,40:1,2,z:true:false\
+             |1,2,3,4|7,1,2"
+        );
+    }
+
+    #[test]
+    fn new_array_in_loop_reuses_slots_across_gc_and_has_values() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var keepVals = [];
+                 for (var i = 0; i < 64; i++) {
+                     var tmp = [{ v: i }];
+                     if (i === 0) keepVals.push(tmp);
+                 }",
+            )
+            .expect("inline value burst");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine
+            .eval_script(
+                "var keepInts = [];
+                 for (var i = 0; i < 64; i++) {
+                     var arr = [i, i + 1, i + 2];
+                     if (i === 63) keepInts.push(arr);
+                 }",
+            )
+            .expect("inline i32 reuse");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine
+            .eval_script(
+                "var keepReused = [];
+                 for (var i = 0; i < 64; i++) {
+                     var box = { v: i + 100 };
+                     keepReused.push([box]);
+                 }",
+            )
+            .expect("inline value reuse");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let result = engine
+            .eval_script(
+                "keepVals[0][0].v + ':' + keepInts[0].join(',') + ':' \
+                 + keepReused[0][0].v + ':' + keepReused[63][0].v",
+            )
+            .expect("after gc");
+        assert_eq!(result, "0:63,64,65:100:163");
+        assert_eq!(engine.realm_mut().vm.heap.miscounted(), []);
+    }
+
+    #[test]
+    fn super_prop_in_loop_fast_path_invalidation_and_bailouts() {
+        let source = r#"
+            class Base {
+                constructor(id) { this.id = id; }
+                add(x) { return this.id + x; }
+                static make() { return 10; }
+            }
+            Base.prototype.val = 10;
+            class Sub extends Base {
+                add(x) { return super.add(x) * 2; }
+                getVal() { return super.val; }
+                getMissing() { return super.missing; }
+                getArrow() { return (() => super.val)(); }
+                static make() { return super.make() + 1; }
+            }
+            const s = new Sub(3);
+            const out = [];
+            let sum = 0;
+            for (let i = 0; i < 4; i++) sum += s.add(i);
+            out.push(sum, s.getVal(), s.getMissing(), s.getArrow(), Sub.make());
+            Base.prototype.missing = 42;
+            Base.prototype.val = 20;
+            out.push(s.getVal(), s.getMissing());
+            delete Base.prototype.val;
+            out.push(String(s.getVal()));
+            Object.defineProperty(Base.prototype, "val", {
+                get() { return this.id * 10; },
+                configurable: true,
+            });
+            out.push(s.getVal());
+            const log = [];
+            const px = new Proxy({ val: 77 }, {
+                get(t, k, r) { log.push(String(k) + ":" + (r === s)); return t[k]; },
+            });
+            Object.setPrototypeOf(Sub.prototype, px);
+            out.push(s.getVal(), log.join(","));
+            Object.setPrototypeOf(Sub.prototype, null);
+            try { s.getVal(); out.push("no"); } catch (e) { out.push(e.name); }
+            out.join("|")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("super_prop"),
+            "36|10||10|11|20|42|undefined|30|77|val:true|TypeError"
+        );
+    }
+
+    #[test]
+    fn get_new_target_fast_path_covers_all_call_forms() {
+        let source = r#"(() => {
+            function Plain() { return new.target; }
+            class Base {
+                constructor() {
+                    this.nt = new.target;
+                    this.arrow = (() => new.target)();
+                }
+            }
+            class Sub extends Base {
+                constructor() {
+                    super();
+                    this.subNt = new.target;
+                }
+            }
+            function Other() {}
+            const BoundBase = Base.bind(null);
+            const BoundPlain = Plain.bind(null);
+            const p = new Plain();
+            const b = new Base();
+            const s = new Sub();
+            const r = Reflect.construct(Base, [], Other);
+            const bb = new BoundBase();
+            const rb = Reflect.construct(BoundBase, [], Other);
+            const bp = new BoundPlain();
+            let loopOk = true;
+            for (let i = 0; i < 8; i++) {
+                if (new Base().nt !== Base) loopOk = false;
+            }
+            return [
+                Plain() === undefined,
+                Plain.call({}) === undefined,
+                p === Plain,
+                b.nt === Base,
+                b.arrow === Base,
+                s.nt === Sub,
+                s.arrow === Sub,
+                s.subNt === Sub,
+                r.nt === Other,
+                r.arrow === Other,
+                Object.getPrototypeOf(r) === Other.prototype,
+                bb.nt === Base,
+                rb.nt === Other,
+                bp === Plain,
+                BoundPlain() === undefined,
+                loopOk,
+            ].join(",");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("get_new_target"),
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+}
