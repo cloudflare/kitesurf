@@ -69,6 +69,36 @@ fn typed_array_and_data_view_shortcuts_avoid_builtin_calls() {
 }
 
 #[test]
+fn typed_array_from_array_ctor_avoids_builtin_calls() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var f32 = new Float32Array(16);
+        function run(n) {
+            var sum = 0;
+            for (var i = 0; i < n; i++) {
+                var a = new Float64Array([1, 2, 3, 4]);
+                var b = new Uint8Array(64);
+                var c = new Float32Array(16);
+                var d = new Int32Array([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]);
+                f32.fill(1.5, 1, 4);
+                sum += a[0] + a[1] + a[2] + a[3] + b[0] + b[63] + c[0] + c[15]
+                    + d[0] + d[16] + f32[1] + f32[3];
+            }
+            return sum;
+        }
+        run(2);
+    "#;
+    engine.eval_script(setup).expect("setup");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("run(8)").expect("run"), "248");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    } else {
+        assert_eq!(engine.eval_script("run(4)").expect("run"), "124");
+    }
+}
+
+#[test]
 fn typed_array_set_preserves_overlap() {
     let mut engine = Engine::new().expect("engine");
     engine

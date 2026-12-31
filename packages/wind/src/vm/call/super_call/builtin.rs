@@ -9,6 +9,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::builtins::typed_array::construct::{NumericArrayBytes, encode_plain_numeric_array};
+use crate::builtins::typed_array::view::alloc_inline_typed;
 use crate::compiler::bytecode::Entry;
 use crate::error::JsError;
 use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjHeader, ObjectKind};
@@ -110,24 +112,67 @@ pub(super) fn construct_typed_array_fast(
     };
     let caller_base = caller.reg_base() as usize;
     let slot = caller_base + usize::from(a);
-    let len = if argc == 0 {
-        0u32
+    let Some(kind) = crate::builtins::typed_array_ops::TypedArrayKind::from_code(code) else {
+        return PackedResume::NONE;
+    };
+    let Some(proto) = vm.intrinsics.typed_array_protos[usize::from(code)] else {
+        return PackedResume::NONE;
+    };
+    let arg0 = if argc == 0 {
+        None
     } else {
         let Some(&arg0) = vm.regs.get(slot + 1) else {
             return PackedResume::NONE;
         };
-        if arg0.is_undefined() {
-            0u32
-        } else if let Some(n) = arg0.as_i32()
-            && n >= 0
-        {
-            n as u32
-        } else {
-            return PackedResume::NONE;
-        }
+        Some(arg0)
     };
-    let Some(kind) = crate::builtins::typed_array_ops::TypedArrayKind::from_code(code) else {
-        return PackedResume::NONE;
+    if argc == 1
+        && let Some(arg0) = arg0
+        && let Some(src_id) = arg0.as_object()
+        && code <= crate::realm::TYPED_FLOAT64
+    {
+        let encoded = match encode_plain_numeric_array(vm, src_id, kind) {
+            Some(Ok(encoded)) => encoded,
+            Some(Err(_)) | None => return PackedResume::NONE,
+        };
+        match encoded {
+            NumericArrayBytes::Inline {
+                len,
+                byte_len,
+                words,
+            } => {
+                let view = alloc_inline_typed(vm, proto, code, len, byte_len, Some(&words));
+                store_reg(vm, slot, Value::from_object(view));
+                return PackedResume::same_frame(vm, caller_base, resume_pc);
+            }
+            NumericArrayBytes::Heap { len, bytes } => {
+                let buffer = crate::heap::ArrayBufferData::new(bytes);
+                let buf_raw = vm.heap.array_buffers.alloc_raw(buffer);
+                if vm.heap.array_buffers.has_grown() {
+                    vm.heap.ask_for_look();
+                }
+                let byte_len = len * kind.elem_size();
+                return finish_typed_array_fast(
+                    vm,
+                    slot,
+                    caller_base,
+                    resume_pc,
+                    proto,
+                    code,
+                    len,
+                    byte_len,
+                    buf_raw,
+                );
+            }
+        }
+    }
+    let len = match arg0 {
+        None => 0u32,
+        Some(arg0) if arg0.is_undefined() => 0u32,
+        Some(arg0) => match arg0.as_i32() {
+            Some(n) if n >= 0 => n as u32,
+            _ => return PackedResume::NONE,
+        },
     };
     let Some(byte_len) = len.checked_mul(kind.elem_size()) else {
         return PackedResume::NONE;
@@ -135,9 +180,11 @@ pub(super) fn construct_typed_array_fast(
     if byte_len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
         return PackedResume::NONE;
     }
-    let Some(proto) = vm.intrinsics.typed_array_protos[usize::from(code)] else {
-        return PackedResume::NONE;
-    };
+    if code <= crate::realm::TYPED_FLOAT64 && byte_len <= crate::heap::INLINE_TYPED_MAX_BYTES {
+        let view = alloc_inline_typed(vm, proto, code, len, byte_len, None);
+        store_reg(vm, slot, Value::from_object(view));
+        return PackedResume::same_frame(vm, caller_base, resume_pc);
+    }
     let buffer = if (byte_len as usize) >= crate::heap::data::LAZY_BUFFER_MIN {
         if !vm.heap.array_buffers.can_add_lazy(u64::from(byte_len)) {
             return PackedResume::NONE;
@@ -158,6 +205,32 @@ pub(super) fn construct_typed_array_fast(
     if vm.heap.array_buffers.has_grown() {
         vm.heap.ask_for_look();
     }
+    finish_typed_array_fast(
+        vm,
+        slot,
+        caller_base,
+        resume_pc,
+        proto,
+        code,
+        len,
+        byte_len,
+        buf_raw,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_typed_array_fast(
+    vm: &mut Vm,
+    slot: usize,
+    caller_base: usize,
+    resume_pc: u32,
+    proto: ObjectId,
+    code: u8,
+    len: u32,
+    byte_len: u32,
+    buf_raw: u32,
+) -> PackedResume {
     let ab_proto = vm.intrinsics.array_buffer_proto;
     let buf = alloc_class0_payload(
         vm,

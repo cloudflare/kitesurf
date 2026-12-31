@@ -12,12 +12,13 @@ use smallvec::SmallVec;
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
 use super::bytes::{alloc_ta_from_bytes, copy_view_as, load_element, store_bytes, store_element};
+use super::construct::{NumericArrayBytes, encode_plain_numeric_array};
 use super::view::{
-    ResolvedView, TAG_TA, alloc_ta_filled, alloc_view_flags, buffer_is_immutable, buffer_meta,
-    buffer_mut, buffer_ref, copy_view_bytes, element_to_value, external_buffer_handle, from_end,
-    invalid_ta_length, norm_rel, re, read_values, reserved_vec, resolve_ta, species_constructor,
-    sync_external_buffer, sync_view_buffer, ta_checked, ta_checked_write, te, to_length, to_trunc,
-    typed_array_proto_for_kind, value_to_element,
+    ResolvedView, TAG_TA, alloc_inline_typed, alloc_ta_filled, alloc_view_flags,
+    buffer_is_immutable, buffer_meta, buffer_mut, buffer_ref, copy_view_bytes, element_to_value,
+    external_buffer_handle, from_end, invalid_ta_length, norm_rel, re, read_values, reserved_vec,
+    resolve_ta, species_constructor, sync_external_buffer, sync_view_buffer, ta_checked,
+    ta_checked_write, te, to_length, to_trunc, typed_array_proto_for_kind, value_to_element,
 };
 use super::callback_this;
 use crate::atom::Atom;
@@ -277,6 +278,36 @@ pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
     }
     if source.is_nullish() {
         return Err(te("source is null or undefined"));
+    }
+    if !has_map
+        && let (Some(ctor_id), Some(src_id)) = (this.as_object(), source.as_object())
+        && vm.heap.header(ctor_id).kind == ObjectKind::NativeFn
+        && let Some(code) = vm.heap.header(ctor_id).payload.checked_sub(TAG_TA)
+        && code <= u64::from(crate::realm::TYPED_FLOAT64)
+        && vm.intrinsics.typed_array_ctors[code as usize] == Some(ctor_id)
+        && let Some(proto) = vm.intrinsics.typed_array_protos[code as usize]
+        && let Some(kind) = Kind::from_code(code as u8)
+        && let Some(encoded) = encode_plain_numeric_array(vm, src_id, kind)
+    {
+        match encoded? {
+            NumericArrayBytes::Inline {
+                len,
+                byte_len,
+                words,
+            } => {
+                return Ok(Value::from_object(alloc_inline_typed(
+                    vm,
+                    proto,
+                    code as u8,
+                    len,
+                    byte_len,
+                    Some(&words),
+                )));
+            }
+            NumericArrayBytes::Heap { bytes, .. } => {
+                return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
+            }
+        }
     }
     let this_arg = callback_this(vm, mapper, arg(args, 2));
     with_roots(vm, |vm| {

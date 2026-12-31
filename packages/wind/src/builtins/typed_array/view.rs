@@ -21,7 +21,9 @@ use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, Type
 pub(super) use crate::builtins::typed_array_ops::{range_error as re, type_error as te};
 use crate::builtins::{R, alloc_proto, arg, to_bool, to_num, with_roots};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
+use crate::heap::{
+    ArrayBufferData, FLAG_INLINE_TYPED, ObjHeader, ObjectKind, SlabClass, TypedArrayData,
+};
 use crate::host::HostHooks;
 use crate::platform::math;
 use crate::shape::DictObject;
@@ -286,6 +288,73 @@ pub(super) fn alloc_view_flags(
     super::external::register_buffer_view(vm, buf, view);
     view
 }
+pub(crate) fn alloc_inline_typed(
+    vm: &mut Vm,
+    proto: ObjectId,
+    code: u8,
+    len: u32,
+    byte_len: u32,
+    words: Option<&[u64; 8]>,
+) -> ObjectId {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap
+            .alloc_inline_typed_fast(proto, code, len, byte_len, words)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let class = SlabClass::from_u8(byte_len.div_ceil(16) as u8).unwrap_or(SlabClass::Class4);
+        let mut header = ObjHeader::new(ObjectKind::TypedArray);
+        header.proto = Some(proto);
+        header.flags = crate::heap::FLAG_EXTENSIBLE | FLAG_INLINE_TYPED;
+        header.aux_u32 = len | (u32::from(code) << 8);
+        let id = vm.rooted_alloc_object(class, header);
+        vm.heap.finish_inline_typed_cell(id, byte_len, words);
+        id
+    }
+}
+
+pub(crate) fn materialize_inline_typed(vm: &mut Vm, id: ObjectId) -> R<()> {
+    let Some((code, len)) = vm.heap.inline_typed_meta(id) else {
+        return Ok(());
+    };
+    let kind = Kind::from_code(code).ok_or_else(|| te("TypedArray method receiver is invalid"))?;
+    let byte_len = len
+        .checked_mul(kind.elem_size())
+        .ok_or_else(|| re("byte length is out of bounds"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_len as usize)
+        .map_err(|_| re("ArrayBuffer allocation failed"))?;
+    bytes.resize(byte_len as usize, 0);
+    vm.heap.inline_typed_read_bytes(id, &mut bytes);
+    with_roots(vm, |vm| {
+        vm.root_temp(Value::from_object(id));
+        let ab_proto = vm.intrinsics.array_buffer_proto;
+        let buf = alloc_buffer_parts(vm, bytes, byte_len, false, false, false, ab_proto);
+        vm.root_temp(Value::from_object(buf));
+        let data = vm.heap.header(buf).payload as u32;
+        let view_raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
+            buffer: Some(buf),
+            byte_offset: 0,
+            length: len,
+            kind: code,
+            data,
+        });
+        let mut header = vm.heap.header(id);
+        header.flags &= !FLAG_INLINE_TYPED;
+        header.aux_u32 = len;
+        header.payload = pack_typed_payload(vm, buf, view_raw, 0, len, code);
+        vm.heap.set_header(id, &header);
+        super::external::register_buffer_view(vm, buf, id);
+        Ok(())
+    })
+}
+
+pub fn ensure_view_buffer(vm: &mut Vm, id: ObjectId) -> bool {
+    materialize_inline_typed(vm, id).is_ok()
+}
+
 /// Allocates a length-tracking TypedArray view over a resizable buffer.
 #[cfg(test)]
 pub(super) fn alloc_view_tracked(
@@ -350,7 +419,7 @@ fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>, u16
     raw_view(vm, this).ok_or_else(|| te("TypedArray method receiver is invalid"))
 }
 /// Resolves a TypedArray receiver for prototype methods.
-pub(crate) fn resolve_ta(vm: &Vm, this: Value) -> R<ResolvedView> {
+fn resolve_ta_borrowed(vm: &Vm, this: Value) -> R<ResolvedView> {
     let bad = || te("TypedArray method receiver is invalid");
     let (view, proto, flags) = typed_parts(vm, this)?;
     let kind = Kind::from_code(view.kind).ok_or_else(bad)?;
@@ -363,6 +432,15 @@ pub(crate) fn resolve_ta(vm: &Vm, this: Value) -> R<ResolvedView> {
         oob: flags & VIEW_OOB != 0,
         tracking: flags & VIEW_TRACKING != 0,
     })
+}
+
+pub(crate) fn resolve_ta(vm: &mut Vm, this: Value) -> R<ResolvedView> {
+    if let Some(id) = this.as_object()
+        && vm.heap.is_inline_typed(id)
+    {
+        materialize_inline_typed(vm, id)?;
+    }
+    resolve_ta_borrowed(vm, this)
 }
 pub(super) fn super_proto_for(vm: &Vm, this: Value, base_proto: ObjectId) -> Option<ObjectId> {
     let id = this.as_object()?;
@@ -754,7 +832,7 @@ pub(super) fn install_data_view(
     proto
 }
 
-pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
+pub(super) fn ta_checked(vm: &mut Vm, this: Value) -> R<ResolvedView> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     if data.is_detached() {
@@ -769,7 +847,7 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
     Ok(parts)
 }
 
-pub(super) fn ta_checked_write(vm: &Vm, this: Value) -> R<ResolvedView> {
+pub(super) fn ta_checked_write(vm: &mut Vm, this: Value) -> R<ResolvedView> {
     let parts = ta_checked(vm, this)?;
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
@@ -785,6 +863,9 @@ pub(crate) fn iteration_length(vm: &Vm, value: Value) -> R<Option<u64>> {
     if vm.heap.kind_of(id) != ObjectKind::TypedArray {
         return Ok(None);
     }
+    if let Some((_, len)) = vm.heap.inline_typed_meta(id) {
+        return Ok(Some(u64::from(len)));
+    }
     let header = vm.heap.header(id);
     let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32) else {
         return Ok(None);
@@ -792,7 +873,18 @@ pub(crate) fn iteration_length(vm: &Vm, value: Value) -> R<Option<u64>> {
     if view.kind == VIEW_KIND {
         return Ok(None);
     }
-    Ok(Some(u64::from(ta_checked(vm, value)?.view.length)))
+    let parts = resolve_ta_borrowed(vm, value)?;
+    let data = buffer_ref(vm, parts.buf)?;
+    if data.is_detached() {
+        return Err(te("detached ArrayBuffer"));
+    }
+    if parts.oob {
+        return Err(te("TypedArray view is out of bounds"));
+    }
+    if external_buffer_handle(vm, parts.buf).is_none() {
+        ops::view_byte_length(parts.kind, &parts.view, data.len())?;
+    }
+    Ok(Some(u64::from(parts.view.length)))
 }
 
 pub(super) fn ta_buffer(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
@@ -807,6 +899,16 @@ pub(super) fn ta_field_getter(
     _: &[Value],
     magic: u16,
 ) -> R<Value> {
+    if let Some(id) = this.as_object()
+        && let Some((code, len)) = vm.heap.inline_typed_meta(id)
+    {
+        let value = match magic {
+            0 => len,
+            1 => Kind::from_code(code).map_or(0, |kind| len.saturating_mul(kind.elem_size())),
+            _ => 0,
+        };
+        return Ok(Value::from_number(f64::from(value)));
+    }
     let parts = resolve_ta(vm, this)?;
     sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;

@@ -74,6 +74,9 @@ fn dispose_complex<V>(
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
 /// can let go of. This comes before `free_slots`, because the slot of a view names its buffer.
 fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
+    if header.kind == ObjectKind::TypedArray && header.flags & crate::heap::FLAG_INLINE_TYPED != 0 {
+        return None;
+    }
     if !heap.external.has_host_objects() {
         return None;
     }

@@ -917,6 +917,9 @@ pub(crate) fn wind_binary_to_v8(
     if kind == ObjectKind::ArrayBuffer {
         return wind_buffer_info_to_v8(vm, host, shared, &intrinsics, id);
     }
+    if !wind_buffer::ensure_view_buffer(vm, id) {
+        return None;
+    }
     let parts = wind_buffer::view_parts(vm, id)?;
     let tracking = wind_buffer::view_tracking(vm, id);
     let buffer_js = wind_binary_to_v8(vm, host, shared, parts.buffer, ObjectKind::ArrayBuffer)?;

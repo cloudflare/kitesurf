@@ -160,6 +160,9 @@ pub(crate) fn typed_numeric_index_valid(
     let Some(view) = typed_view(vm, id) else {
         return false;
     };
+    if vm.heap.is_inline_typed(id) {
+        return index < f64::from(view.length);
+    }
     if view.kind == crate::realm::TYPED_DATA_VIEW {
         return false;
     }
@@ -509,6 +512,15 @@ pub fn get_element(
 }
 #[inline]
 pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
+    if let Some((code, len)) = vm.heap.inline_typed_meta(id) {
+        return Some(crate::heap::TypedArrayData {
+            buffer: None,
+            byte_offset: 0,
+            length: len,
+            kind: code,
+            data: 0,
+        });
+    }
     let (kind, payload) = vm.heap.kind_payload_of(id);
     if kind != ObjectKind::TypedArray {
         return None;
@@ -527,6 +539,14 @@ pub(crate) fn typed_array_get_with_host(
 ) -> Option<Value> {
     use crate::builtins::typed_array_ops::{read_element_bytes, TypedElement};
     let view = typed_view(vm, id)?;
+    if vm.heap.is_inline_typed(id) {
+        return if index >= view.length {
+            None
+        } else {
+            vm.heap
+                .inline_typed_read_elem(id, view.kind, view.length, index)
+        };
+    }
     if view.kind == crate::realm::TYPED_DATA_VIEW {
         return None;
     }
@@ -655,6 +675,20 @@ pub(crate) fn typed_array_set_numeric(
     let Some(view) = typed_view(vm, id) else {
         return Ok(true);
     };
+    if vm.heap.is_inline_typed(id) {
+        let size = kind.elem_size() as usize;
+        let mut bytes = [0u8; 8];
+        if !crate::builtins::typed_array_ops::write_element_bytes(
+            view.kind,
+            element,
+            &mut bytes[..size],
+        ) {
+            return Ok(true);
+        }
+        vm.heap
+            .inline_typed_write_bytes(id, index as usize * size, &bytes[..size]);
+        return Ok(true);
+    }
     let Some(buffer) = view.buffer else {
         return Ok(true);
     };

@@ -24,9 +24,9 @@ use super::methods::{
     collect_iterable_values, collect_source, convert_values, is_callable, source_length,
 };
 use super::view::{
-    VIEW_TRACKING, alloc_buffer, alloc_ta_filled, alloc_view, alloc_view_flags, buffer_meta,
-    buffer_ref, buffer_state, ctor_proto, re, resolve_ta, sync_external_buffer, sync_view_buffer,
-    te, to_index, to_typed_array_length,
+    VIEW_TRACKING, alloc_buffer, alloc_inline_typed, alloc_ta_filled, alloc_view, alloc_view_flags,
+    buffer_meta, buffer_ref, buffer_state, ctor_proto, re, resolve_ta, sync_external_buffer,
+    sync_view_buffer, te, to_index, to_typed_array_length,
 };
 use super::DETACHED;
 
@@ -159,32 +159,144 @@ fn encode_i32_into(kind: Kind, items: &[i32], bytes: &mut [u8]) {
     }
 }
 
-fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<Vec<u8>>> {
+pub(crate) enum NumericArrayBytes {
+    Inline {
+        len: u32,
+        byte_len: u32,
+        words: [u64; 8],
+    },
+    Heap {
+        len: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+fn encode_inline_numeric_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    len32: u32,
+    length: Value,
+    kind: Kind,
+) -> Option<R<NumericArrayBytes>> {
+    if length.as_f64() != Some(f64::from(len32)) {
+        return None;
+    }
+    let mut values = [Value::EMPTY; 4];
+    let items = vm.heap.copy_inline_elements(id, len32, &mut values);
+    if items.len() != len32 as usize || !items.iter().all(|v| v.is_number()) {
+        return None;
+    }
+    let byte_len = len32.checked_mul(kind.elem_size())?;
+    if len32 > 0 && vm.fuel != u64::MAX {
+        let work = len32.checked_mul(crate::vm::ELEMENT_ACCESS_WORK as u32)?;
+        if !vm.try_charge_work(work) {
+            return None;
+        }
+    }
+    let mut buf = [0u8; 64];
+    encode_into(kind, items, &mut buf[..byte_len as usize], |value| {
+        value.as_number_unchecked()
+    });
+    let mut words = [0u64; 8];
+    for (i, chunk) in buf.chunks_exact(8).enumerate() {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        words[i] = u64::from_le_bytes(word);
+    }
+    Some(Ok(NumericArrayBytes::Inline {
+        len: len32,
+        byte_len,
+        words,
+    }))
+}
+
+pub(crate) fn encode_plain_numeric_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    kind: Kind,
+) -> Option<R<NumericArrayBytes>> {
     if kind.is_bigint() || vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
     }
     let header = vm.heap.header(id);
     let length = current_array_length(vm, id, header, Atom::LENGTH);
-    let Some(elem_id) = vm.heap.elements_of(id) else {
-        return (length.as_f64() == Some(0.0)).then_some(Ok(Vec::new()));
+    let Some(elem_id) = header.elements else {
+        if header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+            return encode_inline_numeric_array(vm, id, header.aux_u32, length, kind);
+        }
+        if length.as_f64() != Some(0.0) {
+            return None;
+        }
+        return Some(Ok(if kind.code() <= crate::realm::TYPED_FLOAT64 {
+            NumericArrayBytes::Inline {
+                len: 0,
+                byte_len: 0,
+                words: [0; 8],
+            }
+        } else {
+            NumericArrayBytes::Heap {
+                len: 0,
+                bytes: Vec::new(),
+            }
+        }));
     };
-    let dense = vm.heap.elements.get(elem_id)?.as_dense()?;
-    if let DenseView::Values(items) = dense
-        && !items.iter().all(|v| v.is_number())
-    {
-        return None;
-    }
-    let len = dense.len();
+    let len = {
+        let dense = vm.heap.elements.get_dense(elem_id)?;
+        if let DenseView::Values(items) = dense
+            && !items.iter().all(|v| v.is_number())
+        {
+            return None;
+        }
+        dense.len()
+    };
     if length.as_f64() != Some(len as f64) {
         return None;
     }
-    let byte_len = u32::try_from(len).ok()?.checked_mul(kind.elem_size())? as usize;
+    let len32 = u32::try_from(len).ok()?;
+    let byte_len = len32.checked_mul(kind.elem_size())?;
+    if byte_len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return Some(Err(re("ArrayBuffer allocation failed")));
+    }
+    if len32 > 0 && vm.fuel != u64::MAX {
+        let work = len32.checked_mul(crate::vm::ELEMENT_ACCESS_WORK as u32)?;
+        if !vm.try_charge_work(work) {
+            return None;
+        }
+    }
+    if kind.code() <= crate::realm::TYPED_FLOAT64 && byte_len <= crate::heap::INLINE_TYPED_MAX_BYTES
+    {
+        let mut buf = [0u8; 64];
+        let bytes = &mut buf[..byte_len as usize];
+        match vm.heap.elements.get_dense(elem_id)? {
+            DenseView::Empty => {}
+            DenseView::I32(items) => encode_i32_into(kind, items, bytes),
+            DenseView::F64(items) => encode_into(kind, items, bytes, |value| value),
+            DenseView::Values(items) => {
+                encode_into(kind, items, bytes, |value| value.as_number_unchecked());
+            }
+        }
+        let mut words = [0u64; 8];
+        for (i, chunk) in buf.chunks_exact(8).enumerate() {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            words[i] = u64::from_le_bytes(word);
+        }
+        return Some(Ok(NumericArrayBytes::Inline {
+            len: len32,
+            byte_len,
+            words,
+        }));
+    }
+    let byte_len = byte_len as usize;
+    if byte_len >= 128 * 1024 {
+        vm.heap.ensure_room_below(byte_len);
+    }
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(byte_len).is_err() {
         return Some(Err(re("ArrayBuffer allocation failed")));
     }
     bytes.resize(byte_len, 0);
-    match dense {
+    match vm.heap.elements.get_dense(elem_id)? {
         DenseView::Empty => {}
         DenseView::I32(items) => encode_i32_into(kind, items, &mut bytes),
         DenseView::F64(items) => encode_into(kind, items, &mut bytes, |value| value),
@@ -192,25 +304,20 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
             encode_into(kind, items, &mut bytes, |value| value.as_number_unchecked());
         }
     }
-    Some(Ok(bytes))
+    Some(Ok(NumericArrayBytes::Heap { len: len32, bytes }))
 }
 
 fn make_from_iterable(
     vm: &mut Vm,
     host: HostRef<'_>,
     source: Value,
-    id: ObjectId,
+    _id: ObjectId,
     method: Value,
     kind: Kind,
     proto_source: ProtoSource,
 ) -> R<Value> {
     if !is_callable(vm, method) {
         return Err(te("iterator is not callable"));
-    }
-    if let Some(bytes) = plain_numeric_array_bytes(vm, id, kind) {
-        let bytes = bytes?;
-        let proto = proto_source.resolve(vm, host, kind)?;
-        return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
     }
     let values = match plain_array_values(vm, source) {
         Some(values) => values,
@@ -339,8 +446,33 @@ fn make_typed_array_with(
             if source_kind == ObjectKind::ArrayBuffer {
                 return view_from_buffer(vm, host, args, id, kind, proto_source);
             }
-            if source_kind == ObjectKind::TypedArray && resolve_ta(vm, source).is_ok() {
+            if source_kind == ObjectKind::TypedArray
+                && crate::vm::property::is_integer_indexed(vm, id)
+            {
                 return copy_typed_source(vm, host, source, id, kind, proto_source);
+            }
+            if source_kind == ObjectKind::Array
+                && let Some(encoded) = encode_plain_numeric_array(vm, id, kind)
+            {
+                let encoded = encoded?;
+                let proto = proto_source.resolve(vm, host, kind)?;
+                return match encoded {
+                    NumericArrayBytes::Inline {
+                        len,
+                        byte_len,
+                        words,
+                    } => Ok(Value::from_object(alloc_inline_typed(
+                        vm,
+                        proto,
+                        kind.code(),
+                        len,
+                        byte_len,
+                        Some(&words),
+                    ))),
+                    NumericArrayBytes::Heap { bytes, .. } => {
+                        alloc_ta_from_bytes(vm, kind, Some(proto), bytes)
+                    }
+                };
             }
             let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
             let method = get_property(vm, host, source, iter_atom)?;
@@ -363,6 +495,18 @@ fn make_typed_array_with(
             .checked_mul(kind.elem_size())
             .ok_or_else(|| re("byte length is out of bounds"))?;
         let proto = proto_source.resolve(vm, host, kind)?;
+        if kind.code() <= crate::realm::TYPED_FLOAT64
+            && byte_len <= crate::heap::INLINE_TYPED_MAX_BYTES
+        {
+            return Ok(Value::from_object(alloc_inline_typed(
+                vm,
+                proto,
+                kind.code(),
+                len,
+                byte_len,
+                None,
+            )));
+        }
         with_roots(vm, |vm| {
             vm.root_temp(Value::from_object(proto));
             let ab_proto = vm.intrinsics.array_buffer_proto;
@@ -578,6 +722,478 @@ mod tests {
     }
 
     #[test]
+    fn inline_typed_array_sizes_kinds_access_and_materialization() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let inline = |engine: &mut crate::Engine, source: &str| {
+            let value = engine.eval_value(source).expect(source);
+            let id = value.as_object().expect("object");
+            engine.realm().vm.heap.is_inline_typed(id)
+        };
+        for source in [
+            "new Uint8Array(0)",
+            "new Uint8Array(1)",
+            "new Int16Array(8)",
+            "new Float64Array([1, 2, 3, 4])",
+            "new Int32Array(12)",
+            "new Uint8Array(64)",
+            "new Float32Array(16)",
+        ] {
+            assert!(inline(&mut engine, source), "expected inline: {source}");
+        }
+        for source in [
+            "new Uint8Array(65)",
+            "new Float64Array(9)",
+            "new Float16Array(4)",
+            "new BigInt64Array(2)",
+            "new BigUint64Array(2)",
+            "new DataView(new ArrayBuffer(8))",
+        ] {
+            assert!(!inline(&mut engine, source), "expected heap: {source}");
+        }
+        let probe = engine
+            .eval_value("var inline_probe = new Float64Array([1, 2, 3, 4]); inline_probe")
+            .expect("probe")
+            .as_object()
+            .expect("object");
+        assert!(engine.realm().vm.heap.is_inline_typed(probe));
+        assert_eq!(
+            engine
+                .eval_script(
+                    "inline_probe.length + '|' + inline_probe.byteLength + '|' + inline_probe.byteOffset"
+                )
+                .expect("fields"),
+            "4|32|0"
+        );
+        assert!(engine.realm().vm.heap.is_inline_typed(probe));
+        assert_eq!(
+            engine
+                .eval_script(
+                    "var inline_buf = inline_probe.buffer; inline_probe.buffer === inline_buf"
+                )
+                .expect("buffer identity"),
+            "true"
+        );
+        assert!(!engine.realm().vm.heap.is_inline_typed(probe));
+        let fill_probe = engine
+            .eval_value(
+                "var fill_probe = new Float32Array(16); fill_probe.fill(1.5, 1, 4); fill_probe",
+            )
+            .expect("fill probe")
+            .as_object()
+            .expect("object");
+        assert!(engine.realm().vm.heap.is_inline_typed(fill_probe));
+
+        assert_eq!(
+            run(r#"(() => {
+                    const i8 = new Int8Array(4); i8[0] = 127; i8[1] = -129; i8[2] = 300;
+                    const u8 = new Uint8Array(4); u8[0] = -1; u8[1] = 300; u8[2] = 1.9;
+                    const cl = new Uint8ClampedArray(4);
+                    cl[0] = -5; cl[1] = 300; cl[2] = 1.5; cl[3] = 2.5;
+                    const i16 = new Int16Array(4); i16[0] = -1000; i16[1] = 70000;
+                    const u16 = new Uint16Array(4); u16[0] = -1; u16[1] = 70000;
+                    const i32 = new Int32Array(4); i32[0] = -100000; i32[1] = 4294967295;
+                    const u32 = new Uint32Array(4); u32[0] = -1; u32[1] = 4294967296;
+                    const f32 = new Float32Array(4); f32[0] = -0; f32[1] = NaN; f32[2] = 1.5;
+                    const f64 = new Float64Array(4); f64[0] = -0; f64[1] = NaN; f64[2] = 1.5;
+                    const all = [i8, u8, cl, i16, u16, i32, u32, f32, f64];
+                    let oob = true;
+                    for (const a of all) {
+                        const len = a.length;
+                        const before = a[len];
+                        a[len] = 123;
+                        oob = oob && before === undefined && a[len] === undefined && a.length === len;
+                    }
+                    const bufs = all.map((a) => a.buffer);
+                    return [
+                        i8[0], i8[1], i8[2], u8[0], u8[1], u8[2],
+                        cl[0], cl[1], cl[2], cl[3], i16[0], i16[1], u16[0], u16[1],
+                        i32[0], i32[1], u32[0], u32[1],
+                        Object.is(f32[0], -0), Number.isNaN(f32[1]), f32[2],
+                        Object.is(f64[0], -0), Number.isNaN(f64[1]), f64[2],
+                        oob, bufs.length,
+                    ].join('|');
+                })()"#),
+            "127|127|44|255|44|1|0|255|2|2|-1000|4464|65535|4464|-100000|-1|\
+             4294967295|0|true|true|1.5|true|true|1.5|true|9"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const u = new Uint8Array([1, 2, 3, 4]);
+                    const b = u.buffer;
+                    const same = u.buffer === b;
+                    const shared = new Uint8Array(b);
+                    shared[1] = 9;
+                    return same + '|' + u[1];
+                })()"#),
+            "true|9"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const s = new Uint8Array([1, 2, 3, 4, 5]);
+                    const sub = s.subarray(1, 3);
+                    const b = s.buffer;
+                    const same = sub.buffer === b;
+                    sub[0] = 20;
+                    const a = s[1];
+                    s[2] = 30;
+                    const c = sub[1];
+                    return [same, sub.length, a, c].join('|');
+                })()"#),
+            "true|2|20|30"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const t = new Uint8Array([1, 2, 3, 4]);
+                    const tb = t.buffer;
+                    tb.transfer();
+                    let fillErr = 'none';
+                    try { t.fill(1); } catch (e) { fillErr = e.name; }
+                    return [t.length, String(t[0]), fillErr].join('|');
+                })()"#),
+            "0|undefined|TypeError"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const ta = new Uint8Array(4);
+                    ta[0] = { valueOf() { ta.buffer.transfer(); return 9; } };
+                    return [ta.length, ta[0], ta.byteLength].join();
+                })()"#),
+            "0,,0"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const ta = new Uint8Array([1, 2, 3]);
+                    return [
+                        ta.length, ta.byteLength, ta.byteOffset,
+                        Object.prototype.toString.call(ta),
+                        ArrayBuffer.isView(ta),
+                        Reflect.ownKeys(ta).join(),
+                        Object.keys(ta).join(),
+                        JSON.stringify(ta),
+                        [...ta].join(),
+                        Array.from(ta).join(),
+                    ].join('|');
+                })()"#),
+            "3|3|0|[object Uint8Array]|true|0,1,2|0,1,2|{\"0\":1,\"1\":2,\"2\":3}|1,2,3|1,2,3"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+                    return [
+                        err(() => Object.freeze(new Uint8Array(4))),
+                        err(() => Object.seal(new Uint8Array(4))),
+                        err(() => Object.freeze(new Uint8Array(0))),
+                        err(() => Object.preventExtensions(new Uint8Array(4))),
+                    ].join('|');
+                })()"#),
+            "TypeError|TypeError|none|none"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const u8 = new Uint8Array(64); u8.fill(7);
+                    const u16 = new Uint16Array(5); u16.fill(0x1234, 1, 4);
+                    const f32 = new Float32Array(16); f32.fill(1.5, 1, 4);
+                    const f64 = new Float64Array(4); f64.fill(-2.5, 0, 3);
+                    return [
+                        u8.length, u8[0], u8[63], u8.every((v) => v === 7),
+                        u16.join(),
+                        [f32[0], f32[1], f32[3], f32[4], f32[15]].join(),
+                        f64.join(),
+                    ].join('|');
+                })()"#),
+            "64|7|7|true|0,4660,4660,4660,0|0,1.5,1.5,0,0|-2.5,-2.5,-2.5,0"
+        );
+    }
+
+    #[test]
+    fn typed_array_from_fast_path_and_fallbacks() {
+        assert_eq!(
+            run(r#"(() => {
+                    const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+                        Int32Array, Uint32Array, Float32Array, Float64Array];
+                    const fsrc = [1.5, -0, NaN, 255.6];
+                    const explicit = kinds.map((K) => K.name + ':' + K.from(fsrc).join()).join('|');
+                    const boxed = ['x']; boxed[0] = 1.5; boxed[1] = -0; boxed[2] = NaN; boxed[3] = 7;
+                    const large20 = Array.from({ length: 20 }, (_, i) => i - 7);
+                    const large65 = Array.from({ length: 65 }, (_, i) => i - 20);
+                    const sources = [[], [1, -2, 300, 0], fsrc, boxed, large20, large65];
+                    let same = true;
+                    let lengths = true;
+                    for (const K of kinds) {
+                        for (const source of sources) {
+                            const a = K.from(source);
+                            const b = new K(source);
+                            if (a.length !== b.length
+                                || !a.every((v, i) => Object.is(v, b[i])
+                                    || (Number.isNaN(v) && Number.isNaN(b[i])))) {
+                                same = false;
+                            }
+                        }
+                        lengths = lengths && K.from([]).length === 0 && K.from(large65).length === 65;
+                    }
+                    const f32 = Float32Array.from(fsrc);
+                    const f64 = Float64Array.from(fsrc);
+                    const cl = Uint8ClampedArray.from([-5, 300, 1.5, 2.5]);
+                    return [
+                        explicit, same, lengths,
+                        Object.is(f32[1], -0), Number.isNaN(f32[2]),
+                        Object.is(f64[1], -0), Number.isNaN(f64[2]),
+                        cl.join(),
+                    ].join('#');
+                })()"#),
+            "Int8Array:1,0,0,-1|Uint8Array:1,0,0,255|Uint8ClampedArray:2,0,0,255|\
+             Int16Array:1,0,0,255|Uint16Array:1,0,0,255|Int32Array:1,0,0,255|\
+             Uint32Array:1,0,0,255|Float32Array:1.5,0,NaN,255.60000610351562|\
+             Float64Array:1.5,0,NaN,255.6#true#true#true#true#true#true#0,255,2,2"
+        );
+        assert_eq!(
+            run(
+                "Float64Array.from([1, 2, 3], function(v, i) { return v * this.k + i; }, \
+                 { k: 10 }).join()"
+            ),
+            "10,21,32"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const a = [1, 2, 3];
+                    a[Symbol.iterator] = function*() { yield 10; yield 20; };
+                    return new Float64Array(a).join() + '|' + Float64Array.from(a).join();
+                })()"#),
+            "10,20|10,20"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const orig = Array.prototype[Symbol.iterator];
+                    try {
+                        Array.prototype[Symbol.iterator] = function*() { yield 7; yield 8; };
+                        return new Float64Array([1, 2, 3]).join()
+                            + '|' + Float64Array.from([1, 2, 3]).join();
+                    } finally {
+                        Array.prototype[Symbol.iterator] = orig;
+                    }
+                })()"#),
+            "7,8|7,8"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const proto = Object.getPrototypeOf([][Symbol.iterator]());
+                    const orig = proto.next;
+                    let i = 0;
+                    try {
+                        proto.next = function() {
+                            return i < 2
+                                ? { value: 10 + i++, done: false }
+                                : { value: undefined, done: true };
+                        };
+                        i = 0;
+                        const a = new Float64Array([1, 2, 3]).join();
+                        i = 0;
+                        const b = Float64Array.from([1, 2, 3]).join();
+                        return a + '|' + b;
+                    } finally {
+                        proto.next = orig;
+                    }
+                })()"#),
+            "10,11|10,11"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const a = [1, , 3];
+                    const b = [1, 2]; b.length = 4;
+                    const c = new Array(3);
+                    return [
+                        new Float64Array(a).join(), Float64Array.from(a).join(),
+                        new Float64Array(b).join(), Float64Array.from(b).join(),
+                        new Float64Array(c).join(), Float64Array.from(c).join(),
+                    ].join('|');
+                })()"#),
+            "1,NaN,3|1,NaN,3|1,2,NaN,NaN|1,2,NaN,NaN|NaN,NaN,NaN|NaN,NaN,NaN"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const log = [];
+                    const res = Float64Array.from([1, {
+                        valueOf() { log.push('v'); return 7; }
+                    }, '3']);
+                    return res.join() + '|' + log.join();
+                })()"#),
+            "1,7,3|v"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    class Sub extends Float64Array {}
+                    const s1 = Sub.from([1, 2, 3]);
+                    const s2 = new Sub(4);
+                    const s3 = new Sub([1, 2, 3]);
+                    const info = (x) => [
+                        x instanceof Sub,
+                        Object.getPrototypeOf(x) === Sub.prototype,
+                        x.join(),
+                        x.buffer instanceof ArrayBuffer,
+                        x.byteLength,
+                    ].join(',');
+                    return [info(s1), info(s2), info(s3)].join('|');
+                })()"#),
+            "true,true,1,2,3,true,24|true,true,0,0,0,0,true,32|true,true,1,2,3,true,24"
+        );
+        assert_eq!(
+            run(r#"(() => {
+                    const big = BigInt64Array.from([1n, 2n]).join();
+                    const bigU = BigUint64Array.from([1n, 2n]).join();
+                    let bigErr = 'none';
+                    try { BigInt64Array.from([1, 2]); } catch (e) { bigErr = e.name; }
+                    const f16 = Float16Array.from([1.5, -0]);
+                    const f16out = f16.join() + ':' + Object.is(f16[1], -0);
+                    const ab = new ArrayBuffer(8);
+                    const d = new Uint8Array(ab);
+                    ab.transfer();
+                    let detErr = 'none';
+                    try { new Uint8Array(ab); } catch (e) { detErr = e.name; }
+                    const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+                    const rv = new Uint8Array(rab);
+                    rv[0] = 5;
+                    rab.resize(12);
+                    rv[11] = 7;
+                    const grow = [rv.length, rv[0], rv[11]].join();
+                    rab.resize(4);
+                    const shrink = [rv.length, rv[0], String(rv[11])].join();
+                    return [big, bigU, bigErr, f16out, detErr, grow, shrink].join('|');
+                })()"#),
+            "1,2|1,2|TypeError|1.5,0:true|TypeError|12,5,7|4,5,undefined"
+        );
+    }
+
+    #[test]
+    fn inline_typed_array_custom_props_and_gc_accounting() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"
+                    var gcPlain = [];
+                    var gcCustom = [];
+                    var gcMaterialized = [];
+                    for (var gi = 0; gi < 8; gi++) {
+                        var p = new Uint8Array(64);
+                        for (var gj = 0; gj < 4; gj++) p[gj] = gi + gj;
+                        gcPlain.push(p);
+                        var c = new Float64Array([gi, gi + 1, gi + 2, gi + 3]);
+                        c.tag = 'k' + gi;
+                        c.extra = { n: gi };
+                        gcCustom.push(c);
+                        var m = new Uint8Array(16);
+                        m[0] = gi;
+                        gcMaterialized.push(m);
+                    }
+                    0
+                "#,
+            )
+            .expect("setup");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine.realm_mut().vm.heap.complete_sweep();
+        engine
+            .eval_script(
+                r#"
+                    var gcBuf0 = gcMaterialized[0].buffer;
+                    var gcBuf3 = gcMaterialized[3].buffer;
+                    var gcCustomBuf = gcCustom[1].buffer;
+                    0
+                "#,
+            )
+            .expect("materialize old");
+        for round in 0..3 {
+            engine
+                .eval_script(
+                    r#"
+                        (() => {
+                            for (let i = 0; i < 12; i++) {
+                                const d = new Uint8Array(32);
+                                d.tag = 'd' + i;
+                                d.extra = { n: i };
+                            }
+                            return 0;
+                        })()
+                    "#,
+                )
+                .expect("churn");
+            engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+            engine.realm_mut().vm.heap.complete_sweep();
+            assert!(
+                engine.realm().vm.heap.miscounted().is_empty(),
+                "young round {round}"
+            );
+            engine
+                .realm_mut()
+                .vm
+                .collect_garbage(&mut crate::DefaultHost);
+            engine.realm_mut().vm.heap.complete_sweep();
+            assert!(
+                engine.realm().vm.heap.miscounted().is_empty(),
+                "full round {round}"
+            );
+        }
+        let plain0 = engine
+            .eval_value("gcPlain[0]")
+            .expect("plain0")
+            .as_object()
+            .expect("object");
+        let custom0 = engine
+            .eval_value("gcCustom[0]")
+            .expect("custom0")
+            .as_object()
+            .expect("object");
+        let custom1 = engine
+            .eval_value("gcCustom[1]")
+            .expect("custom1")
+            .as_object()
+            .expect("object");
+        let mat0 = engine
+            .eval_value("gcMaterialized[0]")
+            .expect("mat0")
+            .as_object()
+            .expect("object");
+        let mat1 = engine
+            .eval_value("gcMaterialized[1]")
+            .expect("mat1")
+            .as_object()
+            .expect("object");
+        assert!(engine.realm().vm.heap.is_inline_typed(plain0));
+        assert!(engine.realm().vm.heap.is_inline_typed(custom0));
+        assert!(!engine.realm().vm.heap.is_inline_typed(custom1));
+        assert!(!engine.realm().vm.heap.is_inline_typed(mat0));
+        assert!(engine.realm().vm.heap.is_inline_typed(mat1));
+        assert_eq!(
+            engine
+                .eval_script(
+                    r#"(() => {
+                        let ok = true;
+                        for (let i = 0; i < 8; i++) {
+                            const p = gcPlain[i];
+                            if (p.length !== 64 || p[0] !== i || p[3] !== i + 3) ok = false;
+                            for (let j = 4; j < 64; j++) if (p[j] !== 0) ok = false;
+                            const c = gcCustom[i];
+                            if (c.length !== 4 || c[0] !== i || c[3] !== i + 3
+                                || c.tag !== 'k' + i || c.extra.n !== i) ok = false;
+                            const m = gcMaterialized[i];
+                            if (m.length !== 16 || m[0] !== i) ok = false;
+                        }
+                        if (gcMaterialized[0].buffer !== gcBuf0) ok = false;
+                        if (gcMaterialized[3].buffer !== gcBuf3) ok = false;
+                        if (gcCustom[1].buffer !== gcCustomBuf) ok = false;
+                        if (new Uint8Array(gcBuf0)[0] !== 0) ok = false;
+                        if (new Uint8Array(gcBuf3)[0] !== 3) ok = false;
+                        if (new Float64Array(gcCustomBuf).join() !== '1,2,3,4') ok = false;
+                        return ok ? 'ok' : 'bad';
+                    })()"#,
+                )
+                .expect("check"),
+            "ok"
+        );
+    }
+
+    #[test]
     fn float64_from_packed_array_and_fallback_edge_cases() {
         let rows: &[(&str, &str)] = &[
             (
@@ -623,6 +1239,44 @@ mod tests {
                   c instanceof Float32Array, c.join()].join('|')",
                 "true|true|1,2,3,4|true|2,3",
             ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(run(source), *expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn inline_numeric_array_sources_encode_inline_and_fall_back_on_holes() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let inline = |engine: &mut crate::Engine, source: &str| {
+            let value = engine.eval_value(source).expect(source);
+            let id = value.as_object().expect("object");
+            engine.realm().vm.heap.is_inline_typed(id)
+        };
+        for source in [
+            "new Float64Array([1, 2])",
+            "new Float64Array([1, 2, 3, 4])",
+            "Float64Array.from([1, 2, 3, 4])",
+            "new Uint8ClampedArray([-1, 0.5, 255.5, 300])",
+        ] {
+            assert!(inline(&mut engine, source), "expected inline: {source}");
+        }
+        for source in [
+            "new Float64Array([1, , 3])",
+            "new Float64Array([1, '2', 3])",
+        ] {
+            assert!(!inline(&mut engine, source), "expected fallback: {source}");
+        }
+        let rows: &[(&str, &str)] = &[
+            ("new Float64Array([1, 2]).join()", "1,2"),
+            ("new Float64Array([1, 2, 3, 4]).join()", "1,2,3,4"),
+            ("Float64Array.from([1, 2, 3, 4]).join()", "1,2,3,4"),
+            (
+                "new Uint8ClampedArray([-1, 0.5, 255.5, 300]).join()",
+                "0,0,255,255",
+            ),
+            ("new Float64Array([1, , 3]).join()", "1,NaN,3"),
+            ("new Float64Array([1, '2', 3]).join()", "1,2,3"),
         ];
         for (source, expected) in rows {
             assert_eq!(run(source), *expected, "{source}");

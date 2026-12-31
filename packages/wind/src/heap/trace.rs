@@ -14,7 +14,7 @@ use super::arena::{Arena, BufferBytes};
 use super::header::FLAG_INLINE_RESOLVING;
 use super::parts::clip;
 use super::{
-    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_TYPED, FLAG_INLINE_UPVALS,
     FLAG_SHARED_ELEMENTS, FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData,
     NativeSlots, ObjHeader, ObjectKind, PromiseData, ProxyData, SetData, StackTraceData,
     SymbolData, TypedArrayData, UpvalListId, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
@@ -416,6 +416,9 @@ impl Heap {
         {
             trace_closure(&self.upval_lists, closure, edges);
         }
+        if header.kind == ObjectKind::TypedArray && header.flags & FLAG_INLINE_TYPED != 0 {
+            return;
+        }
         with_payload_arena!([&] self, header, |arena| visit(arena, payload, edges), else {});
     }
 
@@ -487,7 +490,8 @@ impl Heap {
             || header.kind == ObjectKind::AccessorPair
             || header.kind == ObjectKind::NativeFn
             || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
-            || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
+            || (header.kind == ObjectKind::Closure && header.payload as u32 == 0)
+            || (header.kind == ObjectKind::TypedArray && header.flags & FLAG_INLINE_TYPED != 0);
         inline_kind
             && header.elements.is_none()
             && header.aux == 0
@@ -535,6 +539,9 @@ impl Heap {
             }
             return false;
         }
+        if header.kind == ObjectKind::TypedArray && header.flags & FLAG_INLINE_TYPED != 0 {
+            return false;
+        }
         with_payload_arena!(
             [&mut] self, header, |arena| settle(arena, payload, &mut edges), else false
         )
@@ -569,6 +576,9 @@ impl Heap {
         let payload = payload_index(header);
         if header.kind == ObjectKind::ArrayBuffer {
             self.array_buffers.free_raw(payload);
+            return;
+        }
+        if header.kind == ObjectKind::TypedArray && header.flags & FLAG_INLINE_TYPED != 0 {
             return;
         }
         with_payload_arena!([&mut] self, header, |arena| { arena.drop_raw(payload); }, else {});

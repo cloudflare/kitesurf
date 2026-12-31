@@ -414,7 +414,7 @@ fn packed_full_buffer_views_guard_partial_zero_oob_detach_and_dataview() {
         eval("var buf = new ArrayBuffer(16); buf");
         let full = eval("var full = new Uint32Array(buf); full");
         let part = eval("var part = new Uint32Array(buf, 0, 2); part");
-        let zero = eval("var zero = new Uint8Array(0); zero");
+        let zero = eval("var zero = new Uint8Array(new ArrayBuffer(0)); zero");
         let dv = eval("var dv = new DataView(buf); dv");
         (full, part, zero, dv)
     };
