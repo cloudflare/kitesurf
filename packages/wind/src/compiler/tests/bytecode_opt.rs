@@ -324,6 +324,44 @@ fn array_literal_method_args_emit_get_prop_and_call() {
 }
 
 #[test]
+fn non_binary_assign_method_calls_emit_get_prop_and_call() {
+    let source = "function two(a) { return Object.assign({}, a); }
+        function three(a, b) { return Object.assign({}, a, b); }
+        function one(a) { return Object.assign(a); }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let two = body_named(&chunks, &atoms, "two");
+    assert_eq!(count_op(two, Opcode::CallMethodIc), 1, "{:?}", two.code);
+    assert_eq!(count_op(two, Opcode::Call), 0, "{:?}", two.code);
+    for name in ["three", "one"] {
+        let body = body_named(&chunks, &atoms, name);
+        assert_eq!(
+            count_op(body, Opcode::CallMethodIc),
+            0,
+            "{name}: {:?}",
+            body.code
+        );
+        assert!(
+            count_op(body, Opcode::GetPropIc) >= 1,
+            "{name}: {:?}",
+            body.code
+        );
+        assert!(count_op(body, Opcode::Call) >= 1, "{name}: {:?}", body.code);
+    }
+    let run = format!(
+        "{source}
+         let o = {{ assign(a, b, c) {{ return a + b + c; }} }};
+         let order = o.assign(1, (o.assign = () => 99, 2), 3);
+         [
+             JSON.stringify(two({{ a: 1 }})),
+             JSON.stringify(three({{ a: 1 }}, {{ b: 2 }})),
+             JSON.stringify(one({{ c: 3 }})),
+             order,
+         ].join('|')"
+    );
+    assert_eq!(eval_both(&run), r#"{"a":1}|{"a":1,"b":2}|{"c":3}|6"#);
+}
+
+#[test]
 fn deep_logical_chain_over_512_compiles_and_runs() {
     let chain: String = (0..600)
         .map(|n| format!("x === {n}"))

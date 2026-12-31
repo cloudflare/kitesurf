@@ -690,7 +690,17 @@ impl<'a> Compiler<'a> {
         if slot.is_none() {
             self.emit_atom_get_fallback(base, base + 1, atom, span)?;
         }
-        let slot = self.load_method_before(base, slot, arg_ids, span)?;
+        // Object.assign's shortcut only handles argc == 2; keep other arities on GetPropIc +
+        // Call so CallMethodIc's fallback does not re-read the property on every iteration.
+        let slot = if let Some(s) = slot
+            && self.atoms.resolve(atom) == Some("assign")
+            && arg_ids.len() != 2
+        {
+            self.emit_abc(Opcode::GetPropIc, base, base + 1, s, span);
+            None
+        } else {
+            self.load_method_before(base, slot, arg_ids, span)?
+        };
         let argc = reg_index(arg_ids.len())?;
         for (offset, &arg) in arg_ids.iter().enumerate() {
             let reg = self.alloc_temp(span)?;
