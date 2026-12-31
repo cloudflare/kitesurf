@@ -1,0 +1,533 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+_ARENA_PROOF_SRCS = [
+    "arena_harnesses.inc.rs",
+    "bounded_vec.rs",
+    "//packages/wind:src/cold_sort.rs",
+    "//packages/wind:src/heap/budget.rs",
+    "//packages/wind:src/value.rs",
+]
+
+_SLAB_PROOF_SRCS = [
+    "slab_mark_harnesses.inc.rs",
+    "slab_vec.rs",
+    "//packages/wind:src/heap/budget.rs",
+    "//packages/wind:src/value.rs",
+]
+
+_SLAB_ALIGN_SRCS = [
+    "//packages/wind:src/value.rs",
+]
+
+# Rebind Vec imports in real bits.rs and parts.rs to the bounded proof Vec container.
+# Keeps all BitSet and Parts logic verbatim while removing heap reallocation symex.
+genrule(
+    name = "arena_leaf_rs",
+    srcs = [
+        "//packages/wind:src/heap/bits.rs",
+        "//packages/wind:src/heap/parts.rs",
+    ],
+    outs = [
+        "bits_arena.inc.rs",
+        "parts_arena.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'use alloc::vec::Vec;' $(location //packages/wind:src/heap/bits.rs)
+grep -Fq 'use alloc::vec::Vec;' $(location //packages/wind:src/heap/parts.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    $(location //packages/wind:src/heap/bits.rs) > $(location bits_arena.inc.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    $(location //packages/wind:src/heap/parts.rs) > $(location parts_arena.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Rebind Vec imports in real bits.rs to the stack-backed Copy slab Vec container.
+# Keeps all BitSet bit-index logic verbatim for bounded two-page slab proofs.
+genrule(
+    name = "slab_bits_rs",
+    srcs = ["//packages/wind:src/heap/bits.rs"],
+    outs = ["bits_slab.inc.rs"],
+    cmd = """
+grep -Fq 'use alloc::vec::Vec;' $(location //packages/wind:src/heap/bits.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec::Vec;/use crate::slab_vec::Vec;/' \
+    $(location //packages/wind:src/heap/bits.rs) > $(location bits_slab.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Prepare real arena.rs and arena/pieces.rs for inline inclusion with child proof harnesses.
+# Only Vec imports are rebound to bounded_vec and pieces is inlined from the real file.
+genrule(
+    name = "arena_real_rs",
+    srcs = [
+        "//packages/wind:src/heap/arena.rs",
+        "//packages/wind:src/heap/arena/pieces.rs",
+    ],
+    outs = [
+        "arena_real.inc.rs",
+        "arena_pieces_real.inc.rs",
+    ],
+    cmd = """
+grep -Fq '} else if full {' $(location //packages/wind:src/heap/arena.rs)
+grep -Fq 'if self.swept {' $(location //packages/wind:src/heap/arena.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec;/use crate::bounded_vec_lit as vec;/' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    -e 's/^mod pieces;/mod pieces { include!(env!("WIND_ARENA_PIECES")); }/' \
+    $(location //packages/wind:src/heap/arena.rs) > $(location arena_real.inc.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    $(location //packages/wind:src/heap/arena/pieces.rs) > $(location arena_pieces_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate Arena::sweep to push empty young-sweep candidates unconditionally onto free.
+# Fail the build if the guard pattern disappears so the mutant cannot turn into a no-op.
+genrule(
+    name = "arena_mutant_sweep_push_rs",
+    srcs = [
+        "//packages/wind:src/heap/arena.rs",
+        "//packages/wind:src/heap/arena/pieces.rs",
+    ],
+    outs = [
+        "arena_mutant_sweep_push.inc.rs",
+        "arena_pieces_mutant_sweep_push.inc.rs",
+    ],
+    cmd = """
+grep -Fq '} else if full {' $(location //packages/wind:src/heap/arena.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec;/use crate::bounded_vec_lit as vec;/' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    -e 's/} else if full {/} else {/' \
+    -e 's/^mod pieces;/mod pieces { include!(env!("WIND_ARENA_PIECES")); }/' \
+    $(location //packages/wind:src/heap/arena.rs) > $(location arena_mutant_sweep_push.inc.rs)
+grep -Fq '} else {' $(location arena_mutant_sweep_push.inc.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    $(location //packages/wind:src/heap/arena/pieces.rs) > $(location arena_pieces_mutant_sweep_push.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate ArenaMeta::release_slot to truncate handed-out young records even on swept arenas.
+# Fail the build if the guard pattern disappears so the mutant cannot turn into a no-op.
+genrule(
+    name = "arena_mutant_release_truncate_rs",
+    srcs = [
+        "//packages/wind:src/heap/arena.rs",
+        "//packages/wind:src/heap/arena/pieces.rs",
+    ],
+    outs = [
+        "arena_mutant_release_truncate.inc.rs",
+        "arena_pieces_mutant_release_truncate.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if self.swept {' $(location //packages/wind:src/heap/arena.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec;/use crate::bounded_vec_lit as vec;/' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    -e 's/if self\\.swept {/if false \\&\\& self.swept {/' \
+    -e 's/^mod pieces;/mod pieces { include!(env!("WIND_ARENA_PIECES")); }/' \
+    $(location //packages/wind:src/heap/arena.rs) > $(location arena_mutant_release_truncate.inc.rs)
+grep -Fq 'if false && self.swept {' $(location arena_mutant_release_truncate.inc.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^use alloc::vec::Vec;/use crate::bounded_vec::Vec;/' \
+    $(location //packages/wind:src/heap/arena/pieces.rs) > $(location arena_pieces_mutant_release_truncate.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Extract real object header flags, ObjectKind, and ObjHeader from heap/header.rs.
+# Stops before Heap fast-path constructors that depend on unrelated arenas.
+genrule(
+    name = "header_real_rs",
+    srcs = ["//packages/wind:src/heap/header.rs"],
+    outs = ["header_real.inc.rs"],
+    cmd = """
+grep -Fq 'impl super::Heap {' $(location //packages/wind:src/heap/header.rs)
+awk '/^impl super::Heap \\{/ { exit } !/^\\/\\/!/ { print }' \
+    $(location //packages/wind:src/heap/header.rs) > $(location header_real.inc.rs)
+grep -Fq 'pub struct ObjHeader' $(location header_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Extract real SlabClass, class_of_granule, is_live, and alloc_object from heap.rs.
+# Keeps exact 1024-granule production page constants for full-width geometry proofs.
+genrule(
+    name = "slab_heap_page1024_rs",
+    srcs = ["//packages/wind:src/heap.rs"],
+    outs = ["slab_heap_page1024.inc.rs"],
+    cmd = """
+grep -Fq 'pub const PAGE_GRANULES: u32 = 1024;' $(location //packages/wind:src/heap.rs)
+grep -Fq 'if !offset.is_multiple_of(class.granules_per_cell()) {' $(location //packages/wind:src/heap.rs)
+awk '
+/^pub const GRANULE_BYTES:/ { top = 1 }
+/^pub struct Heap \\{/ { top = 0 }
+top && !/^\\/\\/!/ { print }
+/^    (pub(\\([^)]*\\))? )?fn (get_word|set_word|kind_of|inline_cap|get_inline|class_of_granule|is_live|alloc_object)\\(/ {
+  if (!in_impl) { print "impl Heap {"; in_impl = 1 }
+  keep = 1
+}
+keep { print }
+keep && /^    \\}$$/ { keep = 0 }
+END { if (in_impl) print "}" }
+' $(location //packages/wind:src/heap.rs) > $(location slab_heap_page1024.inc.rs)
+awk '/^pub\\(crate\\) fn cell_word_index\\(/ { keep = 1 } keep { print } keep && /^\\}$$/ { keep = 0 }' \
+    $(location //packages/wind:src/heap.rs) >> $(location slab_heap_page1024.inc.rs)
+grep -Fq 'pub fn is_live(' $(location slab_heap_page1024.inc.rs)
+grep -Fq 'pub(crate) fn cell_word_index(' $(location slab_heap_page1024.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Scale page geometry to 16 granules so full recycle and mark proofs stay fast in CBMC.
+# Every SlabClass, alignment, liveness, and allocation function remains verbatim from heap.rs.
+genrule(
+    name = "slab_heap_page16_rs",
+    srcs = [":slab_heap_page1024.inc.rs"],
+    outs = ["slab_heap_page16.inc.rs"],
+    cmd = """
+grep -Fq 'pub const PAGE_GRANULES: u32 = 1024;' $(location :slab_heap_page1024.inc.rs)
+grep -Fq 'pub const PAGE_SHIFT: u32 = 10;' $(location :slab_heap_page1024.inc.rs)
+sed -e 's/pub const PAGE_GRANULES: u32 = 1024;/pub const PAGE_GRANULES: u32 = 16;/' \
+    -e 's/pub const PAGE_SHIFT: u32 = 10;/pub const PAGE_SHIFT: u32 = 4;/' \
+    $(location :slab_heap_page1024.inc.rs) > $(location slab_heap_page16.inc.rs)
+grep -Fq 'pub const PAGE_GRANULES: u32 = 16;' $(location slab_heap_page16.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate Heap::class_of_granule to drop the cell-stride alignment check on reused pages.
+# Fail the build if the guard pattern disappears so the mutant cannot turn into a no-op.
+genrule(
+    name = "slab_heap_page16_mutant_align_rs",
+    srcs = [":slab_heap_page16.inc.rs"],
+    outs = ["slab_heap_page16_mutant_align.inc.rs"],
+    cmd = """
+grep -Fq 'if !offset.is_multiple_of(class.granules_per_cell()) {' $(location :slab_heap_page16.inc.rs)
+sed 's/if !offset\\.is_multiple_of(class\\.granules_per_cell()) {/if false {/' \
+    $(location :slab_heap_page16.inc.rs) > $(location slab_heap_page16_mutant_align.inc.rs)
+grep -Fq 'if false {' $(location slab_heap_page16_mutant_align.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Extract real page-recycling logic from heap/pages.rs with 1-word minimum PAGE_WORDS.
+# Keeps CELL_STARTS, push_empty_page, and take_empty_page_for_class verbatim from pages.rs.
+genrule(
+    name = "slab_pages_real_rs",
+    srcs = ["//packages/wind:src/heap/pages.rs"],
+    outs = ["slab_pages_real.inc.rs"],
+    cmd = """
+grep -Fq 'const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;' $(location //packages/wind:src/heap/pages.rs)
+grep -Fq 'pub(super) fn take_empty_page_for_class(' $(location //packages/wind:src/heap/pages.rs)
+awk '
+/^const PAGE_WORDS:/ { top = 1 }
+/^impl Heap \\{/ { top = 0 }
+top && !/^\\/\\/!/ { print }
+/^    (pub(\\([^)]*\\))? )?fn (take_granule|take_from_next_page|page_has_no_marks|push_empty_page|take_empty_page|take_empty_page_for_class|sweep_page|clear_swept_cell)\\(/ {
+  if (!in_impl) { print "impl Heap {"; in_impl = 1 }
+  keep = 1
+}
+keep { print }
+keep && /^    \\}$$/ { keep = 0 }
+END { if (in_impl) print "}" }
+' $(location //packages/wind:src/heap/pages.rs) \
+    | sed 's/const PAGE_WORDS: usize = PAGE_GRANULES as usize \\/ 64;/const PAGE_WORDS: usize = (PAGE_GRANULES as usize).div_ceil(64);/' \
+    > $(location slab_pages_real.inc.rs)
+grep -Fq 'pub(super) fn take_empty_page_for_class(' $(location slab_pages_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Extract real root_slot_is_live, leads_to_object, pop_value_to_mark, and header flag write.
+# Wraps the FLAG_CLEAN update and alignment guard from scan_marked_object verbatim.
+genrule(
+    name = "mark_real_rs",
+    srcs = ["//packages/wind:src/gc/mark.rs"],
+    outs = ["mark_real.inc.rs"],
+    cmd = """
+grep -Fq 'heap.is_live(id)' $(location //packages/wind:src/gc/mark.rs)
+grep -Fq 'fn is_aligned_object_cell(' $(location //packages/wind:src/gc/mark.rs)
+grep -Fq 'second[1] = word3 | u64::from(FLAG_CLEAN);' $(location //packages/wind:src/gc/mark.rs)
+awk '
+/^(fn (root_slot_is_live|leads_to_object|bit_contains|mark_string_slot|pop_value_to_mark|is_aligned_object_cell)\\(|enum (Pending|PopOutcome) \\{)/ { keep = 1 }
+keep { print }
+keep && /^\\}$$/ { keep = 0 }
+/^fn scan_marked_object/ { in_scan = 1 }
+in_scan && /^    let index = raw as usize;/ {
+  print "pub(super) fn mark_object_header(cells: &mut [[u64; 2]], page_class: &[u8], raw: u32, all_clean: bool, newly_old: &mut i64) -> Option<()> {"
+  in_hdr = 1
+}
+in_hdr && /^    let word0 = first\\[0\\];/ {
+  print "    Some(())"
+  print "}"
+  in_hdr = 0
+  in_scan = 0
+}
+in_hdr { print }
+' $(location //packages/wind:src/gc/mark.rs) > $(location mark_real.inc.rs)
+grep -Fq 'fn root_slot_is_live(' $(location mark_real.inc.rs)
+grep -Fq 'fn pop_value_to_mark(' $(location mark_real.inc.rs)
+grep -Fq 'fn is_aligned_object_cell(' $(location mark_real.inc.rs)
+grep -Fq 'pub(super) fn mark_object_header(' $(location mark_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate root_slot_is_live to bypass Heap::is_live on object roots before queueing work.
+# Fail the build if the guard pattern disappears so the mutant cannot turn into a no-op.
+genrule(
+    name = "mark_mutant_unguarded_rs",
+    srcs = [":mark_real.inc.rs"],
+    outs = ["mark_mutant_unguarded.inc.rs"],
+    cmd = """
+grep -Fq 'heap.is_live(id)' $(location :mark_real.inc.rs)
+sed 's/heap\\.is_live(id)/true/' $(location :mark_real.inc.rs) > $(location mark_mutant_unguarded.inc.rs)
+! grep -Fq 'heap.is_live(id)' $(location mark_mutant_unguarded.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "arena_young_sweep_live_len",
+    edition = "2024",
+    env_paths = {
+        "WIND_ARENA_PIECES": ":arena_pieces_real.inc.rs",
+        "WIND_ARENA_SRC": ":arena_real.inc.rs",
+        "WIND_BITS_SRC": ":bits_arena.inc.rs",
+        "WIND_PARTS_SRC": ":parts_arena.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_arena_young_sweep_and_live_len"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "arena_proof.rs",
+    srcs = _ARENA_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "arena_swept_young_candidates",
+    edition = "2024",
+    env_paths = {
+        "WIND_ARENA_PIECES": ":arena_pieces_real.inc.rs",
+        "WIND_ARENA_SRC": ":arena_real.inc.rs",
+        "WIND_BITS_SRC": ":bits_arena.inc.rs",
+        "WIND_PARTS_SRC": ":parts_arena.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_arena_swept_young_candidates"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "arena_proof.rs",
+    srcs = _ARENA_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "arena_note_write_fast_alloc",
+    edition = "2024",
+    env_paths = {
+        "WIND_ARENA_PIECES": ":arena_pieces_real.inc.rs",
+        "WIND_ARENA_SRC": ":arena_real.inc.rs",
+        "WIND_BITS_SRC": ":bits_arena.inc.rs",
+        "WIND_PARTS_SRC": ":parts_arena.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_arena_note_write_and_fast_alloc"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "arena_proof.rs",
+    srcs = _ARENA_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "arena_mutant_sweep_push_fails",
+    edition = "2024",
+    env_paths = {
+        "WIND_ARENA_PIECES": ":arena_pieces_mutant_sweep_push.inc.rs",
+        "WIND_ARENA_SRC": ":arena_mutant_sweep_push.inc.rs",
+        "WIND_BITS_SRC": ":bits_arena.inc.rs",
+        "WIND_PARTS_SRC": ":parts_arena.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "duplicate entry in Arena::free",
+    harnesses = ["prove_arena_young_sweep_and_live_len"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "arena_proof.rs",
+    srcs = _ARENA_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "arena_mutant_release_truncate_fails",
+    edition = "2024",
+    env_paths = {
+        "WIND_ARENA_PIECES": ":arena_pieces_mutant_release_truncate.inc.rs",
+        "WIND_ARENA_SRC": ":arena_mutant_release_truncate.inc.rs",
+        "WIND_BITS_SRC": ":bits_arena.inc.rs",
+        "WIND_PARTS_SRC": ":parts_arena.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "young sweep return mismatch",
+    harnesses = ["prove_arena_swept_young_candidates"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "arena_proof.rs",
+    srcs = _ARENA_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_page_recycle_is_live",
+    edition = "2024",
+    env_paths = {
+        "WIND_BITS_SRC": ":bits_slab.inc.rs",
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_MARK_SRC": ":mark_real.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page16.inc.rs",
+        "WIND_SLAB_PAGES_SRC": ":slab_pages_real.inc.rs",
+    },
+    expect_output = "4 of 4 cover properties satisfied",
+    harnesses = ["prove_slab_page_recycle_is_live"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_mark_proof.rs",
+    srcs = _SLAB_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_page_recycle_mark_payload",
+    edition = "2024",
+    env_paths = {
+        "WIND_BITS_SRC": ":bits_slab.inc.rs",
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_MARK_SRC": ":mark_real.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page16.inc.rs",
+        "WIND_SLAB_PAGES_SRC": ":slab_pages_real.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_slab_page_recycle_mark_payload"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_mark_proof.rs",
+    srcs = _SLAB_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_lower_classes_page16_mark",
+    edition = "2024",
+    env_paths = {
+        "WIND_BITS_SRC": ":bits_slab.inc.rs",
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_MARK_SRC": ":mark_real.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page16.inc.rs",
+        "WIND_SLAB_PAGES_SRC": ":slab_pages_real.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_slab_lower_classes_mark"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_mark_proof.rs",
+    srcs = _SLAB_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_upper_classes_page16_mark",
+    edition = "2024",
+    env_paths = {
+        "WIND_BITS_SRC": ":bits_slab.inc.rs",
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_MARK_SRC": ":mark_real.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page16.inc.rs",
+        "WIND_SLAB_PAGES_SRC": ":slab_pages_real.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_slab_upper_classes_mark"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_mark_proof.rs",
+    srcs = _SLAB_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_class_alignment_1024",
+    edition = "2024",
+    env_paths = {
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page1024.inc.rs",
+    },
+    expect_output = "3 of 3 cover properties satisfied",
+    harnesses = ["prove_slab_class_alignment_1024"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_align_1024_proof.rs",
+    srcs = _SLAB_ALIGN_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_mutant_unguarded_root_fails",
+    edition = "2024",
+    env_paths = {
+        "WIND_BITS_SRC": ":bits_slab.inc.rs",
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_MARK_SRC": ":mark_mutant_unguarded.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page16.inc.rs",
+        "WIND_SLAB_PAGES_SRC": ":slab_pages_real.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "marking modified an inline payload slot of live Class2 object",
+    harnesses = ["prove_slab_page_recycle_mark_payload"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_mark_proof.rs",
+    srcs = _SLAB_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "slab_mutant_unaligned_class_fails",
+    edition = "2024",
+    env_paths = {
+        "WIND_BITS_SRC": ":bits_slab.inc.rs",
+        "WIND_HEADER_SRC": ":header_real.inc.rs",
+        "WIND_MARK_SRC": ":mark_real.inc.rs",
+        "WIND_SLAB_HEAP_SRC": ":slab_heap_page16_mutant_align.inc.rs",
+        "WIND_SLAB_PAGES_SRC": ":slab_pages_real.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "marking modified an inline payload slot of live Class2 object",
+    harnesses = ["prove_slab_page_recycle_mark_payload"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "slab_mark_proof.rs",
+    srcs = _SLAB_PROOF_SRCS,
+)
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":arena_young_sweep_live_len",
+        ":arena_swept_young_candidates",
+        ":arena_note_write_fast_alloc",
+        ":arena_mutant_sweep_push_fails",
+        ":arena_mutant_release_truncate_fails",
+        ":slab_page_recycle_is_live",
+        ":slab_page_recycle_mark_payload",
+        ":slab_lower_classes_page16_mark",
+        ":slab_upper_classes_page16_mark",
+        ":slab_class_alignment_1024",
+        ":slab_mutant_unguarded_root_fails",
+        ":slab_mutant_unaligned_class_fails",
+    ],
+    visibility = ["//packages/wind/proofs:__pkg__"],
+)
