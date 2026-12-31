@@ -530,8 +530,12 @@ pub(crate) fn collect_export_names(graph: &ModuleGraph, id: ModuleId) -> Res<Vec
 }
 
 /// Makes the target of the proxy. The proxy checks what the handler answers against it.
-fn build_target(vm: &mut Vm, names: &[String], tag: Value) -> Res<Value> {
-    let host = &mut crate::DefaultHost;
+fn build_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    names: &[String],
+    tag: Value,
+) -> Res<Value> {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.proto = None;
     let target = Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header));
@@ -553,6 +557,7 @@ fn build_target(vm: &mut Vm, names: &[String], tag: Value) -> Res<Value> {
 /// Builds a native-Rust proxy handler and wraps `target` without synthesizing JS source.
 fn build_namespace_proxy(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     seed: u32,
     graph: &ModuleGraph,
     id: ModuleId,
@@ -566,7 +571,7 @@ fn build_namespace_proxy(
         }
         let tag = sval(vm, tag_text(deferred));
         vm.root_temp(tag);
-        let target = build_target(vm, names, tag)?;
+        let target = build_target(vm, host, names, tag)?;
 
         let map_id = fresh_object(
             vm,
@@ -579,7 +584,6 @@ fn build_namespace_proxy(
         vm.root_temp(map_val);
 
         let mut key_vals = Vec::with_capacity(names.len().saturating_add(1));
-        let host = &mut crate::DefaultHost;
         for name in names {
             let resolved = graph
                 .resolve_export(id, name)?
@@ -651,21 +655,23 @@ fn build_namespace_proxy(
 
 pub(crate) fn build_namespace(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     seed: u32,
     graph: &ModuleGraph,
     id: ModuleId,
     names: &[String],
 ) -> Res<Value> {
-    build_namespace_proxy(vm, seed, graph, id, names, None)
+    build_namespace_proxy(vm, host, seed, graph, id, names, None)
 }
 
 pub(crate) fn build_deferred_namespace(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     seed: u32,
     graph: &ModuleGraph,
     id: ModuleId,
     names: &[String],
     ensure_helper: Value,
 ) -> Res<Value> {
-    build_namespace_proxy(vm, seed, graph, id, names, Some(ensure_helper))
+    build_namespace_proxy(vm, host, seed, graph, id, names, Some(ensure_helper))
 }

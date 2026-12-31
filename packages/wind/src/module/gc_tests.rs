@@ -12,9 +12,10 @@ use crate::error::JsError;
 use crate::heap::SlabClass;
 #[cfg(not(feature = "gc_zeal"))]
 use crate::heap::{ObjHeader, ObjectKind};
+use crate::host::{HostHandle, HostHooks};
 use crate::realm::Realm;
-use crate::value::{ShapeId, Value};
-use crate::vm::{get_property, set_property};
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{Vm, get_property, set_property};
 fn churn_and_collect(r: &mut Realm, host: &mut TestHost) {
     r.vm.end_job();
     r.vm.collect_young(host);
@@ -415,4 +416,75 @@ fn module_runtime_clear_releases_vm_module_roots() {
     let value = c.get(ns, "value");
     assert_eq!(value.as_i32(), Some(7));
     assert!(c.r.vm.module_roots.iter().any(|v| v != Value::UNDEFINED));
+}
+
+#[derive(Default)]
+struct BridgeModuleHost {
+    before_gc_calls: u64,
+    cached_object: Option<ObjectId>,
+    swept_handles: Vec<HostHandle>,
+}
+
+impl HostHooks<Vm> for BridgeModuleHost {
+    fn before_gc(&mut self, _vm: &mut Vm) {
+        self.before_gc_calls += 1;
+        self.cached_object = None;
+    }
+
+    fn on_host_object_swept(&mut self, handle: HostHandle) {
+        self.swept_handles.push(handle);
+    }
+}
+
+#[test]
+fn module_namespace_and_eval_collect_with_real_host() {
+    let mut r = realm();
+    let mut loader = Loader::default();
+    let mut rt = ModuleRuntime::new();
+    loader.source("leaf", "export const a = 1, b = 2;");
+    loader.source("mid", "import * as ns from './leaf'; export { ns };");
+    loader.source(
+        "entry",
+        "import * as leafNs from './leaf';
+         import defer * as defNs from './mid';
+         for (let i = 0; i < 40; i++) new Uint8Array(65536);
+         eval('1');
+         export const sum = leafNs.a + defNs.ns.b;",
+    );
+    let mut host = BridgeModuleHost::default();
+    r.vm.end_job();
+    let cached = r.vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+    host.cached_object = Some(cached.as_object().expect("cached"));
+    let handle = HostHandle::new(91);
+    let _ = r.vm.alloc_host_object(handle, false);
+    #[cfg(not(feature = "gc_zeal"))]
+    let gc_before = r.vm.heap.gc_count();
+    let before_gc_before = host.before_gc_calls;
+    let id = rt
+        .start_import(&mut r.vm, Some(&mut host), &mut loader, "entry", None)
+        .expect("start");
+    let ns = match rt
+        .poll_import(&mut r.vm, Some(&mut host), &mut loader, id)
+        .expect("poll")
+    {
+        ImportProgress::Done(ns) => ns,
+        ImportProgress::Waiting(_) => panic!("expected done"),
+    };
+    assert!(host.before_gc_calls > before_gc_before);
+    assert!(host.cached_object.is_none());
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        let gc_after = r.vm.heap.gc_count();
+        assert!(gc_after > gc_before);
+        assert_eq!(
+            host.before_gc_calls - before_gc_before,
+            gc_after - gc_before
+        );
+        assert!(host.swept_handles.contains(&handle));
+    }
+    let again = rt.namespace(&mut r.vm, id).expect("ns");
+    assert_eq!(ns.to_bits(), again.to_bits());
+    let sum_atom = r.vm.atoms.intern("sum");
+    let sum = get_property(&mut r.vm, &mut host, ns, sum_atom).expect("sum");
+    assert_eq!(sum.as_i32(), Some(3));
 }

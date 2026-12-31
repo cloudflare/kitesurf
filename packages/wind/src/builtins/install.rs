@@ -211,7 +211,7 @@ pub fn install_all(
     super::date::install_date_builtins(vm, &mut intrinsics);
     super::json::install_json_builtins(vm, &mut intrinsics);
     super::promise::install_promise_builtins(vm, &mut intrinsics);
-    super::generator::install_iterator_builtins(vm);
+    super::generator::install_iterator_builtins(vm, host);
     intrinsics.generator = vm.intrinsics.generator;
     intrinsics.generator_return = vm.intrinsics.generator_return;
     intrinsics.async_generator = vm.intrinsics.async_generator;

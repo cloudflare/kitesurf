@@ -175,22 +175,21 @@ pub(crate) fn capture_iterator_helpers(
     helpers::capture_helpers(vm, host)
 }
 
-/// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
+/// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers using `host`.
+/// Callers building a realm on a live VM pass their active embedder host here.
 #[inline(never)]
-pub fn install_iterator_builtins(vm: &mut Vm) {
-    let mut host = crate::DefaultHost;
+pub fn install_iterator_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let proposals = if vm.proposals {
         Value::TRUE
     } else {
         Value::FALSE
     };
-    let proto =
-        helpers::build_iterator_objects(vm, &mut host, proposals).expect("iterator objects");
+    let proto = helpers::build_iterator_objects(vm, host, proposals).expect("iterator objects");
     vm.root_temp(proto);
     let create_atom = vm.atoms.intern("\0ks_async_from_sync_create");
     let create_fn = vm.register_native(create_atom, async_from_sync_create);
     vm.declare_hidden(create_atom, create_fn);
-    helpers::install_iterator_natives(vm, &mut host, proto).expect("iterator native helpers");
+    helpers::install_iterator_natives(vm, host, proto).expect("iterator native helpers");
     vm.exit_roots(base);
 }

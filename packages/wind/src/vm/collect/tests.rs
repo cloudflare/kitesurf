@@ -460,3 +460,53 @@ fn frames_surviving_gc_clear_stale_registers_and_preserve_results() {
         "42,false,42,false,3,false,7,false,99,false,5,10,false,10,123,false,35,false,err,false,23,6,6,false"
     );
 }
+
+#[cfg(not(feature = "gc_zeal"))]
+#[derive(Default)]
+struct BridgeLikeHost {
+    before_gc_calls: u64,
+    cached_object: Option<crate::value::ObjectId>,
+    swept_handles: alloc::vec::Vec<crate::host::HostHandle>,
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+impl HostHooks<Vm> for BridgeLikeHost {
+    fn before_gc(&mut self, _vm: &mut Vm) {
+        self.before_gc_calls += 1;
+        self.cached_object = None;
+    }
+
+    fn on_host_object_swept(&mut self, handle: crate::host::HostHandle) {
+        self.swept_handles.push(handle);
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn install_bootstrap_realm_collects_with_real_host() {
+    let mut realm = Realm::new().expect("realm");
+    while !realm.vm.heap.gc_due() {
+        realm
+            .vm
+            .alloc_plain_object(crate::heap::SlabClass::Class3, crate::value::ShapeId::EMPTY);
+    }
+    let mut host = BridgeLikeHost::default();
+    let cached = realm
+        .vm
+        .alloc_plain_object(crate::heap::SlabClass::Class0, crate::value::ShapeId::EMPTY);
+    host.cached_object = Some(cached.as_object().expect("cached"));
+    let handle = crate::host::HostHandle::new(88);
+    let _ = realm.vm.alloc_host_object(handle, false);
+    realm.vm.heap.ask_for_look();
+    let gc_before = realm.vm.heap.gc_count();
+    let before_gc_before = host.before_gc_calls;
+    crate::builtins::install_bootstrap_realm(&mut realm.vm, &mut host).expect("install");
+    let gc_after = realm.vm.heap.gc_count();
+    assert!(gc_after > gc_before);
+    assert_eq!(
+        host.before_gc_calls - before_gc_before,
+        gc_after - gc_before
+    );
+    assert!(host.cached_object.is_none());
+    assert!(host.swept_handles.contains(&handle));
+}

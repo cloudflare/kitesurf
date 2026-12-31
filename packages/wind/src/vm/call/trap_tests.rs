@@ -12,6 +12,11 @@ use alloc::vec::Vec;
 use crate::Engine;
 use crate::counters::{Event, total};
 use crate::error::ErrorKind;
+use crate::heap::SlabClass;
+use crate::host::{HostHandle, HostHooks};
+use crate::realm::Realm;
+use crate::value::{ObjectId, ShapeId};
+use crate::vm::Vm;
 
 /// Runs a function body that returns true. It gets a function that turns errors into their name,
 /// because most of the cases here compare several of them.
@@ -826,5 +831,73 @@ fn recursive_in_loop_get_and_set_traps_throw_range_error() {
         "const p = new Proxy({ a: 1 }, { set(t, k, v, r) { r[k] = v; return true; } }); p.a = 2",
     ] {
         assert_range_error(source);
+    }
+}
+
+#[derive(Default)]
+struct BridgeLikeHost {
+    before_gc_calls: u64,
+    cached_object: Option<ObjectId>,
+    swept_handles: Vec<HostHandle>,
+}
+
+impl HostHooks<Vm> for BridgeLikeHost {
+    fn before_gc(&mut self, _vm: &mut Vm) {
+        self.before_gc_calls += 1;
+        self.cached_object = None;
+    }
+
+    fn on_host_object_swept(&mut self, handle: HostHandle) {
+        self.swept_handles.push(handle);
+    }
+}
+
+#[test]
+fn nested_proxy_trap_collects_with_real_host() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = BridgeLikeHost::default();
+    let setup = "var inner = new Proxy({}, {
+        getOwnPropertyDescriptor(t, k) {
+            for (let i = 0; i < 80; i++) new Uint8Array(65536);
+            eval('1');
+            return k === 'missing' ? undefined
+                : { value: 42, writable: true, enumerable: true, configurable: true };
+        }
+    });
+    var outer = new Proxy(inner, {
+        get() { return 42; },
+        set() { return true; },
+        has() { return false; }
+    });";
+    realm.vm.eval_source(setup, &mut host).expect("setup");
+    for (idx, probe) in ["outer.x", "outer.x = 42; 0", "'missing' in outer"]
+        .into_iter()
+        .enumerate()
+    {
+        realm.vm.end_job();
+        realm.vm.collect_garbage(&mut crate::DefaultHost);
+        let cached = realm
+            .vm
+            .alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        host.cached_object = Some(cached.as_object().expect("cached"));
+        let handle = HostHandle::new(70 + idx as u32);
+        let _ = realm.vm.alloc_host_object(handle, false);
+        #[cfg(not(feature = "gc_zeal"))]
+        let gc_before = realm.vm.heap.gc_count();
+        let before_gc_before = host.before_gc_calls;
+        realm.vm.eval_source(probe, &mut host).expect(probe);
+        assert!(host.before_gc_calls > before_gc_before, "{probe}");
+        assert!(host.cached_object.is_none(), "{probe}");
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let gc_after = realm.vm.heap.gc_count();
+            assert!(gc_after > gc_before, "{probe}");
+            assert_eq!(
+                host.before_gc_calls - before_gc_before,
+                gc_after - gc_before,
+                "{probe}"
+            );
+            assert!(host.swept_handles.contains(&handle), "{probe}");
+        }
     }
 }
