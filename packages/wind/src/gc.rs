@@ -319,7 +319,7 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
         };
         run::<()>(heap, &[], host, kind, None);
         #[cfg(test)]
-        if count % 32 == 0 {
+        if count.is_multiple_of(32) {
             check::after_collection(heap, &[]);
         }
         return;
