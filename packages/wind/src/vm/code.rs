@@ -33,7 +33,8 @@ impl Vm {
         self.drop_unused_registers();
         self.mark_frames_for_clear();
         if self.installing_builtins {
-            let roots = self.collect_roots();
+            let mut roots = self.collect_roots();
+            host.visit_roots(&*self, &mut |value| roots.push(value));
             let stats = if asked {
                 crate::gc::collect(&mut self.heap, &roots, host)
             } else {
@@ -44,6 +45,7 @@ impl Vm {
         }
         let mut roots = Vec::new();
         self.visit_data_roots(&mut |value| roots.push(value));
+        host.visit_roots(&*self, &mut |value| roots.push(value));
         let code = Code {
             chunks: &mut self.chunks,
             lazy: &mut self.lazy_store,

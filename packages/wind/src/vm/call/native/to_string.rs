@@ -143,7 +143,7 @@ fn fast_object_to_string(vm: &mut Vm, this: Value) -> Value {
     }
     let header = vm.heap.header(id);
     let tag = match header.kind {
-        ObjectKind::Ordinary => {
+        ObjectKind::Ordinary | ObjectKind::DomNode => {
             let clean_proto = header.proto == vm.intrinsics.object_proto || header.proto.is_none();
             if header.flags & (FLAG_ERROR | FLAG_TRACE) != 0 || !clean_proto {
                 return Value::EMPTY;
@@ -252,7 +252,7 @@ pub(super) fn object_to_string(vm: &mut Vm, this: Value) -> Value {
         ObjectKind::RegExp => TAG_REGEXP,
         ObjectKind::Date => TAG_DATE,
         ObjectKind::Arguments => TAG_ARGUMENTS,
-        ObjectKind::Ordinary => {
+        ObjectKind::Ordinary | ObjectKind::DomNode => {
             let Some(bytes) = ordinary_to_string_bytes(vm, id, header) else {
                 return Value::EMPTY;
             };

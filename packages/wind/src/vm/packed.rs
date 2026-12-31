@@ -9,7 +9,7 @@ use crate::compiler::bytecode::{BinaryConstOp, Opcode};
 use crate::host::HostHooks;
 use crate::value::{StringId, TAG_SPECIAL, Value};
 
-use super::{CallOutcome, OpResult, Vm, arguments, dispatch_cold, ext, ic, ops};
+use super::{CallOutcome, OpResult, Vm, arguments, call, dispatch_cold, ext, ic, ops};
 
 /// An `OpResult` in eight bytes. No value has either of the two numbers below, because the bits
 /// under this tag only tell `undefined`, `null`, booleans and `EMPTY` apart.
@@ -91,13 +91,69 @@ packed! {
     neg_slow(value: Value, pc: u32) in ops;
     add_imm_slow(op: Opcode, source: Value, imm: i32, pc: u32) in ops;
     bitwise_slow(op: Opcode, left: Value, right: Value, pc: u32) in ops;
-    read_prop_ic(word: u32, object: Value, pc: u32) in ic;
-    set_prop_ic(word: u32, target: Value, value: Value, pc: u32) in ic;
     get_elem_slow(object: Value, key: Value, key_slot: Option<usize>, pc: u32) in ic;
     set_elem_slow(target: Value, key: Value, value: Value, pc: u32) in ic;
     read_global(word: u32, pc: u32) in ext;
     write_global(reg: u8, name: u16, pc: u32) in ext;
     keep(kept: u8, pc: u32) in arguments;
+}
+
+/// Runs cached native getters out of line so `read_prop_ic` keeps its small frame on misses.
+/// Returning `Packed` avoids allocating a shadow-stack return slot in `read_prop_ic`.
+#[inline(never)]
+fn native_getter_fast(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: u32,
+    object: Value,
+    pc: u32,
+) -> Packed {
+    call::call_native_getter_fast(vm, host, index, object, pc).into()
+}
+
+/// Runs cached native setters out of line so `set_prop_ic` keeps its small frame on misses.
+/// Returning `Packed` avoids allocating a shadow-stack return slot in `set_prop_ic`.
+#[inline(never)]
+fn native_setter_fast(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: u32,
+    target: Value,
+    value: Value,
+    pc: u32,
+) -> Packed {
+    call::call_native_setter_fast(vm, host, index, target, value, pc).into()
+}
+
+#[inline(never)]
+pub(super) fn read_prop_ic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    word: u32,
+    object: Value,
+    pc: u32,
+    native_bits: u32,
+) -> Packed {
+    if let Some(index) = native_bits.checked_sub(1) {
+        return native_getter_fast(vm, host, index, object, pc);
+    }
+    ic::read_prop_ic(vm, host, word, object, pc).into()
+}
+
+#[inline(never)]
+pub(super) fn set_prop_ic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    word: u32,
+    target: Value,
+    value: Value,
+    pc: u32,
+    native_bits: u32,
+) -> Packed {
+    if let Some(index) = native_bits.checked_sub(1) {
+        return native_setter_fast(vm, host, index, target, value, pc);
+    }
+    ic::set_prop_ic(vm, host, word, target, value, pc).into()
 }
 
 #[inline(never)]

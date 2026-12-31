@@ -73,6 +73,100 @@ impl PackedResume {
             pc,
         })
     }
+
+    #[cfg(target_pointer_width = "32")]
+    #[inline(always)]
+    pub(crate) const fn to_bits(self) -> u64 {
+        self.0.to_bits()
+    }
+}
+
+/// Result of an accessor fast-path attempt, packed into one register on 32-bit targets.
+/// `hi != 0` resumes a JS frame; `hi == 0` passes `native_index + 1` or `0` on miss.
+#[cfg(target_pointer_width = "32")]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct AccessorEnter(u64);
+
+#[cfg(target_pointer_width = "32")]
+impl AccessorEnter {
+    pub(crate) const MISS: Self = Self(0);
+
+    #[inline(always)]
+    pub(crate) fn resume(packed: PackedResume) -> Self {
+        Self(packed.to_bits())
+    }
+
+    #[inline(always)]
+    pub(crate) fn native(index: u32) -> Self {
+        match index.checked_add(1) {
+            Some(bits) => Self(u64::from(bits)),
+            None => Self::MISS,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_resume(self) -> Option<Resume> {
+        let hi = (self.0 >> 32) as u32;
+        (hi != 0).then(|| Resume {
+            pin: super::super::dispatch_cold::Pin {
+                regs: core::ptr::with_exposed_provenance_mut(self.0 as u32 as usize),
+            },
+            pc: core::ptr::with_exposed_provenance(hi as usize),
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn native_bits(self) -> u32 {
+        self.0 as u32
+    }
+}
+
+/// Result of an accessor fast-path attempt on targets without packed pointer pairs.
+/// `Resume` enters a JS frame; `Native` carries `native_index + 1` for the packed helper.
+#[cfg(not(target_pointer_width = "32"))]
+#[derive(Clone, Copy)]
+pub(crate) enum AccessorEnter {
+    Miss,
+    Resume(Resume),
+    Native(u32),
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+impl AccessorEnter {
+    pub(crate) const MISS: Self = Self::Miss;
+
+    #[inline(always)]
+    pub(crate) fn resume(packed: PackedResume) -> Self {
+        match packed.into_option() {
+            Some(resume) => Self::Resume(resume),
+            None => Self::Miss,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn native(index: u32) -> Self {
+        match index.checked_add(1) {
+            Some(bits) => Self::Native(bits),
+            None => Self::Miss,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_resume(self) -> Option<Resume> {
+        match self {
+            Self::Resume(resume) => Some(resume),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn native_bits(self) -> u32 {
+        match self {
+            Self::Native(bits) => bits,
+            _ => 0,
+        }
+    }
 }
 
 impl PackedResume {

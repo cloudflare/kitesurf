@@ -495,7 +495,7 @@ pub(super) fn inherits_no_return(vm: &Vm, start: Option<ObjectId>) -> bool {
     let mut current = start;
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        if header.kind != ObjectKind::Ordinary || own_entry(vm, id, Atom::RETURN).is_some() {
+        if !header.kind.is_ordinary_like() || own_entry(vm, id, Atom::RETURN).is_some() {
             return false;
         }
         current = header.proto;

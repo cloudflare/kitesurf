@@ -113,6 +113,7 @@ fn creates_boxed_string_index(vm: &Vm, atom: Atom) -> bool {
 #[inline(always)]
 pub(crate) fn allows_accessor_receiver(vm: &Vm, kind: u8, atom: Atom) -> bool {
     kind == ObjectKind::Ordinary as u8
+        || kind == ObjectKind::DomNode as u8
         || (kind == ObjectKind::Closure as u8
             && atom != Atom::LENGTH
             && atom != Atom::NAME
@@ -124,7 +125,7 @@ pub(crate) fn allows_accessor_receiver(vm: &Vm, kind: u8, atom: Atom) -> bool {
 #[inline(always)]
 pub(crate) fn allows_fast_transition(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
     debug_assert!(atom_index(vm, atom).is_none());
-    kind == ObjectKind::Ordinary || transition_suited(vm, kind, flags, atom)
+    kind.is_ordinary_like() || transition_suited(vm, kind, flags, atom)
 }
 
 /// The same check for a header word, which carries the kind and flags without an `ObjHeader`.

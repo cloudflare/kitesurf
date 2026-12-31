@@ -254,7 +254,7 @@ fn is_only_length(vm: &mut Vm, target: Value) -> bool {
     };
     let header = vm.heap.header(id);
     let shape = vm.heap.shapes.shape(header.shape);
-    header.kind == ObjectKind::Ordinary
+    header.kind.is_ordinary_like()
         && shape.is_some_and(|shape| shape.prop_count() == 1 && shape.last_atom() == Atom::LENGTH)
         && header
             .elements

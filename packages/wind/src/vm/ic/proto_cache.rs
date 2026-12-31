@@ -66,11 +66,12 @@ pub(crate) struct NativeAccessor {
     pub(crate) magic: u16,
 }
 
-/// What a cached accessor runs: a JS closure target, or a stateless native getter.
+/// What a cached accessor runs: a JS closure target or a stateless native index.
+/// Absence is encoded by `Option<FastTarget>` on `AccessorEntry`.
 #[derive(Clone, Copy)]
 pub(crate) enum FastTarget {
     Js(crate::vm::call::Target),
-    Native(NativeAccessor),
+    Native(u32),
 }
 
 /// The JS closure target of a cached accessor entry, or `None` for a native or empty one.
@@ -93,6 +94,27 @@ pub(super) struct AccessorEntry {
     pub(super) target: Option<FastTarget>,
 }
 const _: () = crate::platform::assert_size_32_le::<AccessorEntry>(64);
+
+fn native_entry(
+    vm: &Vm,
+    callee: ObjectId,
+    subject: u64,
+    epoch: u32,
+    flags: u8,
+    index: u32,
+) -> AccessorEntry {
+    let magic = crate::vm::call::native_getter_magic(vm, callee).unwrap_or(0);
+    let data = u64::from(callee.raw()) | (u64::from(magic) << 32);
+    AccessorEntry::new(
+        subject,
+        epoch,
+        vm.chunks.evictions(),
+        flags,
+        super::accessors::TRIVIAL_NONE,
+        data,
+        FastTarget::Native(index),
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Found {
@@ -376,15 +398,18 @@ pub(crate) fn probe_ordinary_getter_set(
     id: ObjectId,
     atom: Atom,
     is_setter: bool,
-) -> Option<crate::vm::call::Target> {
+) -> Option<FastTarget> {
     let getters = vm.proto_cache.getters.as_deref()?;
     if word0 as u32 == ShapeId::DICT.0 {
-        return probe_own_accessor(vm, getters, id, atom, is_setter);
+        return probe_own_accessor(vm, getters, id, atom, is_setter).copied();
     }
     let proto = ObjectId::from_raw((word0 >> 32) as u32)?;
     let set = getter_set(proto.raw(), atom);
-    validate_proto_accessor(vm, getters, proto, atom, set as u32, is_setter)
-        .or_else(|| validate_proto_accessor(vm, getters, proto, atom, (set + 2) as u32, is_setter))
+    if let Some(&target) = validate_proto_accessor(vm, getters, proto, atom, set as u32, is_setter)
+    {
+        return Some(target);
+    }
+    validate_proto_accessor(vm, getters, proto, atom, (set + 2) as u32, is_setter).copied()
 }
 #[inline(always)]
 pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<PropSlot>> {
@@ -448,13 +473,13 @@ pub(crate) fn note_getter_miss(vm: &mut Vm) {
 /// Probes both ways of the 2-way `getters` set for an own dictionary accessor.
 /// Avoids IC slot ping-pong when distinct dictionary objects share one call site.
 #[inline(always)]
-fn probe_own_accessor(
+fn probe_own_accessor<'a>(
     vm: &Vm,
-    getters: &[AccessorEntry],
+    getters: &'a [AccessorEntry],
     id: ObjectId,
     atom: Atom,
     is_setter: bool,
-) -> Option<crate::vm::call::Target> {
+) -> Option<&'a FastTarget> {
     let set = getter_set(id.raw(), atom);
     let subj = subject(id.raw(), atom);
     let expected = ACCESSOR_OWN | if is_setter { ACCESSOR_SETTER } else { 0 };
@@ -468,7 +493,7 @@ fn probe_own_accessor(
             && entry.code_epoch() == code_epoch
             && entry.flags() & (ACCESSOR_OWN | ACCESSOR_SETTER | ACCESSOR_SHAPE) == expected
         {
-            return js_target(entry.target);
+            return entry.target.as_ref();
         }
     }
     None
@@ -512,14 +537,14 @@ fn choose_getter_pair(vm: &Vm, set: usize, subj: u64) -> usize {
 /// Validates a cached inherited JS accessor against the receiver's prototype and epoch.
 /// Shared by `accessor_target_at` and `accessor_target_ordinary` to keep one check path.
 #[inline(always)]
-fn validate_proto_accessor(
+fn validate_proto_accessor<'a>(
     vm: &Vm,
-    getters: &[AccessorEntry],
+    getters: &'a [AccessorEntry],
     proto: ObjectId,
     atom: Atom,
     pair_base: u32,
     is_setter: bool,
-) -> Option<crate::vm::call::Target> {
+) -> Option<&'a FastTarget> {
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
     let entry = getters.get(slot as usize)?;
     let expected = if is_setter { ACCESSOR_SETTER } else { 0 };
@@ -532,7 +557,7 @@ fn validate_proto_accessor(
     if entry.subject != subject(proto.raw(), atom) || entry.epoch != epoch(vm, proto, above) {
         return None;
     }
-    js_target(entry.target)
+    entry.target.as_ref()
 }
 #[inline(always)]
 pub(crate) fn accessor_target_at(
@@ -542,19 +567,22 @@ pub(crate) fn accessor_target_at(
     atom: Atom,
     pair_base: u32,
     is_setter: bool,
-) -> Option<crate::vm::call::Target> {
-    if header.kind != ObjectKind::Ordinary
+) -> Option<FastTarget> {
+    if !header.kind.is_ordinary_like()
         && (computes_properties(header) || creates_on_first_use(vm, header, atom))
     {
         return None;
     }
     let getters = vm.proto_cache.getters.as_deref()?;
     if header.shape == ShapeId::DICT {
-        return (header.kind == ObjectKind::Ordinary)
+        return header
+            .kind
+            .is_ordinary_like()
             .then(|| probe_own_accessor(vm, getters, id, atom, is_setter))
-            .flatten();
+            .flatten()
+            .copied();
     }
-    validate_proto_accessor(vm, getters, header.proto?, atom, pair_base, is_setter)
+    validate_proto_accessor(vm, getters, header.proto?, atom, pair_base, is_setter).copied()
 }
 /// Validates a cached JS accessor for an ordinary receiver from its first header word alone.
 /// Probes both ways for dictionary receivers and indexes `pair_base` directly otherwise.
@@ -566,14 +594,61 @@ pub(crate) fn accessor_target_ordinary(
     atom: Atom,
     pair_base: u32,
     is_setter: bool,
-) -> Option<crate::vm::call::Target> {
+) -> Option<FastTarget> {
     let getters = vm.proto_cache.getters.as_deref()?;
     if word0 as u32 == ShapeId::DICT.0 {
-        return probe_own_accessor(vm, getters, id, atom, is_setter);
+        return probe_own_accessor(vm, getters, id, atom, is_setter).copied();
     }
     let proto = ObjectId::from_raw((word0 >> 32) as u32)?;
-    validate_proto_accessor(vm, getters, proto, atom, pair_base, is_setter)
+    validate_proto_accessor(vm, getters, proto, atom, pair_base, is_setter).copied()
 }
+
+/// Returns the cached getter target at `slot`, which is a pair base.
+/// Used by tests to verify which accessors entered the shared table.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn getter_at(
+    vm: &Vm,
+    header: ObjHeader,
+    id: ObjectId,
+    atom: Atom,
+    slot: u32,
+) -> Option<FastTarget> {
+    accessor_target_at(vm, header, id, atom, slot, false)
+}
+
+/// Returns the cached setter target at `slot`, which is a pair base.
+/// Shares the accessor validation path with the runtime fast paths.
+#[inline(always)]
+pub(crate) fn setter_at(
+    vm: &Vm,
+    header: ObjHeader,
+    id: ObjectId,
+    atom: Atom,
+    slot: u32,
+) -> Option<FastTarget> {
+    accessor_target_at(vm, header, id, atom, slot, true)
+}
+
+/// Returns the native table index for a stateless unbranded `NativeFn`.
+/// Exotic or inline-resolving natives stay on the slow path so state is preserved.
+pub(crate) fn fast_native_index(vm: &Vm, value: Value) -> Option<u32> {
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::NativeFn {
+        return None;
+    }
+    let stateful = crate::heap::FLAG_EXOTIC | crate::heap::header::FLAG_INLINE_RESOLVING;
+    if header.flags & stateful != 0 {
+        return None;
+    }
+    let native = vm.natives.get(header.aux_u32 as usize)?;
+    if native.has_state || native.branded.is_some() {
+        return None;
+    }
+    Some(header.aux_u32)
+}
+
 pub(crate) fn record_accessor(
     vm: &mut Vm,
     id: ObjectId,
@@ -581,18 +656,62 @@ pub(crate) fn record_accessor(
     target: crate::vm::call::Target,
     is_setter: bool,
 ) -> Option<(u32, bool)> {
+    record_target(
+        vm,
+        id,
+        atom,
+        target.closure,
+        FastTarget::Js(target),
+        is_setter,
+    )
+}
+
+/// Records a stateless native getter and returns the pair slot that holds it.
+/// The slot is stored in the IC before the getter runs, so a throwing getter stays cached.
+pub(crate) fn record_native_getter(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    getter: ObjectId,
+    index: u32,
+) -> Option<u32> {
+    record_target(vm, id, atom, getter, FastTarget::Native(index), false).map(|(slot, _)| slot)
+}
+
+/// Records a stateless native setter and returns the pair slot that holds it.
+/// The slot is stored in the IC before the setter runs, so a throwing setter stays cached.
+pub(crate) fn record_native_setter(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    setter: ObjectId,
+    index: u32,
+) -> Option<u32> {
+    record_target(vm, id, atom, setter, FastTarget::Native(index), true).map(|(slot, _)| slot)
+}
+
+fn record_target(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    expected: ObjectId,
+    target: FastTarget,
+    is_setter: bool,
+) -> Option<(u32, bool)> {
     if vm.chunks.evictions() > CODE_EPOCH_MASK {
         return None;
     }
-    let chunk = vm
-        .chunks
-        .get(target.chunk)
-        .and_then(|chunk| chunk.as_resident())?;
-    if chunk.lazy_id().is_some() {
-        return None;
+    if let FastTarget::Js(js_target) = target {
+        let chunk = vm
+            .chunks
+            .get(js_target.chunk)
+            .and_then(|chunk| chunk.as_resident())?;
+        if chunk.lazy_id().is_some() {
+            return None;
+        }
     }
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
+    if !header.kind.is_ordinary_like()
         && (computes_properties(header) || creates_on_first_use(vm, header, atom))
     {
         return None;
@@ -601,14 +720,14 @@ pub(crate) fn record_accessor(
         return None;
     }
     let (holder, epoch, flags) = if header.shape == ShapeId::DICT {
-        if header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
+        if !header.kind.is_ordinary_like() || atom == vm.atom_prototype {
             return None;
         }
         let dict = vm.heap.dicts.get_raw(header.aux)?;
         let entry = dict.get(atom)?;
         let half = if is_setter { entry.setter } else { entry.value };
         if !entry.flags.is_accessor()
-            || half.as_object() != Some(target.closure)
+            || half.as_object() != Some(expected)
             || entry.value.to_bits() == entry.setter.to_bits()
         {
             return None;
@@ -632,9 +751,7 @@ pub(crate) fn record_accessor(
         } else {
             found.getter
         };
-        if half.as_object() != Some(target.closure)
-            || found.getter.to_bits() == found.setter.to_bits()
-        {
+        if half.as_object() != Some(expected) || found.getter.to_bits() == found.setter.to_bits() {
             return None;
         }
         let flags = if is_setter { ACCESSOR_SETTER } else { 0 }
@@ -645,26 +762,36 @@ pub(crate) fn record_accessor(
     let subj = subject(holder.raw(), atom);
     let pair_base = choose_getter_pair(vm, set, subj);
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
-    let trivial = if is_setter {
-        super::accessors::TrivialGetter::None
-    } else {
-        super::accessors::bind_trivial(vm, target)
+    let (trivial, entry) = match target {
+        FastTarget::Js(js_target) => {
+            let trivial = if is_setter {
+                super::accessors::TrivialGetter::None
+            } else {
+                super::accessors::bind_trivial(vm, js_target)
+            };
+            let (tag, data) = trivial.pack();
+            let entry = AccessorEntry::new(
+                subj,
+                epoch,
+                vm.chunks.evictions(),
+                flags,
+                tag,
+                data,
+                FastTarget::Js(js_target),
+            );
+            (trivial, entry)
+        }
+        FastTarget::Native(index) => {
+            let entry = native_entry(vm, expected, subj, epoch, flags, index);
+            (super::accessors::TrivialGetter::None, entry)
+        }
     };
-    let (tag, data) = trivial.pack();
     let getters =
         table::<AccessorEntry, GETTERS>(&mut vm.proto_cache.getters, AccessorEntry::EMPTY);
     if getters[slot ^ 1].subject != subj {
         getters[slot ^ 1] = AccessorEntry::EMPTY;
     }
-    getters[slot] = AccessorEntry::new(
-        subj,
-        epoch,
-        vm.chunks.evictions(),
-        flags,
-        tag,
-        data,
-        FastTarget::Js(target),
-    );
+    getters[slot] = entry;
     let is_trivial = !matches!(trivial, super::accessors::TrivialGetter::None)
         && !(header.shape == ShapeId::DICT
             && matches!(trivial, super::accessors::TrivialGetter::OwnField { .. }));
@@ -679,6 +806,11 @@ pub(crate) fn record_native_accessor(
     magic: u16,
     above: bool,
 ) {
+    let header = vm.heap.header(callee);
+    if header.kind != ObjectKind::NativeFn {
+        return;
+    }
+    let index = header.aux_u32;
     let flags = if above { ACCESSOR_ABOVE } else { 0 };
     let subj = subject(proto.raw(), atom);
     let entry_epoch = if above {
@@ -687,6 +819,7 @@ pub(crate) fn record_native_accessor(
         vm.fresh_proto_epoch_for(proto)
     };
     let pair_base = choose_getter_pair(vm, getter_set(proto.raw(), atom), subj);
+    let data = u64::from(callee.raw()) | (u64::from(magic) << 32);
     let getters =
         table::<AccessorEntry, GETTERS>(&mut vm.proto_cache.getters, AccessorEntry::EMPTY);
     if getters[pair_base ^ 1].subject != subj {
@@ -698,8 +831,8 @@ pub(crate) fn record_native_accessor(
         vm.chunks.evictions(),
         flags,
         super::accessors::TRIVIAL_NONE,
-        0,
-        FastTarget::Native(NativeAccessor { callee, magic }),
+        data,
+        FastTarget::Native(index),
     );
 }
 /// The native accessor cached for `(proto, atom)`, when it is still the property's getter.
@@ -717,9 +850,9 @@ pub(crate) fn probe_native_accessor(
     let code_epoch = vm.chunks.evictions();
     for base in [set, set + 2] {
         let entry = &getters[base];
-        let Some(FastTarget::Native(native)) = entry.target else {
+        if !matches!(entry.target, Some(FastTarget::Native(_))) {
             continue;
-        };
+        }
         if entry.subject != subj
             || entry.flags() & (ACCESSOR_OWN | ACCESSOR_SETTER | ACCESSOR_SHAPE) != 0
             || entry.code_epoch() != code_epoch
@@ -727,7 +860,11 @@ pub(crate) fn probe_native_accessor(
         {
             continue;
         }
-        return (native.callee == callee).then_some(native);
+        let cached = NativeAccessor {
+            callee: ObjectId::from_raw(entry.trivial_data as u32)?,
+            magic: (entry.trivial_data >> 32) as u16,
+        };
+        return (cached.callee == callee).then_some(cached);
     }
     None
 }
@@ -975,7 +1112,12 @@ pub(crate) fn find(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Found> {
 }
 /// The accessor that `id` has or inherits, for a site that has reason to expect one. Its shape
 /// already rules out an own property, except where all shapes look alike to the site.
-pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -> Option<Accessor> {
+pub(crate) fn accessor(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    any_shape: bool,
+) -> Option<(Accessor, bool)> {
     let header = vm.heap.header(id);
     if computes_properties(header) || creates_on_first_use(vm, header, atom) {
         return None;
@@ -984,14 +1126,17 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
         let dict = vm.heap.dicts.get_raw(header.aux);
         if let Some(entry) = dict.and_then(|dict| dict.get(atom)) {
             let calls = entry.flags.is_accessor() && !entry.value.is_empty();
-            return calls.then_some(Accessor {
-                getter: entry.value,
-                setter: entry.setter,
-            });
+            return calls.then_some((
+                Accessor {
+                    getter: entry.value,
+                    setter: entry.setter,
+                },
+                header.kind.is_ordinary_like(),
+            ));
         }
     } else if any_shape || header.shape == ShapeId::DICT || header.shape.is_dynamic() {
         match own_property_again(vm, id, header, atom) {
-            Own::Found(Found::Accessor(accessor)) => return Some(accessor),
+            Own::Found(Found::Accessor(accessor)) => return Some((accessor, false)),
             Own::Found(Found::Data(_)) | Own::Other => return None,
             Own::Missing => {}
         }
@@ -1004,10 +1149,10 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
     // A site that takes any shape also reads names that no object has. Its failed lookup has
     // just stored any accessor there is, so another search would only repeat that.
     if known.is_some() || any_shape {
-        return known;
+        return known.map(|accessor| (accessor, true));
     }
     match search(vm, start, atom)? {
-        Found::Accessor(accessor) => Some(accessor),
+        Found::Accessor(accessor) => Some((accessor, true)),
         Found::Data(_) => None,
     }
 }

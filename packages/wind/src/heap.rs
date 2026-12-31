@@ -661,6 +661,18 @@ impl Heap {
         self.read_header_raw(id.raw())
     }
 
+    /// Reports whether `id` is a `DomNode` with own properties or altered integrity.
+    /// Embedders use this to decide whether a wrapper carries JS state worth keeping.
+    pub fn dom_node_has_expandos(&self, id: ObjectId) -> bool {
+        let header = self.header(id);
+        header.kind == ObjectKind::DomNode
+            && (header.shape != ShapeId::EMPTY
+                || header.elements.is_some()
+                || header.aux != 0
+                || (header.flags & (FLAG_FROZEN | FLAG_SEALED)) != 0
+                || (header.flags & FLAG_EXTENSIBLE) == 0)
+    }
+
     /// Replaces the header of `id`.
     pub fn set_header(&mut self, id: ObjectId, header: &ObjHeader) {
         self.note_write(id);

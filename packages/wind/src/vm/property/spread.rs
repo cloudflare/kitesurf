@@ -32,10 +32,13 @@ pub(crate) fn copy_plain_fast(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> 
         return false;
     };
     let plain_word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Ordinary.as_u8()) << 16);
+    let dom_word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::DomNode.as_u8()) << 16);
     let mask = u64::from(!crate::heap::FLAG_CLEAN) | (0xFF << 16);
-    if (src_w3 & mask) != plain_word3
+    let src_plain = (src_w3 & mask) == plain_word3 || (src_w3 & mask) == dom_word3;
+    let dst_plain = (dst_w3 & mask) == plain_word3 || (dst_w3 & mask) == dom_word3;
+    if !src_plain
         || src_w1 as u32 != 0
-        || (dst_w3 & mask) != plain_word3
+        || !dst_plain
         || dst_w1 != 0
         || dst_w0 as u32 != ShapeId::EMPTY.0
     {

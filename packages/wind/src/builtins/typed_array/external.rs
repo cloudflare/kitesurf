@@ -4,6 +4,7 @@
 
 //! Host-backed ArrayBuffer, TypedArray, and DataView integration.
 
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use crate::builtins::typed_array_ops::{OOB, TypedArrayKind as Kind, read_le, type_error, write_le};
@@ -15,8 +16,8 @@ use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
 use super::view::{
-    VIEW_KIND, VIEW_OOB, VIEW_TRACKING, alloc_buffer_header, alloc_view_flags, buffer_meta,
-    buffer_ref, buffer_state, resolve_ta,
+    VIEW_KIND, VIEW_OOB, VIEW_TRACKING, alloc_buffer_header, alloc_view_flags, buffer_is_immutable,
+    buffer_meta, buffer_ref, buffer_state, resolve_ta,
 };
 
 type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
@@ -349,6 +350,99 @@ pub fn buffer_committed_bytes(vm: &Vm, id: ObjectId) -> Option<&[u8]> {
     buffer_ref(vm, id).ok()?.committed()
 }
 
+/// Borrows `range` when committed, or copies only `range` with zero-filled tail when reserved.
+/// Returns `None` for non-buffers, detached/host buffers, invalid ranges, or allocation failure.
+pub fn buffer_slice(
+    vm: &Vm,
+    id: ObjectId,
+    range: core::ops::Range<usize>,
+) -> Option<Cow<'_, [u8]>> {
+    let data = buffer_ref(vm, id).ok()?;
+    let committed = data.committed()?;
+    if range.start > range.end || range.end > data.len() {
+        return None;
+    }
+    if range.start == range.end {
+        return Some(Cow::Borrowed(&[]));
+    }
+    if range.end <= committed.len() {
+        return Some(Cow::Borrowed(&committed[range]));
+    }
+    let mut out = crate::heap::try_alloc_zeroed_bytes(range.end - range.start)?;
+    if range.start < committed.len() {
+        let take = committed.len() - range.start;
+        out[..take].copy_from_slice(&committed[range.start..]);
+    }
+    Some(Cow::Owned(out))
+}
+
+/// Writes `src` into a TypedArray, DataView, or local ArrayBuffer at `byte_offset`.
+/// Commits reserved storage as needed; writes nothing when it returns `false`.
+#[must_use]
+pub fn write_view_bytes(vm: &mut Vm, val: Value, byte_offset: usize, src: &[u8]) -> bool {
+    let Some(id) = val.as_object() else {
+        return false;
+    };
+    match vm.heap.kind_of(id) {
+        ObjectKind::ArrayBuffer => write_buffer_byte_slice(vm, id, byte_offset, src),
+        ObjectKind::TypedArray => write_view_byte_slice(vm, id, byte_offset, src),
+        _ => false,
+    }
+}
+
+fn write_buffer_byte_slice(vm: &mut Vm, id: ObjectId, byte_offset: usize, src: &[u8]) -> bool {
+    if vm.heap.kind_of(id) != ObjectKind::ArrayBuffer || buffer_is_immutable(vm, id) {
+        return false;
+    }
+    let slot = vm.heap.header(id).payload as u32;
+    vm.heap.write_array_buffer_bytes(slot, byte_offset, src) == Some(true)
+}
+
+fn write_view_byte_slice(vm: &mut Vm, id: ObjectId, byte_offset: usize, src: &[u8]) -> bool {
+    let header = vm.heap.header(id);
+    if header.flags & (VIEW_OOB | VIEW_TRACKING) != 0 {
+        return false;
+    }
+    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
+        return false;
+    };
+    let Some(buf) = view.buffer else {
+        return false;
+    };
+    let Some(elem_size) = view_elem_size(view.kind) else {
+        return false;
+    };
+    let Some(view_len) = (view.length as usize).checked_mul(elem_size) else {
+        return false;
+    };
+    let Some(end) = byte_offset.checked_add(src.len()) else {
+        return false;
+    };
+    if end > view_len {
+        return false;
+    }
+    let Some(view_end) = (view.byte_offset as usize).checked_add(view_len) else {
+        return false;
+    };
+    let Ok(buf_data) = buffer_ref(vm, buf) else {
+        return false;
+    };
+    if !buf_data.is_local() || view_end > buf_data.len() {
+        return false;
+    }
+    let Some(start) = (view.byte_offset as usize).checked_add(byte_offset) else {
+        return false;
+    };
+    write_buffer_byte_slice(vm, buf, start, src)
+}
+
+fn view_elem_size(kind: u8) -> Option<usize> {
+    if kind == VIEW_KIND {
+        return Some(1);
+    }
+    Kind::from_code(kind).map(|value| value.elem_size() as usize)
+}
+
 /// Returns whether an external view tracks buffer length changes.
 pub fn view_tracking(vm: &Vm, id: ObjectId) -> bool {
     vm.heap.kind_of(id) == ObjectKind::TypedArray && vm.heap.header(id).flags & VIEW_TRACKING != 0
@@ -611,3 +705,6 @@ fn collect_view_target(
 #[cfg(test)]
 #[path = "external_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "buffer_slice_tests.rs"]
+mod buffer_slice_tests;

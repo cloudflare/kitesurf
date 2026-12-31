@@ -277,7 +277,7 @@ fn describe_get(
         if !dict_cache_allows(header.kind.as_u8()) {
             return None;
         }
-        let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
+        let by_kind = !header.kind.is_ordinary_like() || header.elements.is_some();
         if is_private_atom(atom) || (by_kind && is_kind_computed_atom(vm, atom)) {
             return None;
         }
@@ -419,7 +419,7 @@ fn populate_set_ic(
             && slot.flags == PropertyFlags::DEFAULT;
         let kind = if slot.offset < u16::from(before_inline) {
             Some(IcKind::TransitionInline)
-        } else if matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array) {
+        } else if header.kind.is_ordinary_like() || header.kind == ObjectKind::Array {
             Some(IcKind::TransitionOverflow)
         } else {
             None
@@ -821,8 +821,9 @@ pub(crate) fn set_prop_ic(
     let strict = is_strict_frame(vm);
     // A definition replaces an accessor, but it can share its cache with an assignment.
     let entered = if !defines && may_have_accessor(cache.aux()) {
-        match enter_setter(vm, cache, target, value, instr_pc, chunk, ic_index) {
+        match enter_setter(vm, host, cache, target, value, instr_pc, chunk, ic_index) {
             Entered::Entered => return OpResult::Caught,
+            Entered::Done(result) => return result,
             other => other,
         }
     } else {

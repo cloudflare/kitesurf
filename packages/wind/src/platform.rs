@@ -324,6 +324,11 @@ impl<T, U> OptPtrPair<T, U> {
             )
         })
     }
+
+    #[inline(always)]
+    pub(crate) const fn to_bits(self) -> u64 {
+        self.0
+    }
 }
 
 #[cfg(not(target_pointer_width = "32"))]

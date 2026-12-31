@@ -131,8 +131,35 @@ impl super::Heap {
             .sum::<usize>()
             + self.inline_upval_bytes();
         counts.push(("upval_lists", self.upval_lists.held_bytes(), upval_held));
+        let live_dom = self.live_dom_nodes();
+        let dom_counted = external.dom_nodes();
+        if dom_counted < live_dom {
+            counts.push(("dom_nodes", dom_counted, live_dom));
+        }
         counts.retain(|(_, counted, held)| counted != held);
         counts
+    }
+
+    fn live_dom_nodes(&self) -> usize {
+        let mut total = 0usize;
+        for (page, &byte) in self.page_class.iter().enumerate().skip(1) {
+            let Some(class) = super::SlabClass::from_u8(byte) else {
+                continue;
+            };
+            let stride = class.granules_per_cell() as usize;
+            let base = page << super::PAGE_SHIFT;
+            let end = base + (super::PAGE_GRANULES as usize / stride) * stride;
+            for g in (base..end).step_by(stride) {
+                let [_, word3] = self.cells[g + 1];
+                if ((word3 >> 16) & 0xFF) as u8 == super::ObjectKind::DomNode.as_u8()
+                    && crate::value::ObjectId::from_raw(g as u32)
+                        .is_some_and(|id| !self.is_condemned(id))
+                {
+                    total += 1;
+                }
+            }
+        }
+        total
     }
 
     fn inline_upval_bytes(&self) -> usize {

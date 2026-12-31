@@ -125,7 +125,7 @@ fn restrict_in_shape(
     let h = vm.heap.header(id);
     matches!(
         h.kind,
-        ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn
+        ObjectKind::Ordinary | ObjectKind::DomNode | ObjectKind::Closure | ObjectKind::NativeFn
     ) && h.elements.is_none()
         && vm.global_object != Some(id)
         && crate::vm::property::change_attributes(vm, id, restrict)

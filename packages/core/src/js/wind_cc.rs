@@ -170,9 +170,17 @@ impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
         self.inner.before_gc(vm);
     }
 
+    fn visit_roots(&mut self, vm: &Vm, visit: &mut dyn FnMut(Value)) {
+        self.inner.visit_roots(vm, visit);
+    }
+
     fn on_host_object_swept(&mut self, h: HostHandle) {
         self.swept.push(u64::from(h.raw()));
         self.inner.on_host_object_swept(h);
+    }
+
+    fn on_dom_node_swept(&mut self, payload: u64) {
+        self.inner.on_dom_node_swept(payload);
     }
 
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
@@ -338,6 +346,23 @@ mod tests {
         }
     }
 
+    struct DomHooks {
+        roots: Vec<Value>,
+        swept: Vec<u64>,
+    }
+
+    impl HostHooks<Vm> for DomHooks {
+        fn visit_roots(&mut self, _vm: &Vm, visit: &mut dyn FnMut(Value)) {
+            for &value in &self.roots {
+                visit(value);
+            }
+        }
+
+        fn on_dom_node_swept(&mut self, payload: u64) {
+            self.swept.push(payload);
+        }
+    }
+
     #[test]
     fn sccs_sharing_a_handle_share_a_group() {
         let edges = vec![Vec::new(), Vec::new()];
@@ -489,5 +514,27 @@ mod tests {
         assert_eq!(value.as_i32(), Some(5));
         assert_eq!(wrapped.inner().reads, 1);
         assert_eq!(wrapped.inner_mut().reads, 1);
+    }
+
+    #[test]
+    fn cycle_host_forwards_visit_roots_and_on_dom_node_swept() {
+        let mut vm = Vm::new();
+        let kept = vm.alloc_dom_node(0xD0, None);
+        let dead = vm.alloc_dom_node(0xD1, None);
+        let mut wrapped = CycleHost::new(DomHooks {
+            roots: vec![Value::from_object(kept)],
+            swept: Vec::new(),
+        });
+        vm.collect_garbage(&mut wrapped);
+        assert!(vm.heap.is_live(kept));
+        assert!(!vm.heap.is_live(dead));
+        assert_eq!(wrapped.inner().swept, [0xD1]);
+        assert!(wrapped.swept().is_empty());
+
+        wrapped.inner_mut().roots.clear();
+        vm.collect_garbage(&mut wrapped);
+        assert!(!vm.heap.is_live(kept));
+        assert_eq!(wrapped.inner().swept, [0xD1, 0xD0]);
+        assert!(wrapped.swept().is_empty());
     }
 }

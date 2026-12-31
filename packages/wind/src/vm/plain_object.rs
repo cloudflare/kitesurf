@@ -46,7 +46,7 @@ pub(crate) type Properties = SmallVec<[NamedProperty; 8]>;
 /// Whether only the shape or dictionary of this object can hold a property called `atom`. An
 /// element answers to an index as well, and it takes precedence over a name.
 fn holds_by_name(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
-    header.kind == ObjectKind::Ordinary
+    header.kind.is_ordinary_like()
         && header.shape != ShapeId::PROXY
         && (header.elements.is_none() || vm.atoms.index_of(atom).is_none())
 }
@@ -223,7 +223,8 @@ fn read_trap_slot(
     let slot = data.trap_slot(idx);
     let g = handler_id.raw() as usize;
     if let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
-        && ((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
+        && (((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
+            || ((hg1[1] >> 16) & 0xFF) == ObjectKind::DomNode as u64)
     {
         let shape = ShapeId(hg0[0] as u32);
         if slot < TRAP_NO_DEFINE && shape.0 == data.handler_shape.0 {
@@ -263,7 +264,7 @@ fn read_trap_slow(
     atom: Atom,
 ) -> Option<Option<Value>> {
     let hh = vm.heap.header(handler_id);
-    let plain_handler = hh.kind == ObjectKind::Ordinary
+    let plain_handler = hh.kind.is_ordinary_like()
         && (hh.shape == ShapeId::EMPTY || hh.shape.is_dynamic())
         && hh.elements.is_none();
     if plain_handler {
@@ -433,8 +434,9 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
         return has_own_other(vm, id, key);
     };
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
     let is_plain = vm.global_object != Some(id)
-        && ((word3 >> 16) & 0xFF) == ObjectKind::Ordinary as u64
+        && (kind == ObjectKind::Ordinary as u8 || kind == ObjectKind::DomNode as u8)
         && word1 as u32 == 0;
     if !is_plain {
         return has_own_other(vm, id, key);
@@ -650,9 +652,12 @@ pub(crate) fn target_allows_any_get_set(vm: &Vm, target: Value) -> bool {
             || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape));
     }
     (kind == ObjectKind::Ordinary as u8
+        || kind == ObjectKind::DomNode as u8
         || kind == ObjectKind::Map as u8
         || kind == ObjectKind::Set as u8)
-        && (g0[1] as u32 == 0 || kind == ObjectKind::Ordinary as u8)
+        && (g0[1] as u32 == 0
+            || kind == ObjectKind::Ordinary as u8
+            || kind == ObjectKind::DomNode as u8)
         && (shape == ShapeId::EMPTY
             || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)))
 }
@@ -689,9 +694,12 @@ pub(crate) fn target_allows_any_has_delete(vm: &Vm, target: Value, atom: Atom) -
                 || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)));
     }
     (kind == ObjectKind::Ordinary as u8
+        || kind == ObjectKind::DomNode as u8
         || kind == ObjectKind::Map as u8
         || kind == ObjectKind::Set as u8)
-        && (g0[1] as u32 == 0 || kind == ObjectKind::Ordinary as u8)
+        && (g0[1] as u32 == 0
+            || kind == ObjectKind::Ordinary as u8
+            || kind == ObjectKind::DomNode as u8)
         && (shape == ShapeId::EMPTY
             || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)))
 }
@@ -840,7 +848,7 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
 fn visit_own(vm: &Vm, id: ObjectId, visit: impl FnMut(NamedProperty) -> bool) -> bool {
     let header = vm.heap.header(id);
     let elements = header.elements.and_then(|raw| vm.heap.elements.get(raw));
-    if header.kind != ObjectKind::Ordinary
+    if !header.kind.is_ordinary_like()
         || header.shape == ShapeId::PROXY
         || vm.global_object == Some(id)
         || elements.is_some_and(|elements| !elements.is_empty())
@@ -906,7 +914,7 @@ fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> b
 pub(crate) fn stores_names(vm: &Vm, id: ObjectId, header: ObjHeader) -> bool {
     let plain_kind = matches!(
         header.kind,
-        ObjectKind::Ordinary | ObjectKind::Array | ObjectKind::NativeFn
+        ObjectKind::Ordinary | ObjectKind::DomNode | ObjectKind::Array | ObjectKind::NativeFn
     ) || (header.kind == ObjectKind::Closure
         && header.flags & crate::builtins::object::CLOSURE_META_FLAG != 0);
     plain_kind && header.shape != ShapeId::PROXY && vm.global_object != Some(id)

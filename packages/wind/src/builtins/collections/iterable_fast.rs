@@ -128,7 +128,7 @@ pub(super) fn proto_method(
     atom: Atom,
 ) -> R<Value> {
     let header = vm.heap.header(proto);
-    if header.kind == ObjectKind::Ordinary
+    if header.kind.is_ordinary_like()
         && header.shape != ShapeId::PROXY
         && let Some(entry) = crate::builtins::object::own_entry(vm, proto, atom)
         && !entry.flags.is_accessor()

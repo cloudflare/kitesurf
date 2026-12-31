@@ -63,7 +63,7 @@ pub(crate) fn stored_length(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Opt
     if header.kind == ObjectKind::Array {
         return Some(array_len(vm, id) as usize);
     }
-    if header.kind != ObjectKind::Ordinary {
+    if !header.kind.is_ordinary_like() {
         return None;
     }
     let entry = own_entry(vm, id, Atom::LENGTH)?;
