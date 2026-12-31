@@ -417,6 +417,7 @@ test_suite(
         "//packages/wind/proofs/jumps_scan:suite",
         "//packages/wind/proofs/simple_rest:suite",
         "//packages/wind/proofs/tail_scan:suite",
+        "//packages/wind/proofs/vm_regs:suite",
         "//packages/wind/proofs/windows:suite",
     ],
 )
