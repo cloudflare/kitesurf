@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::compiler::bytecode::REGEXP_SEARCH_LIT;
+
 #[kani::proof]
 #[kani::unwind(3)]
 #[kani::stub(
@@ -66,6 +68,10 @@ fn prove_c4_new_regexp_instructions() {
         mode == REGEXP_TEST_LIT && dst + 3 == limit,
         "NewRegExp test mode hits max_regs"
     );
+    kani::cover!(
+        mode == REGEXP_SEARCH_LIT && dst + 3 == limit,
+        "NewRegExp search mode hits max_regs"
+    );
 
     assert!(
         const_idx < usize::from(consts_len),
@@ -80,6 +86,10 @@ fn prove_c4_new_regexp_instructions() {
         REGEXP_TEST_LIT => assert!(
             dst <= 253 && dst + 3 <= limit && dst + 3 <= 256,
             "NewRegExp test window out of bounds"
+        ),
+        REGEXP_SEARCH_LIT => assert!(
+            dst <= 253 && dst + 3 <= limit && dst + 3 <= 256,
+            "NewRegExp search window out of bounds"
         ),
         _ => panic!("unexpected NewRegExp mode accepted"),
     }
