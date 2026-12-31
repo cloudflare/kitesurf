@@ -386,7 +386,12 @@ impl Intrinsics {
 
 struct BootstrapHost;
 
-impl HostHooks<Vm> for BootstrapHost {}
+impl HostHooks<Vm> for BootstrapHost {
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        true
+    }
+}
 
 static INTERPRETER_PRIMED: AtomicBool = AtomicBool::new(false);
 

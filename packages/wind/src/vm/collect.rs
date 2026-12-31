@@ -217,6 +217,8 @@ impl Vm {
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        #[cfg(any(test, debug_assertions))]
+        crate::host::assert_automatic_gc_host(host);
         host.before_gc(self);
         self.drop_unused_registers();
         self.mark_frames_for_clear();

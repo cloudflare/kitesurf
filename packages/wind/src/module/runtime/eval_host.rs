@@ -137,6 +137,10 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
             .resolve_specifier(spec, referrer, mod_type)
             .map_err(JsError::into_message)
     }
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        self.outer.as_deref().is_none_or(HostHooks::is_stand_in)
+    }
     fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
         match self.outer.as_deref() {
             Some(o) => o.local_tz_offset_ms(utc_ms),

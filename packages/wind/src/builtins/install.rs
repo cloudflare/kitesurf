@@ -162,6 +162,8 @@ pub fn install_bootstrap_realm(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<Intrinsics, JsError> {
+    #[cfg(any(test, debug_assertions))]
+    let _host_scope = crate::host::enter_host_scope(true, host);
     vm.installing_builtins = true;
     let intrinsics = super::bootstrap::install(vm, host)?;
     let mut intrinsics = install_all(vm, host, intrinsics);

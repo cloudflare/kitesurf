@@ -396,6 +396,14 @@ pub trait HostHooks<V = ()> {
     /// Notifies the host that a Wind external buffer or view was swept by the GC.
     fn on_external_object_swept(&mut self, _h: HostHandle) {}
 
+    /// Reports whether this host is a stand-in rather than an embedder host.
+    /// Debug checks reject automatic collections with a stand-in under a real host.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    fn is_stand_in(&self) -> bool {
+        false
+    }
+
     /// Notifies the host of a promise rejection state change.
     fn on_promise_rejection(&mut self, _vm: &mut V, _promise: ObjectId, _op: RejectionOp) {}
 
@@ -460,6 +468,11 @@ impl HostHooks<()> for NoopHostHooks {
     fn queues_microtasks(&self) -> bool {
         false
     }
+
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        true
+    }
 }
 
 /// Standalone host with an isolated SplitMix64 PRNG seeded from the instance seed.
@@ -497,6 +510,56 @@ impl<V> HostHooks<V> for SeededHost {
         self.state = self.state.wrapping_add(FALLBACK_GAMMA);
         word_to_f64(splitmix64(self.state))
     }
+
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+crate::platform::wind_local! {
+    static ACTIVE_REAL_HOST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Restores the enclosing host-kind marker when a VM entry scope exits.
+/// Compiled only in tests and debug builds so release Wasm pays zero cost.
+#[cfg(any(test, debug_assertions))]
+pub(crate) struct HostScopeGuard {
+    saved: bool,
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for HostScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_REAL_HOST.with(|cell| cell.set(self.saved));
+    }
+}
+
+/// Tracks whether a real embedder host is active on the current execution path.
+/// Top-level standalone entries reset the marker so sibling VMs may use `DefaultHost`.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn enter_host_scope(
+    reset_on_stand_in: bool,
+    host: &dyn HostHooks<crate::vm::Vm>,
+) -> HostScopeGuard {
+    let saved = ACTIVE_REAL_HOST.with(core::cell::Cell::get);
+    if !host.is_stand_in() {
+        ACTIVE_REAL_HOST.with(|cell| cell.set(true));
+    } else if reset_on_stand_in {
+        ACTIVE_REAL_HOST.with(|cell| cell.set(false));
+    }
+    HostScopeGuard { saved }
+}
+
+/// Verifies that an automatic collection does not use a stand-in under a real host.
+/// Explicit embedder collections stay exempt so test hooks may collect directly.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn assert_automatic_gc_host(host: &dyn HostHooks<crate::vm::Vm>) {
+    debug_assert!(
+        !(ACTIVE_REAL_HOST.with(core::cell::Cell::get) && host.is_stand_in()),
+        "automatic garbage collection ran with a stand-in host while a real host is active",
+    );
 }
 
 /// External store for swapped-out bytecode chunks and source text.

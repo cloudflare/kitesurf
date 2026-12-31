@@ -340,6 +340,11 @@ impl Vm {
     /// cleans up after a panic, because one guard can cover many calls.
     #[inline]
     pub(super) fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        #[cfg(any(test, debug_assertions))]
+        let _host_scope = crate::host::enter_host_scope(
+            self.frames.len() <= 1 && !self.installing_builtins,
+            host,
+        );
         self.safe_point(host);
         if self.is_terminated() {
             return Err(self.take_failure(host));

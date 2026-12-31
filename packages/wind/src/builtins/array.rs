@@ -93,7 +93,12 @@ const ARRAY_PROTO_METHODS: &[MethodSpec] = &[
 
 struct InstallHost;
 
-impl HostHooks<Vm> for InstallHost {}
+impl HostHooks<Vm> for InstallHost {
+    #[cfg(any(test, debug_assertions))]
+    fn is_stand_in(&self) -> bool {
+        true
+    }
+}
 
 /// Installs all `Array` and `Array.prototype` builtins into the realm.
 #[optimize(size)]
