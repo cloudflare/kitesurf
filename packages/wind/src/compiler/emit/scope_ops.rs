@@ -142,6 +142,7 @@ impl<'a> Compiler<'a> {
             *slot = Some(pos);
         }
         self.ctx_mut().last_label = Some(pos);
+        self.ctx_mut().checked_upval_tdz = 0;
         pos
     }
 }

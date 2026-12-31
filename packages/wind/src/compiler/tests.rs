@@ -11,6 +11,7 @@ mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
 mod builtin_iteration;
+mod bytecode_opt;
 mod call_order;
 mod branches;
 mod class_elements;

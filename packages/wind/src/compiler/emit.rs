@@ -198,6 +198,7 @@ pub(crate) struct FuncCtx {
     pub steps_before_jump: bool,
     pub tail_append_reg: Option<u8>,
     pub string_inited_regs: [u64; 4],
+    pub checked_upval_tdz: u64,
 }
 
 pub(crate) const SMALL_MAP_LIMIT: usize = 8;
@@ -272,6 +273,7 @@ impl FuncCtx {
             steps_before_jump: false,
             tail_append_reg: None,
             string_inited_regs: [0; 4],
+            checked_upval_tdz: 0,
         }
     }
 

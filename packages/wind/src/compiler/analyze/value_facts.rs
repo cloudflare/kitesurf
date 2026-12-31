@@ -221,9 +221,9 @@ impl Compiler<'_> {
         let expr = unwrap_paren(self.arena, expr);
         let (first, second, limit) = match self.arena.expr(expr).kind {
             ExprKind::Unary { op, arg } => match op {
-                UnaryOp::Not | UnaryOp::Void => (arg, arg, Kind::Any),
+                UnaryOp::Not | UnaryOp::Void | UnaryOp::Typeof => (arg, arg, Kind::Any),
                 UnaryOp::Minus | UnaryOp::Plus | UnaryOp::BitNot => (arg, arg, Kind::Plain),
-                UnaryOp::Delete | UnaryOp::Typeof => return Ok(false),
+                UnaryOp::Delete => return Ok(false),
             },
             ExprKind::Binary { op, left, right } => match op {
                 BinaryOp::In | BinaryOp::Instanceof => return Ok(false),
@@ -233,6 +233,54 @@ impl Compiler<'_> {
                 _ => (left, right, Kind::Plain),
             },
             ExprKind::Logical { left, right, .. } => (left, right, Kind::Any),
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                return Ok(self.is_pure_at(test, depth + 1)?
+                    && self.is_pure_at(consequent, depth + 1)?
+                    && self.is_pure_at(alternate, depth + 1)?);
+            }
+            ExprKind::Array { elems } => {
+                for elem in self.arena.array_elems(elems) {
+                    if let ArrayElem::Expr(id) = *elem
+                        && (matches!(self.arena.expr(id).kind, ExprKind::Spread { .. })
+                            || !self.is_pure_at(id, depth + 1)?)
+                    {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            ExprKind::Object { props } => {
+                for &prop_id in self.arena.prop_items(props) {
+                    match self.arena.props[prop_id.0 as usize] {
+                        PropAst::Init { key, value, .. } => {
+                            let bad_key = match key {
+                                PropKey::Computed(_) | PropKey::Private(_) => true,
+                                PropKey::Ident(atom) => {
+                                    self.atoms.resolve(atom) == Some("__proto__")
+                                }
+                                PropKey::String(s) => {
+                                    matches!(self.strings.slice(s), PoolStr::Ascii(b"__proto__"))
+                                }
+                                PropKey::Number(_) => false,
+                            };
+                            if bad_key || !self.is_pure_at(value, depth + 1)? {
+                                return Ok(false);
+                            }
+                        }
+                        PropAst::Method { key, .. } => {
+                            if matches!(key, PropKey::Computed(_) | PropKey::Private(_)) {
+                                return Ok(false);
+                            }
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+                return Ok(true);
+            }
             _ => return self.is_inert(expr),
         };
         for part in [first, second] {

@@ -5,12 +5,17 @@
 //! Conditions, compiled for their jump. Nothing needs the value of a condition, so `&&`, `||`
 //! and `!` become jumps and leave no value in a register.
 
+use smallvec::SmallVec;
+
 use super::ops::fused_jump_op;
 use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
-use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, encode_abc, encode_abx};
+use crate::compiler::bytecode::{
+    CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, decode_a, decode_bx, decode_op, encode_abc,
+    encode_abx,
+};
 use crate::compiler::case_table::strict_key;
 use crate::compiler::const_fold::const_truthy;
-use crate::compiler::emit::{Compiler, FixupKind};
+use crate::compiler::emit::{Compiler, Fixup, FixupKind};
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -63,7 +68,7 @@ impl Compiler<'_> {
 
     /// Jumps to `label` when the truth of `expr` is `when`.
     #[optimize(size)]
-    fn emit_branch(
+    pub(crate) fn emit_branch(
         &mut self,
         mut expr: ExprId,
         label: usize,
@@ -95,23 +100,8 @@ impl Compiler<'_> {
         let id = unwrap_paren(self.arena, expr);
         let node = self.arena.expr(id);
         match node.kind {
-            ExprKind::Logical { op, left, right }
-                if op != LogicalOp::Nullish
-                    && self.chain_length(id, super::chains::ChainLink::Logical)
-                        <= CHAIN_LOOP_THRESHOLD =>
-            {
-                // `a && b` is false as soon as `a` is, and `a || b` is true as soon as `a` is.
-                // Otherwise `b` decides alone.
-                let decided = op == LogicalOp::Or;
-                if decided == when {
-                    self.emit_branch(left, label, when, span)?;
-                    return self.emit_branch(right, label, when, span);
-                }
-                let skip = self.new_label();
-                self.emit_branch(left, skip, decided, span)?;
-                self.emit_branch(right, label, when, span)?;
-                self.bind_label(skip);
-                return Ok(());
+            ExprKind::Logical { op, .. } if op != LogicalOp::Nullish => {
+                return self.emit_logical_branch(id, op, label, when, span);
             }
             ExprKind::Binary { op, left, right } => {
                 let (mut test, when) = match op {
@@ -196,12 +186,99 @@ impl Compiler<'_> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let condition = self.operand_reg(expr)?.0;
+        let op = if when {
+            Opcode::JmpIfTrue
+        } else {
+            Opcode::JmpIfFalse
+        };
+        if self.is_scratch_reg(condition) && self.peephole_mov_to_cond_jump(condition, op, label) {
+            self.free_temps(mark);
+            return Ok(());
+        }
         if when {
             self.emit_jmp_if_true_label(condition, label, span);
         } else {
             self.emit_jmp_if_false_label(condition, label, span);
         }
         self.free_temps(mark);
+        Ok(())
+    }
+
+    fn peephole_mov_to_cond_jump(&mut self, dst: u8, op: Opcode, label: usize) -> bool {
+        let f = self.ctx_mut();
+        let end = f.code.len();
+        if f.last_label == Some(end) {
+            return false;
+        }
+        let Some(pc) = f.last_op else {
+            return false;
+        };
+        if pc + 1 != end {
+            return false;
+        }
+        let word = f.code[pc];
+        if decode_op(word) != Opcode::Mov || decode_a(word) != dst {
+            return false;
+        }
+        let src = decode_bx(word);
+        if src > u16::from(u8::MAX) {
+            return false;
+        }
+        let src = src as u8;
+        f.code[pc] = encode_abx(op, src, 0);
+        f.fixups.push(Fixup {
+            pc,
+            label,
+            kind: FixupKind::Rel16 { op, a: src },
+        });
+        true
+    }
+
+    // Flatten same-operator chains iteratively so >32-term predicates avoid
+    // recursion limits without paying Switch hash-table overhead on short tests.
+    fn emit_logical_branch(
+        &mut self,
+        root: ExprId,
+        op: LogicalOp,
+        label: usize,
+        when: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mut terms: SmallVec<[ExprId; 16]> = SmallVec::new();
+        let mut stack: SmallVec<[ExprId; 16]> = SmallVec::new();
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            let id = unwrap_paren(self.arena, cur);
+            match self.arena.expr(id).kind {
+                ExprKind::Logical {
+                    op: child_op,
+                    left,
+                    right,
+                } if child_op == op => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                _ => terms.push(id),
+            }
+        }
+        if terms.len() > super::MAX_LOGICAL_BRANCH_TERMS {
+            return self.emit_truth_jump(root, label, when, span);
+        }
+        let decided = op == LogicalOp::Or;
+        if decided == when {
+            for &term in &terms {
+                self.emit_branch(term, label, when, span)?;
+            }
+            return Ok(());
+        }
+        let skip = self.new_label();
+        if let Some((&last, init)) = terms.split_last() {
+            for &term in init {
+                self.emit_branch(term, skip, decided, span)?;
+            }
+            self.emit_branch(last, label, when, span)?;
+        }
+        self.bind_label(skip);
         Ok(())
     }
 
@@ -388,6 +465,22 @@ impl Compiler<'_> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let constant = self.const_u16_operand(right);
+        if constant.is_none()
+            && let Some(imm) = self.const_u16_operand(left)
+            && let Some(flipped) = match test {
+                CompareTest::Lt => Some(CompareTest::Gt),
+                CompareTest::Le => Some(CompareTest::Ge),
+                CompareTest::Gt => Some(CompareTest::Lt),
+                CompareTest::Ge => Some(CompareTest::Le),
+                _ => None,
+            }
+        {
+            let rreg = self.operand_reg(right)?.0;
+            let header = encode_abx(Opcode::CmpImmJmp, rreg, imm);
+            self.ctx_mut().emit_test(header, flipped, label, when, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         let lreg = self.prepare_binary_left(left, right, span)?;
         match constant {
             Some(imm) => {
@@ -415,6 +508,22 @@ impl Compiler<'_> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let constant = self.const_u16_operand(right);
+        if constant.is_none()
+            && matches!(fused, Opcode::LtJmpFalse | Opcode::LeJmpFalse)
+            && let Some(imm) = self.const_u16_operand(left)
+        {
+            let flipped = if fused == Opcode::LtJmpFalse {
+                CompareTest::Gt
+            } else {
+                CompareTest::Ge
+            };
+            let rreg = self.operand_reg(right)?.0;
+            let header = encode_abx(Opcode::CmpImmJmp, rreg, imm);
+            self.ctx_mut()
+                .emit_test(header, flipped, label, false, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         let lreg = self.prepare_binary_left(left, right, operand_span)?;
         if let Some(imm) = constant {
             let imm_op = match fused {

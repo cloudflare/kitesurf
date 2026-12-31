@@ -229,7 +229,8 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Evaluates a leading pure-declaration prefix for `owner`'s const bindings.
+    /// Scans every top-level `const` in `owner`, skipping directives and non-const statements.
+    /// Only pure primitive initializers enter `const_regs`, because heap strings are not GC-traced.
     #[optimize(size)]
     pub(crate) fn scan_owner_consts(&mut self, owner: usize) {
         if self.funcs.get(owner).is_none_or(|ctx| ctx.const_scan_done) {
@@ -238,31 +239,28 @@ impl<'a> Compiler<'a> {
         self.funcs[owner].const_scan_done = true;
         let arena = self.arena;
         for &stmt_id in arena.stmt_items(self.funcs[owner].body) {
-            let (kind, decls) = match &arena.stmt(stmt_id).kind {
-                StmtKind::FunctionDecl { .. } | StmtKind::Empty => continue,
-                StmtKind::VarDecl { kind, decls } => (*kind, *decls),
-                _ => break,
+            let StmtKind::VarDecl {
+                kind: VarKind::Const,
+                decls,
+            } = arena.stmt(stmt_id).kind
+            else {
+                continue;
             };
-            let mut pure = true;
             for decl in arena.declarators(decls) {
-                let (pat, init) = (decl.pat, decl.init);
-                let PatKind::Ident(atom) = arena.pat(pat).kind else {
-                    pure = false;
-                    break;
+                let PatKind::Ident(atom) = arena.pat(decl.pat).kind else {
+                    continue;
                 };
-                if init.is_none() {
+                if decl.init.is_none() {
                     continue;
                 }
-                let Some(value) = self.eval_const_expr(init, owner) else {
-                    pure = false;
-                    break;
+                let Some(value) = self.eval_const_expr(decl.init, owner) else {
+                    continue;
                 };
                 let owner_scope = self.funcs[owner].func_scope;
-                if kind == VarKind::Const
-                    && let Some(binding) = self.funcs[owner]
-                        .scopes
-                        .get(owner_scope)
-                        .and_then(|frame| frame.find(atom))
+                if let Some(binding) = self.funcs[owner]
+                    .scopes
+                    .get(owner_scope)
+                    .and_then(|frame| frame.find(atom))
                     && matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName)
                     && !binding.global
                     && binding.wide_slot.is_none()
@@ -270,9 +268,6 @@ impl<'a> Compiler<'a> {
                     set_const_reg(&mut self.funcs[owner].const_regs, binding.reg, value);
                     self.invalidate_snapshot(owner);
                 }
-            }
-            if !pure {
-                break;
             }
         }
     }

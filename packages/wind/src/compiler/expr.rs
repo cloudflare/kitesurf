@@ -32,6 +32,73 @@ pub(crate) use ops::{
 pub(crate) mod super_ops;
 
 const CHAIN_LOOP_THRESHOLD: usize = 32;
+pub(crate) const MAX_LOGICAL_BRANCH_TERMS: usize = 512;
+
+pub(crate) fn is_boolean_expr(arena: &AstArena, expr: ExprId) -> bool {
+    is_boolean_expr_depth(arena, expr, 0)
+}
+
+fn is_boolean_expr_depth(arena: &AstArena, expr: ExprId, depth: u8) -> bool {
+    if expr.is_none() || depth >= 32 {
+        return false;
+    }
+    let id = unwrap_paren(arena, expr);
+    match arena.expr(id).kind {
+        ExprKind::Boolean(_) => true,
+        ExprKind::Unary {
+            op: UnaryOp::Not | UnaryOp::Delete,
+            ..
+        } => true,
+        ExprKind::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::StrictEq
+                | BinaryOp::StrictNeq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::In
+                | BinaryOp::Instanceof
+        ),
+        ExprKind::Logical {
+            op: LogicalOp::And | LogicalOp::Or,
+            ..
+        } => {
+            let mut cur = id;
+            let mut count = 0usize;
+            loop {
+                let node = unwrap_paren(arena, cur);
+                match arena.expr(node).kind {
+                    ExprKind::Logical {
+                        op: LogicalOp::And | LogicalOp::Or,
+                        left,
+                        right,
+                    } => {
+                        count += 1;
+                        if count > MAX_LOGICAL_BRANCH_TERMS
+                            || !is_boolean_expr_depth(arena, right, depth + 1)
+                        {
+                            return false;
+                        }
+                        cur = left;
+                    }
+                    _ => return is_boolean_expr_depth(arena, node, depth + 1),
+                }
+            }
+        }
+        ExprKind::Conditional {
+            consequent,
+            alternate,
+            ..
+        } => {
+            is_boolean_expr_depth(arena, consequent, depth + 1)
+                && is_boolean_expr_depth(arena, alternate, depth + 1)
+        }
+        _ => false,
+    }
+}
 
 fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     Some(match op {
@@ -134,11 +201,17 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn emit_check_upval_tdz(&mut self, index: u16, span: Span) -> Result<(), JsError> {
+        if index < 64 && self.ctx().checked_upval_tdz & (1u64 << index) != 0 {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         self.emit_abx(Opcode::GetUpval, tmp, index, span);
         self.emit_check_tdz(tmp, span);
         self.free_temps(mark);
+        if index < 64 {
+            self.ctx_mut().checked_upval_tdz |= 1u64 << index;
+        }
         Ok(())
     }
 
@@ -230,7 +303,13 @@ impl<'a> Compiler<'a> {
                 }
                 self.emit_abx(Opcode::GetUpval, dst, index, span);
                 if needs_tdz && kind.has_tdz() && at < init_pos {
-                    self.emit_check_tdz(dst, span);
+                    let bit = (index < 64).then_some(1u64 << (index & 63));
+                    if bit.is_none_or(|b| self.ctx().checked_upval_tdz & b == 0) {
+                        self.emit_check_tdz(dst, span);
+                        if let Some(b) = bit {
+                            self.ctx_mut().checked_upval_tdz |= b;
+                        }
+                    }
                 }
             }
             Resolved::Global if self.atoms.resolve(atom) == Some("undefined") => {
@@ -358,7 +437,8 @@ impl<'a> Compiler<'a> {
                 self.emit_binary(dst, op, left, right, span)
             }
             ExprKind::Logical { op, left, right } => {
-                if matches!(self.arena.expr(*left).kind, ExprKind::Logical { .. })
+                if (*op == LogicalOp::Nullish || !is_boolean_expr(self.arena, *left))
+                    && matches!(self.arena.expr(*left).kind, ExprKind::Logical { .. })
                     && self.chain_length(expr, chains::ChainLink::Logical) > CHAIN_LOOP_THRESHOLD
                 {
                     return self.emit_logical_chain(dst, expr, span);
@@ -532,7 +612,7 @@ impl<'a> Compiler<'a> {
         self.bind_label(end_label);
         Ok(())
     }
-    fn emit_logical(
+    pub(crate) fn emit_logical(
         &mut self,
         dst: u8,
         op: LogicalOp,
@@ -540,6 +620,23 @@ impl<'a> Compiler<'a> {
         right: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
+        if op != LogicalOp::Nullish && is_boolean_expr(self.arena, left) {
+            let decided = op == LogicalOp::Or;
+            let decided_label = self.new_label();
+            let end_label = self.new_label();
+            self.emit_branch(left, decided_label, decided, span)?;
+            if is_boolean_expr(self.arena, right) {
+                self.emit_branch(right, decided_label, decided, span)?;
+                self.emit_bool(!decided, dst, span);
+            } else {
+                self.compile_expr_to(right, dst)?;
+            }
+            self.emit_jmp_label(end_label, span);
+            self.bind_label(decided_label);
+            self.emit_bool(decided, dst, span);
+            self.bind_label(end_label);
+            return Ok(());
+        }
         let end = self.new_label();
         self.compile_expr_to(left, dst)?;
         self.emit_logical_jump(op, dst, end, span);
@@ -610,13 +707,64 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             UnaryOp::Typeof => self.emit_typeof(dst, arg, span),
-            UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot | UnaryOp::Not => {
+            UnaryOp::Not => {
+                let inner = unwrap_paren(self.arena, arg);
+                match self.arena.expr(inner).kind {
+                    ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        arg: inner2,
+                    } if is_boolean_expr(self.arena, inner2) => {
+                        return self.compile_expr_to(inner2, dst);
+                    }
+                    ExprKind::Binary {
+                        op: bin_op,
+                        left,
+                        right,
+                    } if matches!(
+                        bin_op,
+                        BinaryOp::StrictEq | BinaryOp::StrictNeq | BinaryOp::Eq | BinaryOp::Neq
+                    ) =>
+                    {
+                        let inverted = match bin_op {
+                            BinaryOp::StrictEq => BinaryOp::StrictNeq,
+                            BinaryOp::StrictNeq => BinaryOp::StrictEq,
+                            BinaryOp::Eq => BinaryOp::Neq,
+                            _ => BinaryOp::Eq,
+                        };
+                        return self.emit_binary(dst, inverted, left, right, span);
+                    }
+                    ExprKind::Logical {
+                        op: log_op @ (LogicalOp::And | LogicalOp::Or),
+                        left,
+                        right,
+                    } if is_boolean_expr(self.arena, left)
+                        && is_boolean_expr(self.arena, right) =>
+                    {
+                        let decided = log_op == LogicalOp::Or;
+                        let decided_label = self.new_label();
+                        let end_label = self.new_label();
+                        self.emit_branch(left, decided_label, decided, span)?;
+                        self.emit_branch(right, decided_label, decided, span)?;
+                        self.emit_bool(decided, dst, span);
+                        self.emit_jmp_label(end_label, span);
+                        self.bind_label(decided_label);
+                        self.emit_bool(!decided, dst, span);
+                        self.bind_label(end_label);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                let mark = self.temp_mark();
+                let reg = self.operand_reg_or_scratch(arg, dst)?;
+                self.emit_abx(Opcode::Not, dst, reg as u16, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => {
                 let mark = self.temp_mark();
                 let reg = self.operand_reg_or_scratch(arg, dst)?;
                 if op == UnaryOp::Minus {
                     self.emit_abx(Opcode::Neg, dst, reg as u16, span);
-                } else if op == UnaryOp::Not {
-                    self.emit_abx(Opcode::Not, dst, reg as u16, span);
                 } else {
                     let ext = if op == UnaryOp::Plus {
                         ExtOp::Pos
@@ -875,7 +1023,14 @@ impl<'a> Compiler<'a> {
         const_left: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        if !const_left
+        let commutative = matches!(
+            spec,
+            BinaryConstOp::BitAnd
+                | BinaryConstOp::BitOr
+                | BinaryConstOp::BitXor
+                | BinaryConstOp::Mul
+        );
+        if (!const_left || commutative)
             && let Some(op) = imm_opcode(spec)
             && let Some(imm) = const_u8(value)
         {

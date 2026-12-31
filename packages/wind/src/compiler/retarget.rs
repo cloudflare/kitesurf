@@ -53,8 +53,11 @@ impl FuncCtx {
             let ext = decode_a(word);
             let low = (ExtOp::Pow as u8..=ExtOp::Pos as u8).contains(&ext);
             let high = (ExtOp::Eq as u8..=ExtOp::InstanceOf as u8).contains(&ext);
-            let mul_mod = ext == ExtOp::MulMod as u8;
-            if !(low || high || mul_mod) || decode_bx(word) != u16::from(from) {
+            let extra = ext == ExtOp::MulMod as u8
+                || ext == ExtOp::NewArray as u8
+                || ext == ExtOp::NewConstArray as u8
+                || ext == ExtOp::NewClosure as u8;
+            if !(low || high || extra) || decode_bx(word) != u16::from(from) {
                 return false;
             }
             self.code[pc] = encode_abx(Opcode::Ext, ext, u16::from(to));
@@ -112,6 +115,15 @@ impl Compiler<'_> {
             {
                 let inner = arena.expr(unwrap_paren(arena, value)).span;
                 return self.compile_shared_store((target, stored), reg, inner);
+            }
+            ExprKind::Logical {
+                op: op @ (LogicalOp::And | LogicalOp::Or),
+                left,
+                right,
+            } if crate::compiler::expr::is_boolean_expr(arena, left)
+                && crate::compiler::expr::is_boolean_expr(arena, right) =>
+            {
+                return self.emit_logical(reg, op, left, right, span);
             }
             // The right side cannot read `reg` or throw, so the early write is unobservable.
             ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {

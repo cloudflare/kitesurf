@@ -34,26 +34,39 @@ impl Compiler<'_> {
     /// Whether evaluating `value` runs no user code and cannot throw: a global or `with` name may
     /// run a getter, and a `let` or `this` may not be initialized yet.
     pub(crate) fn is_inert(&mut self, value: ExprId) -> Result<bool, JsError> {
-        Ok(
-            match self.arena.expr(unwrap_paren(self.arena, value)).kind {
-                ExprKind::Identifier(atom) => match self.resolve_name(atom)? {
-                    Resolved::Global | Resolved::Dynamic { .. } => false,
-                    Resolved::Local { needs_tdz, .. }
-                    | Resolved::WideLocal { needs_tdz, .. }
-                    | Resolved::Upval { needs_tdz, .. } => !needs_tdz,
-                },
-                ExprKind::This => !self.ctx().checks_uninitialized_this,
-                ExprKind::Number(_)
-                | ExprKind::String(_)
-                | ExprKind::Boolean(_)
-                | ExprKind::Null
-                | ExprKind::BigInt(_)
-                | ExprKind::RegExp { .. }
-                | ExprKind::Function(_)
-                | ExprKind::Arrow(_) => true,
-                _ => false,
+        let node = self.arena.expr(unwrap_paren(self.arena, value));
+        Ok(match node.kind {
+            ExprKind::Identifier(atom) => match self.resolve_name(atom)? {
+                Resolved::Global => self.atoms.resolve(atom) == Some("undefined"),
+                Resolved::Dynamic { .. } => false,
+                Resolved::Local {
+                    init_pos,
+                    needs_tdz,
+                    ..
+                }
+                | Resolved::WideLocal {
+                    init_pos,
+                    needs_tdz,
+                    ..
+                }
+                | Resolved::Upval {
+                    init_pos,
+                    needs_tdz,
+                    ..
+                } => !(needs_tdz && node.span.start < init_pos),
             },
-        )
+            ExprKind::This => !self.ctx().checks_uninitialized_this,
+            ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::BigInt(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_)
+            | ExprKind::ConstArray(_) => true,
+            _ => false,
+        })
     }
 }
 

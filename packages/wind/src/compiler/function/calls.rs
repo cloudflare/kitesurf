@@ -94,23 +94,102 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         loop {
             let id = crate::compiler::expr::unwrap_paren(self.arena, expr);
-            let ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } = self.arena.expr(id).kind
-            else {
-                return self.compile_return_leaf(expr, span);
-            };
-            if depth >= 8 {
-                return self.compile_return_leaf(expr, span);
+            match self.arena.expr(id).kind {
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } if depth < 8 => {
+                    let else_label = self.new_label();
+                    self.emit_branch_false(test, else_label, span)?;
+                    self.compile_return_conditional(consequent, span, depth + 1)?;
+                    self.bind_label(else_label);
+                    expr = alternate;
+                }
+                ExprKind::Logical {
+                    op: op @ (LogicalOp::And | LogicalOp::Or),
+                    left,
+                    right,
+                } if depth < 8 && crate::compiler::expr::is_boolean_expr(self.arena, left) => {
+                    let decided = op == LogicalOp::Or;
+                    let decided_label = self.new_label();
+                    self.emit_branch(left, decided_label, decided, span)?;
+                    if crate::compiler::expr::is_boolean_expr(self.arena, right) {
+                        self.emit_branch(right, decided_label, decided, span)?;
+                        let mark = self.temp_mark();
+                        let tmp = self.alloc_temp(span)?;
+                        self.emit_bool(!decided, tmp, span);
+                        self.emit_abx(Opcode::Return, tmp, 0, span);
+                        self.bind_label(decided_label);
+                        self.emit_bool(decided, tmp, span);
+                        self.emit_abx(Opcode::Return, tmp, 0, span);
+                        self.free_temps(mark);
+                        return Ok(());
+                    }
+                    self.compile_return_conditional(right, span, depth + 1)?;
+                    self.bind_label(decided_label);
+                    let mark = self.temp_mark();
+                    let tmp = self.alloc_temp(span)?;
+                    self.emit_bool(decided, tmp, span);
+                    self.emit_abx(Opcode::Return, tmp, 0, span);
+                    self.free_temps(mark);
+                    return Ok(());
+                }
+                ExprKind::Logical { op, left, right } if depth < 8 => {
+                    let rhs_label = self.new_label();
+                    if let Some(lreg) = self.try_direct_local(left)? {
+                        self.emit_logical_continue_jump(op, lreg, rhs_label, span);
+                        self.emit_abx(Opcode::Return, lreg, 0, span);
+                    } else {
+                        let mark = self.temp_mark();
+                        let tmp = self.alloc_temp(span)?;
+                        self.compile_expr_to(left, tmp)?;
+                        self.emit_logical_continue_jump(op, tmp, rhs_label, span);
+                        self.emit_abx(Opcode::Return, tmp, 0, span);
+                        self.free_temps(mark);
+                    }
+                    self.bind_label(rhs_label);
+                    expr = right;
+                }
+                _ => return self.compile_return_leaf(expr, span),
             }
-            let else_label = self.new_label();
-            self.emit_branch_false(test, else_label, span)?;
-            self.compile_return_conditional(consequent, span, depth + 1)?;
-            self.bind_label(else_label);
-            expr = alternate;
         }
+    }
+
+    // Jump to the right-hand return arm when the left operand does not short-circuit,
+    // letting the deciding operand fall straight through to `Return` with no join `Mov`.
+    fn emit_logical_continue_jump(&mut self, op: LogicalOp, reg: u8, rhs_label: usize, span: Span) {
+        match op {
+            LogicalOp::Or => self.emit_jmp_if_false_label(reg, rhs_label, span),
+            LogicalOp::And => self.emit_jmp_if_true_label(reg, rhs_label, span),
+            LogicalOp::Nullish => {
+                self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, reg, rhs_label, span);
+            }
+        }
+    }
+
+    fn peephole_mov_to_return(&mut self, dst: u8) -> bool {
+        let f = self.ctx_mut();
+        let end = f.code.len();
+        if f.last_label == Some(end) {
+            return false;
+        }
+        let Some(pc) = f.last_op else {
+            return false;
+        };
+        if pc + 1 != end {
+            return false;
+        }
+        let word = f.code[pc];
+        if decode_op(word) != Opcode::Mov || decode_a(word) != dst {
+            return false;
+        }
+        let src = decode_bx(word);
+        if src > u16::from(u8::MAX) {
+            return false;
+        }
+        f.code[pc] = encode_abx(Opcode::Return, src as u8, 0);
+        true
     }
 
     fn compile_return_leaf(&mut self, expr: ExprId, span: Span) -> Result<(), JsError> {
@@ -124,7 +203,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
         let result = self.compile_expr_to(expr, dst);
-        if result.is_ok() {
+        if result.is_ok() && !self.peephole_mov_to_return(dst) {
             self.emit_abx(Opcode::Return, dst, 0, span);
         }
         self.free_temps(mark);

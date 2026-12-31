@@ -173,6 +173,7 @@ impl FuncCtx {
             steps_before_jump,
             tail_append_reg,
             string_inited_regs,
+            checked_upval_tdz,
         } = self;
         *ctx_parent = parent;
         *ctx_strict = strict;
@@ -237,6 +238,7 @@ impl FuncCtx {
         *steps_before_jump = false;
         *tail_append_reg = None;
         *string_inited_regs = [0; 4];
+        *checked_upval_tdz = 0;
     }
 }
 
