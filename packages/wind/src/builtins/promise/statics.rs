@@ -76,8 +76,16 @@ fn rejected(vm: &mut Vm, host: Host<'_>, ctor: Value, reason: Value) -> R<Value>
 
 pub(super) fn promise_reject(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     check_receiver(this, "PromiseReject")?;
+    let reason = arg(args, 0);
+    if protocol::is_intrinsic_ctor(vm, this) {
+        let promise = super::state::new_rejected_promise_deferred(vm, reason);
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(promise));
+        super::jobs::enqueue(vm, host, super::jobs::Job::report_rejection(promise));
+        vm.exit_roots(base);
+        return Ok(Value::from_object(promise));
+    }
     with_roots(vm, |vm| {
-        let reason = arg(args, 0);
         vm.root_temp(this);
         vm.root_temp(reason);
         rejected(vm, host, this, reason)

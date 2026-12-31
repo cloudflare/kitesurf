@@ -156,10 +156,22 @@ fn alloc_promise_with(vm: &mut Vm, proto: Option<ObjectId>, phase: Phase) -> Obj
         uses: 0,
     };
     let index = vm.heap.promises.alloc_raw(data);
-    let mut header = ObjHeader::new(ObjectKind::Promise);
-    header.proto = proto;
-    header.payload = u64::from(index);
-    vm.rooted_alloc_object(SlabClass::Class0, header)
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_class0_payload_fast(
+            ObjectKind::Promise,
+            proto,
+            u64::from(index),
+            PROMISE_SPILLED,
+        )
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = ObjHeader::new(ObjectKind::Promise);
+        header.proto = proto;
+        header.payload = u64::from(index);
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
 }
 
 fn new_promise_with_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
@@ -619,14 +631,19 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
             Phase::Fulfilled(value) => {
                 let v = *value;
                 data.handled = true;
-                Ok(Some(v))
+                Ok(Some(Ok(v)))
+            }
+            Phase::Rejected(reason) if !data.reported => {
+                let r = *reason;
+                data.handled = true;
+                Ok(Some(Err(r)))
             }
             _ => Err(()),
         }
     };
     match action {
         Ok(None) => vm.heap.promises.note_write(index),
-        Ok(Some(value)) => enqueue(vm, host, Job::react(reaction, Ok(value))),
+        Ok(Some(outcome)) => enqueue(vm, host, Job::react(reaction, outcome)),
         Err(()) => react_to_slow(vm, host, promise, index, reaction),
     }
 }
@@ -672,6 +689,26 @@ fn react_to_slow(vm: &mut Vm, host: Host<'_>, promise: ObjectId, index: u32, rea
         });
     }
     enqueue(vm, host, Job::react(reaction, outcome));
+}
+
+/// Checks whether a queued rejection report still needs to notify the host.
+/// Avoids the cold job path when a handler attached synchronously after rejection.
+#[inline(always)]
+pub(super) fn is_unhandled_rejection(vm: &Vm, promise: ObjectId) -> bool {
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return false;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+        || (word >> 32) as u32 != PROMISE_SPILLED
+    {
+        return false;
+    }
+    vm.heap
+        .promises
+        .get_raw(payload as u32)
+        .is_some_and(|data| {
+            matches!(data.phase, Phase::Rejected(_)) && !data.handled && !data.reported
+        })
 }
 
 /// Whether the host still has to hear about this rejection; asking marks it as reported.

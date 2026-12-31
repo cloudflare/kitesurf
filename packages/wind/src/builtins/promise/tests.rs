@@ -659,3 +659,72 @@ fn trivial_promise_resolve_shortcut_and_fallbacks() {
     realm.vm.collect_garbage(&mut host);
     assert!(realm.vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn promise_reject_fast_path_and_drain_slot_rejection_tracking() {
+    #[derive(Default)]
+    struct DirectRecordingHost {
+        events: Vec<(ObjectId, RejectionOp)>,
+    }
+
+    impl HostHooks<Vm> for DirectRecordingHost {
+        fn queues_microtasks(&self) -> bool {
+            false
+        }
+
+        fn on_promise_rejection(&mut self, _vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
+            self.events.push((promise, op));
+        }
+    }
+
+    let mut realm = make_realm();
+    let mut host = DirectRecordingHost::default();
+    realm
+        .vm
+        .eval_source(
+            "var out = [], late, typeErr = false; \
+             Promise.reject(1).catch(e => out.push('p:' + e)); \
+             Promise.reject({ k: 'obj' }).catch(e => out.push('o:' + e.k)); \
+             class Sub extends Promise {} \
+             var sp = Sub.reject('sub'); \
+             out.push('subInst:' + (sp instanceof Sub)); \
+             sp.catch(e => out.push('subVal:' + e)); \
+             try { Promise.reject.call(1, 'bad'); } catch (e) { typeErr = e instanceof TypeError; } \
+             late = Promise.reject('unhandled'); \
+             const fail = async () => { throw 'solo'; }; \
+             (async () => { \
+               for (let i = 0; i < 4; i++) { \
+                 try { await fail(); } catch (e) { if (i === 3) out.push(e); } \
+               } \
+             })(); 0",
+            &mut host,
+        )
+        .expect("setup");
+    drain_microtasks(&mut realm.vm, &mut host, usize::MAX).expect("drain1");
+    assert_eq!(host.events.len(), 1);
+    assert_eq!(host.events[0].1, RejectionOp::Reject);
+    let rejected_id = host.events[0].0;
+
+    realm
+        .vm
+        .eval_source("late.catch(e => out.push('late:' + e)); 0", &mut host)
+        .expect("late catch");
+    drain_microtasks(&mut realm.vm, &mut host, usize::MAX).expect("drain2");
+    assert_eq!(host.events.len(), 2);
+    assert_eq!(host.events[1], (rejected_id, RejectionOp::Handle));
+
+    let summary = realm
+        .vm
+        .eval_source("out.join('|') + '|' + typeErr", &mut host)
+        .expect("summary");
+    assert_eq!(
+        realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(summary.as_string().expect("string")),
+        "subInst:true|p:1|o:obj|subVal:sub|solo|late:unhandled|true"
+    );
+    realm.vm.collect_garbage(&mut host);
+    assert!(realm.vm.heap.miscounted().is_empty());
+}

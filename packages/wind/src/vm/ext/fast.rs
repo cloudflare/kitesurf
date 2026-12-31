@@ -318,7 +318,16 @@ fn throw_in_loop(
             selected = Some(*handler);
         }
     }
-    let handler = selected.filter(|h| !h.is_finally)?;
+    let Some(handler) = selected else {
+        return if vm.await_fast_depth != 0 {
+            iter::try_solo_async_throw(vm, value)
+        } else {
+            None
+        };
+    };
+    if handler.is_finally {
+        return None;
+    }
     if vm.pending_throw.is_some() || vm.pending_error.is_some() || vm.pending_thrown_error.is_some()
     {
         vm.clear_pending();

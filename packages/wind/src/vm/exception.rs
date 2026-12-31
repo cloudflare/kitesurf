@@ -126,6 +126,15 @@ fn find_handler(body: &ChunkBody, instruction_pc: u32) -> Option<ExceptionHandle
     selected
 }
 
+/// Finds the innermost non-finally `catch` handler covering `instruction_pc`.
+/// Returns `None` when a `finally` block runs first or no handler matches.
+pub(crate) fn find_catch_handler(
+    body: &ChunkBody,
+    instruction_pc: u32,
+) -> Option<ExceptionHandler> {
+    find_handler(body, instruction_pc).filter(|handler| !handler.is_finally)
+}
+
 fn exception_value(vm: &mut Vm) -> Value {
     if let Some(value) = vm.pending_throw.take() {
         vm.pending_error = None;

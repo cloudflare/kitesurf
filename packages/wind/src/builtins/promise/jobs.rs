@@ -1036,9 +1036,15 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
                     max_steps,
                 )?;
             }
-            Kind::Callback(_) | Kind::ReportRejection(_) => {
+            Kind::Callback(_) => {
                 vm.microtasks.discard_front();
                 run_cold_job(vm, host, front, root_base)?;
+            }
+            Kind::ReportRejection(promise) => {
+                vm.microtasks.discard_front();
+                if state::is_unhandled_rejection(vm, promise) {
+                    run_cold_job(vm, host, front, root_base)?;
+                }
             }
         }
         if vm.is_terminated() || vm.pending_error.is_some() {

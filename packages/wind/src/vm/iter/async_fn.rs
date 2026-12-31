@@ -245,6 +245,101 @@ pub(crate) fn try_solo_await(vm: &mut Vm, word: u32, payload: u32) -> Option<i32
     Some(2)
 }
 
+/// Hands an inline async `throw` straight to a solo caller's `try { await … } catch`.
+/// Skips allocating an unobserved rejected promise when no other microtask is queued.
+#[inline(never)]
+pub(crate) fn try_solo_async_throw(vm: &mut Vm, value: Value) -> Option<core::num::NonZeroI32> {
+    if vm.await_fast_steps == 0
+        || !vm.microtasks.is_empty()
+        || vm.heap.call_limit() == 0
+        || vm.is_terminated()
+        || vm.pending_error.is_some()
+        || (vm.fuel != u64::MAX && vm.fuel <= 1)
+        || vm.parked_gen.is_some()
+    {
+        return None;
+    }
+    let callee_idx = vm.frames.len().checked_sub(1)?;
+    if callee_idx as u32 != vm.await_fast_depth {
+        return None;
+    }
+    let caller_idx = callee_idx.checked_sub(1)?;
+    let callee = vm.frames[callee_idx];
+    const CALLEE_MASK: u16 = FRAME_IS_ASYNC
+        | FRAME_IS_INVOKE
+        | FRAME_HAS_COLD
+        | FRAME_HAS_PARKED
+        | FRAME_IS_GENERATOR
+        | crate::vm::frame::FRAME_IS_ENTRY
+        | crate::vm::frame::FRAME_IS_TRAP;
+    if callee.flags() & CALLEE_MASK != FRAME_IS_ASYNC {
+        return None;
+    }
+    let ret_dst = callee.ret_dst();
+    if ret_dst > u16::from(u8::MAX) {
+        return None;
+    }
+    let caller = vm.frames[caller_idx];
+    const CALLER_MASK: u16 =
+        FRAME_IS_ASYNC | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_HAS_PARKED;
+    if caller.flags() & CALLER_MASK != (FRAME_IS_ASYNC | FRAME_IS_INVOKE) {
+        return None;
+    }
+    if !crate::builtins::promise::protocol_is_intact(vm) {
+        return None;
+    }
+    let await_pc = caller.pc();
+    let caller_body = vm.chunks.get(caller.chunk())?.as_resident()?;
+    let &[await_word, await_payload] = caller_body
+        .code
+        .get(await_pc as usize..await_pc as usize + 2)?
+    else {
+        return None;
+    };
+    let source_reg = await_payload as u8;
+    if decode_op(await_word) != Opcode::Ext
+        || decode_a(await_word) != ExtOp::Await as u8
+        || u16::from(source_reg) != ret_dst
+    {
+        return None;
+    }
+    let handler = crate::vm::exception::find_catch_handler(caller_body, await_pc)?;
+    let caller_base_u32 = caller.reg_base();
+    let caller_base = caller_base_u32 as usize;
+    let dst = caller_base + usize::from(ret_dst);
+    let catch_slot = caller_base + usize::from(handler.catch_reg);
+    if dst >= vm.regs.len() || catch_slot >= vm.regs.len() {
+        return None;
+    }
+    if vm.open_upvals_top > callee.reg_base() {
+        crate::vm::upvalue::close_upvalues(vm, callee.reg_base());
+    }
+    vm.frames.pop();
+    if vm.fuel != u64::MAX {
+        vm.fuel -= 1;
+    }
+    vm.await_fast_steps -= 1;
+    if can_clear_slot(vm, caller_base_u32, dst) {
+        vm.regs[dst] = Value::UNDEFINED;
+    }
+    let in_use = usize::from((await_payload >> 8) as u8);
+    if in_use != 0 {
+        let clear_from = caller_base + in_use;
+        let reg_end = caller.reg_end() as usize;
+        if clear_from < reg_end {
+            clear_dead_regs(vm, caller_base_u32, clear_from, reg_end);
+        }
+    }
+    if vm.pending_throw.is_some() || vm.pending_error.is_some() || vm.pending_thrown_error.is_some()
+    {
+        vm.clear_pending();
+    }
+    vm.heap.strings.seal_tail();
+    vm.regs[catch_slot] = value;
+    vm.frames[caller_idx].set_pc(handler.handler_pc);
+    core::num::NonZeroI32::new(crate::vm::ext::MOVED)
+}
+
 #[inline(always)]
 fn try_handoff_to_await(
     vm: &mut Vm,

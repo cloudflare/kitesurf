@@ -1406,3 +1406,224 @@ fn solo_await_respects_max_steps_fuel_host_queue_and_nesting() {
     assert_eq!(realm.vm.await_fast_depth, 0);
     assert_eq!(realm.vm.await_fast_steps, 0);
 }
+
+#[test]
+fn solo_async_throw_handles_catch_finally_upvalues_protocol_and_bailouts() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            "var log = [], savedCallee = [], readOuter; \
+             const failPrim = async (i) => { throw i * 10; }; \
+             const failObj = async (i) => { throw { tag: 'o' + i }; }; \
+             const failUndef = async () => { throw undefined; }; \
+             const failCapture = async (i) => { \
+               let local = 'c' + i; \
+               savedCallee.push(() => local); \
+               throw local; \
+             }; \
+             const failInnerCatch = async (i) => { \
+               try { throw 'in' + i; } catch (e) { return 'ok:' + e; } \
+             }; \
+             const failInnerFinally = async (i) => { \
+               try { throw 'raw' + i; } finally { log.push('fin:' + i); } \
+             }; \
+             const failFinallyOverride = async (i) => { \
+               try { throw 'raw' + i; } finally { return 'ret' + i; } \
+             }; \
+             (async () => { \
+               let outer = 0; \
+               readOuter = () => outer; \
+               for (let i = 0; i < 4; i++) { \
+                 if (i === 2) { \
+                   Promise.resolve().then(() => log.push('then')); \
+                   queueMicrotask(() => log.push('qm')); \
+                 } \
+                 let keep = 99; \
+                 try { keep = await failPrim(i); } catch (e) { outer += e; log.push('p:' + e + ':' + keep); } \
+                 try { await failObj(i); } catch (e) { log.push(e.tag); } \
+                 try { await failCapture(i); } catch (e) { log.push(e); } \
+                 try { await failPrim(i); } catch { log.push('bare:' + i); } \
+               } \
+               try { await failUndef(); } catch (e) { log.push('u:' + (e === undefined)); } \
+               log.push(await failInnerCatch(1)); \
+               try { await failInnerFinally(2); } catch (e) { log.push('if:' + e); } \
+               log.push('fo:' + (await failFinallyOverride(3))); \
+               let finSaw = false; \
+               try { \
+                 try { await failPrim(7); } finally { finSaw = true; } \
+               } catch (e) { log.push('outerFin:' + finSaw + ':' + e); } \
+               const deferred = failPrim(8); \
+               try { await deferred; } catch (e) { log.push('def:' + e); } \
+               log.push('outer:' + outer + ':' + readOuter()); \
+               log.push('cap:' + savedCallee.map(f => f()).join(',')); \
+             })(); 0",
+            host,
+        )
+        .expect("solo throw setup");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("solo throw drain");
+    let log = realm.vm.eval_source("log.join('|')", host).expect("log");
+    let log = log.as_string().expect("string");
+    assert_eq!(
+        realm.vm.heap.strings.to_rust_string_lossy(log),
+        "p:0:99|o0|c0|bare:0|p:10:99|o1|c1|bare:1|then|qm|\
+         p:20:99|o2|c2|bare:2|p:30:99|o3|c3|bare:3|\
+         u:true|ok:in1|fin:2|if:raw2|fo:ret3|outerFin:true:70|def:80|\
+         outer:60:60|cap:c0,c1,c2,c3"
+    );
+    realm.vm.collect_garbage(host);
+    assert!(realm.vm.heap.miscounted().is_empty());
+
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            "var sum = 0, ctorReads = 0; \
+             const fail = async (i) => { throw i; }; \
+             const origDesc = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor'); \
+             (async () => { \
+               for (let i = 1; i <= 4; i++) { \
+                 if (i === 3) { \
+                   Object.defineProperty(Promise.prototype, 'constructor', { \
+                     configurable: true, \
+                     get() { ctorReads++; return Promise; } \
+                   }); \
+                 } \
+                 try { await fail(i); } catch (e) { sum += e; } \
+               } \
+               Object.defineProperty(Promise.prototype, 'constructor', origDesc); \
+             })(); 0",
+            host,
+        )
+        .expect("patched ctor setup");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("patched ctor drain");
+    assert_eq!(
+        realm.vm.eval_source("sum", host).expect("sum").as_i32(),
+        Some(10)
+    );
+    assert_eq!(
+        realm
+            .vm
+            .eval_source("ctorReads", host)
+            .expect("ctorReads")
+            .as_i32(),
+        Some(2)
+    );
+    realm.vm.collect_garbage(host);
+    assert!(realm.vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn solo_async_throw_respects_max_steps_fuel_host_queue_and_uncaught() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            "var sum = 0, done = false; \
+             async function fail(i) { throw i; } \
+             (async () => { \
+               for (let i = 1; i <= 12; i++) { \
+                 try { await fail(i); } catch (e) { sum += e; } \
+               } \
+               done = true; \
+             })(); 0",
+            host,
+        )
+        .expect("max_steps setup");
+    assert_eq!(drain_microtasks(&mut realm.vm, host, 5).expect("drain1"), 5);
+    assert_eq!(
+        realm.vm.eval_source("sum", host).expect("sum").as_i32(),
+        Some(10)
+    );
+    assert_eq!(
+        realm.vm.eval_source("done", host).expect("done").as_bool(),
+        Some(false)
+    );
+    assert_eq!(drain_microtasks(&mut realm.vm, host, 5).expect("drain2"), 5);
+    assert_eq!(
+        realm.vm.eval_source("sum", host).expect("sum").as_i32(),
+        Some(36)
+    );
+    assert_eq!(
+        realm.vm.eval_source("done", host).expect("done").as_bool(),
+        Some(false)
+    );
+    assert_eq!(drain_microtasks(&mut realm.vm, host, 5).expect("drain3"), 5);
+    assert_eq!(
+        realm.vm.eval_source("sum", host).expect("sum").as_i32(),
+        Some(78)
+    );
+    assert_eq!(
+        realm.vm.eval_source("done", host).expect("done").as_bool(),
+        Some(true)
+    );
+    assert_eq!(realm.vm.await_fast_depth, 0);
+    assert_eq!(realm.vm.await_fast_steps, 0);
+
+    let (outcome, engine) = drain_with_fuel(
+        "const fail = async () => { throw 1; }; \
+         (async () => { for (;;) { try { await fail(); } catch (e) {} } })();",
+        200,
+    );
+    let error = outcome.expect_err("fuel");
+    assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+    assert_eq!(engine.realm().vm.fuel, 0);
+
+    for declines in [false, true] {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = QueueingHost {
+            declines,
+            ..QueueingHost::default()
+        };
+        let vm = &mut realm.vm;
+        vm.eval_source(
+            "var sum = 0; \
+             async function fail(i) { throw i + 1; } \
+             (async () => { \
+               for (let i = 0; i < 5; i++) { \
+                 try { await fail(i); } catch (e) { sum += e; } \
+               } \
+             })(); 0",
+            &mut host,
+        )
+        .expect("host queue setup");
+        let mut ran = drain_microtasks(vm, &mut host, usize::MAX).expect("host drain");
+        while let Some(job) = vm.pop_host_microtask() {
+            run_job(vm, &mut host, job).expect("host job");
+            ran += 1;
+        }
+        assert_eq!(ran, 10, "declines: {declines}");
+        assert_eq!(host.offered, 10, "declines: {declines}");
+        assert_eq!(
+            vm.eval_source("sum", &mut host).expect("sum").as_i32(),
+            Some(15),
+            "declines: {declines}"
+        );
+    }
+
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            "var got = ''; \
+             async function fail() { throw 'escaped'; } \
+             async function outer() { await fail(); } \
+             outer().catch(e => { got = e; }); 0",
+            host,
+        )
+        .expect("uncaught setup");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("uncaught drain");
+    let got = realm.vm.eval_source("got", host).expect("got");
+    assert_eq!(
+        realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(got.as_string().expect("string")),
+        "escaped"
+    );
+}
