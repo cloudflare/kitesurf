@@ -679,4 +679,939 @@ mod tests {
             .expect("post-panic eval");
         assert_eq!(value, crate::value::Value::from_i32(42));
     }
+
+    #[test]
+    fn direct_spread_and_array_from_sizes_and_types() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const sizes = [0, 1, 2, 3, 4, 16];
+  const ints = (n) => { const out = []; for (let i = 0; i < n; i++) out.push(i - 3); return out; };
+  const floats = (n) => {
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(i === 1 ? -0 : i === 2 ? NaN : i + 0.5);
+    return out;
+  };
+  const strs = (n) => { const out = []; for (let i = 0; i < n; i++) out.push("s" + i); return out; };
+  const mixed = (n) => {
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(i === 0 ? 1 : i === 1 ? 2.5 : i === 2 ? "x" : i === 3 ? -0 : i);
+    return out;
+  };
+  const normalizeSet = (list) => list.map((v) => (Object.is(v, -0) ? 0 : v));
+  for (const n of sizes) {
+    const ascii = Array.from({ length: n }, (_, i) => String.fromCharCode(97 + i)).join("");
+    const asciiList = Array.from({ length: n }, (_, i) => String.fromCharCode(97 + i));
+    const variants = [
+      ["int", ints(n)],
+      ["float", floats(n)],
+      ["str", strs(n)],
+      ["mixed", mixed(n)],
+    ];
+    for (const [name, values] of variants) {
+      check("spread array " + name + " " + n, [...values], values);
+      check("from array " + name + " " + n, Array.from(values), values);
+      const set = new Set(values);
+      const setExpected = normalizeSet(values);
+      check("spread set " + name + " " + n, [...set], setExpected);
+      check("from set " + name + " " + n, Array.from(set), setExpected);
+      check("spread set.values " + name + " " + n, [...set.values()], setExpected);
+      check("from set.values " + name + " " + n, Array.from(set.values()), setExpected);
+      const entries = values.map((v, i) => ["k" + i, v]);
+      const keys = values.map((_, i) => "k" + i);
+      const map = new Map(entries);
+      check("spread map " + name + " " + n, [...map], entries);
+      check("from map " + name + " " + n, Array.from(map), entries);
+      check("spread map.keys " + name + " " + n, [...map.keys()], keys);
+      check("from map.keys " + name + " " + n, Array.from(map.keys()), keys);
+      check("spread map.values " + name + " " + n, [...map.values()], values);
+      check("from map.values " + name + " " + n, Array.from(map.values()), values);
+      check("spread map.entries " + name + " " + n, [...map.entries()], entries);
+      check("from map.entries " + name + " " + n, Array.from(map.entries()), entries);
+      const indices = values.map((_, i) => i);
+      check("spread array.keys " + name + " " + n, [...values.keys()], indices);
+      check("from array.keys " + name + " " + n, Array.from(values.keys()), indices);
+      check("spread array.values " + name + " " + n, [...values.values()], values);
+      check("from array.values " + name + " " + n, Array.from(values.values()), values);
+      const arrEntries = values.map((v, i) => [i, v]);
+      check("spread array.entries " + name + " " + n, [...values.entries()], arrEntries);
+      check("from array.entries " + name + " " + n, Array.from(values.entries()), arrEntries);
+      const args = (function () { return arguments; })(...values);
+      check("spread arguments " + name + " " + n, [...args], values);
+      check("from arguments " + name + " " + n, Array.from(args), values);
+    }
+    check("spread string " + n, [...ascii], asciiList);
+    check("from string " + n, Array.from(ascii), asciiList);
+  }
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("direct sizes and types"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn direct_array_entries_edge_cases() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  for (const n of [0, 1, 1023, 1024]) {
+    const a = Array.from({ length: n }, (_, i) => i);
+    for (const [label, make] of [["spread", () => [...a.entries()]], ["from", () => Array.from(a.entries())]]) {
+      const got = make();
+      if (got.length !== n) bad.push(label + " len " + n + " got " + got.length);
+      if (n > 0) {
+        check(label + " first " + n, got[0], [0, 0]);
+        check(label + " last " + n, got[n - 1], [n - 1, n - 1]);
+      }
+    }
+  }
+  Array.prototype[1] = 99;
+  check("spread holed entries", [...[1, , 3].entries()], [[0, 1], [1, 99], [2, 3]]);
+  check("from holed entries", Array.from([1, , 3].entries()), [[0, 1], [1, 99], [2, 3]]);
+  check("spread new Array entries", [...new Array(3).entries()], [[0, undefined], [1, 99], [2, undefined]]);
+  check("from new Array entries", Array.from(new Array(3).entries()), [[0, undefined], [1, 99], [2, undefined]]);
+  const deleted = [1, 2, 3];
+  delete deleted[1];
+  check("spread deleted entries", [...deleted.entries()], [[0, 1], [1, 99], [2, 3]]);
+  check("from deleted entries", Array.from(deleted.entries()), [[0, 1], [1, 99], [2, 3]]);
+  const extended = [1, 2];
+  extended.length = 5;
+  check("spread extended entries", [...extended.entries()], [[0, 1], [1, 2], [2, undefined], [3, undefined], [4, undefined]]);
+  check("from extended entries", Array.from(extended.entries()), [[0, 1], [1, 2], [2, undefined], [3, undefined], [4, undefined]]);
+  delete Array.prototype[1];
+  const pa = [10, 20, 30];
+  const pit = pa.entries();
+  pit.next();
+  check("spread partial entries", [...pit], [[1, 20], [2, 30]]);
+  const pb = [10, 20, 30];
+  const pbit = pb.entries();
+  pbit.next();
+  check("from partial entries", Array.from(pbit), [[1, 20], [2, 30]]);
+  const ea = [1, 2];
+  const eait = ea.entries();
+  while (!eait.next().done) {}
+  ea.push(3);
+  check("spread exhausted entries", [...eait], []);
+  const eb = [1, 2];
+  const ebit = eb.entries();
+  while (!ebit.next().done) {}
+  eb.push(3);
+  check("from exhausted entries", Array.from(ebit), []);
+  const ma = [1, 2, 3];
+  const mait = ma.entries();
+  ma.push(4);
+  check("spread mutated before", [...mait], [[0, 1], [1, 2], [2, 3], [3, 4]]);
+  const mb = [1, 2, 3];
+  const mbit = mb.entries();
+  check("spread mutated initial", [...mbit], [[0, 1], [1, 2], [2, 3]]);
+  mb.push(5);
+  check("spread mutated after", [...mbit], []);
+  const mc = [1, 2];
+  check("from mapped mutate", Array.from(mc.entries(), ([i, v]) => { if (i === 0) mc.push(9); return v; }), [1, 2, 9]);
+  const aip = Object.getPrototypeOf([].entries());
+  const origNext = aip.next;
+  aip.next = function () {
+    const r = origNext.call(this);
+    if (!r.done) r.value = ["p" + r.value[0], r.value[1]];
+    return r;
+  };
+  check("spread patched next", [...[1, 2].entries()], [["p0", 1], ["p1", 2]]);
+  check("from patched next", Array.from([1, 2].entries()), [["p0", 1], ["p1", 2]]);
+  aip.next = origNext;
+  const ownIt = [1, 2].entries();
+  ownIt.next = function () {
+    const r = origNext.call(ownIt);
+    if (!r.done) r.value = ["own", r.value[1]];
+    return r;
+  };
+  check("spread own next", [...ownIt], [["own", 1], ["own", 2]]);
+  const ownIt2 = [1, 2].entries();
+  ownIt2.next = function () {
+    const r = origNext.call(ownIt2);
+    if (!r.done) r.value = ["own", r.value[1]];
+    return r;
+  };
+  check("from own next", Array.from(ownIt2), [["own", 1], ["own", 2]]);
+  const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].entries()));
+  const origSelf = iterProto[Symbol.iterator];
+  iterProto[Symbol.iterator] = function () { return ["custom", 1][Symbol.iterator](); };
+  check("spread patched self", [...[1, 2].entries()], ["custom", 1]);
+  check("from patched self", Array.from([1, 2].entries()), ["custom", 1]);
+  iterProto[Symbol.iterator] = origSelf;
+  const selfIt = [1, 2].entries();
+  selfIt[Symbol.iterator] = function () { return ["ownIter", 2][Symbol.iterator](); };
+  check("spread own self", [...selfIt], ["ownIter", 2]);
+  const selfIt2 = [1, 2].entries();
+  selfIt2[Symbol.iterator] = function () { return ["ownIter", 2][Symbol.iterator](); };
+  check("from own self", Array.from(selfIt2), ["ownIter", 2]);
+  const arrayLike = { 0: "a", 1: "b", length: 2 };
+  check("spread array-like entries", [...Array.prototype.entries.call(arrayLike)], [[0, "a"], [1, "b"]]);
+  check("from array-like entries", Array.from(Array.prototype.entries.call(arrayLike)), [[0, "a"], [1, "b"]]);
+  check("spread typed entries", [...new Int32Array([10, 20]).entries()], [[0, 10], [1, 20]]);
+  check("from typed entries", Array.from(new Int32Array([10, 20]).entries()), [[0, 10], [1, 20]]);
+  class SubArray extends Array {}
+  const sub = new SubArray(1, 2);
+  check("spread subclass entries", [...sub.entries()], [[0, 1], [1, 2]]);
+  check("from subclass entries", Array.from(sub.entries()), [[0, 1], [1, 2]]);
+  const extra = [1, 2];
+  extra.extraProp = 1;
+  check("spread extra entries", [...extra.entries()], [[0, 1], [1, 2]]);
+  check("from extra entries", Array.from(extra.entries()), [[0, 1], [1, 2]]);
+  Object.defineProperty(Array.prototype, 0, {
+    set() { throw new Error("setter"); },
+    configurable: true,
+  });
+  check("spread setter entries", [...[1, 2].entries()], [[0, 1], [1, 2]]);
+  check("from setter entries", Array.from([1, 2].entries()), [[0, 1], [1, 2]]);
+  delete Array.prototype[0];
+  Object.freeze(Array.prototype);
+  check("spread frozen entries", [...[1, 2].entries()], [[0, 1], [1, 2]]);
+  check("from frozen entries", Array.from([1, 2].entries()), [[0, 1], [1, 2]]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("array entries edge cases"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn direct_match_all_spread_and_array_from() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const summary = (list) => list.map((m) => m[0] + "@" + m.index + ":" + m.input + ":" + String(m.groups));
+  const text = "aa bb ccc 12 dd";
+  const expected = ["aa@0:" + text + ":undefined", "bb@3:" + text + ":undefined", "ccc@6:" + text + ":undefined", "dd@13:" + text + ":undefined"];
+  for (let i = 0; i < 3; i++) {
+    check("spread matchAll " + i, summary([...text.matchAll(/[a-z]+/g)]), expected);
+    check("from matchAll " + i, summary(Array.from(text.matchAll(/[a-z]+/g))), expected);
+    check("lastMatch " + i, RegExp.lastMatch, "dd");
+  }
+  const lastBefore = RegExp.lastMatch;
+  check("spread zero match", [..."12345".matchAll(/[a-z]+/g)], []);
+  check("from zero match", Array.from("12345".matchAll(/[a-z]+/g)), []);
+  check("zero match lastMatch", RegExp.lastMatch, lastBefore);
+  const ex = "ab cd".matchAll(/[a-z]+/g);
+  [...ex];
+  check("spread exhausted matchAll", [...ex], []);
+  const ex2 = "ab cd".matchAll(/[a-z]+/g);
+  Array.from(ex2);
+  check("from exhausted matchAll", Array.from(ex2), []);
+  const pa = "aa bb cc".matchAll(/[a-z]+/g);
+  pa.next();
+  check("spread partial matchAll", [...pa].map((m) => m[0]), ["bb", "cc"]);
+  const pb = "aa bb cc".matchAll(/[a-z]+/g);
+  pb.next();
+  check("from partial matchAll", Array.from(pb).map((m) => m[0]), ["bb", "cc"]);
+  const cap = "a12 b34";
+  const capS = [...cap.matchAll(/([a-z])(\d+)/g)];
+  check("spread captures", capS.map((m) => m[0]), ["a12", "b34"]);
+  check("captures legacy", [RegExp.$1, RegExp.$2, RegExp.lastMatch], ["b", "34", "b34"]);
+  const capF = Array.from(cap.matchAll(/([a-z])(\d+)/g));
+  check("from captures", capF.map((m) => m[0]), ["a12", "b34"]);
+  check("captures from legacy", [RegExp.$1, RegExp.$2, RegExp.lastMatch], ["b", "34", "b34"]);
+  const sticky = /[a-z]+/gy;
+  sticky.lastIndex = 0;
+  check("spread sticky", [..."ab cd".matchAll(sticky)].map((m) => m[0]), ["ab"]);
+  const sticky2 = /[a-z]+/gy;
+  sticky2.lastIndex = 0;
+  check("from sticky", Array.from("ab cd".matchAll(sticky2)).map((m) => m[0]), ["ab"]);
+  check("spread non-global", [.../a/[Symbol.matchAll]("aa")].map((m) => m[0]), ["a"]);
+  check("from non-global", Array.from(/a/[Symbol.matchAll]("aa")).map((m) => m[0]), ["a"]);
+  const offset = /[a-z]+/g;
+  offset.lastIndex = 3;
+  check("spread lastIndex", [..."abc def".matchAll(offset)].map((m) => m[0]), ["def"]);
+  const offset2 = /[a-z]+/g;
+  offset2.lastIndex = 3;
+  check("from lastIndex", Array.from("abc def".matchAll(offset2)).map((m) => m[0]), ["def"]);
+  const nonAscii = "caf\u00e9 \u00e9t\u00e9";
+  check("spread non-ascii", [...nonAscii.matchAll(/[a-z]+/g)].map((m) => m[0]), ["caf", "t"]);
+  check("from non-ascii", Array.from(nonAscii.matchAll(/[a-z]+/g)).map((m) => m[0]), ["caf", "t"]);
+  const rip = Object.getPrototypeOf("".matchAll(/a/g));
+  const protoNext = rip.next;
+  rip.next = function () {
+    const r = protoNext.call(this);
+    if (!r.done) r.value = ["patched", r.value[0]];
+    return r;
+  };
+  check("spread patched next", [..."ab".matchAll(/[a-z]+/g)], [["patched", "ab"]]);
+  check("from patched next", Array.from("ab".matchAll(/[a-z]+/g)), [["patched", "ab"]]);
+  rip.next = protoNext;
+  const ownIt = "ab".matchAll(/[a-z]+/g);
+  ownIt.next = function () {
+    const r = protoNext.call(ownIt);
+    if (!r.done) r.value = ["own", r.value[0]];
+    return r;
+  };
+  check("spread own next", [...ownIt], [["own", "ab"]]);
+  const ownIt2 = "ab".matchAll(/[a-z]+/g);
+  ownIt2.next = function () {
+    const r = protoNext.call(ownIt2);
+    if (!r.done) r.value = ["own", r.value[0]];
+    return r;
+  };
+  check("from own next", Array.from(ownIt2), [["own", "ab"]]);
+  const savedExec = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (s) {
+    const r = savedExec.call(this, s);
+    if (r) r[0] = "x" + r[0];
+    return r;
+  };
+  check("spread patched exec", [..."ab".matchAll(/[a-z]+/g)].map((m) => m[0]), ["xab"]);
+  check("from patched exec", Array.from("ab".matchAll(/[a-z]+/g)).map((m) => m[0]), ["xab"]);
+  RegExp.prototype.exec = savedExec;
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("matchAll direct paths"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn direct_entries_and_match_all_use_finite_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var arr = [1, 2, 3, 4]; var text = 'aa bb cc dd';")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(1 << 60);
+        let result = engine
+            .eval_script(
+                "var out = [\n\
+                   [...arr.entries()].map((e) => e.join(':')).join(','),\n\
+                   Array.from(arr.entries()).map((e) => e.join(':')).join(','),\n\
+                   [...text.matchAll(/[a-z]+/g)].map((m) => m[0]).join(','),\n\
+                   Array.from(text.matchAll(/[a-z]+/g)).map((m) => m[0]).join(','),\n\
+                 ].join('|'); out",
+            )
+            .expect("finite fuel entries and matchAll");
+        assert_eq!(
+            result,
+            "0:1,1:2,2:3,3:4|0:1,1:2,2:3,3:4|aa,bb,cc,dd|aa,bb,cc,dd"
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1);
+        let error = engine
+            .eval_script("[...'a '.repeat(200).matchAll(/[a-z]+/g)]")
+            .expect_err("fuel exhaustion");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(
+            engine.realm().vm.termination_reason(),
+            Some(crate::error::TerminationReason::FuelExhausted)
+        );
+    }
+
+    #[test]
+    fn direct_copy_handles_tombstones_partial_and_exhausted_iterators() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const keys = Array.from({ length: 16 }, (_, i) => "k" + i);
+  const removed = new Set([1, 4, 7, 10, 15]);
+  const keptKeys = keys.filter((_, i) => !removed.has(i));
+  const map = new Map(keys.map((k, i) => [k, i * 2]));
+  for (const i of removed) map.delete(keys[i]);
+  const keptValues = keptKeys.map((k) => map.get(k));
+  const keptEntries = keptKeys.map((k) => [k, map.get(k)]);
+  check("map values", [...map.values()], keptValues);
+  check("map keys from", Array.from(map.keys()), keptKeys);
+  check("map entries", [...map.entries()], keptEntries);
+  check("map from", Array.from(map), keptEntries);
+  const set = new Set(keys);
+  for (const i of removed) set.delete(keys[i]);
+  check("set", [...set], keptKeys);
+  check("set values", [...set.values()], keptKeys);
+  check("set from", Array.from(set), keptKeys);
+  const pv = map.values();
+  pv.next();
+  check("partial map values spread", [...pv], keptValues.slice(1));
+  const pk = map.keys();
+  pk.next();
+  check("partial map keys from", Array.from(pk), keptKeys.slice(1));
+  const pe = map.entries();
+  pe.next();
+  check("partial map entries spread", [...pe], keptEntries.slice(1));
+  const ps = set.values();
+  ps.next();
+  check("partial set spread", [...ps], keptKeys.slice(1));
+  const psv = set.values();
+  psv.next();
+  check("partial set values from", Array.from(psv), keptKeys.slice(1));
+  const ev = map.values();
+  while (!ev.next().done) {}
+  map.set("late", 99);
+  check("exhausted map values spread", [...ev], []);
+  check("exhausted map values from", Array.from(ev), []);
+  const es = set.values();
+  while (!es.next().done) {}
+  set.add("late");
+  check("exhausted set spread", [...es], []);
+  check("exhausted set from", Array.from(es), []);
+  const arr = [1, 2, 3];
+  const ea = arr.values();
+  while (!ea.next().done) {}
+  arr.push(4);
+  check("exhausted array iter spread", [...ea], []);
+  check("exhausted array iter from", Array.from(ea), []);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("tombstones and iterators"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn direct_copy_respects_holes_mutations_and_prototype_patches() {
+        let check = |source: &str, expected: &str| {
+            assert_eq!(
+                crate::eval_fresh(source).as_deref(),
+                Ok(expected),
+                "{source}"
+            );
+        };
+        check(
+            r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  Array.prototype[1] = 99;
+  const a = [1, , 3];
+  check("spread holed", [...a], [1, 99, 3]);
+  check("from holed", Array.from(a), [1, 99, 3]);
+  check("max holed", [Math.max(...a)], [99]);
+  const it = a[Symbol.iterator]();
+  check("next holed", [it.next().value, it.next().value, it.next().value, it.next().done], [1, 99, 3, true]);
+  const h = new Array(3);
+  check("spread new Array", [...h], [undefined, 99, undefined]);
+  check("from new Array", Array.from(h), [undefined, 99, undefined]);
+  check("max new Array", [Number.isNaN(Math.max(...h))], [true]);
+  delete Array.prototype[1];
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#,
+            "ok",
+        );
+        check(
+            r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const set = new Set([1, 2, 3]);
+  check("mapped mutate set", Array.from(set, (v) => {
+    if (v === 1) { set.delete(2); set.add(4); }
+    return v;
+  }), [1, 3, 4]);
+  const cleared = new Set([1, 2, 3]);
+  check("mapped clear set", Array.from(cleared, (v) => { cleared.clear(); return v; }), [1]);
+  const map = new Map([["a", 1], ["b", 2]]);
+  const it = map.values();
+  check("manual map first", [it.next().value], [1]);
+  map.delete("b"); map.set("c", 3);
+  check("manual map rest", [...it], [3]);
+  const set2 = new Set([1, 2, 3]);
+  const sit = set2.values();
+  check("manual set first", [sit.next().value], [1]);
+  set2.delete(2); set2.add(4);
+  check("manual set rest", [...sit], [3, 4]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#,
+            "ok",
+        );
+        check(
+            r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const savedArrayIter = Array.prototype[Symbol.iterator];
+  Array.prototype[Symbol.iterator] = function* () { yield "A"; };
+  check("patched Array spread", [...[1, 2]], ["A"]);
+  check("patched Array from", Array.from([1, 2]), ["A"]);
+  Array.prototype[Symbol.iterator] = savedArrayIter;
+  const savedMapIter = Map.prototype[Symbol.iterator];
+  Map.prototype[Symbol.iterator] = function* () { yield ["M", 9]; };
+  check("patched Map spread", [...new Map([[1, 2]])], [["M", 9]]);
+  check("patched Map from", Array.from(new Map([[1, 2]])), [["M", 9]]);
+  Map.prototype[Symbol.iterator] = savedMapIter;
+  const savedSetIter = Set.prototype[Symbol.iterator];
+  Set.prototype[Symbol.iterator] = function* () { yield "S"; };
+  check("patched Set spread", [...new Set([1, 2])], ["S"]);
+  check("patched Set from", Array.from(new Set([1, 2])), ["S"]);
+  Set.prototype[Symbol.iterator] = savedSetIter;
+  const savedStrIter = String.prototype[Symbol.iterator];
+  String.prototype[Symbol.iterator] = function* () { yield "T"; };
+  check("patched String spread", [..."ab"], ["T"]);
+  check("patched String from", Array.from("ab"), ["T"]);
+  String.prototype[Symbol.iterator] = savedStrIter;
+  const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+  const savedIterSelf = iterProto[Symbol.iterator];
+  iterProto[Symbol.iterator] = function* () { yield "I"; };
+  check("patched Iterator self array spread", [...[1, 2].values()], ["I"]);
+  check("patched Iterator self array from", Array.from([1, 2].values()), ["I"]);
+  check("patched Iterator self map spread", [...new Map([[1, 2]]).values()], ["I"]);
+  iterProto[Symbol.iterator] = savedIterSelf;
+  const ownArr = [1, 2]; ownArr[Symbol.iterator] = function* () { yield 9; };
+  check("own array spread", [...ownArr], [9]);
+  check("own array from", Array.from(ownArr), [9]);
+  const ownMap = new Map([[1, 2]]); ownMap[Symbol.iterator] = function* () { yield [9, 9]; };
+  check("own map spread", [...ownMap], [[9, 9]]);
+  check("own map from", Array.from(ownMap), [[9, 9]]);
+  const ownSet = new Set([1, 2]); ownSet[Symbol.iterator] = function* () { yield 8; };
+  check("own set spread", [...ownSet], [8]);
+  check("own set from", Array.from(ownSet), [8]);
+  const ownArrIt = [1, 2].values(); ownArrIt[Symbol.iterator] = function* () { yield 7; };
+  check("own array iterator spread", [...ownArrIt], [7]);
+  check("own array iterator from", Array.from(ownArrIt), [7]);
+  const ownMapIt = new Map([[1, 2]]).values(); ownMapIt[Symbol.iterator] = function* () { yield 6; };
+  check("own map iterator spread", [...ownMapIt], [6]);
+  check("own map iterator from", Array.from(ownMapIt), [6]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#,
+            "ok",
+        );
+        check(
+            r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const arrIterProto = Object.getPrototypeOf([].values());
+  const savedArrNext = arrIterProto.next;
+  arrIterProto.next = function () { const r = savedArrNext.call(this); if (!r.done) r.value = "x" + r.value; return r; };
+  check("patched array next spread", [...[1, 2].values()], ["x1", "x2"]);
+  check("patched array next from", Array.from([1, 2].values()), ["x1", "x2"]);
+  check("patched array keys next", [...[1, 2].keys()], ["x0", "x1"]);
+  arrIterProto.next = savedArrNext;
+  const mapIterProto = Object.getPrototypeOf(new Map().values());
+  const savedMapNext = mapIterProto.next;
+  mapIterProto.next = function () { const r = savedMapNext.call(this); if (!r.done) r.value = r.value * 2; return r; };
+  check("patched map next spread", [...new Map([["a", 1], ["b", 2]]).values()], [2, 4]);
+  check("patched map next from", Array.from(new Map([["a", 1], ["b", 2]]).values()), [2, 4]);
+  mapIterProto.next = savedMapNext;
+  const setIterProto = Object.getPrototypeOf(new Set().values());
+  const savedSetNext = setIterProto.next;
+  setIterProto.next = function () { const r = savedSetNext.call(this); if (!r.done) r.value = r.value * 2; return r; };
+  check("patched set next spread", [...new Set([1, 2])], [2, 4]);
+  check("patched set next from", Array.from(new Set([1, 2])), [2, 4]);
+  setIterProto.next = savedSetNext;
+  const ownNext = [1, 2].values();
+  let ownCalls = 0;
+  ownNext.next = () => ownCalls++ < 1 ? { value: "own", done: false } : { value: undefined, done: true };
+  check("own array iterator next spread", [...ownNext], ["own"]);
+  const ownNext2 = [1, 2].values();
+  let ownCalls2 = 0;
+  ownNext2.next = () => ownCalls2++ < 1 ? { value: "own", done: false } : { value: undefined, done: true };
+  check("own array iterator next from", Array.from(ownNext2), ["own"]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#,
+            "ok",
+        );
+        check(
+            r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  class SubMap extends Map {}
+  check("submap spread", [...new SubMap([[1, 2]])], [[1, 2]]);
+  check("submap from", Array.from(new SubMap([[1, 2]])), [[1, 2]]);
+  check("submap values spread", [...new SubMap([[1, 2]]).values()], [2]);
+  check("submap values from", Array.from(new SubMap([[1, 2]]).values()), [2]);
+  class SubMapIter extends Map { *[Symbol.iterator]() { yield "sub"; } }
+  check("submapiter spread", [...new SubMapIter([[1, 2]])], ["sub"]);
+  check("submapiter from", Array.from(new SubMapIter([[1, 2]])), ["sub"]);
+  check("submapiter values", [...new SubMapIter([[1, 2]]).values()], [2]);
+  class SubMapValues extends Map {
+    values() {
+      return { [Symbol.iterator]() { let i = 0; return { next: () => i < 2 ? { value: "c" + i++, done: false } : { value: undefined, done: true } }; } };
+    }
+  }
+  check("submapvalues spread", [...new SubMapValues([[1, 2]]).values()], ["c0", "c1"]);
+  check("submapvalues from", Array.from(new SubMapValues([[1, 2]]).values()), ["c0", "c1"]);
+  class SubSet extends Set {}
+  check("subset spread", [...new SubSet([1, 2])], [1, 2]);
+  check("subset from", Array.from(new SubSet([1, 2])), [1, 2]);
+  class SubSetIter extends Set { *[Symbol.iterator]() { yield 8; } }
+  check("subsetiter spread", [...new SubSetIter([1, 2])], [8]);
+  check("subsetiter from", Array.from(new SubSetIter([1, 2])), [8]);
+  class SubArray extends Array {}
+  const sa = new SubArray(); sa.push(1, 2, 3);
+  check("subarray spread", [...sa], [1, 2, 3]);
+  check("subarray from", Array.from(sa), [1, 2, 3]);
+  class SubArrayIter extends Array { *[Symbol.iterator]() { yield "sa"; } }
+  const sai = new SubArrayIter(); sai.push(1, 2, 3);
+  check("subarrayiter spread", [...sai], ["sa"]);
+  check("subarrayiter from", Array.from(sai), ["sa"]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#,
+            "ok",
+        );
+        check(
+            r#"
+(() => {
+  Object.freeze(Array.prototype);
+  const a = [1, 2, 3];
+  const out = [...a, ...Array.from(a), ...new Set([4, 5]), ...new Map([[6, 7]]).values()];
+  return out.join(",");
+})()
+"#,
+            "1,2,3,1,2,3,4,5,7",
+        );
+        check(
+            r#"
+(() => {
+  Object.defineProperty(Array.prototype, 0, { set() { throw new Error("boom"); } });
+  const out = [...[1, 2], ...Array.from([1, 2]), ...new Set([3, 4]), ...new Map([[5, 6]]).values()];
+  return out.join(",");
+})()
+"#,
+            "1,2,1,2,3,4,6",
+        );
+    }
+
+    #[test]
+    fn arguments_slice_and_spread_edge_cases() {
+        let script = r#"
+(() => {
+  const bad = [];
+  const show = (value) => {
+    if (!Array.isArray(value)) return String(value);
+    return "[" + value.map((item) => {
+      if (Object.is(item, -0)) return "-0";
+      if (typeof item === "number" && Number.isNaN(item)) return "NaN";
+      if (typeof item === "string") return "'" + item + "'";
+      if (Array.isArray(item)) return show(item);
+      return String(item);
+    }).join(",") + "]";
+  };
+  const check = (label, actual, expected) => {
+    const got = show(actual);
+    const want = show(expected);
+    if (got !== want) bad.push(label + " got " + got + " want " + want);
+  };
+  const sliceArgs = function () { return Array.prototype.slice.call(arguments, 1); };
+  const argsOf = function () { return arguments; };
+  const ints = (n) => { const out = []; for (let i = 0; i < n; i++) out.push(i - 2); return out; };
+  const strs = (n) => { const out = []; for (let i = 0; i < n; i++) out.push("s" + i); return out; };
+  const mixed = (n) => {
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(i === 0 ? 1 : i === 1 ? "x" : i === 2 ? 2.5 : i === 3 ? -0 : i);
+    return out;
+  };
+  for (const n of [0, 1, 2, 3, 16]) {
+    for (const [name, values] of [["int", ints(n)], ["str", strs(n)], ["mixed", mixed(n)]]) {
+      check("slice " + name + " " + n, sliceArgs(...values), values.slice(1));
+      const args = argsOf(...values);
+      check("spread arguments " + name + " " + n, [...args], values);
+      check("from arguments " + name + " " + n, Array.from(args), values);
+    }
+  }
+  const mutated = function () {
+    arguments.length = 1;
+    return [Array.prototype.slice.call(arguments, 0), [...arguments], Array.from(arguments)];
+  };
+  check("mutated length", mutated(1, 2, 3), [[1], [1], [1]]);
+  const deleted = function () {
+    delete arguments[1];
+    const sliced = Array.prototype.slice.call(arguments, 0);
+    return [
+      sliced.length === 3 && sliced[0] === 1 && sliced[2] === 3 && !(1 in sliced),
+      [...arguments],
+      Array.from(arguments),
+    ];
+  };
+  const dr = deleted(1, 2, 3);
+  check("deleted slice", [dr[0]], [true]);
+  check("deleted spread", dr[1], [1, undefined, 3]);
+  check("deleted from", dr[2], [1, undefined, 3]);
+  const mapped = function (a) {
+    a = 99;
+    return [Array.prototype.slice.call(arguments, 0), [...arguments], Array.from(arguments)];
+  };
+  check("mapped sloppy", mapped(1, 2), [[99, 2], [99, 2], [99, 2]]);
+  return bad.length === 0 ? "ok" : bad.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("arguments edge cases"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn math_min_max_spread_edge_cases() {
+        let script = r#"
+(() => {
+  const tag = (v) => Object.is(v, -0) ? "-0" : (typeof v === "number" && Number.isNaN(v) ? "NaN" : String(v));
+  const out = [];
+  const push = (label, fn) => {
+    try { out.push(label + "=" + tag(fn())); }
+    catch (e) { out.push(label + "=" + e.name + ":" + e.message); }
+  };
+  push("maxEmpty", () => Math.max(...[]));
+  push("minEmpty", () => Math.min(...[]));
+  push("maxNegZero", () => Math.max(...[-0]));
+  push("minNegZero", () => Math.min(...[-0]));
+  push("maxNegPosZero", () => Math.max(...[-0, 0]));
+  push("minNegPosZero", () => Math.min(...[-0, 0]));
+  push("maxPosNegZero", () => Math.max(...[0, -0]));
+  push("minPosNegZero", () => Math.min(...[0, -0]));
+  push("maxSingle", () => Math.max(-0));
+  push("maxInts", () => Math.max(...[1, 5, 3, 9]));
+  push("minInts", () => Math.min(...[1, 5, 3, 9]));
+  push("maxFloats", () => Math.max(...[12.5, 1999.99, 0.1, 1234567.891]));
+  push("minFloats", () => Math.min(...[12.5, 1999.99, 0.1, 1234567.891]));
+  push("maxNaN", () => Math.max(...[1, NaN, 2]));
+  push("minNaN", () => Math.min(...[1, NaN, 2]));
+  push("maxString", () => Math.max(...[1, "9", 2]));
+  push("minString", () => Math.min(...[1, "9", 2]));
+  push("maxSet", () => Math.max(...new Set([1, 5, 3, 9])));
+  push("minSet", () => Math.min(...new Set([1, 5, 3, 9])));
+  push("maxEmptySet", () => Math.max(...new Set()));
+  push("minEmptySet", () => Math.min(...new Set()));
+  push("maxPrefix", () => Math.max(100, ...[1, 2, 3]));
+  push("minPrefix", () => Math.min(0, ...[1, 2, 3]));
+  push("maxPrefixSpread", () => Math.max(1, ...[5, 2]));
+  const bad = { valueOf() { throw new Error("boom"); } };
+  push("maxBadArray", () => Math.max(...[1, bad]));
+  push("maxBadSet", () => Math.max(...new Set([1, bad])));
+  push("maxBadPrefix", () => Math.max(bad, ...[1]));
+  return out.join("|");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("math spread edge cases"),
+            concat!(
+                "maxEmpty=-Infinity|minEmpty=Infinity|maxNegZero=-0|minNegZero=-0|",
+                "maxNegPosZero=0|minNegPosZero=-0|maxPosNegZero=0|minPosNegZero=-0|",
+                "maxSingle=-0|maxInts=9|minInts=1|maxFloats=1234567.891|minFloats=0.1|",
+                "maxNaN=NaN|minNaN=NaN|maxString=9|minString=1|maxSet=9|minSet=1|",
+                "maxEmptySet=-Infinity|minEmptySet=Infinity|maxPrefix=100|minPrefix=0|",
+                "maxPrefixSpread=5|maxBadArray=Error:boom|maxBadSet=Error:boom|",
+                "maxBadPrefix=Error:boom"
+            )
+        );
+    }
+
+    #[test]
+    fn direct_copy_uses_finite_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var arr = [1, 2, 3, 4]; var set = new Set([1, 2, 3, 4]);\
+                 var map = new Map([['a', 1], ['b', 2], ['c', 3]]);",
+            )
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(1 << 60);
+        let result = engine
+            .eval_script(
+                "var out = [\n\
+                   [...arr].join(','),\n\
+                   Array.from(arr).join(','),\n\
+                   [...set].join(','),\n\
+                   Array.from(set).join(','),\n\
+                   [...map.values()].join(','),\n\
+                   Array.from(map.values()).join(','),\n\
+                   [...'hello worlds'].join(''),\n\
+                   Math.max(...[12.5, 1999.99, 0.1]),\n\
+                   Math.max(...new Set([1, 5, 3, 9])),\n\
+                 ].join('|'); out",
+            )
+            .expect("finite fuel direct paths");
+        assert_eq!(
+            result,
+            "1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3|1,2,3|hello worlds|1999.99|9"
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(10);
+        let error = engine
+            .eval_script("[...'a'.repeat(200)]")
+            .expect_err("fuel exhaustion");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(
+            engine.realm().vm.termination_reason(),
+            Some(crate::error::TerminationReason::FuelExhausted)
+        );
+    }
+
+    #[test]
+    fn mapped_array_from_without_9c_paths() {
+        let script = r#"
+(() => {
+  const out = [];
+  out.push(Array.from({ length: 4 }).map(String).join(","));
+  out.push(Array.from({ length: 4 }, (_, i) => i * 2).join(","));
+  out.push(Array.from([1, 2, 3], (v, i) => v + i).join(","));
+  out.push(Array.from(new Set([2, 4, 6]).values(), (v, i) => v * 10 + i).join(","));
+  let closed = false;
+  const iterable = {
+    [Symbol.iterator]() {
+      let n = 0;
+      return {
+        next() { n += 1; return n <= 3 ? { value: n * 10, done: false } : { done: true }; },
+        return() { closed = true; return { done: true }; },
+      };
+    },
+  };
+  out.push(Array.from(iterable, (v, i) => v + i).join(","));
+  let closedThrow = false;
+  const throwing = {
+    [Symbol.iterator]() {
+      let n = 0;
+      return {
+        next() { n += 1; return n <= 3 ? { value: n, done: false } : { done: true }; },
+        return() { closedThrow = true; return { done: true }; },
+      };
+    },
+  };
+  try { Array.from(throwing, (v) => { if (v === 2) throw new Error("stop"); return v; }); }
+  catch (e) { out.push(e.message); }
+  out.push(String(closedThrow));
+  return out.join("|");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("mapped Array.from paths"),
+            "undefined,undefined,undefined,undefined|0,2,4,6|1,3,5|20,41,62|10,21,32|stop|true"
+        );
+    }
 }

@@ -12,7 +12,7 @@ use super::sort_host::{collect_sortable, sort_defined_values, sort_generic};
 use super::*;
 use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str};
-use crate::heap::{ElementsKind, ObjectKind, SlabClass};
+use crate::heap::{DenseView, ElementsKind, ObjectKind, SlabClass};
 use crate::platform::math;
 use crate::string::{Text, TextBuilder, invalid_string_length};
 use crate::value::{ShapeId, StringId, Value};
@@ -791,6 +791,106 @@ pub(super) fn values(
     _args: &[Value],
 ) -> R<Value> {
     make_array_iterator(vm, host, this, 1)
+}
+
+#[inline(never)]
+pub(crate) fn array_values_iter_shortcut(vm: &mut Vm, this: Value) -> Value {
+    #[cfg(feature = "gc_zeal")]
+    {
+        let _ = (vm, this);
+        Value::EMPTY
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        if !this.is_object() {
+            return Value::EMPTY;
+        }
+        let Some(shape) = vm.intrinsics.array_iterator_shape else {
+            return Value::EMPTY;
+        };
+        let proto @ Some(_) = vm.intrinsics.array_iterator.proto else {
+            return Value::EMPTY;
+        };
+        let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, shape, proto);
+        vm.heap.set_inline_value(id, FIELD_TARGET, this);
+        vm.heap
+            .set_inline_value(id, FIELD_INDEX, Value::from_i32(0));
+        vm.heap.set_inline_value(id, FIELD_KIND, Value::from_i32(1));
+        Value::from_object(id)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn array_iter_next_shortcut(vm: &mut Vm, this: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if Some(vm.heap.header(id).shape) != vm.intrinsics.array_iterator_shape {
+        return Value::EMPTY;
+    }
+    if vm.heap.inline_value(id, FIELD_KIND).as_i32() != Some(1) {
+        return Value::EMPTY;
+    }
+    let target = vm.heap.inline_value(id, FIELD_TARGET);
+    if target.is_undefined() {
+        return crate::vm::make_iter_result_raw(vm, Value::UNDEFINED, Value::TRUE);
+    }
+    let Some(source) = target.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some(index) = vm.heap.inline_value(id, FIELD_INDEX).as_i32() else {
+        return Value::EMPTY;
+    };
+    if index < 0 || index == i32::MAX {
+        return Value::EMPTY;
+    }
+    let header = vm.heap.header(source);
+    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
+        return Value::EMPTY;
+    }
+    let step = {
+        let dense = match vm.heap.elements_of(source) {
+            None => DenseView::Empty,
+            Some(eid) => {
+                let Some(kind) = vm.heap.elements.get(eid) else {
+                    return Value::EMPTY;
+                };
+                let Some(dense) = kind.as_dense() else {
+                    return Value::EMPTY;
+                };
+                dense
+            }
+        };
+        if (index as usize) < dense.len() {
+            let value = match dense {
+                DenseView::Empty => Value::UNDEFINED,
+                DenseView::I32(data) => Value::from_i32(data[index as usize]),
+                DenseView::F64(data) => Value::from_f64(data[index as usize]),
+                DenseView::Values(data) => {
+                    let value = data[index as usize];
+                    if value.is_empty() {
+                        return Value::EMPTY;
+                    }
+                    value
+                }
+            };
+            Some(value)
+        } else {
+            None
+        }
+    };
+    match step {
+        Some(value) => {
+            vm.heap
+                .set_inline_primitive(id, FIELD_INDEX, Value::from_i32(index + 1));
+            crate::vm::make_iter_result_raw(vm, value, Value::FALSE)
+        }
+        None => {
+            vm.heap
+                .set_inline_primitive(id, FIELD_TARGET, Value::UNDEFINED);
+            crate::vm::make_iter_result_raw(vm, Value::UNDEFINED, Value::TRUE)
+        }
+    }
 }
 
 pub(crate) fn entries(

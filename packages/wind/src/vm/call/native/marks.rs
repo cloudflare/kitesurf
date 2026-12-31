@@ -173,6 +173,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("some", Shortcut::round(Method::SOME)),
             ("every", Shortcut::round(Method::EVERY)),
             ("reduce", Shortcut::round(Method::REDUCE)),
+            ("values", Shortcut::ARRAY_VALUES_ITER),
         ],
     ),
     (
@@ -185,6 +186,9 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("clear", Shortcut::MAP_CLEAR),
             ("size", Shortcut::MAP_SIZE),
             ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
+            ("keys", Shortcut::MAP_KEYS_ITER),
+            ("values", Shortcut::MAP_VALUES_ITER),
+            ("entries", Shortcut::MAP_ENTRIES_ITER),
         ],
     ),
     (
@@ -196,6 +200,8 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("clear", Shortcut::SET_CLEAR),
             ("size", Shortcut::SET_SIZE),
             ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
+            ("values", Shortcut::SET_VALUES_ITER),
+            ("entries", Shortcut::SET_ENTRIES_ITER),
         ],
     ),
     (
@@ -327,6 +333,13 @@ pub(crate) fn mark_shortcuts(vm: &mut Vm) {
         }
     }
     mark(vm, vm.intrinsics.generator.next, Shortcut::NEXT);
+    mark(vm, vm.intrinsics.map_iterator.next, Shortcut::MAP_ITER_NEXT);
+    mark(vm, vm.intrinsics.set_iterator.next, Shortcut::SET_ITER_NEXT);
+    mark(
+        vm,
+        vm.intrinsics.array_iterator.next,
+        Shortcut::ARRAY_ITER_NEXT,
+    );
 }
 
 fn mark(vm: &mut Vm, method: Option<ObjectId>, shortcut: Shortcut) {

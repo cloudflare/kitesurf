@@ -179,7 +179,7 @@ fn step_collection_iterator(
     is_map: bool,
 ) -> i32 {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary {
+    if header.kind != ObjectKind::Ordinary || header.shape == ShapeId::DICT {
         return -1;
     }
     let kind = header.aux_u32;

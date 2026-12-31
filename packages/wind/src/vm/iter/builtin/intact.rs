@@ -136,7 +136,7 @@ pub(in crate::vm::iter) fn map_iter_self_intact(vm: &mut Vm) -> bool {
 }
 
 #[inline]
-pub(in crate::vm::iter) fn set_iter_self_intact(vm: &mut Vm) -> bool {
+pub(crate) fn set_iter_self_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
 }
 
