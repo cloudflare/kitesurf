@@ -9,3 +9,7 @@
 import { getInternals } from "./internal-state.js";
 
 export const ksInternals = getInternals();
+
+// Captured at load: a page that replaces Date must not move or stop the engine's own clock.
+export const nativeDateNow = Date.now.bind(Date);
+export const nativeDate = Date;

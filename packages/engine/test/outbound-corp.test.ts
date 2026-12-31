@@ -4,7 +4,6 @@
 
 import { expect, it } from "vitest";
 import {
-  drainInterception,
   ensureInterception,
   resolveParked,
   unregisterInterception,
@@ -187,8 +186,6 @@ it("drops Origin when interception redirects a crossorigin script to data:", asy
         return new Response("run()", { headers: { "content-type": "text/javascript" } });
       },
     );
-    while (st.parked.size === 0) await new Promise((r) => setTimeout(r, 0));
-    drainInterception(connection);
     const response = await pending;
     expect(response.status).toBe(200);
     expect(seen).toEqual([{ url: "data:text/javascript,run()", origin: null }]);
@@ -361,8 +358,6 @@ async function interceptedRequest(
     () => false,
     () => true,
   );
-  while (st.parked.size === 0) await new Promise((r) => setTimeout(r, 0));
-  drainInterception(INTERCEPTION_CONNECTION);
   const rejected = await settled;
   tracker.drain();
   tracker.dispose();
@@ -370,6 +365,68 @@ async function interceptedRequest(
   unregisterInterception(INTERCEPTION_CONNECTION);
   return { networkId: paused[0] ?? "", tracked: tracked[0], rejected };
 }
+
+it("emits requestPaused from registerParked before any background drain", async () => {
+  const connection = "intercept-immediate";
+  const st = ensureInterception(connection);
+  st.patterns = [{ pattern: "*" }];
+  let emitted = 0;
+  st.emit = (ev) => {
+    emitted += 1;
+    resolveParked(st, ev.requestId, { kind: "fail", errorReason: "BlockedByClient" });
+  };
+  try {
+    const outcome = await gateway(
+      { interceptConnectionId: connection },
+      new Request("https://other.test/immediate.js", {
+        headers: { "x-kitesurf-resource-type": "Script", "x-kitesurf-allow-cross-origin": "1" },
+      }),
+      async () => new Response("run()"),
+    ).then(
+      () => "resolved",
+      (error: unknown) => String(error),
+    );
+    expect(emitted).toBe(1);
+    expect(outcome).toContain("net::ERR_BLOCKED_BY_CLIENT");
+  } finally {
+    unregisterInterception(connection);
+  }
+});
+
+it("keeps Network.requestWillBeSent before Fetch.requestPaused for one request", async () => {
+  const connection = "intercept-order";
+  const st = ensureInterception(connection);
+  st.patterns = [{ pattern: "*" }];
+  const order: string[] = [];
+  st.emit = (ev) => {
+    order.push("Fetch.requestPaused");
+    resolveParked(st, ev.requestId, { kind: "fail", errorReason: "Aborted" });
+  };
+  const tracker = new NetworkEventTracker((ev) => {
+    if (ev.method === "Network.requestWillBeSent") order.push("Network.requestWillBeSent");
+  }, connection);
+  tracker.setEnabled(undefined, true);
+  registerTracker(connection, tracker);
+  try {
+    const pending = gateway(
+      { connectionId: connection, pageRealm: true },
+      new Request("https://other.test/order.js", {
+        headers: { "x-kitesurf-resource-type": "Script", "x-kitesurf-allow-cross-origin": "1" },
+      }),
+      async () => new Response("run()"),
+    ).then(
+      () => "resolved",
+      (error: unknown) => String(error),
+    );
+    while (order.length === 0) await new Promise((r) => setTimeout(r, 0));
+    expect(order).toEqual(["Network.requestWillBeSent", "Fetch.requestPaused"]);
+    expect(await pending).toContain("net::ERR_ABORTED");
+  } finally {
+    tracker.dispose();
+    unregisterTracker(connection);
+    unregisterInterception(connection);
+  }
+});
 
 it("pairs a page request with its tracked network id, not a forged header", async () => {
   const page = await interceptedRequest(

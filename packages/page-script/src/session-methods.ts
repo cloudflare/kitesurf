@@ -18,16 +18,10 @@ import { noteSyncOp } from "./lag-monitor.ts";
 import { set_ks_trace_parent } from "./wasm-glue.js";
 import { ksInternals } from "./internals.ts";
 import { nativeApply } from "./native-http.ts";
+import { updateClockFloor } from "./internal-state.js";
 
 type ReceivedMeta = Partial<WireMeta>;
 type MethodArguments<M extends PageScriptMethod> = Parameters<PageScriptSession[M]>;
-
-export function updateClockFloor(timestamp: unknown): void {
-  if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return;
-  if (!ksInternals.clockFloorMs || timestamp > ksInternals.clockFloorMs) {
-    ksInternals.clockFloorMs = timestamp;
-  }
-}
 
 export function enterMethodScope(meta: ReceivedMeta): void {
   const traceParent = typeof meta.tp === "string" ? meta.tp : "";

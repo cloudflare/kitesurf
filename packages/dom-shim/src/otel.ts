@@ -6,7 +6,7 @@
 
 import { SpanStatusCode } from "@opentelemetry/api";
 import type { Attributes, Span, SpanContext, Tracer } from "@opentelemetry/api";
-import { ksInternals } from "./internals.js";
+import { ksInternals, nativeDateNow } from "./internals.js";
 
 let armed = false;
 
@@ -105,7 +105,7 @@ function traceId(): string {
 const NANOSECONDS_PER_MILLISECOND = 1_000_000n;
 
 function nowNano(): string {
-  return (BigInt(Date.now()) * NANOSECONDS_PER_MILLISECOND).toString();
+  return (BigInt(nativeDateNow()) * NANOSECONDS_PER_MILLISECOND).toString();
 }
 
 function otlpValue(v: unknown): Record<string, unknown> {

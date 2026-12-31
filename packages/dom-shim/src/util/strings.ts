@@ -5,8 +5,14 @@
 // Provides shared string conversions for CSS, HTML, and DOM name handling.
 
 export function asciiLowercase(s: string): string {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
+  let i = 0;
+  for (; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x41 && c <= 0x5a) break;
+  }
+  if (i === s.length) return s;
+  let out = s.slice(0, i);
+  for (; i < s.length; i++) {
     const c = s.charCodeAt(i);
     out += c >= 0x41 && c <= 0x5a ? String.fromCharCode(c + 0x20) : s[i];
   }
@@ -19,11 +25,19 @@ export function camelToDash(s: unknown): string {
 
 const VENDOR_PREFIXES = ["webkit", "moz", "ms", "o"];
 
+function hasAsciiUppercase(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x41 && c <= 0x5a) return true;
+  }
+  return false;
+}
+
 export function cssPropCamelToKebab(s: unknown): string {
   const str = String(s);
   if (str.length === 0) return str;
   if (str.startsWith("--")) return str;
-  let kebab = str.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+  let kebab = hasAsciiUppercase(str) ? str.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : str;
   for (const p of VENDOR_PREFIXES) {
     if (kebab.startsWith(p + "-")) {
       kebab = "-" + kebab;
@@ -43,6 +57,7 @@ export function cssPropToCamel(s: unknown): string {
   const str = String(s);
   if (str.startsWith("--")) return str;
   const body = str.startsWith("-") ? str.slice(1) : str;
+  if (body.indexOf("-") < 0) return body;
   return body.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 }
 

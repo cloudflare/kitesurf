@@ -111,6 +111,35 @@ describe("handleWebSocket", () => {
     expect(ends[0]?.fields).toMatchObject({ endReason: "close", closeCode: 1000, wasClean: 1 });
   });
 
+  it("keeps the messages that another request context may not send, in order", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer();
+    let emit: DispatchCtx["emit"] = () => {};
+    await handleWebSocket(
+      new Request("https://x/devtools/browser"),
+      {} as Env,
+      createExecutionContext(),
+      (dctx: DispatchCtx) => {
+        emit = dctx.emit;
+      },
+    );
+    const send = server.send;
+    const already = server.sent.length;
+    server.send = () => {
+      throw new Error("Cannot perform I/O on behalf of a different request.");
+    };
+    emit({ method: "Page.loadEventFired", params: { timestamp: 1 } });
+    emit({ method: "Page.loadEventFired", params: { timestamp: 2 } });
+    expect(server.sent).toHaveLength(already);
+    server.send = send;
+    await vi.advanceTimersByTimeAsync(250);
+    const times = server.sent
+      .slice(already)
+      .map((s) => JSON.parse(s) as { params?: { timestamp?: number } })
+      .map((m) => m.params?.timestamp);
+    expect(times).toEqual([1, 2]);
+  });
+
   it("closes an idle socket once, also when the wall-clock cap passes during the close", async () => {
     vi.useFakeTimers();
     const server = fakeServer();

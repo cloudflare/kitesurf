@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 15:32:12 +0000
+Subject: [PATCH] stop a loop over one character only where the match can go on
+
+A loop such as `[^,]*` looked up each character with a binary search in the ranges of its bracket. Look
+ASCII characters up in a table instead, for single brackets as well.
+
+The characters that can follow the loop decide where it stops. It gives characters back up to the last
+place where the next one fits, and it keeps no way back if what it takes can never follow it. A
+non-greedy loop goes on to the next such place, and no longer scans to its end before it starts.
+
+Loops over a character that the input cannot hold now match zero times. They failed before.
+---
+ src/classicalbacktrack.rs | 228 +++++++++++++++++++++++++++++++++++---
+ src/hints.rs              |  59 +++++++++-
+ src/scm.rs                |  83 +++++++++++++-
+ 3 files changed, 350 insertions(+), 20 deletions(-)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index a953847..642752c 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -5,6 +5,7 @@ use crate::bytesearch;
+ use crate::cursor;
+ use crate::cursor::{Backward, Direction, Forward};
+ use crate::exec;
++use crate::hints::{Choice, NextSet};
+ use crate::indexing::{AsciiInput, ElementType, InputIndexer, Utf8Input};
+ #[cfg(not(feature = "utf16"))]
+ use crate::insn::StartPredicate;
+@@ -13,6 +14,8 @@ use crate::matchers;
+ use crate::matchers::CharProperties;
+ use crate::position::PositionType;
+ use crate::scm;
++#[cfg(feature = "utf16")]
++use crate::scm::LoopBody;
+ use crate::scm::SingleCharMatcher;
+ use crate::types::{CaptureGroupID, GroupData, IP, LoopData, LoopID, MAX_CAPTURE_GROUPS};
+ use crate::util::DebugCheckIndex;
+@@ -55,11 +58,21 @@ enum BacktrackInsn<Input: InputIndexer> {
+         max: Input::Position,
+     },
+
++    #[cfg(not(feature = "utf16"))]
+     NonGreedyLoop1Char {
+         continuation: IP,
+         min: Input::Position,
+         max: Input::Position,
+     },
++
++    /// A non-greedy loop over one character that has taken the characters before `pos` and may
++    /// take `left` more.
++    #[cfg(feature = "utf16")]
++    LazyLoop1Char {
++        ip: IP,
++        pos: Input::Position,
++        left: usize,
++    },
+ }
+
+ #[derive(Debug, Default)]
+@@ -201,7 +214,9 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+     }
+
+     // Drive the loop up to \p max times.
++    // Only builds without utf16 use this and the next four functions: a body can be bytes there.
+     // \return the position (min, max), or the last position reached on failure.
++    #[cfg(not(feature = "utf16"))]
+     #[inline(always)]
+     fn run_scm_loop_impl<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
+         input: &Input,
+@@ -236,6 +251,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+     // Compute the maximum position from a starting position, up to a limit.
+     // This is used for lazy computation in non-greedy loops.
++    #[cfg(not(feature = "utf16"))]
+     fn compute_max_pos<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
+         input: &Input,
+         mut pos: Input::Position,
+@@ -255,6 +271,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+
+     // Helper function to extract the duplicated match blocks that handle different instruction types
+     // with different matcher functions. This significantly reduces code duplication and compile times.
++    #[cfg(not(feature = "utf16"))]
+     fn with_scm_loop_impl<Dir: Direction>(
+         re: &CompiledRegex,
+         input: &Input,
+@@ -273,7 +290,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+             }
+             &Insn::Bracket(idx) => {
+                 let bc = &re.brackets[idx];
+-                Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Bracket { bc })
++                Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Bracket { bc, ascii: None })
+             }
+             Insn::AsciiBracket(bitmap) => Self::run_scm_loop_impl(
+                 input,
+@@ -331,6 +348,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+     }
+
+     // Helper function for compute_max_pos to avoid duplication
++    #[cfg(not(feature = "utf16"))]
+     fn with_scm_compute_max<Dir: Direction>(
+         re: &CompiledRegex,
+         input: &Input,
+@@ -346,7 +364,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+             }
+             &Insn::Bracket(idx) => {
+                 let bc = &re.brackets[idx];
+-                Self::compute_max_pos(input, pos, limit, dir, scm::Bracket { bc })
++                Self::compute_max_pos(input, pos, limit, dir, scm::Bracket { bc, ascii: None })
+             }
+             Insn::AsciiBracket(bitmap) => {
+                 Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSet { bytes: bitmap })
+@@ -401,6 +419,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+     // our position every iteration: we know that our loop body matches a single
+     // character so we can backtrack by matching a character backwards.
+     // \return the next IP, or None if the loop failed.
++    #[cfg(not(feature = "utf16"))]
+     #[allow(clippy::too_many_arguments)]
+     fn run_scm_loop<Dir: Direction>(
+         &mut self,
+@@ -492,6 +511,144 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         Some(continuation)
+     }
+
++    /// \return what is known about the loop at `ip`. The hints are for going forwards.
++    #[inline(always)]
++    fn choice<Dir: Direction>(&self, ip: IP) -> Option<&'a Choice> {
++        self.re.hints.choice(ip).filter(|_| Dir::FORWARD)
++    }
++
++    /// Charges for passing over text without trying to match at each position.
++    fn charge_passed(&mut self, input: &Input, from: Input::Position, to: Input::Position) {
++        let passed = input.pos_to_offset(from).abs_diff(input.pos_to_offset(to));
++        self.charge(passed as u64 / 8);
++    }
++
++    /// \return the last position before `end`, and not before `min`, where the match can go on.
++    fn give_back<Dir: Direction>(
++        &mut self,
++        input: &Input,
++        after: Option<&NextSet>,
++        min: Input::Position,
++        end: Input::Position,
++    ) -> Option<Input::Position> {
++        let mut pos = end;
++        let mut found = None;
++        while found.is_none() && pos != min {
++            pos = if Dir::FORWARD {
++                input.next_left_pos(pos)?
++            } else {
++                input.next_right_pos(pos)?
++            };
++            found = can_go_on(input, pos, after).then_some(pos);
++        }
++        self.charge_passed(input, end, pos);
++        found
++    }
++
++    /// Lets the non-greedy loop at `ip` take characters until the match can go on.
++    /// \return the new position and how many more characters it may take.
++    #[cfg(feature = "utf16")]
++    fn take_more<Dir: Direction>(
++        &mut self,
++        input: &Input,
++        dir: Dir,
++        ip: IP,
++        start: Input::Position,
++        mut left: usize,
++    ) -> Option<(Input::Position, usize)> {
++        let body = LoopBody::new(self.re, ip);
++        let after = self.choice::<Dir>(ip).map(|choice| &choice.after);
++        let mut pos = start;
++        let mut found = None;
++        while found.is_none() {
++            let (next, count) = body.take(input, dir, pos, left.min(1));
++            if count == 0 {
++                break;
++            }
++            pos = next;
++            left -= 1;
++            found = can_go_on(input, pos, after).then_some((pos, left));
++        }
++        self.charge_passed(input, start, pos);
++        found
++    }
++
++    // Given that ip points at a loop whose body matches exactly one character, run
++    // a "single character loop". The big idea here is that we don't need to save
++    // our position every iteration: we know that our loop body matches a single
++    // character so we can backtrack by matching a character backwards.
++    // It only stops where the next character allows the rest of the pattern to match.
++    // \return the next IP, or None if the loop failed.
++    #[cfg(feature = "utf16")]
++    #[allow(clippy::too_many_arguments)]
++    fn run_scm_loop<Dir: Direction>(
++        &mut self,
++        input: &Input,
++        dir: Dir,
++        pos: &mut Input::Position,
++        min: usize,
++        max: usize,
++        ip: IP,
++        greedy: bool,
++    ) -> Option<IP> {
++        let start = *pos;
++        let body = LoopBody::new(self.re, ip);
++        let (min_pos, count) = body.take(input, dir, start, min);
++        // A leading loop has to know where its run of characters ends, because a failed match
++        // then goes on searching from there.
++        let is_leading_loop = self.re.leading_loop_ip == Some(ip);
++        let mut end = min_pos;
++        if count == min && (greedy || is_leading_loop) {
++            end = body.take(input, dir, min_pos, max - min).0;
++        }
++        if is_leading_loop {
++            self.leading_loop_end = Some(end);
++        }
++        let scanned = input
++            .pos_to_offset(start)
++            .abs_diff(input.pos_to_offset(end));
++        if !self.charge(1 + scanned as u64 / 8) || count < min {
++            return None;
++        }
++
++        let choice = self.choice::<Dir>(ip);
++        let after = choice.map(|choice| &choice.after);
++        // If what the loop takes can never be what follows it, there is only one place to stop.
++        let apart = choice.is_some_and(|choice| choice.apart);
++        // The continuation is one past the loop body, which is one past the loop.
++        let continuation = ip + 2;
++        if greedy {
++            let last = match can_go_on(input, end, after) {
++                true => Some(end),
++                false if apart => None,
++                false => self.give_back::<Dir>(input, after, min_pos, end),
++            };
++            *pos = last?;
++            if *pos != min_pos && !apart {
++                self.push_backtrack(BacktrackInsn::GreedyLoop1Char {
++                    continuation,
++                    min: min_pos,
++                    max: *pos,
++                });
++            }
++            return Some(continuation);
++        }
++        let mut stop = Some((min_pos, max - min));
++        if !can_go_on(input, min_pos, after) {
++            stop = self.take_more(input, dir, ip, min_pos, max - min);
++        }
++        let (stop, left) = stop?;
++        *pos = stop;
++        if left > 0 && !apart {
++            self.push_backtrack(BacktrackInsn::LazyLoop1Char {
++                ip,
++                pos: stop,
++                left,
++            });
++        }
++        Some(continuation)
++    }
++
+     // Run a lookaround instruction, which is either forwards or backwards
+     // (according to Direction). The half-open range
+     // start_group..end_group is the range of contained capture groups.
+@@ -555,7 +712,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         input: &Input,
+         ip: &mut IP,
+         pos: &mut Input::Position,
+-        _dir: Dir,
++        #[cfg_attr(not(feature = "utf16"), allow(unused_variables))] dir: Dir,
+     ) -> bool {
+         loop {
+             // We always have a single Exhausted instruction backstopping our stack,
+@@ -626,28 +783,52 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                         if Dir::FORWARD { max >= min } else { max <= min },
+                         "max should be >= min (or <= if tracking backwards)"
+                     );
+-                    // If min is equal to max, there is no more backtracking to be done;
+-                    // otherwise move opposite the direction of the cursor.
+-                    if *max == *min {
+-                        // We have backtracked this loop as far as possible.
++                    let (continuation, min, max) = (*continuation, *min, *max);
++                    let choice = self.choice::<Dir>(continuation - 2);
++                    let after = choice.map(|choice| &choice.after);
++                    // Move opposite the direction of the cursor. This finds nothing if min is
++                    // equal to max.
++                    let Some(newmax) = self.give_back::<Dir>(input, after, min, max) else {
+                         self.bts.pop();
+                         continue;
+-                    }
+-                    let newmax = if Dir::FORWARD {
+-                        input.next_left_pos(*max)
+-                    } else {
+-                        input.next_right_pos(*max)
+                     };
+-                    if let Some(newmax) = newmax {
+-                        *pos = newmax;
++                    if newmax == min {
++                        // We have backtracked this loop as far as possible.
++                        self.bts.pop();
++                    } else if let Some(BacktrackInsn::GreedyLoop1Char { max, .. }) =
++                        self.bts.last_mut()
++                    {
+                         *max = newmax;
+-                    } else {
+-                        rs_unreachable!("Should always be able to advance since min != max")
+                     }
+-                    *ip = *continuation;
++                    *pos = newmax;
++                    *ip = continuation;
+                     return true;
+                 }
+
++                #[cfg(feature = "utf16")]
++                &mut BacktrackInsn::LazyLoop1Char {
++                    ip: loop_ip,
++                    pos: stop,
++                    left,
++                } => {
++                    self.bts.pop();
++                    let more = self.take_more(input, dir, loop_ip, stop, left);
++                    let Some((stop, left)) = more else {
++                        continue;
++                    };
++                    if left > 0 {
++                        self.push_backtrack(BacktrackInsn::LazyLoop1Char {
++                            ip: loop_ip,
++                            pos: stop,
++                            left,
++                        });
++                    }
++                    *pos = stop;
++                    *ip = loop_ip + 2;
++                    return true;
++                }
++
++                #[cfg(not(feature = "utf16"))]
+                 BacktrackInsn::NonGreedyLoop1Char {
+                     continuation,
+                     min,
+@@ -795,7 +976,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                     &Insn::Bracket(idx) => {
+                         next_or_bt!(
+                             scm::Bracket {
+-                                bc: &self.re.brackets[idx]
++                                bc: &self.re.brackets[idx],
++                                ascii: re.hints.brackets.get(idx),
+                             }
+                             .matches(input, dir, &mut pos)
+                         )
+@@ -1083,6 +1265,16 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+     }
+ }
+
++/// \return whether the match can go on from `pos`, as far as the next character tells.
++#[inline(always)]
++fn can_go_on<Input: InputIndexer>(
++    input: &Input,
++    pos: Input::Position,
++    after: Option<&NextSet>,
++) -> bool {
++    after.is_none_or(|set| set.allows(input.peek_right(pos).map(ElementType::as_u32)))
++}
++
+ #[derive(Debug)]
+ pub struct BacktrackExecutor<'r, Input: InputIndexer> {
+     input: Input,
+diff --git a/src/hints.rs b/src/hints.rs
+index d9c7437..56cbfcb 100644
+--- a/src/hints.rs
++++ b/src/hints.rs
+@@ -1,7 +1,8 @@
+ //! What the instructions of a regex tell in advance about the characters they need.
+ //!
+ //! For every instruction this computes which characters can be next at a position for the match to
+-//! go on from there. The matcher then passes over positions where no match can start.
++//! go on from there. The matcher then passes over positions where no match can start, and a loop
++//! over one character only stops where the rest of the pattern can match.
+
+ use crate::bytesearch::ByteSet;
+ use crate::indexing::{ElementType, InputIndexer};
+@@ -361,10 +362,32 @@ impl Starts {
+     }
+ }
+
++/// The two ways to go on from an instruction. They only hold when matching forwards, except for
++/// the characters of a loop over one character.
++#[derive(Clone, Debug)]
++pub struct Choice {
++    /// What must be next to enter the loop. For a loop over one character these are the characters
++    /// it takes, and the ASCII part is exact.
++    pub inside: NextSet,
++
++    /// What must be next to go on after the loop.
++    pub after: NextSet,
++
++    /// Whether nothing can be next for both ways, so that only one of them is ever open.
++    pub apart: bool,
++}
++
+ /// What is known about a regex. The default knows nothing, so the matcher tries everything.
+ #[derive(Clone, Debug)]
+ pub struct Hints {
+     pub starts: Starts,
++
++    /// The ASCII characters of each bracket, by the index of the bracket.
++    pub brackets: Vec<NextSet>,
++
++    /// For each instruction the index of its choice, or an index that does not exist.
++    choice_at: Vec<u32>,
++    choices: Vec<Choice>,
+ }
+
+ impl Default for Hints {
+@@ -376,17 +399,51 @@ impl Default for Hints {
+                 needle: None,
+                 literal: None,
+             },
++            brackets: Vec::new(),
++            choice_at: Vec::new(),
++            choices: Vec::new(),
+         }
+     }
+ }
+
++/// \return where the matcher goes when it enters the loop at `ip`, and where it goes on after it.
++fn ways(insn: &Insn, ip: IP) -> Option<(IP, IP)> {
++    match insn {
++        Insn::Loop1CharBody { .. } => Some((ip + 1, ip + 2)),
++        _ => None,
++    }
++}
++
+ impl Hints {
+     pub fn new(re: &CompiledRegex) -> Self {
+         let Some(sets) = next_sets(re).filter(|sets| !sets.is_empty()) else {
+             return Self::default();
+         };
++        let mut choices = Vec::new();
++        let choice_at = re.insns.iter().enumerate().map(|(ip, insn)| {
++            let Some((inside, after)) = ways(insn, ip) else {
++                return u32::MAX;
++            };
++            let at = |ip: IP| sets.get(ip).copied().unwrap_or(NextSet::ANY);
++            let (inside, after) = (at(inside), at(after));
++            choices.push(Choice {
++                inside,
++                after,
++                apart: inside.intersection(after) == NextSet::NONE,
++            });
++            choices.len() as u32 - 1
++        });
+         Self {
+             starts: Starts::new(re, &sets),
++            brackets: re.brackets.iter().map(bracket).collect(),
++            choice_at: choice_at.collect(),
++            choices,
+         }
+     }
++
++    /// \return what is known about the loop at `ip`.
++    #[inline(always)]
++    pub fn choice(&self, ip: IP) -> Option<&Choice> {
++        self.choices.get(*self.choice_at.get(ip)? as usize)
++    }
+ }
+diff --git a/src/scm.rs b/src/scm.rs
+index 639de10..4c561ae 100644
+--- a/src/scm.rs
++++ b/src/scm.rs
+@@ -1,10 +1,15 @@
+ use crate::bytesearch::{ByteArraySet, ByteSet, SmallArraySet, charset_contains};
+ use crate::cursor;
+ use crate::cursor::Direction;
++use crate::hints::NextSet;
+ use crate::indexing::{ElementType, InputIndexer};
+ use crate::insn::MAX_CHAR_SET_LENGTH;
++#[cfg(feature = "utf16")]
++use crate::insn::{CompiledRegex, Insn};
+ use crate::matchers::CharProperties;
+ use crate::types::BracketContents;
++#[cfg(feature = "utf16")]
++use crate::types::IP;
+
+ /// A trait for things that match a single Element.
+ pub trait SingleCharMatcher<Input: InputIndexer, Dir: Direction> {
+@@ -45,13 +50,20 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Char
+ /// Insn::Bracket
+ pub struct Bracket<'a> {
+     pub bc: &'a BracketContents,
++
++    /// The ASCII characters of the bracket, if they are known. Looking one up is far faster than
++    /// searching the ranges.
++    pub ascii: Option<&'a NextSet>,
+ }
+
+ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Bracket<'_> {
+     #[inline(always)]
+     fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool {
+         match cursor::next(input, dir, pos) {
+-            Some(c) => Input::CharProps::bracket(self.bc, c),
++            Some(c) => match self.ascii {
++                Some(set) if c.as_u32() < 128 => set.allows(Some(c.as_u32())),
++                _ => Input::CharProps::bracket(self.bc, c),
++            },
+             _ => false,
+         }
+     }
+@@ -142,3 +154,72 @@ impl<const N: usize, Input: InputIndexer, Dir: Direction> SingleCharMatcher<Inpu
+         cursor::try_match_lit(input, dir, pos, self.0)
+     }
+ }
++
++/// The body of a loop over one character. All kinds of bodies share this code, so that there is
++/// only one loop to compile for each kind of input.
++#[cfg(feature = "utf16")]
++pub struct LoopBody<'a> {
++    re: &'a CompiledRegex,
++    ip: IP,
++
++    /// The ASCII characters of the body, if they are known.
++    ascii: Option<&'a NextSet>,
++}
++
++#[cfg(feature = "utf16")]
++impl<'a> LoopBody<'a> {
++    /// \return the body of the loop at `loop_ip`.
++    #[inline(always)]
++    pub fn new(re: &'a CompiledRegex, loop_ip: IP) -> Self {
++        Self {
++            re,
++            ip: loop_ip + 1,
++            ascii: re.hints.choice(loop_ip).map(|choice| &choice.inside),
++        }
++    }
++
++    #[inline(never)]
++    fn accepts_any(&self, c: u32) -> bool {
++        match &self.re.insns[self.ip] {
++            &Insn::Char(expected) => c == expected,
++            Insn::CharSet(chars) => charset_contains(chars, c),
++            &Insn::Bracket(idx) => {
++                let bc = &self.re.brackets[idx];
++                bc.cps.contains(c) != bc.invert
++            }
++            Insn::AsciiBracket(bitmap) => c < 128 && bitmap.contains(c as u8),
++            Insn::MatchAny => true,
++            Insn::MatchAnyExceptLineTerminator => !matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029),
++            insn => unreachable!("Not the body of a loop over one character: {:?}", insn),
++        }
++    }
++
++    /// \return the position after taking as many characters as possible, but at most `limit`, and
++    /// how many that were.
++    #[inline(always)]
++    pub fn take<Input: InputIndexer, Dir: Direction>(
++        &self,
++        input: &Input,
++        dir: Dir,
++        mut pos: Input::Position,
++        limit: usize,
++    ) -> (Input::Position, usize) {
++        let mut count = 0;
++        while count < limit {
++            let mut next = pos;
++            let Some(c) = cursor::next(input, dir, &mut next).map(ElementType::as_u32) else {
++                break;
++            };
++            let accepted = match self.ascii {
++                Some(set) if c < 128 => set.allows(Some(c)),
++                _ => self.accepts_any(c),
++            };
++            if !accepted {
++                break;
++            }
++            pos = next;
++            count += 1;
++        }
++        (pos, count)
++    }
++}

@@ -7,10 +7,10 @@ https://opensource.org/licenses/Apache-2.0
 <script>
   (function () {
     var real = globalThis.setTimeout;
-    globalThis.__ks_zeroTurns = 0;
-    globalThis.__ks_mine = 0;
+    globalThis.__test_zeroTurns = 0;
+    globalThis.__test_mine = 0;
     globalThis.setTimeout = function (fn, ms) {
-      if (!ms) globalThis.__ks_zeroTurns++;
+      if (!ms) globalThis.__test_zeroTurns++;
       return real.apply(globalThis, arguments);
     };
   })();

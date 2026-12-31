@@ -2,4 +2,4 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-globalThis.__ks_modlog("module-external"); globalThis.__ks_module_BAR = 7;
+globalThis.__test_modlog("module-external"); globalThis.__test_module_BAR = 7;

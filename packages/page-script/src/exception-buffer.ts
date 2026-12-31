@@ -5,6 +5,7 @@
 // Buffers page exceptions for parent-side CDP Runtime.exceptionThrown events.
 
 import type { ExceptionEntry } from "@kitesurf/jsrpc-types/shared";
+import { nativeDateNow } from "./internals.ts";
 
 const __exceptionBuffer: ExceptionEntry[] = [];
 const EXCEPTION_BUFFER_CAP = 200;
@@ -43,7 +44,7 @@ export function pushException(err: unknown, opts: PushExceptionOptions): void {
   }
 
   __exceptionBuffer.push({
-    timestamp: Date.now(),
+    timestamp: nativeDateNow(),
     text: opts.text ?? "Uncaught",
     scriptId: opts.scriptId,
     url: opts.url,

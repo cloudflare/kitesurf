@@ -102,7 +102,8 @@ jobs:
           && steps.setup.outputs.bazel-cache-hit != 'true'
         run: >-
           bazel build --nobuild //:rust_lint //packages/core:host_tests //packages/engine:vitest
-          //packages/engine:dev_build //scripts:lint //scripts:workspace_checks
+          //packages/engine:dev_build //packages/wind:host_tests //scripts:lint
+          //scripts:workspace_checks
       # Only main saves, so PR runs cannot evict main's entry from the 10 GB repository quota. Save
       # after a failure too: the actions that did finish are still valid cache entries.
       - if: >-
@@ -129,7 +130,9 @@ jobs:
           bazel-cache: "true"
           bazelflare: "true"
           pnpm-cache: "false"
-      - run: bazel test --keep_going --test_output=errors //packages/core:host_tests //packages/engine:vitest
+      - run: >-
+          bazel test --keep_going --test_output=errors //packages/core:host_tests
+          //packages/engine:vitest //packages/wind:host_tests
       - if: always()
         run: df -h /
 
@@ -225,6 +228,48 @@ jobs:
             bazel-testlogs/tests/test262/gate/test.xml
             bazel-testlogs/tests/test262/gate/test.log
           if-no-files-found: ignore
+
+  # Manual Miri and Kani suites stay out of default builds and fetch their toolchains only here.
+  # Minimal downloads keep Miri sysroots off the runner while remote executors run every target.
+  wind-miri:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+          pnpm-cache: "false"
+      - if: steps.setup.outputs.bazelflare == 'true'
+        run: >-
+          bazel test --keep_going --test_output=errors --remote_download_minimal
+          //packages/wind/miri:suite
+
+  wind-kani:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+          pnpm-cache: "false"
+      - if: steps.setup.outputs.bazelflare == 'true'
+        run: >-
+          bazel test --keep_going --test_output=errors --remote_download_minimal
+          //packages/wind/proofs:suite
 
   e2e:
     needs: vouch

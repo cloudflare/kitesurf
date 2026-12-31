@@ -12,7 +12,7 @@ test("hit-test-demo", async ({ page }) => {
   await page.goto(FIXTURE_URL, { timeout: 15000 });
 
   await page.evaluate(() => {
-    globalThis.__ks_path = [];
+    globalThis.__test_path = [];
   });
 
   const session = await page.target().createCDPSession();
@@ -42,7 +42,7 @@ test("hit-test-demo", async ({ page }) => {
   await new Promise((r) => setTimeout(r, 50));
 
   const after = await page.evaluate(() => ({
-    path: globalThis.__ks_path,
+    path: globalThis.__test_path,
     counter: document.querySelector("#counter").textContent,
   }));
   const path = after.path;

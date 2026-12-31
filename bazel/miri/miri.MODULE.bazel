@@ -1,0 +1,27 @@
+# Declare lazy Miri toolchain and Wind dependency repos in one fragment to minimize merge churn.
+# Bazel only fetches these repositories when a manual Miri sysroot or test target is requested.
+miri_toolchain = use_repo_rule("//bazel/miri:repo.bzl", "miri_toolchain")
+miri_toolchain(name = "miri_linux_x86_64")
+
+miri_patched_crate = use_repo_rule("//bazel/miri:repo.bzl", "miri_patched_crate")
+miri_patched_crate(
+    name = "miri_regress",
+    crate = "regress",
+    patches_marker = "//scripts:patches/README.md",
+    sha256 = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1",
+    version = "0.12.0",
+)
+
+miri_patched_crate(
+    name = "miri_talc",
+    crate = "talc",
+    patches_marker = "//scripts:patches/README.md",
+    sha256 = "a3ae828aa394de34c7de08f522d1b86bd1c182c668d27da69caadda00590f26d",
+    version = "4.4.3",
+)
+
+miri_wind_vendor = use_repo_rule("//bazel/miri:repo.bzl", "miri_wind_vendor")
+miri_wind_vendor(
+    name = "miri_wind_vendor",
+    lockfile = "//:Cargo.lock",
+)

@@ -36,12 +36,12 @@ test("keyboard-demo", async ({ page }) => {
   });
 
   await page
-    .waitForFunction("(globalThis.__ks_keys || []).length >= 3", {
+    .waitForFunction("(globalThis.__test_keys || []).length >= 3", {
       timeout: 10000,
     })
     .catch(() => {});
 
-  const events = await page.evaluate(() => globalThis.__ks_keys);
+  const events = await page.evaluate(() => globalThis.__test_keys);
   console.log("[kb] captured events:");
   for (const e of events) console.log("  ", JSON.stringify(e));
 

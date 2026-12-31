@@ -13,6 +13,7 @@ export const nativeApply = Reflect.apply;
 const nativeConstruct = Reflect.construct;
 const nativeDefineProperty = Object.defineProperty;
 const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeHasOwnProperty = Object.prototype.hasOwnProperty;
 const nativeGetPrototypeOf = Object.getPrototypeOf;
 const nativeCreate = Object.create;
 const nativeOwnKeys = Reflect.ownKeys;
@@ -42,7 +43,7 @@ const nativeSet = headersProto?.set;
 const nativeHas = headersProto?.has;
 const nativeDelete = headersProto?.delete;
 const nativeAppend = headersProto?.append;
-const nativeEntries = headersProto?.entries;
+const nativeForEach = headersProto?.forEach;
 
 const NativeRequest: typeof Request | undefined = ksGlobal.Request;
 const requestProto: Request | undefined = NativeRequest?.prototype;
@@ -90,20 +91,8 @@ const nativeResponseOk = protoGetter(responseProto, "ok");
 const nativeResponseHeaders = protoGetter(responseProto, "headers");
 const nativeResponseArrayBuffer = protoMethod(responseProto, "arrayBuffer");
 
-// The Headers iterator prototype is not reachable by name; take `next` from a probe iterator.
-const nativeHeadersNext = (() => {
-  if (!NativeHeaders || !nativeEntries) return undefined;
-  try {
-    const iterator = nativeApply(nativeEntries, new NativeHeaders(), []) as {
-      next?: unknown;
-    };
-    return typeof iterator.next === "function" ? (iterator.next as NativeMethod) : undefined;
-  } catch {
-    return undefined;
-  }
-})();
-
 const nativeResponseStatus = protoGetter(responseProto, "status");
+const nativeResponseType = protoGetter(responseProto, "type");
 const nativeResponseBody = protoGetter(responseProto, "body");
 const nativeResponseText = protoMethod(responseProto, "text");
 const nativeStreamCancel = protoMethod(
@@ -143,6 +132,15 @@ const nativeByobView = protoGetter(byobRequestProto, "view");
 const nativeByobRespond = protoMethod(byobRequestProto, "respond");
 const nativeUint8Set = protoMethod(NativeUint8Array.prototype, "set");
 const nativeUint8Subarray = protoMethod(NativeUint8Array.prototype, "subarray");
+
+const NativeBlob: typeof Blob | undefined = ksGlobal.Blob;
+const blobProto: Blob | undefined = NativeBlob?.prototype;
+const nativeBlobArrayBuffer = protoMethod(blobProto, "arrayBuffer");
+const nativeBlobText = protoMethod(blobProto, "text");
+const nativeBlobType = protoGetter(blobProto, "type");
+
+const NativeTextDecoder: typeof TextDecoder | undefined = ksGlobal.TextDecoder;
+const nativeTextDecoderDecode = protoMethod(NativeTextDecoder?.prototype, "decode");
 
 // A missing capture must fail closed: skipping a stamped header or a body read can change
 // authentication, policy, or which bytes the page observes.
@@ -225,22 +223,20 @@ export function hdrDelete(headers: Headers, name: string): void {
 /** Native header pairs in iteration order, as own data properties of a fresh array. */
 export function hdrEntries(headers: Headers | null): Array<[string, string]> {
   if (!headers) return [];
-  const entries = requireIntrinsic(nativeEntries, "Headers.prototype.entries");
-  const next = requireIntrinsic(nativeHeadersNext, "Headers iterator next");
-  const iterator = nativeApply(entries, headers, []);
+  const forEach = requireIntrinsic(nativeForEach, "Headers.prototype.forEach");
   const rows: Array<[string, string]> = [];
   let index = 0;
-  for (;;) {
-    const step = nativeApply(next, iterator, []) as IteratorResult<[string, string]>;
-    if (step.done) break;
-    nativeDefineProperty(rows, index, {
-      value: step.value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-    index += 1;
-  }
+  nativeApply(forEach, headers, [
+    (value: string, name: string) => {
+      nativeDefineProperty(rows, index, {
+        value: [name, value],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      index += 1;
+    },
+  ]);
   return rows;
 }
 
@@ -293,6 +289,8 @@ export function requestArrayBuffer(request: Request): Promise<ArrayBuffer> {
 }
 
 export function responseOk(response: Response): boolean {
+  const value = ownDataValue(response, "ok");
+  if (typeof value === "boolean") return value;
   const getter = requireIntrinsic(nativeResponseOk, "Response.prototype.ok");
   return nativeApply(getter, response, []) as boolean;
 }
@@ -302,9 +300,44 @@ export function responseArrayBuffer(response: Response): Promise<ArrayBuffer> {
   return nativeApply(method, response, []) as Promise<ArrayBuffer>;
 }
 
+export function blobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  const method = requireIntrinsic(nativeBlobArrayBuffer, "Blob.prototype.arrayBuffer");
+  return nativeApply(method, blob, []) as Promise<ArrayBuffer>;
+}
+
+export function blobText(blob: Blob): Promise<string> {
+  const method = requireIntrinsic(nativeBlobText, "Blob.prototype.text");
+  return nativeApply(method, blob, []) as Promise<string>;
+}
+
+export function blobType(blob: Blob): string {
+  const getter = requireIntrinsic(nativeBlobType, "Blob.prototype.type");
+  return nativeApply(getter, blob, []) as string;
+}
+
+export function decodeBytes(bytes: Uint8Array, encoding = "utf-8"): string {
+  const ctor = requireIntrinsic(NativeTextDecoder, "TextDecoder");
+  const decoder = nativeConstruct(ctor, [encoding]) as TextDecoder;
+  return textDecoderDecode(decoder, bytes);
+}
+
+export function textDecoderDecode(
+  decoder: TextDecoder,
+  bytes: Uint8Array,
+  options?: { stream?: boolean },
+): string {
+  const method = requireIntrinsic(nativeTextDecoderDecode, "TextDecoder.prototype.decode");
+  const args: unknown[] = options === undefined ? [bytes] : [bytes, options];
+  return nativeApply(method, decoder, args) as string;
+}
+
 export function responseHeaders(response: Response | null): Headers | null {
   if (!response) return null;
   try {
+    const own = ownDataValue(response, "headers");
+    if (typeof own === "object" && own !== null && nativeGetPrototypeOf(own) === headersProto) {
+      return own as Headers;
+    }
     const headers = nativeResponseHeaders
       ? (nativeApply(nativeResponseHeaders, response, []) as Headers)
       : response.headers;
@@ -331,8 +364,23 @@ function nativeResponseRead<T>(getter: (() => unknown) | undefined, response: Re
   }
 }
 
+function ownDataValue(target: object, name: string): unknown {
+  const descriptor = nativeGetOwnPropertyDescriptor(target, name);
+  if (!descriptor) return undefined;
+  if (nativeApply(nativeHasOwnProperty, descriptor, ["value"]) !== true) return undefined;
+  return descriptor.value;
+}
+
 export function responseStatus(response: Response): number {
+  const value = ownDataValue(response, "status");
+  if (typeof value === "number") return value;
   return nativeResponseRead<number>(nativeResponseStatus, response);
+}
+
+export function responseType(response: Response): string {
+  const value = ownDataValue(response, "type");
+  if (typeof value === "string") return value;
+  return nativeResponseRead<string>(nativeResponseType, response);
 }
 
 export function responseUrl(response: Response): string {
@@ -344,8 +392,7 @@ export function responseUrl(response: Response): string {
  * the native accessor only reports a URL the runtime itself assigned to the response.
  */
 export function responseFollowedUrl(response: Response): string {
-  const own = nativeGetOwnPropertyDescriptor(response, "url");
-  const value: unknown = own?.value;
+  const value = ownDataValue(response, "url");
   if (typeof value === "string" && value !== "") return value;
   return responseUrl(response);
 }

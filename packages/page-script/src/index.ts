@@ -220,7 +220,14 @@ import {
 } from "./handles.ts";
 import { drainInitShims, installInitShims } from "./init-shims.ts";
 import { deferShimStats, drainDeferParked, installDeferShim } from "./defer-shim.ts";
-import { isNativeUint8Array, nativeApply, responseHeaderGet } from "./native-http.ts";
+import {
+  blobArrayBuffer,
+  blobType,
+  cancelResponseBody,
+  isNativeUint8Array,
+} from "./native-http.ts";
+import { nativeApply, responseArrayBuffer, responseHeaderGet, responseOk } from "./native-http.ts";
+import { responseFollowedUrl, responseStatus } from "./native-http.ts";
 import { captureTrustedFetch, trustedFetch } from "./trusted-fetch.ts";
 import {
   awaitDeferredFontBytes,
@@ -250,7 +257,6 @@ import { navigateSourceOf, releaseNavigateSource } from "./source-scan.ts";
 // it never changes within an isolate.
 let uaStylesheetText: string | undefined;
 
-const SESSION_CLOSED_ERROR = new Error("PageScript session closed");
 let sessionClosing = false;
 let resolveSessionClosing = () => {};
 const sessionClosingSignal = new NativePromise<void>((resolve) => {
@@ -321,7 +327,7 @@ function afterFontUpgrade(): void {
   try {
     const internalState = getInternalState();
     internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
-    internalState.lastMutationAt = Date.now();
+    internalState.lastMutationAt = nativeDateNow();
   } catch {}
   try {
     invalidatePaintDom();
@@ -418,6 +424,7 @@ import {
   type ResourceTimingSeed,
 } from "./performance.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
+import { installPageProxies } from "./page-proxies.ts";
 
 import {
   DomHandle,
@@ -476,7 +483,7 @@ import {
   activationListenerNodeIds,
 } from "./dom-shim.js";
 import type { BuildDocumentResult } from "./dom-shim.js";
-import { ksInternals } from "./internals.ts";
+import { ksInternals, nativeDateNow } from "./internals.ts";
 
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 
@@ -487,7 +494,7 @@ const ISOLATE_KILL_MARKER: IsolateKillMarker = "[ks-kill]";
 const nativePhaseNow: () => number =
   typeof ksGlobal.performance?.now === "function"
     ? ksGlobal.performance.now.bind(ksGlobal.performance)
-    : ksGlobal.Date.now.bind(ksGlobal.Date);
+    : nativeDateNow;
 const nativeSetIframeImage = DomHandle.prototype.setIframeImage;
 const nativeClearIframeImage = DomHandle.prototype.clearIframeImage;
 // Selector text can come from a sheet the page cannot read. Hold the prototype method so a page
@@ -1204,9 +1211,21 @@ function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: obje
       return current;
     },
     assign(v: unknown) {
+      // eslint-disable-next-line prefer-rest-params
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'assign' on 'Location': 1 argument required, but only 0 present.",
+        );
+      }
       loc.href = locationInputString(v);
     },
     replace(v: unknown) {
+      // eslint-disable-next-line prefer-rest-params
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'replace' on 'Location': 1 argument required, but only 0 present.",
+        );
+      }
       loc.href = locationInputString(v);
     },
     reload() {
@@ -1970,7 +1989,9 @@ function fetchDynamicIframeDocument(url: string, post: IframePost | undefined): 
 
 function warnDynamicIframeStatus(response: Response, url: string): void {
   try {
-    console.warn("[kitesurf-iframe] dynamic iframe fetch " + response.status + " for " + url);
+    console.warn(
+      "[kitesurf-iframe] dynamic iframe fetch " + responseStatus(response) + " for " + url,
+    );
   } catch {}
 }
 
@@ -1986,7 +2007,8 @@ async function fetchDynamicIframeBody(
   post: IframePost | undefined,
 ): Promise<DynamicIframeFetch> {
   const response = await fetchDynamicIframeDocument(url, post);
-  const finalUrl = response && response.url ? response.url : url;
+  const followedUrl = response ? responseFollowedUrl(response) : "";
+  const finalUrl = followedUrl ? followedUrl : url;
   // Check the terminal response before decoding its body. A refused document never reaches this
   // realm as protected markup.
   const policy = embeddingPolicyVerdict({
@@ -1996,9 +2018,7 @@ async function fetchDynamicIframeBody(
     ancestorOrigins: currentChildAncestorOrigins(),
   });
   if (!policy.allowed) {
-    try {
-      await response.body?.cancel();
-    } catch {}
+    cancelResponseBody(response);
     try {
       console.warn(
         "[kitesurf-iframe] dynamic iframe refused by " +
@@ -2010,15 +2030,16 @@ async function fetchDynamicIframeBody(
     return { finalUrl, contentType: "text/html", bytes: null, refused: true };
   }
   const contentType = responseHeaderGet(response, "content-type");
-  if (response && response.ok && response.status !== 204 && response.status !== 205) {
+  const status = response ? responseStatus(response) : 0;
+  if (response && responseOk(response) && status !== 204 && status !== 205) {
     return {
       finalUrl,
       contentType,
-      bytes: new Uint8Array(await response.arrayBuffer()),
+      bytes: new Uint8Array(await responseArrayBuffer(response)),
       refused: false,
     };
   }
-  if (response && !response.ok) warnDynamicIframeStatus(response, url);
+  if (response && !responseOk(response)) warnDynamicIframeStatus(response, url);
   return { finalUrl, contentType, bytes: null, refused: false };
 }
 
@@ -2045,8 +2066,8 @@ async function loadDynamicIframe(
     } else {
       const blob = state.blobUrls.get(url);
       if (blob) {
-        contentType = blob.type || null;
-        bytes = new Uint8Array(await blob.arrayBuffer());
+        contentType = blobType(blob) || null;
+        bytes = new Uint8Array(await blobArrayBuffer(blob));
       } else {
         const fetched = await fetchDynamicIframeBody(url, post);
         finalUrl = fetched.finalUrl;
@@ -4086,7 +4107,7 @@ function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
 }
 
 export class PageScript extends WorkerEntrypoint implements PageScriptSession {
-  async fetch(_req: Request) {
+  async fetch(_req: Request): Promise<Response> {
     return new Response("PageScript", { status: 404 });
   }
 
@@ -4358,6 +4379,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
+    installPageProxies();
     const MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS = 256;
     const navigateSameDocumentEvents: SameDocumentNavigationEvent[] = [];
     let bufferingSameDocumentNavigations = true;
@@ -4854,7 +4876,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     ) {
       const CSS_CRITICAL_RESOURCE_WAIT_BUDGET_MS = 5000;
       const CSS_CRITICAL_RESOURCE_POLL_INTERVAL_MS = 25;
-      const cssStart = Date.now();
+      const cssStart = nativeDateNow();
       const cssDeadline = cssStart + CSS_CRITICAL_RESOURCE_WAIT_BUDGET_MS;
       let cssWaits = 0;
       for (;;) {
@@ -4864,7 +4886,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             pending = !!state.dom.hasPendingCriticalResources();
           } catch {}
         }
-        if (!pending || Date.now() >= cssDeadline) break;
+        if (!pending || nativeDateNow() >= cssDeadline) break;
         cssWaits++;
         await NativePromise.race([
           nativeSleep(CSS_CRITICAL_RESOURCE_POLL_INTERVAL_MS),
@@ -4872,14 +4894,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         ]);
       }
       if (cssWaits > 0) {
-        bundleExec.push(`css-block:${Date.now() - cssStart}ms`);
+        bundleExec.push(`css-block:${nativeDateNow() - cssStart}ms`);
       }
     }
     const scanFaces = scanFacesPending();
     if (scanFaces) {
-      const fontsStart = Date.now();
+      const fontsStart = nativeDateNow();
       await scanFaces;
-      bundleExec.push(`fonts-block:${Date.now() - fontsStart}ms`);
+      bundleExec.push(`fonts-block:${nativeDateNow() - fontsStart}ms`);
     }
     if (
       navigateOptions?.earlyScene &&
@@ -5144,7 +5166,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         let quietTurns = 0;
         let iframeGateExpired = false;
         while (true) {
-          if (sessionClosing) throw SESSION_CLOSED_ERROR;
+          if (sessionClosing) throw new Error("PageScript session closed");
           if (pollCount > MAX_RESOURCE_DRAIN_POLLS) break;
           // Synchronous settles (non-HTTP or data URLs) queue ResourceLoad without a host fetch.
           try {
@@ -5300,7 +5322,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         cdpMutations: drainCdpMutations(),
         exceptions: drainExceptions(),
         phases: loadPhases,
-        readyAt: Date.now(),
+        readyAt: nativeDateNow(),
       };
     })();
     state.settleLoadCompletionArmed();
@@ -5343,7 +5365,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     try {
       const summary = await loadCompletion;
-      return { ...summary, sentAt: Date.now() };
+      return { ...summary, sentAt: nativeDateNow() };
     } catch (err) {
       console.error("[kitesurf] awaitLoad: loadCompletion rejected:", err);
       return {
@@ -6021,7 +6043,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           if (hoverChanged) {
             const internalState = getInternalState();
             internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
-            internalState.lastMutationAt = Date.now();
+            internalState.lastMutationAt = nativeDateNow();
           }
         } catch {}
       }
@@ -7098,7 +7120,7 @@ function appendLinkedStyleSheets(
 }
 
 function queryDomSceneStats(): QueryDomResult<"getSceneStats"> {
-  const recordStartedAt = Date.now();
+  const recordStartedAt = nativeDateNow();
   const seqNow = getInternalState().mutationSeq | 0;
   const { paint, fresh: isFreshPaint } = takePaintPrep();
   if (!paint) {
@@ -7108,7 +7130,7 @@ function queryDomSceneStats(): QueryDomResult<"getSceneStats"> {
     } satisfies QueryDomResult<"getSceneStats">;
   }
   prepareCachedPaint(paint, isFreshPaint);
-  const prepFinishedAt = Date.now();
+  const prepFinishedAt = nativeDateNow();
   let statsJson = "";
   try {
     statsJson = paint.renderSceneStats(state.scrollX, state.scrollY) || "";
@@ -7119,7 +7141,7 @@ function queryDomSceneStats(): QueryDomResult<"getSceneStats"> {
       error: errorMessage(e),
     } satisfies QueryDomResult<"getSceneStats">;
   }
-  const recordFinishedAt = Date.now();
+  const recordFinishedAt = nativeDateNow();
   if (!statsJson) {
     invalidatePaintDom();
     return {
@@ -8239,7 +8261,9 @@ function queryDomSetSuppressBackgrounds(
 const MAX_IMAGE_DRAIN_ITERATIONS = 1000;
 
 function drainClockNow(): number {
-  return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+  return typeof performance !== "undefined" && performance.now
+    ? performance.now()
+    : nativeDateNow();
 }
 
 async function queryDomAwaitPendingResources(
@@ -8545,7 +8569,7 @@ function reportPendingImageDrainTimeout(options: {
   iterations: number;
   iterTimes: number[];
 }): PendingImageDrain {
-  const currentTime = Date.now();
+  const currentTime = nativeDateNow();
   const elapsedMs = Math.round(drainClockNow() - options.drainStartedAt);
   const stuck: string[] = [];
   const MAX_STUCK_RESOURCE_URLS_LOGGED = 4;

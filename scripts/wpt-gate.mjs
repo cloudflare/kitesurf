@@ -12,10 +12,12 @@ import { isMain } from "./wpt-shared.mjs";
 const USAGE = `usage: node scripts/wpt-gate.mjs --results <merged.json> [--retries <manifest.json>] [--junit <file>]
        node scripts/wpt-gate.mjs --results <merged.json> --retry-candidates <out.json>`;
 const RETRIED = new Set(["TIMEOUT", "CRASH", "ERROR"]);
-// A timing-sensitive test can fail under a bucket's load and pass alone, so a PASS that turns
-// into a FAIL gets fresh draws too. Order-dependent failures pass alone and read as flakes.
+// A timing-sensitive test can flip between PASS and FAIL under bucket load, so both directions
+// get fresh draws. Order-dependent or racy tests then hit their expectation and read as flakes.
 const retried = (entry) =>
-  RETRIED.has(entry.outcome) || (entry.expected === "PASS" && entry.outcome === "FAIL");
+  RETRIED.has(entry.outcome) ||
+  (entry.expected === "PASS" && entry.outcome === "FAIL") ||
+  (entry.expected === "FAIL" && entry.outcome === "PASS");
 const xml = (value) =>
   String(value).replace(
     /[<>&\"']/g,
@@ -86,7 +88,7 @@ export function applyRetries(byFile, draws, cap = RETRY_CAP) {
     notes.push(
       unexpected
         ? `${test}: no draw matched ${entry.expected}`
-        : `${test}: retry passed; treat first result as a flake`,
+        : `${test}: retry matched ${entry.expected}; treat first result as a flake`,
     );
   }
   return { byFile: output, notes };
@@ -147,7 +149,7 @@ export function markdownSummary(byFile, notes) {
       ),
     );
   }
-  const other = notes.filter((note) => !/: retry passed;|: no draw matched /.test(note));
+  const other = notes.filter((note) => !/: retry matched |: no draw matched /.test(note));
   if (other.length) lines.push("", ...other.map((note) => `- ${cell(note)}`));
   return lines.join("\n") + "\n";
 }

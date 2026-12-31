@@ -30,3 +30,4 @@ mod stylesheet_removal_invalidation;
 mod svg_css_fill;
 mod svg_css_opacity;
 mod svg_currentcolor;
+mod transition_comparison;

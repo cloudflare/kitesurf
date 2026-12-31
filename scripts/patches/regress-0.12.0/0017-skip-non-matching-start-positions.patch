@@ -1,0 +1,1080 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Thu, 24 Dec 2026 00:00:07 +0000
+Subject: [PATCH] regress: skip non-matching start positions with multi-char
+ anchors and bitmask tables
+
+RegExp searches previously filtered only by the first character (and ASCII literal
+prefixes on long byte strings), causing patterns with broad first characters such
+as /(^|[^\\])"\\\/Qngr\((-?[0-9]+)\)\\\/"/g in Octane RegExp or comment and
+multi-alternative patterns in PrismJS and real pages to enter try_at_pos at nearly
+every code unit and fail within the first few characters.
+
+Lazily analyze the first few positions when scanning at least 16 code units to
+build either a rarest-fixed-char anchor (using memchr/memchr2 on bytes and safe
+wasm32 SIMD128 scanning on UTF-16/UCS-2) or a 2-to-4-position bitmask table for
+up to eight alternatives, while immediately rejecting non-ASCII-only patterns on
+ASCII text and keeping proportional len/8 step fuel charging.
+---
+ src/api.rs                |   2 +-
+ src/classicalbacktrack.rs |   2 +-
+ src/hints.rs              |  73 +++-
+ src/hints_scan.rs         | 695 ++++++++++++++++++++++++++++++++++++++
+ src/indexing.rs           |  47 +++
+ src/lib.rs                |   2 +
+ 6 files changed, 805 insertions(+), 16 deletions(-)
+ create mode 100644 src/hints_scan.rs
+
+diff --git a/src/api.rs b/src/api.rs
+index 4799d44..0c8b336 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -67,7 +67,7 @@ fn budgeted_match_with_scratch<Input: InputIndexer>(
+     };
+     // Many searches fail without trying a single position. Look for the first one before the
+     // matcher allocates its state.
+-    let first = re.hints.starts.find(&input, pos, re.flags.sticky);
++    let first = re.hints.starts.find(re, &input, pos, re.flags.sticky);
+     let (Ok(reached) | Err(reached)) = first;
+     let passed = (input.pos_to_offset(reached) - start) as u64 / 8;
+     if passed > budget {
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 17bee3e..3e3bca4 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -1458,7 +1458,7 @@ impl<'a, 's, Input: InputIndexer> MatchAttempter<'a, 's, Input> {
+     #[cfg(feature = "utf16")]
+     fn next_viable_start(&mut self, input: &Input, pos: Input::Position) -> Option<Input::Position> {
+         let re = self.re;
+-        let start = re.hints.starts.find(input, pos, re.flags.sticky);
++        let start = re.hints.starts.find(re, input, pos, re.flags.sticky);
+         let (Ok(reached) | Err(reached)) = start;
+         self.charge_passed(input, pos, reached);
+         start.ok().filter(|_| !self.exhausted)
+diff --git a/src/hints.rs b/src/hints.rs
+index 33ae56d..8d51a42 100644
+--- a/src/hints.rs
++++ b/src/hints.rs
+@@ -6,6 +6,7 @@
+ //! those are tried that the next character allows.
+ 
+ use crate::bytesearch::ByteSet;
++use crate::hints_scan::{StartScanner, build_scanner};
+ use crate::indexing::{ElementType, InputIndexer};
+ use crate::insn::{CompiledRegex, Insn, LoopFields};
+ use crate::types::{BracketContents, IP};
+@@ -23,26 +24,29 @@ const MAX_START_INSNS: usize = 64;
+ /// setting up a search for the whole literal.
+ const MIN_TEXT_FOR_LITERAL: usize = 256;
+ 
++/// Below this much remaining text, building the multi-position scanner costs more than it saves.
++const MIN_TEXT_FOR_SCANNER: usize = 16;
++
+ /// The characters that can be next at a position. It may hold too many, but never too few.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct NextSet {
+-    ascii: [u32; 4],
++    pub(crate) ascii: [u32; 4],
+ 
+     /// Whether any character outside ASCII is possible. They are not told apart.
+-    other: bool,
++    pub(crate) other: bool,
+ 
+     /// Whether the end of the input is possible.
+-    end: bool,
++    pub(crate) end: bool,
+ }
+ 
+ impl NextSet {
+-    const NONE: Self = Self {
++    pub(crate) const NONE: Self = Self {
+         ascii: [0; 4],
+         other: false,
+         end: false,
+     };
+ 
+-    const ANY: Self = Self {
++    pub(crate) const ANY: Self = Self {
+         ascii: [u32::MAX; 4],
+         other: true,
+         end: true,
+@@ -55,7 +59,7 @@ impl NextSet {
+         }
+     }
+ 
+-    fn union(self, rhs: Self) -> Self {
++    pub(crate) fn union(self, rhs: Self) -> Self {
+         Self {
+             ascii: core::array::from_fn(|idx| self.ascii[idx] | rhs.ascii[idx]),
+             other: self.other || rhs.other,
+@@ -63,7 +67,7 @@ impl NextSet {
+         }
+     }
+ 
+-    fn intersection(self, rhs: Self) -> Self {
++    pub(crate) fn intersection(self, rhs: Self) -> Self {
+         Self {
+             ascii: core::array::from_fn(|idx| self.ascii[idx] & rhs.ascii[idx]),
+             other: self.other && rhs.other,
+@@ -83,7 +87,7 @@ impl NextSet {
+ 
+     /// \return the only characters of this set, if there are at most `N` and all are ASCII.
+     /// The last one is repeated to fill the array.
+-    fn as_bytes<const N: usize>(&self) -> Option<[u8; N]> {
++    pub(crate) fn as_bytes<const N: usize>(&self) -> Option<[u8; N]> {
+         let count: u32 = self.ascii.iter().map(|word| word.count_ones()).sum();
+         if self.other || self.end || count == 0 || count as usize > N {
+             return None;
+@@ -117,7 +121,7 @@ fn bracket(bc: &BracketContents) -> NextSet {
+ 
+ /// \return the characters an instruction consumes, or None if it does not match one character.
+ /// The ASCII part is exact.
+-fn consumed(re: &CompiledRegex, insn: &Insn) -> Option<NextSet> {
++pub(crate) fn consumed(re: &CompiledRegex, insn: &Insn) -> Option<NextSet> {
+     let mut set = NextSet::NONE;
+     match insn {
+         &Insn::Char(c) => set.add(c),
+@@ -138,7 +142,7 @@ fn consumed(re: &CompiledRegex, insn: &Insn) -> Option<NextSet> {
+     Some(set)
+ }
+ 
+-fn end_of_line(multiline: bool) -> NextSet {
++pub(crate) fn end_of_line(multiline: bool) -> NextSet {
+     let mut set = NextSet::NONE;
+     set.end = true;
+     if multiline {
+@@ -271,6 +275,11 @@ enum Needle {
+     Three([u8; 3]),
+ }
+ 
++#[cfg(feature = "std")]
++type LazyScanner = std::sync::OnceLock<Option<Box<StartScanner>>>;
++#[cfg(not(feature = "std"))]
++type LazyScanner = core::cell::OnceCell<Option<Box<StartScanner>>>;
++
+ /// Where matches can start.
+ #[derive(Clone, Debug)]
+ pub struct Starts {
+@@ -285,6 +294,9 @@ pub struct Starts {
+ 
+     /// The literal text that every match starts with, if it has several characters.
+     literal: Option<Box<Finder<'static>>>,
++
++    /// The multi-position start scanner, built on first forward scan.
++    scanner: LazyScanner,
+ }
+ 
+ impl Starts {
+@@ -299,6 +311,7 @@ impl Starts {
+             later,
+             needle,
+             literal: (prefix.len() > 1).then(|| Box::new(Finder::new(&prefix).into_owned())),
++            scanner: LazyScanner::new(),
+         }
+     }
+ 
+@@ -318,31 +331,60 @@ impl Starts {
+     #[inline(always)]
+     pub fn find<Input: InputIndexer>(
+         &self,
++        re: &CompiledRegex,
+         input: &Input,
+         pos: Input::Position,
+         sticky: bool,
+     ) -> Result<Input::Position, Input::Position> {
+-        if self.allow(input, pos) {
+-            return Ok(pos);
++        if sticky {
++            return self.allow(input, pos).then_some(pos).ok_or(pos);
+         }
+-        if sticky || self.later == NextSet::NONE {
++        if pos == input.left_end() {
++            if self.allow(input, pos) {
++                return Ok(pos);
++            }
++            if self.later == NextSet::NONE {
++                return Err(pos);
++            }
++            let next = input.next_right_pos(pos).ok_or(pos)?;
++            return self.find_later(re, input, next);
++        }
++        if self.later == NextSet::NONE {
+             return Err(pos);
+         }
+-        self.find_later(input, input.next_right_pos(pos).ok_or(pos)?)
++        self.find_later(re, input, pos)
+     }
+ 
+     fn find_later<Input: InputIndexer>(
+         &self,
++        re: &CompiledRegex,
+         input: &Input,
+         mut pos: Input::Position,
+     ) -> Result<Input::Position, Input::Position> {
+         let end = input.right_end();
++        if Input::ONLY_ASCII && self.later.ascii == [0; 4] && !self.later.end {
++            return Err(end);
++        }
+         if Input::CODE_UNITS_ARE_BYTES {
+             if let Some(literal) = self.literal.as_deref()
+                 && end - pos >= MIN_TEXT_FOR_LITERAL
+             {
+                 return input.find_bytes(pos, literal).ok_or(end);
+             }
++        }
++        let scanner = if let Some(cached) = self.scanner.get() {
++            cached.as_deref()
++        } else if end - pos >= MIN_TEXT_FOR_SCANNER {
++            self.scanner
++                .get_or_init(|| build_scanner(re, &self.later))
++                .as_deref()
++        } else {
++            None
++        };
++        if let Some(res) = scanner.and_then(|s| s.find(input, pos)) {
++            return res;
++        }
++        if Input::CODE_UNITS_ARE_BYTES {
+             match &self.needle {
+                 Some(Needle::One(bytes)) => return input.find_bytes(pos, bytes).ok_or(end),
+                 Some(Needle::Two(bytes)) => return input.find_bytes(pos, bytes).ok_or(end),
+@@ -394,12 +436,15 @@ pub struct Hints {
+ 
+ impl Default for Hints {
+     fn default() -> Self {
++        let scanner = LazyScanner::new();
++        let _ = scanner.set(None);
+         Self {
+             starts: Starts {
+                 first: NextSet::ANY,
+                 later: NextSet::ANY,
+                 needle: None,
+                 literal: None,
++                scanner,
+             },
+             brackets: Vec::new(),
+             choice_at: Vec::new(),
+diff --git a/src/hints_scan.rs b/src/hints_scan.rs
+new file mode 100644
+index 0000000..993f34a
+--- /dev/null
++++ b/src/hints_scan.rs
+@@ -0,0 +1,695 @@
++//! Lazy multi-position start scanner built from the first few characters a match needs.
++
++#[cfg(not(feature = "std"))]
++use alloc::{boxed::Box, vec, vec::Vec};
++
++use crate::hints::{NextSet, consumed, end_of_line};
++use crate::indexing::InputIndexer;
++use crate::insn::{CompiledRegex, Insn};
++use crate::types::IP;
++
++const ANCHOR_DEPTH: usize = 8;
++const TABLE_MAX_DEPTH: usize = 4;
++const MAX_ANALYSIS_STATES: usize = 128;
++const MAX_VISITED_STATES: usize = 128;
++
++#[derive(Clone, Debug)]
++pub(crate) enum StartScanner {
++    Anchor(AnchorScan),
++    Table(TableScan),
++}
++
++#[derive(Clone, Copy, Debug)]
++enum AnchorKind {
++    Byte1(u8),
++    Byte2(u8, u8),
++}
++
++#[derive(Clone, Debug)]
++pub(crate) struct AnchorScan {
++    offset: u8,
++    kind: AnchorKind,
++    verify_offset: u8,
++    verify_byte: Option<u8>,
++    min_len: u8,
++    checks: [NextSet; ANCHOR_DEPTH],
++    check_after: Option<NextSet>,
++    prefix_ascii_only: bool,
++}
++
++#[derive(Clone, Debug)]
++pub(crate) struct TableScan {
++    tables: Box<[[u8; 256]]>,
++    end_masks: [u8; TABLE_MAX_DEPTH],
++    prefix_ascii_only: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum BranchStart {
++    Ip(IP),
++    Loop1Take(IP),
++}
++
++pub(crate) fn build_scanner(re: &CompiledRegex, _later: &NextSet) -> Option<Box<StartScanner>> {
++    let pos_sets = analyze_from::<ANCHOR_DEPTH>(re, BranchStart::Ip(0))?;
++    if let Some(anchor) = build_anchor(pos_sets) {
++        return Some(Box::new(StartScanner::Anchor(anchor)));
++    }
++    build_table(re).map(|table| Box::new(StartScanner::Table(table)))
++}
++
++impl StartScanner {
++    pub(crate) fn find<Input: InputIndexer>(
++        &self,
++        input: &Input,
++        pos: Input::Position,
++    ) -> Option<Result<Input::Position, Input::Position>> {
++        match self {
++            StartScanner::Anchor(scan) => scan.find(input, pos),
++            StartScanner::Table(scan) => scan.find(input, pos),
++        }
++    }
++}
++
++fn analyze_from<const N: usize>(re: &CompiledRegex, start: BranchStart) -> Option<[NextSet; N]> {
++    let mut out = [NextSet::NONE; N];
++    let mut work: Vec<(IP, u8, Option<(u8, u8)>, NextSet)> = Vec::new();
++    let mut visited: Vec<(IP, u8, Option<(u8, u8)>, NextSet)> = Vec::new();
++    match start {
++        BranchStart::Ip(ip) => work.push((ip, 0, None, NextSet::ANY)),
++        BranchStart::Loop1Take(ip) => {
++            let body = consumed(re, &re.insns[ip + 1]).unwrap_or(NextSet::ANY);
++            out[0] = out[0].union(body);
++            if N > 1 {
++                let max_iters = match &re.insns[ip] {
++                    Insn::Loop1CharBody { max_iters, .. } => *max_iters,
++                    _ => 0,
++                };
++                let lmax = max_iters.saturating_sub(1).min(N - 1) as u8;
++                work.push((ip, 1, Some((0, lmax)), NextSet::ANY));
++            }
++        }
++    }
++    let mut pops = 0usize;
++    while let Some(state) = work.pop() {
++        if pops >= MAX_ANALYSIS_STATES {
++            return None;
++        }
++        pops += 1;
++        let (ip, step, loop1, constraint) = state;
++        let key = (ip, step, loop1, constraint);
++        if visited.contains(&key) {
++            continue;
++        }
++        if visited.len() >= MAX_VISITED_STATES {
++            return None;
++        }
++        visited.push(key);
++        let step_idx = step as usize;
++        if step_idx >= N {
++            continue;
++        }
++        match &re.insns[ip] {
++            Insn::JustFail | Insn::StartOfLine { multiline: false } => {}
++            Insn::Goal => {
++                out[step_idx] = out[step_idx].union(constraint);
++                for slot in &mut out[step_idx + 1..N] {
++                    *slot = slot.union(NextSet::ANY);
++                }
++            }
++            Insn::StartOfLine { multiline: true }
++            | Insn::WordBoundary { .. }
++            | Insn::WordBoundaryUnicodeICase { .. }
++            | Insn::BeginCaptureGroup(_)
++            | Insn::EndCaptureGroup(_)
++            | Insn::ResetCaptureGroup(_) => {
++                work.push((ip + 1, step, None, constraint));
++            }
++            &Insn::EndOfLine { multiline } => {
++                let c = constraint.intersection(end_of_line(multiline));
++                if c != NextSet::NONE {
++                    work.push((ip + 1, step, None, c));
++                }
++            }
++            &Insn::Jump { target } => work.push((target as IP, step, None, constraint)),
++            &Insn::Alt { secondary } => {
++                work.push((secondary as IP, step, None, constraint));
++                work.push((ip + 1, step, None, constraint));
++            }
++            &Insn::Lookahead { continuation, .. } | &Insn::Lookbehind { continuation, .. } => {
++                work.push((continuation as IP, step, None, constraint));
++            }
++            Insn::EnterLoop(fields) => {
++                if fields.max_iters == 0 {
++                    work.push((fields.exit as IP, step, None, constraint));
++                } else {
++                    work.push((ip + 1, step, None, constraint));
++                    if fields.min_iters == 0 {
++                        work.push((fields.exit as IP, step, None, constraint));
++                    }
++                }
++            }
++            &Insn::LoopAgain { begin } => {
++                if let Insn::EnterLoop(fields) = &re.insns[begin as IP] {
++                    work.push((begin as IP + 1, step, None, constraint));
++                    work.push((fields.exit as IP, step, None, constraint));
++                } else {
++                    for slot in &mut out[step_idx..N] {
++                        *slot = slot.union(NextSet::ANY);
++                    }
++                }
++            }
++            Insn::Loop1CharBody {
++                min_iters,
++                max_iters,
++                ..
++            } => {
++                let (lmin, lmax) =
++                    loop1.unwrap_or(((*min_iters).min(N) as u8, (*max_iters).min(N) as u8));
++                if lmax == 0 || lmin == 0 {
++                    work.push((ip + 2, step, None, constraint));
++                }
++                if lmax > 0 {
++                    let body = consumed(re, &re.insns[ip + 1])
++                        .unwrap_or(NextSet::ANY)
++                        .intersection(constraint);
++                    if body != NextSet::NONE {
++                        out[step_idx] = out[step_idx].union(body);
++                        if step + 1 < N as u8 {
++                            work.push((
++                                ip,
++                                step + 1,
++                                Some((lmin.saturating_sub(1), lmax - 1)),
++                                NextSet::ANY,
++                            ));
++                        }
++                    }
++                }
++            }
++            Insn::Char(_)
++            | Insn::CharSet(_)
++            | Insn::Bracket(_)
++            | Insn::AsciiBracket(_)
++            | Insn::MatchAny
++            | Insn::MatchAnyExceptLineTerminator => {
++                let set = consumed(re, &re.insns[ip])
++                    .unwrap()
++                    .intersection(constraint);
++                if set != NextSet::NONE {
++                    out[step_idx] = out[step_idx].union(set);
++                    work.push((ip + 1, step + 1, None, NextSet::ANY));
++                }
++            }
++            _ => {
++                out[step_idx] = out[step_idx].union(constraint);
++                for slot in &mut out[step_idx + 1..N] {
++                    *slot = slot.union(NextSet::ANY);
++                }
++            }
++        }
++    }
++    Some(out)
++}
++
++fn byte_rarity(b: u8) -> u8 {
++    match b {
++        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' | b'h' | b'l' | b'd' => 1,
++        b'"' | b',' | b'.' | b':' | b'<' | b'>' => 2,
++        b'j' | b'k' | b'q' | b'x' | b'z' => 7,
++        b'A'..=b'Z' => 7,
++        b'\\' | b'!' | b'?' | b'#' | b'=' | b'*' => 10,
++        b'$' | b'%' | b'&' | b'+' | b'@' | b'[' | b']' | b'^' | b'`' | b'{' | b'|' | b'}'
++        | b'~' => 9,
++        b'\n' | b'\r' | b'\t' => 5,
++        0..=0x1F | 0x7F => 9,
++        b'0'..=b'9' | b'/' | b'-' | b'_' | b';' | b'(' | b')' | b'\'' => 5,
++        b'a'..=b'z' => 5,
++        _ => 6,
++    }
++}
++
++fn build_anchor(pos_sets: [NextSet; ANCHOR_DEPTH]) -> Option<AnchorScan> {
++    if pos_sets[0] == NextSet::NONE || pos_sets[0].end {
++        return None;
++    }
++    let min_len = (0..ANCHOR_DEPTH).take_while(|&k| !pos_sets[k].end).count();
++    let mut best1: Option<(u8, usize, u8)> = None;
++    let mut best2: Option<(u8, usize, u8, u8)> = None;
++    for k in 0..min_len {
++        if let Some([b]) = pos_sets[k].as_bytes::<1>() {
++            let score = byte_rarity(b);
++            if best1.is_none_or(|(best, _, _)| score > best) {
++                best1 = Some((score, k, b));
++            }
++        } else if let Some([a, b]) = pos_sets[k].as_bytes::<2>() {
++            if a != b {
++                let score = byte_rarity(a).min(byte_rarity(b));
++                if best2.is_none_or(|(best, _, _, _)| score > best) {
++                    best2 = Some((score, k, a, b));
++                }
++            }
++        }
++    }
++    let (offset, kind) = if let Some((_, k, b)) = best1 {
++        (k, AnchorKind::Byte1(b))
++    } else if let Some((_, k, a, b)) = best2 {
++        (k, AnchorKind::Byte2(a, b))
++    } else {
++        return None;
++    };
++    let mut verify: Option<(u8, usize, bool, u8)> = None;
++    for v in 0..min_len {
++        if v == offset {
++            continue;
++        }
++        if let Some([vb]) = pos_sets[v].as_bytes::<1>() {
++            let score = byte_rarity(vb);
++            let adjacent = v == offset + 1 || v + 1 == offset;
++            let better = match verify {
++                None => true,
++                Some((best, _, best_adj, _)) => {
++                    score > best || (score == best && adjacent && !best_adj)
++                }
++            };
++            if better {
++                verify = Some((score, v, adjacent, vb));
++            }
++        }
++    }
++    let (verify_offset, verify_byte) = match verify {
++        Some((_, v, _, vb)) => (v as u8, Some(vb)),
++        None => (0, None),
++    };
++    let check_after = if min_len < ANCHOR_DEPTH && pos_sets[min_len] != NextSet::ANY {
++        Some(pos_sets[min_len])
++    } else {
++        None
++    };
++    let prefix_ascii_only = (0..min_len).all(|k| !pos_sets[k].other);
++    Some(AnchorScan {
++        offset: offset as u8,
++        kind,
++        verify_offset,
++        verify_byte,
++        min_len: min_len as u8,
++        checks: pos_sets,
++        check_after,
++        prefix_ascii_only,
++    })
++}
++
++fn collect_branches(re: &CompiledRegex) -> Option<Vec<BranchStart>> {
++    let mut branches: Vec<BranchStart> = Vec::new();
++    let mut work: Vec<IP> = vec![0];
++    let mut seen: Vec<IP> = Vec::new();
++    while let Some(ip) = work.pop() {
++        if seen.contains(&ip) {
++            return None;
++        }
++        seen.push(ip);
++        match &re.insns[ip] {
++            Insn::StartOfLine { multiline: false } | Insn::JustFail => {}
++            Insn::Goal | Insn::BackRef { .. } => return None,
++            Insn::Jump { target } => work.push(*target as IP),
++            Insn::BeginCaptureGroup(_)
++            | Insn::EndCaptureGroup(_)
++            | Insn::ResetCaptureGroup(_)
++            | Insn::WordBoundary { .. }
++            | Insn::WordBoundaryUnicodeICase { .. }
++            | Insn::StartOfLine { multiline: true } => work.push(ip + 1),
++            Insn::Lookahead { continuation, .. } | Insn::Lookbehind { continuation, .. } => {
++                work.push(*continuation as IP);
++            }
++            Insn::Alt { secondary } => {
++                work.push(ip + 1);
++                work.push(*secondary as IP);
++            }
++            Insn::EnterLoop(fields) if fields.min_iters == 0 && fields.max_iters > 0 => {
++                work.push(ip + 1);
++                work.push(fields.exit as IP);
++            }
++            Insn::Loop1CharBody {
++                min_iters: 0,
++                max_iters,
++                ..
++            } if *max_iters > 0 => {
++                branches.push(BranchStart::Loop1Take(ip));
++                work.push(ip + 2);
++            }
++            _ => branches.push(BranchStart::Ip(ip)),
++        }
++        if branches.len() + work.len() > 8 {
++            return None;
++        }
++    }
++    (2..=8).contains(&branches.len()).then_some(branches)
++}
++
++fn build_table(re: &CompiledRegex) -> Option<TableScan> {
++    let branches = collect_branches(re)?;
++    let bsets: Vec<[NextSet; TABLE_MAX_DEPTH]> = branches
++        .iter()
++        .map(|&branch| analyze_from::<TABLE_MAX_DEPTH>(re, branch))
++        .collect::<Option<_>>()?;
++    if bsets.iter().any(|sets| sets[0].end) {
++        return None;
++    }
++    let mut depth = 0;
++    for d in 2..=TABLE_MAX_DEPTH {
++        if bsets.iter().any(|sets| sets[d - 1] != NextSet::ANY) {
++            depth = d;
++        }
++    }
++    if depth == 0 {
++        return None;
++    }
++    let broad = bsets.iter().any(|sets| {
++        (0..depth).all(|s| sets[s].ascii.iter().map(|w| w.count_ones()).sum::<u32>() >= 120)
++    });
++    if broad {
++        return None;
++    }
++    let mut tables = vec![[0u8; 256]; depth].into_boxed_slice();
++    let mut end_masks = [0u8; TABLE_MAX_DEPTH];
++    for (b, sets) in bsets.iter().enumerate() {
++        let bit = 1u8 << b;
++        for s in 0..depth {
++            for c in 0..128usize {
++                if sets[s].allows(Some(c as u32)) {
++                    tables[s][c] |= bit;
++                }
++            }
++            if sets[s].other {
++                for slot in &mut tables[s][128..256] {
++                    *slot |= bit;
++                }
++            }
++            if sets[s].end {
++                end_masks[s] |= bit;
++            }
++        }
++    }
++    let prefix_ascii_only = (0..depth - 1).all(|s| tables[s][128] == 0);
++    Some(TableScan {
++        tables,
++        end_masks,
++        prefix_ascii_only,
++    })
++}
++
++impl AnchorScan {
++    fn find<Input: InputIndexer>(
++        &self,
++        input: &Input,
++        pos: Input::Position,
++    ) -> Option<Result<Input::Position, Input::Position>> {
++        if !Input::FIXED_WIDTH && !self.prefix_ascii_only {
++            return None;
++        }
++        if let Some(bytes) = input.tail_bytes(pos) {
++            return Some(self.find_bytes::<Input>(bytes, pos));
++        }
++        #[cfg(feature = "utf16")]
++        if let Some(units) = input.tail_u16(pos) {
++            return Some(self.find_u16::<Input>(units, pos));
++        }
++        None
++    }
++
++    fn find_bytes<Input: InputIndexer>(
++        &self,
++        bytes: &[u8],
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let len = bytes.len();
++        let min_len = self.min_len as usize;
++        let off = self.offset as usize;
++        if len < min_len {
++            return Err(pos + len);
++        }
++        let max_idx = len - (min_len - off);
++        let mut idx = off;
++        while idx <= max_idx {
++            let hit_rel = match self.kind {
++                AnchorKind::Byte1(b) => memchr::memchr(b, &bytes[idx..=max_idx]),
++                AnchorKind::Byte2(a, b) => memchr::memchr2(a, b, &bytes[idx..=max_idx]),
++            };
++            let Some(rel) = hit_rel else {
++                return Err(pos + len);
++            };
++            let hit = idx + rel;
++            let cand = hit - off;
++            if let Some(vb) = self.verify_byte
++                && bytes[cand + self.verify_offset as usize] != vb
++            {
++                idx = hit + 1;
++                continue;
++            }
++            let prefix_ok = (0..min_len)
++                .all(|j| j == off || self.checks[j].allows(Some(u32::from(bytes[cand + j]))));
++            let after_ok = self
++                .check_after
++                .as_ref()
++                .is_none_or(|set| set.allows(bytes.get(cand + min_len).map(|&b| u32::from(b))));
++            if prefix_ok && after_ok {
++                return Ok(pos + cand);
++            }
++            idx = hit + 1;
++        }
++        Err(pos + len)
++    }
++
++    #[cfg(feature = "utf16")]
++    fn find_u16<Input: InputIndexer>(
++        &self,
++        units: &[u16],
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let len = units.len();
++        let min_len = self.min_len as usize;
++        let off = self.offset as usize;
++        if len < min_len {
++            return Err(pos + len);
++        }
++        let max_idx = len - (min_len - off);
++        let mut idx = off;
++        while idx <= max_idx {
++            let hit_rel = match self.kind {
++                AnchorKind::Byte1(b) => find_u16_1(&units[idx..=max_idx], u16::from(b)),
++                AnchorKind::Byte2(a, b) => {
++                    find_u16_2(&units[idx..=max_idx], u16::from(a), u16::from(b))
++                }
++            };
++            let Some(rel) = hit_rel else {
++                return Err(pos + len);
++            };
++            let hit = idx + rel;
++            let cand = hit - off;
++            if let Some(vb) = self.verify_byte
++                && units[cand + self.verify_offset as usize] != u16::from(vb)
++            {
++                idx = hit + 1;
++                continue;
++            }
++            let prefix_ok = (0..min_len)
++                .all(|j| j == off || self.checks[j].allows(Some(u32::from(units[cand + j]))));
++            let after_ok = self
++                .check_after
++                .as_ref()
++                .is_none_or(|set| set.allows(units.get(cand + min_len).map(|&u| u32::from(u))));
++            if prefix_ok && after_ok {
++                return Ok(pos + cand);
++            }
++            idx = hit + 1;
++        }
++        Err(pos + len)
++    }
++}
++
++fn find_u16_1(slice: &[u16], needle: u16) -> Option<usize> {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i16x8_bitmask, i16x8_eq, u16x8, u16x8_splat, v128_any_true};
++        let target = u16x8_splat(needle);
++        let (chunks, tail) = slice.as_chunks::<8>();
++        for (index, chunk) in chunks.iter().enumerate() {
++            let vec = u16x8(
++                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++            );
++            let eq = i16x8_eq(vec, target);
++            if v128_any_true(eq) {
++                let mask = i16x8_bitmask(eq);
++                return Some(index * 8 + mask.trailing_zeros() as usize);
++            }
++        }
++        let base = chunks.len() * 8;
++        return tail.iter().position(|&u| u == needle).map(|rel| base + rel);
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        slice.iter().position(|&u| u == needle)
++    }
++}
++
++fn find_u16_2(slice: &[u16], a: u16, b: u16) -> Option<usize> {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i16x8_bitmask, i16x8_eq, u16x8};
++        use core::arch::wasm32::{u16x8_splat, v128_any_true, v128_or};
++        let ta = u16x8_splat(a);
++        let tb = u16x8_splat(b);
++        let (chunks, tail) = slice.as_chunks::<8>();
++        for (index, chunk) in chunks.iter().enumerate() {
++            let vec = u16x8(
++                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++            );
++            let eq = v128_or(i16x8_eq(vec, ta), i16x8_eq(vec, tb));
++            if v128_any_true(eq) {
++                let mask = i16x8_bitmask(eq);
++                return Some(index * 8 + mask.trailing_zeros() as usize);
++            }
++        }
++        let base = chunks.len() * 8;
++        return tail
++            .iter()
++            .position(|&u| u == a || u == b)
++            .map(|rel| base + rel);
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        slice.iter().position(|&u| u == a || u == b)
++    }
++}
++
++impl TableScan {
++    fn find<Input: InputIndexer>(
++        &self,
++        input: &Input,
++        pos: Input::Position,
++    ) -> Option<Result<Input::Position, Input::Position>> {
++        if !Input::FIXED_WIDTH && !self.prefix_ascii_only {
++            return None;
++        }
++        if let Some(bytes) = input.tail_bytes(pos) {
++            return Some(self.find_bytes::<Input>(bytes, pos));
++        }
++        #[cfg(feature = "utf16")]
++        if let Some(units) = input.tail_u16(pos) {
++            return Some(self.find_u16::<Input>(units, pos));
++        }
++        None
++    }
++
++    fn find_bytes<Input: InputIndexer>(
++        &self,
++        bytes: &[u8],
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let len = bytes.len();
++        let depth = self.tables.len();
++        let tables = self.tables.as_ref();
++        match tables {
++            [t0, t1] => {
++                for (i, w) in bytes.windows(2).enumerate() {
++                    if t0[w[0] as usize] & t1[w[1] as usize] != 0 {
++                        return Ok(pos + i);
++                    }
++                }
++            }
++            [t0, t1, t2] => {
++                for (i, w) in bytes.windows(3).enumerate() {
++                    if t0[w[0] as usize] & t1[w[1] as usize] & t2[w[2] as usize] != 0 {
++                        return Ok(pos + i);
++                    }
++                }
++            }
++            [t0, t1, t2, t3] => {
++                for (i, w) in bytes.windows(4).enumerate() {
++                    if t0[w[0] as usize] & t1[w[1] as usize] & t2[w[2] as usize] & t3[w[3] as usize]
++                        != 0
++                    {
++                        return Ok(pos + i);
++                    }
++                }
++            }
++            _ => {}
++        }
++        let start = len.saturating_sub(depth - 1);
++        for i in start..=len {
++            let mut mask = u8::MAX;
++            for s in 0..depth {
++                let bits = match bytes.get(i + s) {
++                    Some(&b) => self.tables[s][b as usize],
++                    None => self.end_masks[s],
++                };
++                mask &= bits;
++            }
++            if mask != 0 {
++                return Ok(pos + i);
++            }
++        }
++        Err(pos + len)
++    }
++
++    #[cfg(feature = "utf16")]
++    fn find_u16<Input: InputIndexer>(
++        &self,
++        units: &[u16],
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let len = units.len();
++        let depth = self.tables.len();
++        let tables = self.tables.as_ref();
++        match tables {
++            [t0, t1] => {
++                for (i, w) in units.windows(2).enumerate() {
++                    let (a, b) = (w[0].min(128) as usize, w[1].min(128) as usize);
++                    if t0[a] & t1[b] != 0 {
++                        return Ok(pos + i);
++                    }
++                }
++            }
++            [t0, t1, t2] => {
++                for (i, w) in units.windows(3).enumerate() {
++                    let (a, b, c) = (
++                        w[0].min(128) as usize,
++                        w[1].min(128) as usize,
++                        w[2].min(128) as usize,
++                    );
++                    if t0[a] & t1[b] & t2[c] != 0 {
++                        return Ok(pos + i);
++                    }
++                }
++            }
++            [t0, t1, t2, t3] => {
++                for (i, w) in units.windows(4).enumerate() {
++                    let (a, b, c, d) = (
++                        w[0].min(128) as usize,
++                        w[1].min(128) as usize,
++                        w[2].min(128) as usize,
++                        w[3].min(128) as usize,
++                    );
++                    if t0[a] & t1[b] & t2[c] & t3[d] != 0 {
++                        return Ok(pos + i);
++                    }
++                }
++            }
++            _ => {}
++        }
++        let start = len.saturating_sub(depth - 1);
++        for i in start..=len {
++            let mut mask = u8::MAX;
++            for s in 0..depth {
++                let bits = match units.get(i + s) {
++                    Some(&u) => self.tables[s][u.min(128) as usize],
++                    None => self.end_masks[s],
++                };
++                mask &= bits;
++            }
++            if mask != 0 {
++                return Ok(pos + i);
++            }
++        }
++        Err(pos + len)
++    }
++}
+diff --git a/src/indexing.rs b/src/indexing.rs
+index fdd1c3e..4c0bcfa 100644
+--- a/src/indexing.rs
++++ b/src/indexing.rs
+@@ -57,6 +57,25 @@ where
+     /// This is true for ASCII and UTF8, but not for UCS2 or UTF16.
+     const CODE_UNITS_ARE_BYTES: bool;
+ 
++    /// True only when every code unit is ASCII (`< 128`) and one char is one byte.
++    const ONLY_ASCII: bool = false;
++
++    /// True when every character is exactly one code unit (`AsciiInput` and `Ucs2Input`).
++    const FIXED_WIDTH: bool = false;
++
++    /// Remaining bytes from `pos` to `right_end()`, when `CODE_UNITS_ARE_BYTES` is true.
++    #[inline(always)]
++    fn tail_bytes(&self, _pos: Self::Position) -> Option<&[u8]> {
++        None
++    }
++
++    /// Remaining UTF-16/UCS-2 code units from `pos` to `right_end()`.
++    #[cfg(feature = "utf16")]
++    #[inline(always)]
++    fn tail_u16(&self, _pos: Self::Position) -> Option<&[u16]> {
++        None
++    }
++
+     /// \return whether we are using unicode for case-folding.
+     fn unicode(&self) -> bool;
+ 
+@@ -274,12 +293,19 @@ impl<'a> InputIndexer for Utf8Input<'a> {
+     type Element = char;
+     type CharProps = matchers::UTF8CharProperties;
+     const CODE_UNITS_ARE_BYTES: bool = true;
++    const ONLY_ASCII: bool = false;
++    const FIXED_WIDTH: bool = false;
+ 
+     #[inline(always)]
+     fn unicode(&self) -> bool {
+         self.unicode
+     }
+ 
++    #[inline(always)]
++    fn tail_bytes(&self, pos: Self::Position) -> Option<&[u8]> {
++        Some(self.slice(pos, self.right_end()))
++    }
++
+     #[inline(always)]
+     fn subinput(&self, range: ops::Range<Self::Position>) -> Self {
+         Self::new(self.str_slice(range), self.unicode)
+@@ -641,12 +667,19 @@ impl<'a> InputIndexer for AsciiInput<'a> {
+     type Element = u8;
+     type CharProps = matchers::ASCIICharProperties;
+     const CODE_UNITS_ARE_BYTES: bool = true;
++    const ONLY_ASCII: bool = true;
++    const FIXED_WIDTH: bool = true;
+ 
+     #[inline(always)]
+     fn unicode(&self) -> bool {
+         self.unicode
+     }
+ 
++    #[inline(always)]
++    fn tail_bytes(&self, pos: Self::Position) -> Option<&[u8]> {
++        Some(self.slice(pos, self.right_end()))
++    }
++
+     #[inline(always)]
+     fn subinput(&self, range: ops::Range<Self::Position>) -> AsciiInput<'a> {
+         self.debug_assert_valid_pos(range.start);
+@@ -898,12 +931,19 @@ impl<'a> InputIndexer for Utf16Input<'a> {
+     type Element = u32;
+     type CharProps = matchers::Utf16CharProperties;
+     const CODE_UNITS_ARE_BYTES: bool = false;
++    const ONLY_ASCII: bool = false;
++    const FIXED_WIDTH: bool = false;
+ 
+     #[inline(always)]
+     fn unicode(&self) -> bool {
+         self.unicode
+     }
+ 
++    #[inline(always)]
++    fn tail_u16(&self, pos: Self::Position) -> Option<&[u16]> {
++        Some(&self.input[self.pos_to_offset(pos)..])
++    }
++
+     #[inline(always)]
+     fn subinput(&self, range: ops::Range<Self::Position>) -> Utf16Input<'a> {
+         self.debug_assert_valid_pos(range.start);
+@@ -1150,12 +1190,19 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
+     type Element = u32;
+     type CharProps = matchers::Utf16CharProperties;
+     const CODE_UNITS_ARE_BYTES: bool = false;
++    const ONLY_ASCII: bool = false;
++    const FIXED_WIDTH: bool = true;
+ 
+     #[inline(always)]
+     fn unicode(&self) -> bool {
+         self.unicode
+     }
+ 
++    #[inline(always)]
++    fn tail_u16(&self, pos: Self::Position) -> Option<&[u16]> {
++        Some(&self.input[self.pos_to_offset(pos)..])
++    }
++
+     #[inline(always)]
+     fn subinput(&self, range: ops::Range<Self::Position>) -> Ucs2Input<'a> {
+         self.debug_assert_valid_pos(range.start);
+diff --git a/src/lib.rs b/src/lib.rs
+index 35e9473..bb84400 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -178,6 +178,8 @@ mod exec;
+ // Only UTF-16 builds use the hints. Other builds find their starts with a StartPredicate.
+ #[cfg_attr(not(feature = "utf16"), allow(dead_code))]
+ mod hints;
++#[cfg_attr(not(feature = "utf16"), allow(dead_code))]
++mod hints_scan;
+ mod indexing;
+ mod insn;
+ mod ir;

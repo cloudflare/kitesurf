@@ -22,6 +22,7 @@ import {
 import { holdsSharedMemory } from "./shared-memory.ts";
 import { ksEventCtors, ksGlobal, shimEventCtor, state, type ShimEventCtors } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
+import { blobText, responseOk, responseText } from "./native-http.ts";
 import { ks_import_scripts_literals } from "./wasm-glue.js";
 
 // Events here are always the shim's (ksEventCtors), never workerd's.
@@ -173,12 +174,12 @@ async function loadSource(url: string, creatorOrigin: string | null): Promise<Lo
   if (url.startsWith("blob:")) {
     const blob = state.blobUrls.get(url);
     if (!blob) throw new Error("blob URL is not registered (revoked?)");
-    return { source: await blob.text(), finalUrl: url, opaque: false };
+    return { source: await blobText(blob), finalUrl: url, opaque: false };
   }
   if (url.startsWith("data:")) {
     const response = await trustedFetch(url);
-    if (!response.ok) throw new Error(`data: URL failed to load`);
-    return { source: await response.text(), finalUrl: url, opaque: false };
+    if (!responseOk(response)) throw new Error(`data: URL failed to load`);
+    return { source: await responseText(response), finalUrl: url, opaque: false };
   }
   const redirects = insertedRedirectGate(meta);
   // A worker runs under its creator's origin, so every hop of its script fetch must stay

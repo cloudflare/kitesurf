@@ -6,42 +6,23 @@ import { expect, test } from "../harness";
 import { decodePng, sample, near } from "./png";
 
 test("iframe-bitmap-paint", async ({ page }) => {
-  await page.goto("http://127.0.0.1:8787/__fixtures/iframe-bitmap.html", {
-    waitUntil: "domcontentloaded",
+  const response = await page.goto("http://localhost:8787/__fixtures/iframe-bitmap.html", {
+    waitUntil: "load",
     timeout: 30000,
   });
-
-  const rc = await page.evaluate(() => {
-    const el = document.querySelector("iframe#tgt") as any;
-    if (!el) return { ok: false, why: "iframe not found" };
-    const nodeId: number = el._id;
-    if (typeof nodeId !== "number" || nodeId <= 0) {
-      return { ok: false, why: `bad _id: ${nodeId}` };
-    }
-    const W = 200,
-      H = 150;
-    const rgba = new Uint8Array(W * H * 4);
-    for (let i = 0; i < rgba.length; i += 4) {
-      rgba[i] = 255;
-      rgba[i + 1] = 0;
-      rgba[i + 2] = 0;
-      rgba[i + 3] = 255;
-    }
-    const internals: unknown = Reflect.get(globalThis, Symbol.for("kitesurf.internals"));
-    const dom: unknown =
-      typeof internals === "object" && internals !== null
-        ? Reflect.get(internals, "domDebug")
-        : undefined;
-    const setIframeImage: unknown =
-      typeof dom === "object" && dom !== null ? Reflect.get(dom, "setIframeImage") : undefined;
-    if (typeof setIframeImage !== "function") {
-      return { ok: false, why: "setIframeImage not exposed" };
-    }
-    const result = setIframeImage.call(dom, nodeId, W, H, rgba);
-    return { ok: true, nodeId, rc: result };
+  expect(response?.status(), "the host document loaded").toBe(200);
+  const box = await page.evaluate(() => {
+    const el = document.querySelector("iframe#tgt");
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
   });
-  expect(rc.ok, `push failed: ${JSON.stringify(rc)}`).toBe(true);
-  expect((rc as any).rc >= 0, `setIframeImage returned error rc=${(rc as any).rc}`).toBe(true);
+  expect(box, "the iframe is laid out at its box").toEqual({
+    x: 20,
+    y: 20,
+    width: 200,
+    height: 150,
+  });
 
   const shot = new Uint8Array(await page.screenshot({ type: "png" }));
   const png = decodePng(shot);

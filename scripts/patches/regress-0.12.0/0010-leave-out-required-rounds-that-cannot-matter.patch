@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 18:23:58 +0000
+Subject: [PATCH] leave out required rounds that cannot matter
+
+A pattern can require any number of rounds of a group that matches nothing, as in `(?:a?){1000000}`, and
+each of them took several steps. After an empty round at most one more for each character left and a last
+empty one can lead to another result.
+---
+ src/classicalbacktrack.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 3daf08d..16e678d 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -174,6 +174,25 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+             return None;
+         }
+ 
++        // An empty round changes nothing, so of the rounds that are still required no more than one
++        // for each character left and a last empty one can make a difference. Leave the others out,
++        // because a pattern can require any number of them.
++        if loop_data.entry == pos && iteration > 0 {
++            let end = if Dir::FORWARD {
++                input.right_end()
++            } else {
++                input.left_end()
++            };
++            let left = input.pos_to_offset(pos).abs_diff(input.pos_to_offset(end));
++            if loop_fields.min_iters.saturating_sub(iteration) > left + 1 {
++                self.bts.push(BacktrackInsn::SetLoopData {
++                    id: loop_fields.loop_id,
++                    data: *loop_data,
++                });
++                loop_data.iters = loop_fields.min_iters - (left + 1);
++            }
++        }
++
+         // Leave out what the next character rules out. Trying it would only fail and come back
+         // here with nothing changed.
+         if let Some(choice) = choice {

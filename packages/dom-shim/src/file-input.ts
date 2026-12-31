@@ -140,7 +140,7 @@ export function binaryString(u8: Uint8Array): string {
   return s;
 }
 
-// jsg checks blob parts with V8 IsArray(), which does not unwrap Boa's
+// jsg checks blob parts with V8 IsArray(), which does not unwrap Wind's
 // lazy array proxies. Materialize them before passing them to jsg.
 function materializeParts(bits: BlobParts): BlobParts {
   return Array.isArray(bits) ? Array.from(bits) : bits;

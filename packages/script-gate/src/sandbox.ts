@@ -6,6 +6,15 @@
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox
 
 import type { SandboxRestrictions } from "@kitesurf/jsrpc-types/sandbox";
+import {
+  NativeSet,
+  setAdd,
+  setHas,
+  stringCharAt,
+  stringCharCodeAt,
+  stringFromCharCode,
+  stringSlice,
+} from "./intrinsics.ts";
 
 export type { SandboxRestrictions };
 
@@ -19,12 +28,20 @@ export const SANDBOX_ALLOW_ALL: SandboxRestrictions = Object.freeze({
 
 // allow-popups, allow-top-navigation-by-user-activation and the other unmodeled tokens grant
 // nothing: this engine has no popup or user-activation path, so leaving them blocked fails closed.
-const TOKEN_FIELDS = new Map<string, keyof SandboxRestrictions>([
-  ["allow-scripts", "scripts"],
-  ["allow-same-origin", "sameOrigin"],
-  ["allow-forms", "forms"],
-  ["allow-top-navigation", "topNavigation"],
-]);
+function tokenField(token: string): keyof SandboxRestrictions | undefined {
+  switch (asciiLower(token)) {
+    case "allow-scripts":
+      return "scripts";
+    case "allow-same-origin":
+      return "sameOrigin";
+    case "allow-forms":
+      return "forms";
+    case "allow-top-navigation":
+      return "topNavigation";
+    default:
+      return undefined;
+  }
+}
 
 // A page controls this attribute, so bound the work: no modeled token is longer than 20 characters
 // and 64 tokens cover every capability, while an unknown token grants nothing either way.
@@ -39,9 +56,13 @@ function isAsciiWhitespace(code: number): boolean {
 // (U+212A KELVIN SIGN lowercases to "k"), so a token outside ASCII never matches.
 function asciiLower(value: string): string {
   let out = "";
-  for (const ch of value) {
-    const code = ch.charCodeAt(0);
-    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : ch;
+  for (let index = 0; index < value.length; index++) {
+    const code = stringCharCodeAt(value, index);
+    if (code >= 0x41 && code <= 0x5a) {
+      out += stringFromCharCode(code + 0x20);
+    } else {
+      out += stringCharAt(value, index);
+    }
   }
   return out;
 }
@@ -49,24 +70,24 @@ function asciiLower(value: string): string {
 /** The capabilities an iframe `sandbox` attribute grants. Unknown tokens grant nothing. */
 export function parseSandboxAttribute(raw: string | null | undefined): SandboxRestrictions {
   if (raw === null || raw === undefined) return SANDBOX_ALLOW_ALL;
-  const allowed = new Set<keyof SandboxRestrictions>();
+  const allowed = new NativeSet<keyof SandboxRestrictions>();
   let tokens = 0;
   let i = 0;
   while (i < raw.length && tokens < MAX_SANDBOX_TOKENS) {
-    while (i < raw.length && isAsciiWhitespace(raw.charCodeAt(i))) i++;
+    while (i < raw.length && isAsciiWhitespace(stringCharCodeAt(raw, i))) i++;
     const start = i;
-    while (i < raw.length && !isAsciiWhitespace(raw.charCodeAt(i))) i++;
+    while (i < raw.length && !isAsciiWhitespace(stringCharCodeAt(raw, i))) i++;
     const length = i - start;
     if (length === 0 || length > MAX_SANDBOX_TOKEN_CHARS) continue;
     tokens += 1;
-    const field = TOKEN_FIELDS.get(asciiLower(raw.slice(start, i)));
-    if (field) allowed.add(field);
+    const field = tokenField(stringSlice(raw, start, i));
+    if (field !== undefined) setAdd(allowed, field);
   }
   return {
-    scripts: allowed.has("scripts"),
-    sameOrigin: allowed.has("sameOrigin"),
-    forms: allowed.has("forms"),
-    topNavigation: allowed.has("topNavigation"),
+    scripts: setHas(allowed, "scripts"),
+    sameOrigin: setHas(allowed, "sameOrigin"),
+    forms: setHas(allowed, "forms"),
+    topNavigation: setHas(allowed, "topNavigation"),
   };
 }
 

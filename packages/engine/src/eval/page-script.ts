@@ -99,7 +99,7 @@ export const PAGE_SCRIPT_COMPAT_FLAGS: readonly string[] = [
 ];
 
 // workerd's local-only, experimental flag that lets a Worker generate code from strings. The
-// isolate's eval paths try native code first and fall back to boa on the EvalError without it.
+// isolate's eval paths try native code first and fall back to Wind on the EvalError without it.
 const NATIVE_EVAL_COMPAT_FLAG = "allow_insecure_inefficient_logged_eval";
 
 /**

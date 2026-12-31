@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 30 Dec 2026 11:20:00 +0000
+Subject: [PATCH] Look at a few chunks that do not fit, then take a larger one
+
+get_sufficient_chunk walked the whole list of its first bin. From 512 bytes up a bin is 25% wide, so after many frees of one size a slightly larger request passed thousands of chunks. After 16 it now goes on to the next larger bin that has a chunk.
+
+For word alignment any chunk of a larger bin fits. A larger alignment can rule out all of them, so that loop looks at every chunk before it asks for memory. On wasm32 a word has 4 bytes, so types with an alignment of 8 take that loop.
+---
+ src/talc.rs | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/talc.rs b/src/talc.rs
+index 1770217..ebebbef 100644
+--- a/src/talc.rs
++++ b/src/talc.rs
+@@ -21,6 +21,9 @@ const MIN_HEAP_SIZE: usize = MIN_CHUNK_SIZE + TAG_SIZE;
+
+ const BIN_COUNT: usize = usize::BITS as usize * 2;
+
++/// How many chunks that do not fit a search looks at before it goes on to a larger bin.
++const MAX_TOO_SMALL: usize = 16;
++
+ type Bin = Option<NonNull<LlistNode>>;
+
+ // Free chunk (3x ptr size minimum):
+@@ -387,6 +390,7 @@ impl<O: OomHandler> Talc<O> {
+             // the required alignment is most often the machine word size (or less)
+             // a faster loop without alignment checking is used in this case
+             loop {
++                let mut too_small = 0;
+                 for node_ptr in LlistNode::iter_mut(*self.get_bin_ptr(bin)) {
+                     let size = gap_node_to_size(node_ptr).read();
+
+@@ -396,6 +400,12 @@ impl<O: OomHandler> Talc<O> {
+                         self.deregister_gap(base, bin);
+                         return Some((base, base.add(size), base));
+                     }
++
++                    // any chunk of a larger bin fits, so only walk on if there is none
++                    too_small += 1;
++                    if too_small == MAX_TOO_SMALL && self.next_available_bin(bin + 1).is_some() {
++                        break;
++                    }
+                 }
+
+                 bin = self.next_available_bin(bin + 1)?;
+@@ -406,7 +416,11 @@ impl<O: OomHandler> Talc<O> {
+             let align_mask = layout.align() - 1;
+             let required_size = layout.size() + TAG_SIZE;
+
++            let first_bin = bin;
++            let mut limit = MAX_TOO_SMALL;
++
+             loop {
++                let mut unfit = 0;
+                 for node_ptr in LlistNode::iter_mut(*self.get_bin_ptr(bin)) {
+                     let size = gap_node_to_size(node_ptr).read();
+
+@@ -422,9 +436,23 @@ impl<O: OomHandler> Talc<O> {
+                             return Some((base, acme, aligned_ptr));
+                         }
+                     }
++
++                    unfit += 1;
++                    if unfit == limit && self.next_available_bin(bin + 1).is_some() {
++                        break;
++                    }
+                 }
+
+-                bin = self.next_available_bin(bin + 1)?;
++                bin = match self.next_available_bin(bin + 1) {
++                    Some(next) => next,
++                    // the alignment can rule out every chunk of the larger bins,
++                    // so look at the ones that were left out before asking for memory
++                    None if limit == MAX_TOO_SMALL => {
++                        limit = usize::MAX;
++                        first_bin
++                    }
++                    None => return None,
++                };
+             }
+         }
+     }

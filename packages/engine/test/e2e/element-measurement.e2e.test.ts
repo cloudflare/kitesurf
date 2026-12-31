@@ -25,21 +25,21 @@ test("offsetWidth/Height and ResizeObserver report the real box", async ({ page 
   ).toEqual({ offset: [330, 110], client: [320, 100], hidden: [0, 0] });
 
   await page
-    .waitForFunction(() => ((globalThis as any).__ks_ro?.length ?? 0) >= 1, {
+    .waitForFunction(() => ((globalThis as any).__test_ro?.length ?? 0) >= 1, {
       timeout: 10_000,
     })
     .catch(() => {});
   await sleep(300);
-  expect(await page.evaluate(() => (globalThis as any).__ks_ro)).toEqual([[300, 80]]);
+  expect(await page.evaluate(() => (globalThis as any).__test_ro)).toEqual([[300, 80]]);
 
-  await page.evaluate(() => (globalThis as any).__ks_grow());
+  await page.evaluate(() => (globalThis as any).__test_grow());
   await page
-    .waitForFunction(() => ((globalThis as any).__ks_ro?.length ?? 0) >= 2, {
+    .waitForFunction(() => ((globalThis as any).__test_ro?.length ?? 0) >= 2, {
       timeout: 15_000,
     })
     .catch(() => {});
   await sleep(700);
-  expect(await page.evaluate(() => (globalThis as any).__ks_ro)).toEqual([
+  expect(await page.evaluate(() => (globalThis as any).__test_ro)).toEqual([
     [300, 80],
     [500, 80],
   ]);

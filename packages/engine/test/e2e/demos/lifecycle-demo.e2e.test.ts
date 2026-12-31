@@ -36,7 +36,7 @@ test("lifecycle-demo", async ({ page }) => {
   console.log("[lc] final readyState =", finalReadyState);
   expect(finalReadyState, "final readyState").toBe("complete");
 
-  const log1 = await page.evaluate(() => globalThis.__ks_lifecycle_log);
+  const log1 = await page.evaluate(() => globalThis.__test_lifecycle_log);
   console.log("[lc] navigate-1 log:");
   for (const entry of log1) console.log("  ", JSON.stringify(entry));
 
@@ -64,12 +64,12 @@ test("lifecycle-demo", async ({ page }) => {
   }
   page.off("console", consoleListener);
 
-  const leakedLog = await page.evaluate(() => typeof globalThis.__ks_lifecycle_log);
-  console.log("[lc] navigate-2 typeof __ks_lifecycle_log =", leakedLog);
+  const leakedLog = await page.evaluate(() => typeof globalThis.__test_lifecycle_log);
+  console.log("[lc] navigate-2 typeof __test_lifecycle_log =", leakedLog);
   expect(leakedLog, "previous page's globalThis leaked").toBe("undefined");
 
-  const newPageHasMarker = await page.evaluate(() => typeof globalThis.__ks_marker === "number");
-  console.log("[lc] navigate-2 new page has __ks_marker =", newPageHasMarker);
+  const newPageHasMarker = await page.evaluate(() => typeof globalThis.__test_marker === "number");
+  console.log("[lc] navigate-2 new page has __test_marker =", newPageHasMarker);
   expect(newPageHasMarker, "second page didn't run its inline scripts").toBeTruthy();
 
   const sentinels = messagesDuringNav2

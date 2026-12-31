@@ -36,3 +36,17 @@ test("boa loader sets import.meta.resolve", async ({ page }) => {
     "TypeError",
   ]);
 });
+
+test("import.meta.resolve works after its module has run", async ({ page }) => {
+  await page.goto(`${ORIGIN}/__fixtures/dynimport.html`, {
+    waitUntil: "load",
+    timeout: 30000,
+  });
+
+  const resolved = await page.evaluate(
+    `import(${JSON.stringify(CHUNK)}).then(
+      (m) => new Promise((done) => setTimeout(() => done(m.resolveLater()), 0)),
+    )`,
+  );
+  expect(resolved).toBe(`${ORIGIN}/__fixtures/later.png`);
+});

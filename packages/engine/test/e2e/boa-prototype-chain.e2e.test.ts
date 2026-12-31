@@ -55,3 +55,48 @@ test("boa sees the V8 prototype chain of bridged objects", async ({ page }) => {
     v8Null: true,
   });
 }, 60_000);
+
+const SETTER_PROBE = `
+class WindHostSetter extends HTMLElement {
+  connectedCallback() {
+    this.className = "raised toast";
+    this.customExpando = 7;
+  }
+}
+customElements.define("wind-host-setter", WindHostSetter);
+var element = document.querySelector("wind-host-setter");
+window.__setterResult = JSON.stringify({
+  className: element.className,
+  classAttribute: element.getAttribute("class"),
+  ownClassName: Object.prototype.hasOwnProperty.call(element, "className"),
+  customExpando: element.customExpando,
+  ownExpando: Object.prototype.hasOwnProperty.call(element, "customExpando")
+});
+`;
+
+test("a Wind custom element writes through inherited host setters", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><body><wind-host-setter></wind-host-setter><script>
+    var s = document.createElement("script");
+    s.textContent = ${JSON.stringify(SETTER_PROBE)};
+    document.head.appendChild(s);
+    </script></body>`,
+  );
+  await page.waitForFunction(() => !!(globalThis as { __setterResult?: unknown }).__setterResult, {
+    timeout: 20_000,
+  });
+  expect(
+    JSON.parse(
+      String(
+        await page.evaluate(() => (globalThis as { __setterResult?: unknown }).__setterResult),
+      ),
+    ),
+  ).toEqual({
+    className: "raised toast",
+    classAttribute: "raised toast",
+    ownClassName: false,
+    customExpando: 7,
+    ownExpando: true,
+  });
+}, 60_000);

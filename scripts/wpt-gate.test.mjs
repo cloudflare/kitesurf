@@ -9,17 +9,20 @@ import { annotations, applyRetries, markdownSummary, retryCandidates } from "./w
 
 const timeout = { expected: "PASS", outcome: "TIMEOUT", unexpected: true };
 const fail = { expected: "PASS", outcome: "FAIL", unexpected: true, subPass: 1, subTotal: 2 };
+const unexpectedPass = { expected: "FAIL", outcome: "PASS", unexpected: true };
 
-test("retry candidates are unexpected infrastructure outcomes and lost passes", () => {
+test("retry candidates are unexpected infrastructure outcomes and PASS/FAIL flips", () => {
   assert.deepEqual(
     retryCandidates({
       "/timeout.html": timeout,
       "/fail.html": fail,
-      "/fail-to-pass.html": { expected: "FAIL", outcome: "PASS", unexpected: true },
+      "/fail-to-pass.html": unexpectedPass,
       "/timeout-to-fail.html": { expected: "TIMEOUT", outcome: "FAIL", unexpected: true },
+      "/timeout-to-pass.html": { expected: "TIMEOUT", outcome: "PASS", unexpected: true },
+      "/expected-fail.html": { expected: "FAIL", outcome: "FAIL", unexpected: false },
       "/pass.html": { expected: "PASS", outcome: "PASS", unexpected: false },
     }),
-    { tests: ["/fail.html", "/timeout.html"] },
+    { tests: ["/fail-to-pass.html", "/fail.html", "/timeout.html"] },
   );
   assert.deepEqual(retryCandidates({ "/a.html": timeout, "/b.html": timeout }, 1), {
     tests: [],
@@ -49,6 +52,30 @@ test("a passing draw removes a fail deviation", () => {
   );
   assert.equal(result.byFile["/fail.html"].unexpected, false);
   assert.equal(result.byFile["/fail.html"].retried, "FAIL");
+});
+
+test("an unexpected pass flakes on a failing draw and stays unexpected when all draws pass", () => {
+  const flaked = applyRetries(
+    { "/fail-to-pass.html": unexpectedPass },
+    { "/fail-to-pass.html": [{ outcome: "PASS" }, { outcome: "FAIL" }] },
+  );
+  assert.equal(flaked.byFile["/fail-to-pass.html"].outcome, "FAIL");
+  assert.equal(flaked.byFile["/fail-to-pass.html"].expected, "FAIL");
+  assert.equal(flaked.byFile["/fail-to-pass.html"].unexpected, false);
+  assert.equal(flaked.byFile["/fail-to-pass.html"].retried, "PASS");
+  assert.deepEqual(flaked.notes, [
+    "/fail-to-pass.html: retry matched FAIL; treat first result as a flake",
+  ]);
+
+  const persistent = applyRetries(
+    { "/fail-to-pass.html": unexpectedPass },
+    { "/fail-to-pass.html": [{ outcome: "PASS" }, { outcome: "PASS" }] },
+  );
+  assert.equal(persistent.byFile["/fail-to-pass.html"].outcome, "PASS");
+  assert.equal(persistent.byFile["/fail-to-pass.html"].expected, "FAIL");
+  assert.equal(persistent.byFile["/fail-to-pass.html"].unexpected, true);
+  assert.equal(persistent.byFile["/fail-to-pass.html"].retried, "PASS");
+  assert.deepEqual(persistent.notes, ["/fail-to-pass.html: no draw matched FAIL"]);
 });
 
 test("without a passing draw, the best outcome remains gated", () => {
@@ -83,7 +110,10 @@ const flake = {
 test("the summary lists unexpected results and retries", () => {
   const md = markdownSummary(
     { "/a|b.html": fail, "/flake.html": flake, "/ok.html": { ...flake, retried: undefined } },
-    ["/flake.html: retry passed; treat first result as a flake", "16 retry candidates exceed it"],
+    [
+      "/flake.html: retry matched PASS; treat first result as a flake",
+      "16 retry candidates exceed it",
+    ],
   );
   assert.match(md, /^## WPT expectations gate: failed$/m);
   assert.match(md, /^3 tests: 2 as expected, 1 unexpected fail, 0 unexpected pass\.$/m);
@@ -91,7 +121,7 @@ test("the summary lists unexpected results and retries", () => {
   assert.match(md, /^\| `\/a\\\|b\.html` \| PASS \| FAIL \| 1\/2 \|$/m);
   assert.match(md, /^\| `\/flake\.html` \| TIMEOUT \| PASS, TIMEOUT \| flake \|$/m);
   assert.match(md, /^- 16 retry candidates exceed it$/m);
-  assert.doesNotMatch(md, /retry passed;/);
+  assert.doesNotMatch(md, /retry matched /);
   assert.match(markdownSummary({ "/ok.html": flake }, []), /gate: passed/);
   assert.ok(markdownSummary({ "/a\\|b.html": fail }, []).includes("| `/a\\\\\\|b.html` |"));
 });

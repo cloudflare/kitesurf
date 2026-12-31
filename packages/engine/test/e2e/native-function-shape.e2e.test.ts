@@ -4,6 +4,7 @@
 
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
+import { waitForTitle } from "./waits";
 
 test("engine functions stringify as native code under their own names", async ({ page }) => {
   await setContent(
@@ -114,4 +115,18 @@ test("WebIDL prototypes, patched globals, and ES intrinsics stringify as native 
     blobTypeGet: "function get type() { [native code] }",
     docBodyGet: "function get body() { [native code] }",
   });
+}, 60_000);
+
+test("a Blob worker built from a function's source runs", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><script>
+    function workerMain() { onmessage = (e) => postMessage(e.data * 2); }
+    const src = "(" + workerMain.toString() + ")();";
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    w.onmessage = (e) => { document.title = String(e.data); };
+    w.postMessage(21);
+  </script>`,
+  );
+  expect(await waitForTitle(page, "42", { timeout: 20_000 })).toBe("42");
 }, 60_000);

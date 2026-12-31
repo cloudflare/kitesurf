@@ -14,11 +14,14 @@ import {
   mkdirSync,
   renameSync,
 } from "node:fs";
-import { copyFileSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertNoUncapturedBuiltins, minifyBundle } from "../packages/dom-shim/scripts/minify.mjs";
+import { BRIDGE_GLUE } from "./bridge-glue.mjs";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
+import { OWN_COLLECTIONS } from "./own-collections.mjs";
+import { addRunU32BranchHints } from "./wasm-branch-hints.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -84,6 +87,8 @@ function shouldRebuild() {
     resolve(dirname(SELF), "get-wasm-bindgen.mjs"),
     resolve(ROOT, "scripts/wasm-bindgen/Cargo.toml"),
     resolve(ROOT, "scripts/wasm-bindgen/src/main.rs"),
+    resolve(dirname(SELF), "wasm-opt.mjs"),
+    resolve(dirname(SELF), "wasm-branch-hints.mjs"),
   ];
   function walkPatches(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -147,7 +152,9 @@ if (!postprocessWasm) {
 const wasmBindgen = postprocessWasm ? resolve(process.env.WASM_BINDGEN_BIN) : getWasmBindgen();
 console.log(`[build-wasm] using wasm-bindgen ${WASM_BINDGEN_VERSION} at ${wasmBindgen}`);
 
-const cargoCmd = "cargo build --release --target wasm32-unknown-unknown --lib";
+// packages/core/Cargo.toml declares both cdylib and rlib (for host tests),
+// which causes `cargo build` to silently skip `[profile.release] lto = true`.
+const cargoCmd = "cargo rustc --release --target wasm32-unknown-unknown --lib --crate-type cdylib";
 if (!postprocessWasm) {
   console.log(`[build-wasm] ${cargoCmd}`);
   execSync(cargoCmd, {
@@ -160,7 +167,7 @@ if (!postprocessWasm) {
 const cargoWasm =
   postprocessWasm ?? resolve(CORE_DIR, "target/wasm32-unknown-unknown/release/kitesurf_core.wasm");
 if (!existsSync(cargoWasm)) {
-  console.error(`[build-wasm] expected ${cargoWasm} after cargo build`);
+  console.error(`[build-wasm] expected ${cargoWasm} after cargo rustc`);
   process.exit(1);
 }
 mkdirSync(PKG_DIR, { recursive: true });
@@ -243,6 +250,11 @@ if (memprof) {
   } else {
     console.log(`[build-wasm] wasm-opt not found at ${WASM_OPT} — skipping post-pass`);
   }
+  const hinted = addRunU32BranchHints(readFileSync(WASM_OUT), { strict: true });
+  writeFileSync(WASM_OUT, hinted.wasm);
+  console.log(
+    `[build-wasm] branch-hints: run_u32 (#${hinted.funcIndex}) ${hinted.hintCount} hints (+${hinted.addedBytes} B)`,
+  );
 }
 
 if (memprof) {
@@ -337,6 +349,7 @@ console.log("[build-wasm] post-pass: terminated hook");
     const preamble =
       "// TERMINATED-HOOK-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
       "let __ksOnTerminated = null;\n" +
+      "let __ksTrapped = false;\n" +
       "export function __setOnTerminated(fn) {\n" +
       "  __ksOnTerminated = fn;\n" +
       "}\n";
@@ -356,7 +369,8 @@ console.log("[build-wasm] post-pass: terminated hook");
       );
       process.exit(1);
     } else {
-      const hook = " try { if (__ksOnTerminated) __ksOnTerminated(e); } catch (_) {}";
+      const hook =
+        " __ksTrapped = true; try { if (__ksOnTerminated) __ksOnTerminated(e); } catch (_) {}";
       const end = at + FLAG_STORE.length;
       writeFileSync(gluePath, preamble + original.slice(0, end) + hook + original.slice(end));
       console.log("[build-wasm]   hooked __wbg_handle_catch");
@@ -381,32 +395,36 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
       "// wasm memory, nor supply the view they are copied through.\n" +
       "const __ksReflectApply = Reflect.apply;\n" +
       "const __ksUint8Array = Uint8Array;\n" +
+      "const __ksUint32Array = Uint32Array;\n" +
       "const __ksUint8ArraySet = Uint8Array.prototype.set;\n";
     const VIEW = "cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);";
     const COPY = "getUint8ArrayMemory0().set(arg, ptr / 1);";
+    const U32_VIEW = "cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);";
     if (
       !original.includes(VIEW) ||
       original.indexOf(VIEW) !== original.lastIndexOf(VIEW) ||
       !original.includes(COPY) ||
-      original.indexOf(COPY) !== original.lastIndexOf(COPY)
+      original.indexOf(COPY) !== original.lastIndexOf(COPY) ||
+      !original.includes(U32_VIEW) ||
+      original.indexOf(U32_VIEW) !== original.lastIndexOf(U32_VIEW)
     ) {
       console.error(
         "[build-wasm] FATAL: expected one " +
           JSON.stringify(VIEW) +
-          " and one " +
+          ", one " +
           JSON.stringify(COPY) +
+          " and one " +
+          JSON.stringify(U32_VIEW) +
           "; wasm-bindgen's typed-array copy path changed, revisit the post-pass.",
       );
       process.exit(1);
     }
     const replaced = original
       .replace(VIEW, "cachedUint8ArrayMemory0 = new __ksUint8Array(wasm.memory.buffer);")
-      .replace(
-        COPY,
-        "__ksReflectApply(__ksUint8ArraySet, getUint8ArrayMemory0(), [arg, ptr / 1]);",
-      );
+      .replace(COPY, "__ksReflectApply(__ksUint8ArraySet, getUint8ArrayMemory0(), [arg, ptr / 1]);")
+      .replace(U32_VIEW, "cachedUint32ArrayMemory0 = new __ksUint32Array(wasm.memory.buffer);");
     writeFileSync(gluePath, preamble + replaced);
-    console.log("[build-wasm]   captured Uint8Array + set for passArray8ToWasm0");
+    console.log("[build-wasm]   captured Uint8Array + set for passArray8ToWasm0 and Uint32Array");
   }
 }
 
@@ -440,11 +458,208 @@ console.log("[build-wasm] post-pass: capture queueMicrotask for the futures exec
   }
 }
 
-console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
-copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
+// REFLECT-INTRINSICS-PASS-BEGIN
+console.log("[build-wasm] post-pass: capture Reflect intrinsics in imports");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// REFLECT-INTRINSICS-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    const start = original.indexOf("function __wbg_get_imports() {");
+    const end = original.indexOf("\nasync function __wbg_load(", start);
+    if (start < 0 || end < 0) {
+      console.error(
+        "[build-wasm] FATAL: expected __wbg_get_imports in glue; " +
+          "wasm-bindgen codegen shape may have changed, revisit the post-pass.",
+      );
+      process.exit(1);
+    }
+    const replacements = new Map([
+      ["apply", "__ksCapturedApply"],
+      ["construct", "__ksReflectConstruct"],
+      ["defineProperty", "__ksReflectDefine"],
+      ["deleteProperty", "__ksReflectDelete"],
+      ["get", "__ksReflectGet"],
+      ["getOwnPropertyDescriptor", "__ksReflectGopd"],
+      ["getPrototypeOf", "__ksReflectGetProto"],
+      ["has", "__ksReflectHas"],
+      ["isExtensible", "__ksReflectIsExtensible"],
+      ["ownKeys", "__ksReflectOwnKeys"],
+      ["preventExtensions", "__ksReflectPreventExtensions"],
+      ["set", "__ksReflectSet"],
+      ["setPrototypeOf", "__ksReflectSetProto"],
+    ]);
+    const body = original.slice(start, end);
+    const rewritten = body.replace(/\bReflect\.([A-Za-z]+)\(/g, (match, name) => {
+      const target = replacements.get(name);
+      if (!target) {
+        console.error(
+          `[build-wasm] FATAL: uncaptured ${match} in wasm-bindgen imports; ` +
+            "add its captured intrinsic before the post-pass.",
+        );
+        process.exit(1);
+      }
+      return `${target}(`;
+    });
+    if (!rewritten.includes("__ksReflectConstruct(")) {
+      console.error(
+        "[build-wasm] FATAL: expected Reflect.construct in wasm-bindgen imports; " +
+          "revisit the post-pass.",
+      );
+      process.exit(1);
+    }
+    const out = original.slice(0, start) + rewritten + original.slice(end);
+    const captures = [...replacements].map(
+      ([name, target]) => `const ${target} = Reflect.${name};\n`,
+    );
+    writeFileSync(
+      gluePath,
+      "// REFLECT-INTRINSICS-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+        "// Captured before page JS runs, so a page cannot replace what the bridge calls.\n" +
+        captures.join("") +
+        BRIDGE_GLUE +
+        out,
+    );
+    console.log("[build-wasm]   rewrote Reflect intrinsics in wasm-bindgen imports");
+  }
+}
+// REFLECT-INTRINSICS-PASS-END
+
+// V8 marks the error of its own stack overflow so that no wasm frame can catch it, and it would
+// unwind Rust without running a destructor. Each import throws a new error in its place, unless
+// wasm itself overflowed, which has already ended the page.
+console.log("[build-wasm] post-pass: let wasm catch a stack overflow in JavaScript");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// CATCHABLE-OVERFLOW-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    const preamble =
+      "// CATCHABLE-OVERFLOW-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "const __ksRangeError = RangeError;\n" +
+      "function __ksCatchable(e) {\n" +
+      "  if (__ksTrapped || !(e instanceof __ksRangeError)) return e;\n" +
+      '  const overflow = "Maximum call stack size exceeded";\n' +
+      "  return e.message === overflow ? new __ksRangeError(overflow) : e;\n" +
+      "}\n";
+    let imports = 0;
+    const replaced = original.replace(
+      /^( {8}__wbg_\w+: function\([^)]*\) \{\n)([\s\S]*?)^ {8}\},$/gm,
+      (_, head, body) => {
+        imports += 1;
+        return `${head}            try {\n${body}            } catch (e) { throw __ksCatchable(e); }\n        },`;
+      },
+    );
+    if (imports === 0) {
+      console.error("[build-wasm] FATAL: found no import in the glue; revisit the post-pass.");
+      process.exit(1);
+    }
+    writeFileSync(gluePath, preamble + replaced);
+    console.log(`[build-wasm]   wrapped ${imports} imports`);
+  }
+}
+
+// The imports call built-ins by their global names, and the page owns those: a page that replaces
+// `Array.isArray` made an import throw, which unwinds Rust without its destructors. Date stays as
+// it is, because page-script itself installs the clock of an emulated page there.
+console.log("[build-wasm] post-pass: capture the built-ins that imports call");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const START = "    const import0 = {";
+  const at = original.indexOf(START);
+  if (original.includes("// CAPTURED-BUILTINS-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else if (at < 0 || original.indexOf(START, at + 1) >= 0) {
+    console.error("[build-wasm] FATAL: expected one import object; revisit the post-pass.");
+    process.exit(1);
+  } else {
+    const NAMES =
+      "Array|ArrayBuffer|BigInt|JSON|Map|Object|Promise|Proxy|Reflect|RegExp|String|Symbol|" +
+      "Uint8Array|WeakMap|WeakRef|(?:Aggregate|Eval|Range|Reference|Syntax|Type|URI)?Error";
+    const captured = new Map();
+    const capture = (name, value) => {
+      captured.set(name, value);
+      return name;
+    };
+    const replaced = original
+      .replace(
+        new RegExp(`(?<![\\w.$])(${NAMES})\\.(\\w+)\\(`, "g"),
+        (_, owner, method) =>
+          `${capture(`__ksCaptured_${owner}_${method}`, `${owner}.${method}.bind(${owner})`)}(`,
+      )
+      .replace(
+        new RegExp(`(new |instanceof |= )(${NAMES})(?![\\w.])`, "g"),
+        (_, before, owner) => before + capture(`__ksCaptured_${owner}`, owner),
+      )
+      .replace(
+        /(?<![\w.$])arg0\.push\(/g,
+        () =>
+          `${capture("__ksCaptured_push", "Function.prototype.call.bind(Array.prototype.push)")}(arg0, `,
+      );
+    if (!captured.has("__ksCaptured_Array_isArray")) {
+      console.error("[build-wasm] FATAL: found no Array.isArray import; revisit the post-pass.");
+      process.exit(1);
+    }
+    const preamble =
+      "// CAPTURED-BUILTINS-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      [...captured].map(([name, value]) => `const ${name} = ${value};\n`).join("");
+    writeFileSync(gluePath, preamble + replaced);
+    console.log(`[build-wasm]   captured ${captured.size} built-ins`);
+  }
+}
+
+// Capture TextDecoder/TextEncoder originals; page JS shares their prototypes.
+console.log("[build-wasm] post-pass: lock TextDecoder and TextEncoder instances");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// TEXT-CODEC-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else if (!/new TextDecoder\(/.test(original) || !/new TextEncoder\(/.test(original)) {
+    console.error("[build-wasm] FATAL: no TextDecoder/TextEncoder creation in glue");
+    process.exit(1);
+  } else {
+    const replaced = original
+      .replace(/new TextDecoder\(/g, "__ksNewDecoder(")
+      .replace(/new TextEncoder\(/g, "__ksNewEncoder(");
+    const preamble =
+      "// TEXT-CODEC-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "const __ksCodecApply = Reflect.apply, __ksCodecDefine = Object.defineProperty;\n" +
+      "const __ksDecoder = TextDecoder, __ksDecoderDecode = TextDecoder.prototype.decode;\n" +
+      "const __ksEncoder = TextEncoder, __ksEncoderEncode = TextEncoder.prototype.encode;\n" +
+      "const __ksEncoderEncodeInto = TextEncoder.prototype.encodeInto;\n" +
+      "function __ksLock(target, name, method) {\n" +
+      "  __ksCodecDefine(target, name, {\n" +
+      "    value: (...args) => __ksCodecApply(method, target, args),\n" +
+      "  });\n" +
+      "}\n" +
+      "function __ksNewDecoder(...args) {\n" +
+      "  const decoder = new __ksDecoder(...args);\n" +
+      '  __ksLock(decoder, "decode", __ksDecoderDecode);\n' +
+      "  return decoder;\n" +
+      "}\n" +
+      "function __ksNewEncoder() {\n" +
+      "  const encoder = new __ksEncoder();\n" +
+      '  __ksLock(encoder, "encode", __ksEncoderEncode);\n' +
+      '  if (__ksEncoderEncodeInto) __ksLock(encoder, "encodeInto", __ksEncoderEncodeInto);\n' +
+      "  return encoder;\n" +
+      "}\n";
+    writeFileSync(gluePath, preamble + replaced);
+  }
+}
+
+console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
+const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
+// The page isolate loads this copy beside the page's own scripts.
+const glueOut = OWN_COLLECTIONS + minifyBundle(glue);
+assertNoUncapturedBuiltins(glueOut, "kitesurf_core.glue.js");
+writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), glueOut);
 
 console.log("[build-wasm] emit kitesurf_core.glue.d.ts");
-const glueDts = `// Companion declaration for kitesurf_core.glue.js (verbatim copy of
+const glueDts = `// Companion declaration for kitesurf_core.glue.js (minified copy of
 // the wasm-bindgen JS glue). The Wrangler "Text" rule on **/*.glue.js
 // makes the import yield the file's contents as a string, which we
 // embed in the eval sandbox's module bundle.

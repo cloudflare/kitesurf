@@ -5,6 +5,7 @@
 // Implements DOM collections, scoped query results, and the CSSOM wrappers used by the shim.
 
 import type * as Idl from "./idl/types.generated.js";
+import { markPageProxy } from "./page-proxy-hooks.js";
 import {
   CSSStyleDeclarationCls,
   makeStyleDeclaration,
@@ -47,6 +48,7 @@ import {
 import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
 import {
+  asciiLowercase,
   cssPropCamelToKebab,
   cssPropToCamel,
   styleDeclKey,
@@ -372,6 +374,7 @@ function makeNodeList(
       return prop in t;
     },
   });
+  markPageProxy(proxy);
   nodeListGetters.set(target, memoGetList);
   nodeListGetters.set(proxy, memoGetList);
   return proxy;
@@ -1050,7 +1053,7 @@ function makeHtmlCollectionFromState(
     cachedNamesSeq: -1,
   };
   htmlCollectionStates.set(target, state);
-  const proxy = new Proxy(target, htmlCollectionHandler);
+  const proxy = markPageProxy(new Proxy(target, htmlCollectionHandler));
   state.proxy = proxy;
   htmlCollectionStates.set(proxy, state);
   return proxy;
@@ -4295,6 +4298,7 @@ function makeAdoptedStyleSheets(root?: ShadowRootImpl): AdoptedStyleSheets {
       },
     } satisfies ProxyHandler<Idl.CSSStyleSheet[]>),
   );
+  markPageProxy(proxy);
   return {
     sheets: proxy,
     hasSheets: () => arr.length > 0,
@@ -4383,6 +4387,7 @@ function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
       return Reflect.getOwnPropertyDescriptor(t, prop);
     },
   });
+  markPageProxy(proxy);
   // SAFETY: item is installed on the proxied Array. Verified by cssom-rule-interfaces.e2e.test.ts.
   return proxy as ItemList<CSSStyleSheetCtor>;
 }
@@ -4503,7 +4508,7 @@ function makeDOMTokenList(
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
   const target: DOMTokenListCls = Object.create(DOMTokenListCls.prototype);
-  const proxy = new Proxy(target, tokenListHandler);
+  const proxy = markPageProxy(new Proxy(target, tokenListHandler));
   // Both are registered: a prototype method runs on the proxy, and the
   // set trap runs the value setter on the target.
   const state: TokenListState = { el, attr, supported };
@@ -4713,6 +4718,7 @@ function makeNamedNodeMap(
       return Reflect.getOwnPropertyDescriptor(t, prop);
     },
   });
+  markPageProxy(proxy);
   // Prototype methods run with the proxy as `this`; internal code may
   // hold the target.
   namedNodeMapStates.set(target, state);
@@ -4721,7 +4727,7 @@ function makeNamedNodeMap(
 }
 
 function filterByQualifiedName(candidates: Element[], qname: string): Element[] {
-  const asciiLower = qname.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const asciiLower = asciiLowercase(qname);
   const out: Element[] = [];
   for (const el of candidates) {
     const ns = el.namespaceURI || HTML_NS;
@@ -4737,17 +4743,17 @@ function filterByQualifiedName(candidates: Element[], qname: string): Element[] 
 }
 
 function scopedQuerySelector(rootId: number, selector: unknown): Element | null {
-  const all = scopedQuerySelectorAll(rootId, selector);
-  return all.length > 0 ? all[0] : null;
+  return scopedQueryElements(rootId, selector)[0] ?? null;
 }
 
 const pseudoElementRegex =
   /(?<!:)::(?:first-line|first-letter|before|after|placeholder|selection|backdrop|marker|file-selector-button|cue|cue-region|target-text|spelling-error|grammar-error|highlight|part|slotted|view-transition|view-transition-group|view-transition-image-pair|view-transition-old|view-transition-new)(?![a-zA-Z0-9_-])|(?<!:):(?:first-line|first-letter|before|after)(?![a-zA-Z0-9_-])(?!\s*\()/;
 export function selectorHasPseudoElement(selector: string): boolean {
+  if (selector.indexOf(":") < 0) return false;
   return pseudoElementRegex.test(selector);
 }
 
-function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
+function scopedQueryElements(rootId: number, selectorArg: unknown): Element[] {
   let selector: string;
   if (typeof selectorArg === "string") {
     selector = selectorArg;
@@ -4775,15 +4781,14 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
         "SyntaxError",
       );
     }
-    return makeStaticNodeList([]);
+    return [];
   }
-  let ids: number[];
+  let ids: ArrayLike<number>;
   try {
-    ids = Array.from<number>(
+    ids =
       rootId === DOCUMENT_ID
         ? dom.querySelectorAll(selector)
-        : dom.querySelectorAllInSubtree(rootId, selector),
-    );
+        : dom.querySelectorAllInSubtree(rootId, selector);
   } catch (err) {
     throw new DOMException(
       "Failed to execute 'querySelectorAll': '" +
@@ -4794,11 +4799,15 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
     );
   }
   const matches: Element[] = [];
-  for (const id of ids) {
-    const el = elementFor(id);
+  for (let i = 0; i < ids.length; i++) {
+    const el = elementFor(ids[i]);
     if (el) matches.push(el);
   }
-  return makeStaticNodeList(matches);
+  return matches;
+}
+
+function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
+  return makeStaticNodeListFromArray(scopedQueryElements(rootId, selectorArg));
 }
 
 const nodeListLenSym = Symbol.for("kitesurf.nodeListLength");
@@ -4811,20 +4820,23 @@ Object.defineProperty(NodeListCls.prototype, "length", {
   },
 });
 
-/** Creates a NodeList snapshot whose contents do not track later DOM changes. */
-function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCls<T> {
+function makeStaticNodeListFromArray<T extends NodeBase>(snapshot: T[]): NodeListCls<T> {
   // SAFETY: every numeric index and the length slot are installed before return.
   type WritableNodeList = {
     -readonly [K in keyof NodeListCls<T>]: NodeListCls<T>[K];
   } & { [nodeListLenSym]: number };
   const writable = Object.create(NodeListCls.prototype) as WritableNodeList;
-  const snapshot = Array.from(items);
   const n = snapshot.length;
   for (let i = 0; i < n; i++) writable[i] = snapshot[i];
   writable[nodeListLenSym] = n;
   // item() reads the list through this getter, so give the static list one.
   nodeListGetters.set(writable, () => snapshot);
   return writable;
+}
+
+/** Creates a NodeList snapshot whose contents do not track later DOM changes. */
+function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCls<T> {
+  return makeStaticNodeListFromArray(Array.from(items));
 }
 
 export {
@@ -4854,6 +4866,7 @@ export {
   makeStyleSheetList,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
   makeStaticNodeList,
   filterByQualifiedName,
 };
