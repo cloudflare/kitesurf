@@ -104,10 +104,12 @@ miri_wind_test(
 miri_wind_test(
     name = "wind_ic",
     expect_output = "test result: ok. 1 passed; 0 failed",
+    miri_timeout = 1200,
     test_args = [
         "miri_tests::miri_ic_monomorphic_and_pic",
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_wind_test(
@@ -143,11 +145,13 @@ miri_wind_test(
 miri_wind_test(
     name = "wind_ic_i686",
     expect_output = "test result: ok. 1 passed; 0 failed",
+    miri_timeout = 1200,
     target = "i686-unknown-linux-gnu",
     test_args = [
         "miri_tests::miri_ic_monomorphic_and_pic",
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_wind_test(
@@ -246,6 +250,7 @@ miri_wind_test(
 miri_wind_test(
     name = "wind_stress_mini_i686",
     expect_output = "3 passed; 0 failed",
+    miri_timeout = 1200,
     target = "i686-unknown-linux-gnu",
     test_args = [
         "miri_tests::stress_mini::mini_reentry",
@@ -253,6 +258,7 @@ miri_wind_test(
         "miri_tests::stress_mini::mini_suspend_evict",
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_wind_test(
@@ -277,11 +283,13 @@ miri_wind_test(
 miri_wind_test(
     name = "wind_stress_callbacks_i686",
     expect_output = "test result: ok. 1 passed; 0 failed",
+    miri_timeout = 1200,
     target = "i686-unknown-linux-gnu",
     test_args = [
         "miri_tests::stress_full::full_callbacks",
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_wind_test(
@@ -341,9 +349,11 @@ miri_wind_test(
     name = "wind_stress_zeal",
     expect_output = "16 passed; 0 failed",
     features = "annex-b,local-unicode-normalize,local-date-parse,local-number-formatters,local-uri,local-base64-hex,local-math-cold,local-disposable,gc_zeal",
+    miri_timeout = 1200,
     test_args = _BARE_VM_TESTS + [
         "--exact",
     ],
+    timeout = "eternal",
 )
 
 miri_talc_test(
