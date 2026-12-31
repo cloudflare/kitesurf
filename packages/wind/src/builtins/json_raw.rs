@@ -174,6 +174,8 @@ impl Raw<'_> {
 
     fn write_sparse_array(&mut self, kind: &ElementsKind, depth: usize) -> Result<(), FastError> {
         let length = kind.len();
+        crate::builtins::array::sparse::check_json_array_length_heap(self.heap, u64::from(length))
+            .map_err(FastError::Error)?;
         self.out.push_ascii_byte(b'[');
         for index in 0..length {
             self.out.check()?;

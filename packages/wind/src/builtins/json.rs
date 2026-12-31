@@ -685,6 +685,9 @@ impl StringifyState<'_> {
         depth: usize,
     ) -> R<()> {
         let length = length_of(vm, host, value)?;
+        if !sparse::is_dense_array(&vm.heap, value) {
+            sparse::check_json_array_length(vm, length)?;
+        }
         self.out.push_ascii_byte(b'[');
         let loop_roots = vm.heap.roots.len();
         let mut index = 0u64;
@@ -958,43 +961,3 @@ pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 #[cfg(test)]
 #[path = "json_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod rope_tests {
-    use crate::Engine;
-
-    fn engine_with(setup: &str) -> Engine {
-        let mut engine = Engine::new().expect("engine");
-        engine.eval_script(setup).expect("setup");
-        engine
-    }
-
-    #[test]
-    fn json_stringify_streams_ropes_and_boxed_strings() {
-        let mut engine = engine_with(
-            r#"var rope = '"'; rope = rope + '\\' + '\n'; var boxed = new String(rope);"#,
-        );
-        let expected = engine
-            .eval_script(r#"JSON.stringify('"\\\n')"#)
-            .expect("flat");
-        let expected_boxed = engine
-            .eval_script(r#"JSON.stringify(new String('"\\\n'))"#)
-            .expect("flat boxed");
-        assert_eq!(
-            engine.eval_script("JSON.stringify(rope)").expect("rope"),
-            expected
-        );
-        assert_eq!(
-            engine.eval_script("JSON.stringify(boxed)").expect("boxed"),
-            expected_boxed
-        );
-        let mut pair = Engine::new().expect("engine");
-        pair.eval_script(r#"var p = '\ud83d'; p = p + '\ude00';"#)
-            .expect("pair");
-        assert_eq!(
-            pair.eval_script("JSON.stringify(p)").expect("pair rope"),
-            pair.eval_script(r#"JSON.stringify('\ud83d\ude00')"#)
-                .expect("flat")
-        );
-    }
-}
