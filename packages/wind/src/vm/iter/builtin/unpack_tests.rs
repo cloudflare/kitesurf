@@ -3,14 +3,23 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::atom::AtomTable;
+use crate::builtins::typed_array::view::{
+    alloc_external_buffer, alloc_external_typed_array, typed_array_proto_for_kind,
+};
+use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::compiler::bytecode::{ChunkArena, ExtOp, ITER_STEP_SKIP_DONE, Opcode, decode_a, decode_op};
 use crate::compiler::{compile_script, instruction_words};
 use crate::heap::Heap;
+use crate::host::{HostHandle, HostHooks};
 use crate::parser::{EvalRules, parse_direct_eval, parse_script};
-use crate::value::ChunkId;
+use crate::realm::Realm;
+use crate::value::{ChunkId, Value};
+use crate::vm::Vm;
 use crate::vm::eval_scope::EvalScope;
 
 #[test]
@@ -427,4 +436,212 @@ fn unpack_array_builtin_covers_collections_iterators_subclasses_and_deep_recursi
         crate::eval_fresh(&source).expect("unpack builtin"),
         expected
     );
+}
+
+struct ExternalTestHost {
+    buffers: Vec<(u32, Vec<u8>, bool)>,
+}
+
+impl HostHooks<Vm> for ExternalTestHost {
+    fn host_buffer_len(&mut self, _vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
+        self.buffers
+            .iter()
+            .find(|(raw, _, _)| *raw == h.raw())
+            .map(|(_, bytes, detached)| (bytes.len() as u32, *detached))
+    }
+
+    fn host_view_len(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        _is_data_view: bool,
+    ) -> Option<(u32, u32)> {
+        let buffer = match h.raw() {
+            101 => 1,
+            105 => 5,
+            _ => return None,
+        };
+        self.buffers
+            .iter()
+            .find(|(raw, _, _)| *raw == buffer)
+            .and_then(|(_, bytes, detached)| (!*detached).then_some((bytes.len() as u32, 0)))
+    }
+
+    fn host_buffer_read(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        offset: u32,
+        out: &mut [u8],
+    ) -> bool {
+        let Some((_, bytes, detached)) = self.buffers.iter().find(|(raw, _, _)| *raw == h.raw())
+        else {
+            return false;
+        };
+        if *detached {
+            return false;
+        }
+        let start = offset as usize;
+        let Some(slice) = bytes.get(start..start + out.len()) else {
+            return false;
+        };
+        out.copy_from_slice(slice);
+        true
+    }
+}
+
+fn eval_text(realm: &mut Realm, host: &mut ExternalTestHost, src: &str) -> String {
+    let value = realm
+        .eval_value(src, host)
+        .unwrap_or_else(|error| panic!("{src}: {error}"));
+    let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, host, value)
+        .unwrap_or_else(|error| panic!("{src}: {error}"));
+    let Some(id) = text.as_string() else {
+        return String::new();
+    };
+    realm.vm.heap.strings.to_rust_string_lossy(id)
+}
+
+#[test]
+fn unpack_and_spread_read_external_typed_arrays_through_host() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = ExternalTestHost {
+        buffers: vec![
+            (1, vec![97, 98, 99, 100], false),
+            (
+                2,
+                vec![99, 0, 0, 0, 1, 0, 0, 0, 254, 255, 255, 255, 4, 0, 0, 0],
+                false,
+            ),
+            (
+                3,
+                vec![0, 0, 0, 0, 0, 0, 248, 63, 0, 0, 0, 0, 0, 0, 208, 191],
+                false,
+            ),
+            (
+                4,
+                vec![
+                    1, 0, 0, 0, 0, 0, 0, 0, 254, 255, 255, 255, 255, 255, 255, 255,
+                ],
+                false,
+            ),
+            (5, vec![], false),
+        ],
+    };
+    let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
+    let u8_proto = typed_array_proto_for_kind(&mut realm.vm, &mut host, TypedArrayKind::Uint8);
+    let buf1 = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(1),
+        4,
+        4,
+        false,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    realm.vm.heap.roots.push(Value::from_object(buf1));
+    let view1 = alloc_external_typed_array(
+        &mut realm.vm,
+        buf1,
+        TypedArrayKind::Uint8.code(),
+        0,
+        4,
+        u8_proto,
+        HostHandle::new(101),
+        false,
+    );
+    realm.vm.heap.roots.push(Value::from_object(view1));
+    let buf2 = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(2),
+        16,
+        16,
+        false,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    realm.vm.heap.roots.push(Value::from_object(buf2));
+    let buf3 = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(3),
+        16,
+        16,
+        false,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    realm.vm.heap.roots.push(Value::from_object(buf3));
+    let buf4 = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(4),
+        16,
+        16,
+        false,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    realm.vm.heap.roots.push(Value::from_object(buf4));
+    let buf5 = alloc_external_buffer(
+        &mut realm.vm,
+        HostHandle::new(5),
+        0,
+        0,
+        false,
+        false,
+        false,
+        Some(ab_proto),
+    );
+    realm.vm.heap.roots.push(Value::from_object(buf5));
+    let view5 = alloc_external_typed_array(
+        &mut realm.vm,
+        buf5,
+        TypedArrayKind::Uint8.code(),
+        0,
+        0,
+        u8_proto,
+        HostHandle::new(105),
+        false,
+    );
+    realm.vm.heap.roots.push(Value::from_object(view5));
+    let bind = |realm: &mut Realm, name: &str, value: Value| {
+        let atom = realm.vm.intern(name);
+        realm.vm.declare_global(atom, value, true);
+    };
+    bind(&mut realm, "extU8", Value::from_object(view1));
+    bind(&mut realm, "extI32Buf", Value::from_object(buf2));
+    bind(&mut realm, "extF64Buf", Value::from_object(buf3));
+    bind(&mut realm, "extBigBuf", Value::from_object(buf4));
+    bind(&mut realm, "emptyExt", Value::from_object(view5));
+    let src = "(() => {
+      const [a, b, c] = extU8;
+      const [d, e, f] = new Int32Array(extI32Buf, 4, 2);
+      const [g, h] = new Float64Array(extF64Buf);
+      const [i, j] = new BigInt64Array(extBigBuf);
+      return `${a},${b},${c}|${d},${e},${f}|${g},${h}|${i},${j}`;
+    })()";
+    assert_eq!(
+        eval_text(&mut realm, &mut host, src),
+        "97,98,99|1,-2,undefined|1.5,-0.25|1,-2"
+    );
+    assert_eq!(
+        eval_text(
+            &mut realm,
+            &mut host,
+            "eval(\"(() => { const [x] = extU8; return String(x); })()\")"
+        ),
+        "97"
+    );
+    host.buffers[0].2 = true;
+    host.buffers[4].2 = true;
+    let src = "(() => {
+      const out = [];
+      try { const [a] = extU8; out.push(\"ok\"); } catch (e) { out.push(e.name); }
+      try { out.push([...emptyExt].length); } catch (e) { out.push(e.name); }
+      return out.join(\"|\");
+    })()";
+    assert_eq!(eval_text(&mut realm, &mut host, src), "TypeError|TypeError");
 }

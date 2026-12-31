@@ -37,7 +37,7 @@ pub(in crate::vm) fn unpack_array_builtin(
     match header.kind {
         ObjectKind::Set => Ok(unpack_set(vm, id, header, dst, count)),
         ObjectKind::Map => unpack_map(vm, source, id, header, dst, count),
-        ObjectKind::TypedArray => unpack_typed_array(vm, source, header, dst, count),
+        ObjectKind::TypedArray => unpack_typed_array(vm, source, id, header, dst, count),
         ObjectKind::Array => unpack_array(vm, host, source, id, dst, count, payload),
         ObjectKind::Ordinary => unpack_ordinary(vm, source, id, header, dst, count),
         _ => Ok(false),
@@ -153,6 +153,7 @@ fn unpack_map(
 fn unpack_typed_array(
     vm: &mut Vm,
     source: Value,
+    id: ObjectId,
     header: ObjHeader,
     dst: usize,
     count: usize,
@@ -175,6 +176,11 @@ fn unpack_typed_array(
             vm.regs[dst + i] = value;
         }
         return Ok(true);
+    }
+    // External views live on the host and always have `fast == 0`; leave this
+    // host-less fast path so `unpack_array_op` uses the real-host iterator path.
+    if crate::builtins::typed_array::view::is_external_view(vm, id) {
+        return Ok(false);
     }
     with_roots(vm, |vm| {
         vm.root_temp(source);
