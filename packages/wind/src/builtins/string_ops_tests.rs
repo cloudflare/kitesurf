@@ -857,3 +857,115 @@ fn find_bytes_short_matches_scalar_across_lengths() {
         );
     }
 }
+
+#[test]
+fn is_caseless_bmp_matches_unicode_tables_exhaustively() {
+    for u in 0u16..=u16::MAX {
+        if !is_caseless_bmp(u) {
+            continue;
+        }
+        let ch = char::from_u32(u32::from(u)).expect("caseless BMP must be a valid scalar");
+        assert_ne!(ch, 'Σ', "U+{u:04X} must not be Greek capital sigma");
+        assert!(
+            ch.to_lowercase().eq([ch]),
+            "U+{u:04X} ({ch:?}) changes under to_lowercase"
+        );
+        assert!(
+            ch.to_uppercase().eq([ch]),
+            "U+{u:04X} ({ch:?}) changes under to_uppercase"
+        );
+    }
+}
+
+#[test]
+fn non_ascii_case_shortcut_covers_latin1_utf16_boundaries_and_fuel() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = r#"
+        const s = "Cr\u00e8me br\u00fbl\u00e9e \u00e0 la carte \u2014 d\u00e9j\u00e0 vu";
+        const lo = "cr\u00e8me br\u00fbl\u00e9e \u00e0 la carte \u2014 d\u00e9j\u00e0 vu";
+        const hi = "CR\u00c8ME BR\u00dbL\u00c9E \u00c0 LA CARTE \u2014 D\u00c9J\u00c0 VU";
+        let ok = s.toLowerCase() === lo && s.toUpperCase() === hi
+            && lo.toLowerCase() === lo && hi.toUpperCase() === hi;
+        const latBase = "\u00c0\u00d7\u00de\u00e0\u00f7\u00feAb";
+        for (const n of [1, 12, 13, 33, 64, 65, 128, 255, 256, 257]) {
+            let x = "";
+            while (x.length < n) x += latBase;
+            x = x.slice(0, n);
+            const xl = x.toLowerCase();
+            const xu = x.toUpperCase();
+            ok = ok && xl === Reflect.apply(String.prototype.toLowerCase, x, [])
+                && xu === Reflect.apply(String.prototype.toUpperCase, x, [])
+                && xl.toLowerCase() === xl && xu.toUpperCase() === xu;
+        }
+        ok = ok && "\u00b5".toUpperCase() === "\u039c"
+            && "\u00df".toUpperCase() === "SS"
+            && "\u00ff".toUpperCase() === "\u0178"
+            && "a\u00df\u2014".toUpperCase() === "ASS\u2014";
+        const u16Base = "Cr\u00e8\u2014\u20ac\u6f22\ud55c\u00c0";
+        for (const n of [1, 33, 64, 65, 128, 129]) {
+            let x = "";
+            while (x.length < n) x += u16Base;
+            x = x.slice(0, n);
+            const xl = x.toLowerCase();
+            const xu = x.toUpperCase();
+            ok = ok && xl === Reflect.apply(String.prototype.toLowerCase, x, [])
+                && xu === Reflect.apply(String.prototype.toUpperCase, x, [])
+                && xl.toLowerCase() === xl && xu.toUpperCase() === xu;
+        }
+        ok = ok && "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3".toLowerCase()
+                === "\u03bf\u03b4\u03c5\u03c3\u03c3\u03b5\u03c5\u03c2"
+            && "\u03a3".toLowerCase() === "\u03c3"
+            && "\u212a".toLowerCase() === "k"
+            && "\u2126".toLowerCase() === "\u03c9"
+            && "A\uD83D\uDE00B".toLowerCase() === "a\uD83D\uDE00b"
+            && "A\uD800B".toLowerCase() === "a\uD800b";
+        ok;
+    "#;
+    assert_eq!(engine.eval_script(script).expect("cases"), "true");
+
+    let warm = r#"function spinNonAscii(n) {
+        let t = 0;
+        const s = "Cr\u00e8me br\u00fbl\u00e9e \u00e0 la carte \u2014 d\u00e9j\u00e0 vu";
+        for (let i = 0; i < n; i++) {
+            t += s.toLowerCase().length + s.toUpperCase().length;
+        }
+        return t;
+    } spinNonAscii(3);"#;
+    engine.eval_script(warm).expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spinNonAscii(10)").expect("spin"), "660");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+
+    let mut fuel_engine = crate::Engine::new().expect("fuel engine");
+    fuel_engine.realm_mut().vm.reset_fuel(50);
+    let err = fuel_engine
+        .eval_script(
+            r#"
+            let n = 0;
+            const s = "Cr\u00e8me br\u00fbl\u00e9e \u00e0 la carte \u2014 d\u00e9j\u00e0 vu";
+            for (let i = 0; i < 1000; i++) n += s.toLowerCase().length;
+            n;
+            "#,
+        )
+        .expect_err("fuel");
+    assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    fuel_engine.realm_mut().vm.reset_fuel(u64::MAX);
+
+    let mut limited = crate::Engine::new().expect("limited");
+    limited.realm_mut().vm.heap.strings.set_max_string_units(12);
+    let agree = limited
+        .eval_script(
+            r#"
+            const l = "\u00c0b\u00e0\u00d7\u00fe";
+            const w = "Cr\u00e8\u2014\u6f22";
+            l.toLowerCase() === Reflect.apply(String.prototype.toLowerCase, l, [])
+                && l.toUpperCase() === Reflect.apply(String.prototype.toUpperCase, l, [])
+                && w.toLowerCase() === Reflect.apply(String.prototype.toLowerCase, w, [])
+                && w.toUpperCase() === Reflect.apply(String.prototype.toUpperCase, w, [])
+            "#,
+        )
+        .expect("agree");
+    assert_eq!(agree, "true");
+}

@@ -139,3 +139,95 @@ fn object_and_string_shortcuts_avoid_builtin_calls() {
     assert_eq!(out, "480");
     assert_eq!(total(Event::BuiltinCall) - before, 0);
 }
+
+#[test]
+fn repeat_rope_pad_start_and_string_call_hot_shortcuts() {
+    let source = r#"(() => {
+        const counts = [0, 1, 2, 3, 5, 7, 8, 15, 16, 17, 32, 33, 64, 65, 100];
+        for (const base of ["ab", "a", "\u00e9", "a\u2014"]) {
+            for (const n of counts) {
+                let want = "";
+                for (let k = 0; k < n; k++) want += base;
+                const got = base.repeat(n);
+                if (got.length !== want.length || got !== want) {
+                    return "rep:" + base + ":" + n;
+                }
+                if (want.length > 0) {
+                    const mid = want.length >> 1;
+                    if (got.charAt(mid) !== want.charAt(mid)) return "charAt:" + n;
+                    if (got.slice(1, want.length - 1) !== want.slice(1, want.length - 1)) {
+                        return "slice:" + n;
+                    }
+                    if (got.indexOf(base) !== 0) return "indexOf:" + n;
+                }
+                if (JSON.stringify(got) !== JSON.stringify(want)) return "json:" + n;
+            }
+        }
+        if ("ab".repeat() !== "") return "rep-0arg";
+        if ("ab".repeat(16, 99) !== "ab".repeat(16)) return "rep-extra";
+        let negErr = "";
+        try { "ab".repeat(-1); } catch (e) { negErr = e.name; }
+        if (negErr !== "RangeError") return "rep-neg:" + negErr;
+
+        for (let i = 0; i < 64; i++) {
+            const s = String(i & 63);
+            const got = s.padStart(4, "0");
+            const want = (i < 10 ? "000" : "00") + s;
+            if (got !== want) return "pad:" + i + ":" + got;
+        }
+        if ("".padStart(1, "x") !== "x") return "pad-1";
+        if ("a".padStart(1, "x") !== "a") return "pad-same";
+        if ("a".padStart(4) !== "   a") return "pad-space";
+        if ("a".padStart(4, "") !== "a") return "pad-empty-fill";
+        if ("a".padStart(20, "xy") !== "xyxyxyxyxyxyxyxyxyxa") return "pad-20";
+
+        const strChecks = [
+            [String(), ""],
+            [String("ok"), "ok"],
+            [String(0), "0"], [String(1), "1"], [String(2), "2"],
+            [String(3), "3"], [String(4), "4"], [String(5), "5"],
+            [String(6), "6"], [String(7), "7"], [String(8), "8"],
+            [String(9), "9"],
+            [String(42), "42"], [String(-7), "-7"], [String(1.5), "1.5"],
+            [String(null), "null"], [String(undefined), "undefined"],
+            [String(true), "true"], [String(false), "false"],
+            [String(Symbol("s")), "Symbol(s)"], [String(12n), "12"],
+            [String({ toString() { return "hi"; } }), "hi"],
+        ];
+        for (const [got, want] of strChecks) {
+            if (got !== want) return "str:" + got + "!=" + want;
+        }
+        return "ok";
+    })()"#;
+    assert_eq!(eval(source), "ok");
+
+    for snippet in [
+        r#"let n = 0; for (let i = 0; i < 1000; i++) n += "ab".repeat(16).length; n"#,
+        r#"let n = 0; for (let i = 0; i < 1000; i++) n += "a".padStart(20, "xy").length; n"#,
+    ] {
+        let mut fuel_engine = Engine::new().expect("fuel engine");
+        fuel_engine.realm_mut().vm.reset_fuel(50);
+        let err = fuel_engine.eval_script(snippet).expect_err("fuel");
+        assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"function spinHot(n) {
+                let t = 0;
+                for (let i = 0; i < n; i++) {
+                    t += "ab".repeat(16).length;
+                    t += String(i & 63).padStart(4, "0").length;
+                    t += String(5).length + String("ok").length;
+                }
+                return t;
+            } spinHot(3);"#,
+        )
+        .expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spinHot(10)").expect("spin"), "390");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+}

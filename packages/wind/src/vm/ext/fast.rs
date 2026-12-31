@@ -533,15 +533,17 @@ fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool
         let callee = reg_at(vm, base + usize::from(dst));
         let recv = reg_at(vm, base + usize::from(dst) + 1);
         let repl = reg_at(vm, base + usize::from(dst) + 3);
-        let (Some(input), Some(template)) = (recv.as_string(), repl.as_string()) else {
+        let Some(input) = recv.as_string() else {
             return false;
         };
         if !crate::vm::call::is_string_replace(vm, callee) {
             return false;
         }
-        let result = crate::builtins::regexp::replace_literal_direct(
-            vm, source, flags_bits, input, template,
-        );
+        let result = if let Some(template) = repl.as_string() {
+            crate::builtins::regexp::replace_literal_direct(vm, source, flags_bits, input, template)
+        } else {
+            crate::builtins::regexp::replace_fn_miss_direct(vm, source, flags_bits, input, repl)
+        };
         if result.is_empty() {
             return false;
         }

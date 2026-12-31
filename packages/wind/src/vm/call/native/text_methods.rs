@@ -16,6 +16,52 @@ use crate::vm::Vm;
 use super::parse::flat_latin1;
 use super::Shortcut;
 
+const REPEAT_ROPE_MAX: u64 = 32;
+
+/// Reads `this` and `count` from the call window so `run_hot` skips `run_rest` for `repeat`.
+/// Missing register slots return `Value::EMPTY` for the regular call path to handle.
+#[inline(never)]
+pub(super) fn repeat_window(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some(&this) = vm.regs.get(window + 1) else {
+        return Value::EMPTY;
+    };
+    let first = if argc >= 1 {
+        let Some(&val) = vm.regs.get(window + 2) else {
+            return Value::EMPTY;
+        };
+        val
+    } else {
+        Value::UNDEFINED
+    };
+    repeat(vm, argc, this, first)
+}
+
+/// Reads `this`, `target`, and `fill` so `run_hot` skips `run_rest` for `padStart`.
+/// Missing register slots return `Value::EMPTY` for the regular call path to handle.
+#[inline(never)]
+pub(super) fn pad_start_window(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    let Some(&this) = vm.regs.get(window + 1) else {
+        return Value::EMPTY;
+    };
+    let first = if argc >= 1 {
+        let Some(&val) = vm.regs.get(window + 2) else {
+            return Value::EMPTY;
+        };
+        val
+    } else {
+        Value::UNDEFINED
+    };
+    let second = if argc >= 2 {
+        let Some(&val) = vm.regs.get(window + 3) else {
+            return Value::EMPTY;
+        };
+        val
+    } else {
+        Value::UNDEFINED
+    };
+    pad_start(vm, argc, this, first, second)
+}
+
 #[inline(never)]
 pub(super) fn run(
     vm: &mut Vm,
@@ -135,10 +181,70 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
         return Value::EMPTY;
     }
     if count == 1 {
-        if vm.fuel != u64::MAX && vm.charge_work(total).is_err() {
+        if total <= u64::from(u32::MAX) {
+            if !vm.try_charge_work(total as u32) {
+                return Value::EMPTY;
+            }
+        } else if vm.charge_work(total).is_err() {
             return Value::EMPTY;
         }
         return this;
+    }
+    if total <= SHORT_ASCII as u64 {
+        let total = total as usize;
+        let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
+            return Value::EMPTY;
+        };
+        let mut buf = [0u8; SHORT_ASCII];
+        fill_repeated(&mut buf[..total], bytes);
+        let is_ascii = vm.heap.strings.is_ascii(id);
+        if !vm.try_charge_work(total as u32) {
+            return Value::EMPTY;
+        }
+        let result = if is_ascii {
+            vm.heap.strings.alloc_short_inline(buf, total as u8)
+        } else {
+            vm.heap.strings.intern_latin1(&buf[..total])
+        };
+        return Value::from_string(result);
+    }
+    if total <= REPEAT_ROPE_MAX {
+        if !vm.try_charge_work(total as u32) {
+            return Value::EMPTY;
+        }
+        let is_ascii = vm.heap.strings.is_ascii(id);
+        let is_wide = !is_ascii && vm.heap.strings.is_utf16(id);
+        let mut acc: Option<StringId> = None;
+        let mut acc_len = 0u32;
+        let mut base = id;
+        let mut base_len = len;
+        let mut rem = count;
+        loop {
+            if rem & 1 != 0 {
+                acc = Some(match acc {
+                    None => {
+                        acc_len = base_len;
+                        base
+                    }
+                    Some(left) => {
+                        acc_len += base_len;
+                        vm.heap
+                            .strings
+                            .alloc_rope_inline(left, base, acc_len, is_ascii, is_wide)
+                    }
+                });
+            }
+            rem >>= 1;
+            if rem == 0 {
+                break;
+            }
+            base_len *= 2;
+            base = vm
+                .heap
+                .strings
+                .alloc_rope_inline(base, base, base_len, is_ascii, is_wide);
+        }
+        return Value::from_string(acc.unwrap_or(StringId::EMPTY));
     }
     if vm.fuel != u64::MAX
         && (flat_latin1(&vm.heap.strings, id).is_none() || vm.charge_work(total).is_err())
@@ -147,19 +253,6 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
     }
     let total = total as usize;
     let is_ascii = vm.heap.strings.is_ascii(id);
-    if total <= SHORT_ASCII {
-        let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
-            return Value::EMPTY;
-        };
-        let mut buf = [0u8; SHORT_ASCII];
-        fill_repeated(&mut buf[..total], bytes);
-        let result = if is_ascii {
-            vm.heap.strings.alloc_short_ascii(buf, total as u8)
-        } else {
-            vm.heap.strings.intern_latin1(&buf[..total])
-        };
-        return Value::from_string(result);
-    }
     let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
         return Value::EMPTY;
     };
@@ -201,13 +294,6 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
     if target > vm.heap.strings.max_string_units() as usize {
         return Value::EMPTY;
     }
-    if vm.fuel != u64::MAX
-        && (flat_latin1(&vm.heap.strings, id).is_none()
-            || flat_latin1(&vm.heap.strings, fill_id).is_none()
-            || vm.charge_work(target as u64).is_err())
-    {
-        return Value::EMPTY;
-    }
     let need = target - len;
     let both_ascii = vm.heap.strings.is_ascii(id) && vm.heap.strings.is_ascii(fill_id);
     if target <= SHORT_ASCII {
@@ -220,12 +306,22 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
         let mut buf = [0u8; SHORT_ASCII];
         fill_repeated(&mut buf[..need], fill);
         buf[need..target].copy_from_slice(text);
+        if !vm.try_charge_work(target as u32) {
+            return Value::EMPTY;
+        }
         let result = if both_ascii {
-            vm.heap.strings.alloc_short_ascii(buf, target as u8)
+            if target == 1 {
+                StringId(u32::from(buf[0]) + 1)
+            } else {
+                vm.heap.strings.alloc_short_inline(buf, target as u8)
+            }
         } else {
             vm.heap.strings.intern_latin1(&buf[..target])
         };
         return Value::from_string(result);
+    }
+    if vm.fuel != u64::MAX && target as u64 > vm.fuel {
+        return Value::EMPTY;
     }
     let (Some(text), Some(fill)) = (
         flat_latin1(&vm.heap.strings, id),
@@ -239,6 +335,13 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
     }
     extend_repeated(&mut out, fill, need);
     out.extend_from_slice(text);
+    if target <= u32::MAX as usize {
+        if !vm.try_charge_work(target as u32) {
+            return Value::EMPTY;
+        }
+    } else if vm.charge_work(target as u64).is_err() {
+        return Value::EMPTY;
+    }
     let result = if both_ascii {
         vm.heap.strings.adopt_latin1_chunk(out, true)
     } else {

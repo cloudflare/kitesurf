@@ -767,6 +767,184 @@ fn case_flat_ascii_medium(
     crate::value::Value::from_string(out)
 }
 
+#[inline(always)]
+fn is_caseless_bmp(u: u16) -> bool {
+    u.wrapping_sub(0x2000) < 0xD0
+        || u.wrapping_sub(0x3000) < 0x7000
+        || u.wrapping_sub(0xAC00) < 0x2BB0
+}
+
+/// Maps flat Latin-1 and caseless-BMP UTF-16 strings without falling back to `unicode_case`.
+/// Expands, cased non-Latin-1 code points, ropes, and long strings return `Value::EMPTY`.
+#[inline(never)]
+pub(crate) fn case_flat_non_ascii_shortcut(
+    vm: &mut crate::vm::Vm,
+    id: StringId,
+    to_upper: bool,
+) -> crate::value::Value {
+    let max_units = vm.heap.strings.max_string_units() as usize;
+    match vm.heap.strings.get(id) {
+        Some(crate::string::JsStringData::Latin1 { bytes, .. }) => {
+            let len = bytes.len();
+            if len > 256 || len > max_units {
+                return crate::value::Value::EMPTY;
+            }
+            if len > 64 {
+                return case_flat_latin1_medium(vm, id, to_upper);
+            }
+            let mut buf = [0u8; 64];
+            let mut changed = false;
+            for (dst, &b) in buf[..len].iter_mut().zip(bytes.iter()) {
+                let Some(hit) = latin1_case_hit(b, to_upper) else {
+                    return crate::value::Value::EMPTY;
+                };
+                *dst = b ^ (u8::from(hit) << 5);
+                changed |= hit;
+            }
+            if !vm.try_charge_work(len as u32) {
+                return crate::value::Value::EMPTY;
+            }
+            if !changed {
+                return crate::value::Value::from_string(id);
+            }
+            let out = vm
+                .heap
+                .strings
+                .alloc_latin1_inline(alloc::boxed::Box::from(&buf[..len]), false);
+            crate::value::Value::from_string(out)
+        }
+        Some(crate::string::JsStringData::Utf16 { units, .. }) => {
+            let len = units.len();
+            if len > 128 || len > max_units {
+                return crate::value::Value::EMPTY;
+            }
+            if len > 64 {
+                return case_flat_utf16_medium(vm, id, to_upper);
+            }
+            let mut buf = [0u16; 64];
+            let mut changed = false;
+            let mut has_wide = false;
+            for (dst, &u) in buf[..len].iter_mut().zip(units.iter()) {
+                if u <= 0xFF {
+                    let Some(hit) = latin1_case_hit(u as u8, to_upper) else {
+                        return crate::value::Value::EMPTY;
+                    };
+                    *dst = u ^ (u16::from(hit) << 5);
+                    changed |= hit;
+                } else if is_caseless_bmp(u) {
+                    *dst = u;
+                    has_wide = true;
+                } else {
+                    return crate::value::Value::EMPTY;
+                }
+            }
+            if !vm.try_charge_work(len as u32) {
+                return crate::value::Value::EMPTY;
+            }
+            if !changed {
+                return crate::value::Value::from_string(id);
+            }
+            if !has_wide {
+                return crate::value::Value::EMPTY;
+            }
+            let out = vm
+                .heap
+                .strings
+                .alloc_utf16_inline(alloc::boxed::Box::from(&buf[..len]));
+            crate::value::Value::from_string(out)
+        }
+        _ => crate::value::Value::EMPTY,
+    }
+}
+
+#[inline(never)]
+fn case_flat_latin1_medium(
+    vm: &mut crate::vm::Vm,
+    id: StringId,
+    to_upper: bool,
+) -> crate::value::Value {
+    let mut buf = [0u8; 256];
+    let (len, changed) = {
+        let Some(crate::string::JsStringData::Latin1 { bytes, .. }) = vm.heap.strings.get(id)
+        else {
+            return crate::value::Value::EMPTY;
+        };
+        let len = bytes.len();
+        if len > buf.len() || len > vm.heap.strings.max_string_units() as usize {
+            return crate::value::Value::EMPTY;
+        }
+        let mut changed = false;
+        for (dst, &b) in buf[..len].iter_mut().zip(bytes.iter()) {
+            let Some(hit) = latin1_case_hit(b, to_upper) else {
+                return crate::value::Value::EMPTY;
+            };
+            *dst = b ^ (u8::from(hit) << 5);
+            changed |= hit;
+        }
+        (len, changed)
+    };
+    if !vm.try_charge_work(len as u32) {
+        return crate::value::Value::EMPTY;
+    }
+    if !changed {
+        return crate::value::Value::from_string(id);
+    }
+    let out = vm
+        .heap
+        .strings
+        .alloc_latin1_inline(alloc::boxed::Box::from(&buf[..len]), false);
+    crate::value::Value::from_string(out)
+}
+
+#[inline(never)]
+fn case_flat_utf16_medium(
+    vm: &mut crate::vm::Vm,
+    id: StringId,
+    to_upper: bool,
+) -> crate::value::Value {
+    let mut buf = [0u16; 128];
+    let (len, changed, has_wide) = {
+        let Some(crate::string::JsStringData::Utf16 { units, .. }) = vm.heap.strings.get(id) else {
+            return crate::value::Value::EMPTY;
+        };
+        let len = units.len();
+        if len > buf.len() || len > vm.heap.strings.max_string_units() as usize {
+            return crate::value::Value::EMPTY;
+        }
+        let mut changed = false;
+        let mut has_wide = false;
+        for (dst, &u) in buf[..len].iter_mut().zip(units.iter()) {
+            if u <= 0xFF {
+                let Some(hit) = latin1_case_hit(u as u8, to_upper) else {
+                    return crate::value::Value::EMPTY;
+                };
+                *dst = u ^ (u16::from(hit) << 5);
+                changed |= hit;
+            } else if is_caseless_bmp(u) {
+                *dst = u;
+                has_wide = true;
+            } else {
+                return crate::value::Value::EMPTY;
+            }
+        }
+        (len, changed, has_wide)
+    };
+    if !vm.try_charge_work(len as u32) {
+        return crate::value::Value::EMPTY;
+    }
+    if !changed {
+        return crate::value::Value::from_string(id);
+    }
+    if !has_wide {
+        return crate::value::Value::EMPTY;
+    }
+    let out = vm
+        .heap
+        .strings
+        .alloc_utf16_inline(alloc::boxed::Box::from(&buf[..len]));
+    crate::value::Value::from_string(out)
+}
+
 /// Whether one Latin-1 byte changes case, or `None` when its mapping leaves Latin-1.
 #[inline]
 fn latin1_case_hit(byte: u8, to_upper: bool) -> Option<bool> {
@@ -855,7 +1033,7 @@ fn case_with_limit(
     if mapped == *units {
         return Ok(id);
     }
-    Ok(heap.strings.intern_utf16(&mapped))
+    heap.strings.try_adopt_utf16(mapped)
 }
 pub fn to_lower_case(heap: &mut Heap, id: StringId) -> JsResult<StringId> {
     case_with_limit(heap, id, false, MAX_STRING_UNITS as usize)

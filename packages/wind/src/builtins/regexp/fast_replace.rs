@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 
 use super::ascii_scan::{FastAsciiClass, is_digit, is_space, is_word};
 use super::*;
+use crate::heap::RegExpProtocol;
 use crate::string::{SHORT_ASCII, StringArena, Text};
 
 const FLAT_MAX: usize = 256 * 1024;
@@ -814,6 +815,134 @@ pub(super) fn replace_cached_shortcut(
     )
 }
 
+enum MissOutcome {
+    Fallback,
+    Miss(FuelCharge),
+}
+
+fn replace_fn_miss_cached(
+    vm: &mut Vm,
+    compiled: CompiledHandle,
+    source: Sid,
+    flags_bits: u16,
+    input: Sid,
+    live_rx: Option<(Oid, V)>,
+) -> V {
+    if flags_bits & Flags::STICKY != 0 {
+        return V::EMPTY;
+    }
+    let global = flags_bits & Flags::GLOBAL != 0;
+    let (fuel_val, rem_val) = (vm.fuel, vm.regex_work_remainder);
+    let remaining = crate::vm::regex_budget_of(fuel_val, rem_val);
+    let outcome = engine::with_cached_simple(
+        &mut vm.heap,
+        compiled,
+        source,
+        Flags(flags_bits),
+        |heap, pat, scratch| {
+            let Some((in_bytes, input_ascii)) = flat_latin1_with_ascii(&heap.strings, input) else {
+                return MissOutcome::Fallback;
+            };
+            if let Some(fast) = pat.fast_ascii_ref() {
+                return match *fast {
+                    FastAsciiClass::NonAsciiOnly if input_ascii => {
+                        MissOutcome::Miss(FuelCharge::Native(in_bytes.len().max(1) as u32))
+                    }
+                    FastAsciiClass::NonAsciiOnly
+                    | FastAsciiClass::Thousands
+                    | FastAsciiClass::TrimSpaceStar
+                    | FastAsciiClass::TrimCapture => MissOutcome::Fallback,
+                    _ if !input_ascii && !fast.supports_latin1() => MissOutcome::Fallback,
+                    _ => match fast.find_first(in_bytes, 0) {
+                        None => MissOutcome::Miss(FuelCharge::Native(in_bytes.len().max(1) as u32)),
+                        Some(_) => MissOutcome::Fallback,
+                    },
+                };
+            }
+            if !input_ascii {
+                return MissOutcome::Fallback;
+            }
+            let (found, used, exhausted) = pat
+                .regex()
+                .find_from_ascii_bytes_with_scratch(in_bytes, 0, remaining, scratch);
+            #[cfg(test)]
+            crate::builtins::regexp_cache::add_steps_spent(used);
+            if fuel_val != u64::MAX && (exhausted || used > remaining) {
+                return MissOutcome::Fallback;
+            }
+            if found.is_none() {
+                MissOutcome::Miss(FuelCharge::Regex(used))
+            } else {
+                MissOutcome::Fallback
+            }
+        },
+    );
+    let Some(MissOutcome::Miss(charge)) = outcome else {
+        return V::EMPTY;
+    };
+    if !charge_outcome(vm, charge, fuel_val, rem_val) {
+        return V::EMPTY;
+    }
+    if global && let Some((id, raw_li)) = live_rx {
+        plain::store_inline_li(vm, id, raw_li, 0);
+    }
+    sv(input)
+}
+
+/// Skips `RegExp` allocation on literal `replace(/.../, fn)` when the pattern does not match.
+/// Matches, non-callable replacers, and overridden protocols return `Value::EMPTY` to fall back.
+#[inline(never)]
+pub(crate) fn replace_fn_miss_direct(
+    vm: &mut Vm,
+    source: Sid,
+    flags_bits: u16,
+    input: Sid,
+    repl: V,
+) -> V {
+    if !is_callable(vm, repl) {
+        return V::EMPTY;
+    }
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
+        return V::EMPTY;
+    }
+    replace_fn_miss_cached(
+        vm,
+        CompiledHandle::default(),
+        source,
+        flags_bits,
+        input,
+        None,
+    )
+}
+
+/// Shortcuts `String.prototype.replace(rx, fn)` when a plain RegExp finds no match in `input`.
+/// Matches, non-callable replacers, and customized RegExps return `Value::EMPTY` to fall back.
+#[inline(never)]
+pub(crate) fn replace_fn_miss_shortcut(vm: &mut Vm, rx: V, input: Sid, repl: V) -> V {
+    if !is_callable(vm, repl) {
+        return V::EMPTY;
+    }
+    let Some(head) = super::fast_exec::fast_rx_head(vm, rx) else {
+        return V::EMPTY;
+    };
+    if !head.intrinsic_proto || !head.raw_li.is_number() {
+        return V::EMPTY;
+    }
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
+        return V::EMPTY;
+    }
+    replace_fn_miss_cached(
+        vm,
+        head.compiled,
+        head.source,
+        head.flags.0,
+        input,
+        Some((head.id, head.raw_li)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
@@ -1151,6 +1280,134 @@ mod tests {
             let error = engine.eval_script(source).expect_err("fuel");
             assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
             engine.realm_mut().vm.reset_fuel(u64::MAX);
+        }
+    }
+
+    #[test]
+    fn replace_fn_miss_direct_and_shortcut_guards_and_zero_builtin_calls() {
+        let script = r##"(() => {
+            const MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
+            let calls = 0;
+            const esc = (c) => { calls++; return MAP[c]; };
+            const misses = ["Product 0", "list", "cr\u00e8me", ""];
+            for (const s of misses) {
+                if (s.replace(/[&<>"']/g, esc) !== s) return "lit-miss:" + s;
+            }
+            if (calls !== 0) return "lit-calls:" + calls;
+            const hit = '<a href="x">Tom & Ann</a>'.replace(/[&<>"']/g, esc);
+            if (hit !== "&lt;a href=&quot;x&quot;&gt;Tom &amp; Ann&lt;/a&gt;" || calls !== 7) {
+                return "lit-hit:" + hit + ":" + calls;
+            }
+
+            /(q)/.exec("q");
+            const re = /[&<>"']/g;
+            re.lastIndex = 7;
+            if ("Product 0".replace(re, esc) !== "Product 0" || re.lastIndex !== 0) {
+                return "live-g:" + re.lastIndex;
+            }
+            const ng = /[&<>"']/;
+            ng.lastIndex = 7;
+            if ("Product 0".replace(ng, esc) !== "Product 0" || ng.lastIndex !== 7) {
+                return "live-ng:" + ng.lastIndex;
+            }
+            if (RegExp.$1 !== "q" || RegExp.lastMatch !== "q") {
+                return "statics:" + RegExp.$1 + ":" + RegExp.lastMatch;
+            }
+
+            let stickyCalls = 0;
+            const sy = /a/y;
+            sy.lastIndex = 1;
+            const syOut = "xa".replace(sy, () => { stickyCalls++; return "Z"; });
+            if (syOut !== "xZ" || stickyCalls !== 1) return "sticky:" + syOut + ":" + stickyCalls;
+
+            let emptyCalls = 0;
+            const emOut = "abc".replace(/^\s*|\s*$/g, () => { emptyCalls++; return "!"; });
+            if (emOut !== "!abc!" || emptyCalls !== 2) return "empty:" + emOut + ":" + emptyCalls;
+
+            const log = [];
+            const objRepl = { toString() { log.push("ts"); return "X"; } };
+            if ("abc".replace(/[&<>"']/g, objRepl) !== "abc" || log.join(",") !== "ts") {
+                return "obj-lit:" + log.join(",");
+            }
+            if ("abc".replace(re, objRepl) !== "abc" || log.join(",") !== "ts,ts") {
+                return "obj-live:" + log.join(",");
+            }
+
+            const origReplace = String.prototype.replace;
+            String.prototype.replace = () => "R";
+            const r1 = "abc".replace(/[&<>"']/g, esc);
+            String.prototype.replace = origReplace;
+            if (r1 !== "R") return "override-replace:" + r1;
+
+            const origSym = RegExp.prototype[Symbol.replace];
+            RegExp.prototype[Symbol.replace] = () => "S";
+            const r2 = "abc".replace(/[&<>"']/g, esc);
+            const r3 = "abc".replace(re, esc);
+            RegExp.prototype[Symbol.replace] = origSym;
+            if (r2 !== "S" || r3 !== "S") return "override-sym:" + r2 + ":" + r3;
+
+            const origExec = RegExp.prototype.exec;
+            let execCalls = 0;
+            RegExp.prototype.exec = function(s) { execCalls++; return origExec.call(this, s); };
+            const r4 = "abc".replace(/[&<>"']/g, esc);
+            const r5 = "abc".replace(re, esc);
+            RegExp.prototype.exec = origExec;
+            if (r4 !== "abc" || r5 !== "abc" || execCalls !== 2) {
+                return "override-exec:" + r4 + ":" + r5 + ":" + execCalls;
+            }
+            return "ok";
+        })()"##;
+        assert_eq!(crate::eval_fresh(script).expect("fresh"), "ok");
+        assert_eq!(eval_finite(script), "ok");
+
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r##"
+                const MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
+                const esc = (c) => MAP[c];
+                const re = /[&<>"']/g;
+                function spinMiss(n) {
+                    let t = 0;
+                    for (let i = 0; i < n; i++) {
+                        t += "Product 0".replace(/[&<>"']/g, esc).length;
+                        t += "cr\u00e8me".replace(re, esc).length;
+                    }
+                    return t;
+                }
+                spinMiss(2);
+                "##,
+            )
+            .expect("warm");
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            assert_eq!(engine.eval_script("spinMiss(10)").expect("spin"), "140");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
+
+        engine
+            .eval_script(
+                r##"
+                var big = "a".repeat(80000);
+                var reFuel = /[&<>"']/g;
+                /(q)/.exec("q");
+                "##,
+            )
+            .expect("fuel setup");
+        for (source, expected_li) in [
+            (r#"big.replace(/[&<>"']/g, esc)"#, "7"),
+            (r#"big.replace(reFuel, esc)"#, "0"),
+        ] {
+            engine.eval_script("reFuel.lastIndex = 7;").expect("li");
+            engine.realm_mut().vm.reset_fuel(1_000);
+            let error = engine.eval_script(source).expect_err("fuel");
+            assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+            engine.realm_mut().vm.reset_fuel(u64::MAX);
+            assert_eq!(
+                engine.eval_script("reFuel.lastIndex").expect("li"),
+                expected_li
+            );
+            assert_eq!(engine.eval_script("RegExp.$1").expect("statics"), "q");
         }
     }
 }

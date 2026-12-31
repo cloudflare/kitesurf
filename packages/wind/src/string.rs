@@ -443,6 +443,51 @@ impl StringArena {
         self.alloc_data_cold(data)
     }
 
+    /// Writes a boxed UTF-16 string into a free slot without inline `Drop` glue.
+    /// Empty free lists and `gc_zeal` route `data` to the cold allocator helper.
+    #[inline(always)]
+    pub(crate) fn alloc_utf16_inline(&mut self, units: alloc::boxed::Box<[u16]>) -> StringId {
+        let data = JsStringData::utf16(units);
+        let bytes = data.payload_bytes();
+        #[cfg(not(feature = "gc_zeal"))]
+        match self.dynamic.try_alloc_free_with_bytes(data, bytes) {
+            Ok(raw) => {
+                self.set_compound_bit(raw, false);
+                Self::id_from_raw(raw)
+            }
+            Err(data) => self.alloc_data_cold(data),
+        }
+        #[cfg(feature = "gc_zeal")]
+        self.alloc_data_cold(data)
+    }
+
+    /// Writes a `Rope` node into a free slot so repeated strings avoid heap buffers.
+    /// Empty free lists and `gc_zeal` route `data` to the cold allocator helper.
+    #[inline(always)]
+    pub(crate) fn alloc_rope_inline(
+        &mut self,
+        left: StringId,
+        right: StringId,
+        len: u32,
+        ascii: bool,
+        wide: bool,
+    ) -> StringId {
+        let data = JsStringData::rope(left, right, len, ascii, wide);
+        #[cfg(not(feature = "gc_zeal"))]
+        match self
+            .dynamic
+            .try_alloc_free_with_bytes(data, core::mem::size_of::<JsStringData>())
+        {
+            Ok(raw) => {
+                self.set_compound_bit(raw, true);
+                Self::id_from_raw(raw)
+            }
+            Err(data) => self.alloc_data_cold(data),
+        }
+        #[cfg(feature = "gc_zeal")]
+        self.alloc_data_cold(data)
+    }
+
     #[cold]
     #[inline(never)]
     fn alloc_data_cold(&mut self, data: JsStringData) -> StringId {

@@ -747,6 +747,33 @@ pub(in crate::vm::call) fn run_hot(
             );
             done_or_fallback(Value(bits))
         }
+        Shortcut::STRING_CALL => {
+            if argc == 0 {
+                return HotOutcome::Done(Packed::from_bits(
+                    Value::from_string(StringId::EMPTY).to_bits(),
+                ));
+            }
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return HotOutcome::Fallback;
+            };
+            if first.is_string() {
+                return HotOutcome::Done(Packed::from_bits(first.to_bits()));
+            }
+            if let Some(int) = first.as_i32()
+                && (0..=9).contains(&int)
+            {
+                return HotOutcome::Done(Packed::from_bits(
+                    Value::from_string(StringId(u32::from(b'0' + int as u8) + 1)).to_bits(),
+                ));
+            }
+            done_or_fallback(super::string_call_shortcut(vm, usize::from(argc), first))
+        }
+        Shortcut::STRING_REPEAT => {
+            done_or_fallback(super::text_methods::repeat_window(vm, window, argc))
+        }
+        Shortcut::STRING_PAD_START => {
+            done_or_fallback(super::text_methods::pad_start_window(vm, window, argc))
+        }
         _ => HotOutcome::Rest,
     }
 }

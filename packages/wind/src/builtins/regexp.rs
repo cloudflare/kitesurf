@@ -49,6 +49,7 @@ mod plain;
 mod split;
 
 pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};
+pub(crate) use fast_replace::{replace_fn_miss_direct, replace_fn_miss_shortcut};
 pub(crate) use literal::{replace_literal_direct, replace_literal_shortcut, search_literal_direct};
 pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::{split_shortcut, split_text};

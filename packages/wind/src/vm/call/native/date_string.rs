@@ -54,7 +54,7 @@ pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
         return if data.is_ascii() {
             string_ops::case_flat_ascii_shortcut(vm, id, to_upper)
         } else {
-            Value::EMPTY
+            string_ops::case_flat_non_ascii_shortcut(vm, id, to_upper)
         };
     };
     if !vm.try_charge_work(u32::from(len)) {
@@ -129,11 +129,14 @@ pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Valu
     let Some(this) = this.as_string() else {
         return Value::EMPTY;
     };
-    let Some(with) = with.as_string() else {
+    let Some(with_id) = with.as_string() else {
+        if search.is_object() {
+            return regexp::replace_fn_miss_shortcut(vm, search, this, with);
+        }
         return Value::EMPTY;
     };
     if let Some(search) = search.as_string() {
-        let ids = [this, search, with];
+        let ids = [this, search, with_id];
         let Some((result, work)) =
             crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)
         else {
@@ -149,7 +152,7 @@ pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Valu
         return Value::from_string(result);
     }
     if search.is_object() {
-        return regexp::replace_literal_shortcut(vm, search, this, with);
+        return regexp::replace_literal_shortcut(vm, search, this, with_id);
     }
     Value::EMPTY
 }
