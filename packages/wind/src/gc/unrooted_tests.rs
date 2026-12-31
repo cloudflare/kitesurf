@@ -1061,3 +1061,154 @@ fn loop_builtins_keep_root_stack_bounded() {
     );
     assert_eq!(root_len(&mut engine), before);
 }
+
+fn collect_and_count_dead_regs(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let full = args
+        .first()
+        .and_then(|value| value.as_string())
+        .is_some_and(|id| vm.heap.strings.to_rust_string_lossy(id) == "full");
+    if full {
+        vm.collect_garbage(host);
+    } else {
+        vm.collect_young(host);
+    }
+    let dead = vm
+        .regs
+        .iter()
+        .filter(|&&value| value.is_gc_managed() && !vm.heap.exists(value))
+        .count();
+    Ok(Value::from_i32(dead as i32))
+}
+
+fn engine_with_reg_check() -> Engine {
+    let mut engine = engine();
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("checkRegs");
+    let value = vm.register_native(atom, collect_and_count_dead_regs as NativeFnPtr);
+    vm.declare_global(atom, value, true);
+    engine
+}
+
+fn leave_forty_js() -> String {
+    let mut decls = String::new();
+    let mut sum = String::new();
+    for i in 0..40 {
+        if i > 0 {
+            sum.push('+');
+        }
+        decls.push_str(&format!("let v{i} = {{ k: {i} }}; "));
+        sum.push_str(&format!("v{i}.k"));
+    }
+    format!("function leave() {{ {decls} return {sum}; }}")
+}
+
+#[test]
+fn for_of_generator_clears_inter_frame_register_gaps_before_collection() {
+    let mut engine = engine_with_reg_check();
+    run(&mut engine, &leave_forty_js());
+    let script = r#"
+        function fillHeadroom() {
+            let a = { t: 1 }, b = { t: 2 }, c = { t: 3 }, d = { t: 4 }, e = { t: 5 };
+            return a.t + b.t + c.t + d.t + e.t;
+        }
+        function allocBody(mode) {
+            let p = { a: 65536, b: 65536, c: 65536, d: 65536 };
+            let q = { a: 65536, b: 65536, c: 65536, d: 65536 };
+            let dead = checkRegs(mode);
+            return dead === 0 && p.a === 65536 && p.d === 65536 && q.b === 65536 && q.c === 65536;
+        }
+        function* stepGen(mode) {
+            const d0 = checkRegs(mode);
+            yield d0;
+            const d1 = checkRegs(mode);
+            yield d1;
+            const d2 = checkRegs(mode);
+            yield d2;
+        }
+        function drive(mode) {
+            leave();
+            let step = 0;
+            const seen = [];
+            for (const dead of stepGen(mode)) {
+                seen.push(dead);
+                if (step === 0) {
+                    if (fillHeadroom() !== 15) throw new Error('headroom');
+                } else if (!allocBody(mode)) {
+                    throw new Error('body:' + mode + ':' + step);
+                }
+                step++;
+            }
+            return seen.join(',');
+        }
+        [drive('young'), drive('full')].join('|')
+    "#;
+    assert_eq!(run(&mut engine, script), "0,0,0|0,0,0");
+}
+
+#[test]
+fn nested_generators_and_async_loops_clear_inter_frame_register_gaps() {
+    let mut engine = engine_with_reg_check();
+    run(&mut engine, &leave_forty_js());
+    let sync_script = r#"
+        function* innerGen(mode) {
+            yield checkRegs(mode);
+            yield checkRegs(mode);
+        }
+        function* delegateGen(mode) {
+            yield* innerGen(mode);
+            yield checkRegs(mode);
+        }
+        function* outerGen(mode) {
+            leave();
+            for (const d of delegateGen(mode)) {
+                yield d + checkRegs(mode);
+            }
+        }
+        function runNested(mode) {
+            leave();
+            const out = [];
+            for (const d of outerGen(mode)) {
+                out.push(d);
+            }
+            return out.join(',');
+        }
+        [runNested('young'), runNested('full')].join('|')
+    "#;
+    assert_eq!(run(&mut engine, sync_script), "0,0,0|0,0,0");
+
+    let async_script = r#"
+        var asyncOut = 'pending';
+        function* syncGen(mode) {
+            yield checkRegs(mode);
+            yield checkRegs(mode);
+        }
+        async function* asyncGen(mode) {
+            yield checkRegs(mode);
+            await Promise.resolve(1);
+            yield checkRegs(mode);
+        }
+        async function runAsync(mode) {
+            leave();
+            const out = [];
+            for (const d of syncGen(mode)) {
+                out.push(d);
+                await Promise.resolve(d);
+            }
+            leave();
+            for await (const d of asyncGen(mode)) {
+                out.push(d);
+            }
+            return out.join(',');
+        }
+        Promise.all([runAsync('young'), runAsync('full')])
+            .then((parts) => { asyncOut = parts.join('|'); }, (e) => { asyncOut = 'ERR:' + e; });
+        0
+    "#;
+    assert_eq!(run(&mut engine, async_script), "0");
+    assert_eq!(run(&mut engine, "asyncOut"), "0,0,0,0|0,0,0,0");
+}

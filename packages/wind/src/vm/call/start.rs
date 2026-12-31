@@ -14,7 +14,7 @@ use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
-use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GENERATOR, FRAME_IS_STRICT};
 use super::cache::CallCache;
 use super::enter::resolve_bound_callee;
 use super::leave::PackedResume;
@@ -600,18 +600,31 @@ impl Vm {
 
     /// The registers of all running functions. Functions that have returned leave their values
     /// above them, and those need not be alive any more.
+    #[cfg(test)]
     pub(crate) fn live_registers(&self) -> &[Value] {
         let ends = self.frames.iter().map(|frame| frame.reg_end() as usize);
         let end = ends.max().unwrap_or(0);
         self.regs.get(..end).unwrap_or(&self.regs)
     }
 
-    /// Forgets what is above the registers of all running functions. Every collection must do
-    /// this before it frees anything, because the next call starts with whatever is there.
+    /// Clears register gaps between frames and truncates unused slots above the top frame.
+    /// Every collection must do this before freeing anything so later calls see no dead slots.
     pub fn drop_unused_registers(&mut self) {
         super::super::iter::spill_parked(self);
-        let live = self.live_registers().len();
-        self.regs.truncate(live);
+        let mut covered = 0;
+        let regs_len = self.regs.len();
+        for frame in &self.frames {
+            let generator = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
+            let start = (frame.reg_base() as usize).saturating_sub(generator);
+            let gap_end = start.min(regs_len);
+            if covered < gap_end
+                && let Some(gap) = self.regs.get_mut(covered..gap_end)
+            {
+                gap.fill(Value::UNDEFINED);
+            }
+            covered = covered.max(frame.reg_end() as usize);
+        }
+        self.regs.truncate(covered);
         self.regs_limit = self.regs.len();
         #[cfg(any(test, debug_assertions))]
         super::super::raw_check::note_regs_change(self);
