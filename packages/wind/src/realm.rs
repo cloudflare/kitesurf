@@ -207,6 +207,9 @@ impl Intrinsics {
             self.array_buffer_proto,
             self.promise.proto,
             self.generator.proto,
+            self.array_iterator.proto,
+            self.map_iterator.proto,
+            self.set_iterator.proto,
         ]
         .contains(&Some(id))
     }

@@ -51,6 +51,7 @@ pub(super) fn fast_step(
             iter::builtin::skip_close_array_fast(vm, pin, word, payload).map(NonZeroI32::get)
         }
         ExtOp::NewArrayWithSpread => iter::spread_array_fast(vm, pin, word, payload).then_some(2),
+        ExtOp::Yield => iter::yield_collect_fast(vm, pin, word, payload).then_some(2),
         ExtOp::CallSpread => call_spread_math_fast(vm, pin, word, payload).then_some(2),
         ExtOp::NewArray => Some(new_array_in_loop(vm, pin, word, payload).get()),
         ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),

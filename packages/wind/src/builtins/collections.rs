@@ -503,7 +503,7 @@ pub(crate) fn iter_next_shortcut(vm: &mut Vm, this: Value, is_map: bool) -> Valu
         return Value::EMPTY;
     }
     let Some(mut cursor) = decode_iter_pos(vm.heap.inline_value(id, ITERATOR_POSITION)) else {
-        return crate::vm::make_iter_result_raw(vm, Value::UNDEFINED, Value::TRUE);
+        return crate::vm::make_iter_result_fast(vm, Value::UNDEFINED, Value::TRUE);
     };
     let Some(target) = vm.heap.inline_value(id, ITERATOR_TARGET).as_object() else {
         return Value::EMPTY;
@@ -517,7 +517,7 @@ pub(crate) fn iter_next_shortcut(vm: &mut Vm, this: Value, is_map: bool) -> Valu
         Some(v) => (v, Value::FALSE),
         None => (Value::UNDEFINED, Value::TRUE),
     };
-    crate::vm::make_iter_result_raw(vm, value, done)
+    crate::vm::make_iter_result_fast(vm, value, done)
 }
 
 /// Advances a Map iterator and returns its next value, or `None` at the end.

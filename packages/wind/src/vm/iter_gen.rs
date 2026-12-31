@@ -1114,12 +1114,7 @@ pub(crate) fn collect_plain_after_direct(
             }
             ObjectKind::Generator => {
                 if let Some(next) = builtin::plain_generator_next(vm, id) {
-                    let root_base = vm.enter_roots();
-                    let mut items = Vec::new();
-                    let outcome = flatten_iterator(vm, host, source, next, &mut items)
-                        .map(|()| new_array(vm, kind_from_values_owned(items)));
-                    vm.exit_roots(root_base);
-                    return outcome.map(Some);
+                    return collect_generator_array(vm, host, source, id, next).map(Some);
                 }
             }
             _ => {}
@@ -1170,8 +1165,144 @@ pub(crate) fn spread_value(
 /// quiet loop's long check stride from delaying collection across repeated megabyte copies.
 const LARGE_SPREAD_ELEMENTS: u32 = 16_384;
 
+fn collect_generator_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    id: ObjectId,
+    next: Value,
+) -> Result<Value, JsError> {
+    let root_base = vm.enter_roots();
+    vm.root_temp(source);
+    vm.root_temp(next);
+    let outcome = match resume::collect_array(vm, host, id) {
+        Ok(core::ops::ControlFlow::Break(array)) => Ok(array),
+        Ok(core::ops::ControlFlow::Continue(mut items)) => {
+            flatten_iterator(vm, host, source, next, &mut items)
+                .map(|()| new_array(vm, kind_from_values_owned(items)))
+        }
+        Err(err) => Err(err),
+    };
+    vm.exit_roots(root_base);
+    outcome
+}
+
+fn try_spread_complete_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    start: u8,
+    id: ObjectId,
+) -> Result<Option<Value>, JsError> {
+    let Some(kind) = complete_elements(vm, id) else {
+        return Ok(None);
+    };
+    let len = kind.len();
+    if len < LARGE_SPREAD_ELEMENTS {
+        let kind = kind.clone();
+        charge_dense_spread(vm, len as usize)?;
+        return Ok(Some(new_array(vm, kind)));
+    }
+    charge_dense_spread(vm, len as usize)?;
+    vm.safe_point(host);
+    let source = vm
+        .regs
+        .get(base + usize::from(start))
+        .and_then(|value| value.as_object());
+    if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
+        let kind = kind.clone();
+        return Ok(Some(new_array(vm, kind)));
+    }
+    Ok(None)
+}
+
+fn flatten_to_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+) -> Result<Value, JsError> {
+    let mut items = Vec::new();
+    flatten_iterator(vm, host, iterator, next, &mut items)?;
+    for &item in &items {
+        if item.is_gc_managed() {
+            vm.root_temp(item);
+        }
+    }
+    Ok(new_array(vm, kind_from_values_owned(items)))
+}
+
+fn array_from_custom_ordinary(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+) -> Result<Value, JsError> {
+    let base_roots = vm.enter_roots();
+    vm.root_temp(value);
+    let outcome = match crate::vm::collect_custom_iterable_to_array(vm, host, value, id) {
+        Ok(crate::vm::CustomCollect::Array(array)) => Ok(array),
+        Ok(crate::vm::CustomCollect::Fallback(iterator, next)) => {
+            flatten_to_array(vm, host, iterator, next)
+        }
+        Ok(crate::vm::CustomCollect::None) => get_iterator(vm, host, value)
+            .and_then(|(iterator, next)| flatten_to_array(vm, host, iterator, next)),
+        Err(err) => Err(err),
+    };
+    vm.exit_roots(base_roots);
+    outcome
+}
+
+fn array_from_single_spread(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    start: u8,
+    value: Value,
+) -> Result<Value, JsError> {
+    if let Some(id) = value.as_object() {
+        let header = vm.heap.header(id);
+        match header.kind {
+            ObjectKind::Generator => {
+                if let Some(next) = builtin::plain_generator_next(vm, id) {
+                    return collect_generator_array(vm, host, value, id, next);
+                }
+            }
+            ObjectKind::Ordinary
+                if header.shape != ShapeId::DICT
+                    && Some(header.shape) != vm.intrinsics.collection_iterator_shape
+                    && Some(header.shape) != vm.intrinsics.array_iterator_shape
+                    && Some(header.shape) != vm.intrinsics.sloppy_arguments_shape
+                    && header.elements.is_none() =>
+            {
+                return array_from_custom_ordinary(vm, host, value, id);
+            }
+            ObjectKind::Array => {
+                if let Some(array) = try_spread_complete_array(vm, host, base, start, id)? {
+                    return Ok(array);
+                }
+            }
+            _ => {}
+        }
+    }
+    let base_roots = vm.enter_roots();
+    vm.root_temp(value);
+    let outcome = (|| -> Result<Value, JsError> {
+        if crate::builtins::array::from::can_collect_plain(vm, value)
+            && let Some(array) = collect_plain_after_direct(vm, host, value)?
+        {
+            return Ok(array);
+        }
+        let (iterator, next) = get_iterator(vm, host, value)?;
+        flatten_to_array(vm, host, iterator, next)
+    })();
+    vm.exit_roots(base_roots);
+    outcome
+}
+
 /// Creates an array from what the registers iterate over. The copy of a single plain array
 /// keeps the compact form of its elements.
+#[inline(never)]
 pub(crate) fn array_from_spread(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1179,53 +1310,16 @@ pub(crate) fn array_from_spread(
     start: u8,
     count: u8,
 ) -> Result<Value, JsError> {
-    let only = (count == 1).then(|| vm.regs.get(base + usize::from(start)));
-    let source = only.flatten().and_then(|value| value.as_object());
-    if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
-        let len = kind.len();
-        if len < LARGE_SPREAD_ELEMENTS {
-            let kind = kind.clone();
-            charge_dense_spread(vm, len as usize)?;
-            return Ok(new_array(vm, kind));
-        }
-        charge_dense_spread(vm, len as usize)?;
-        vm.safe_point(host);
-        let source = vm
-            .regs
-            .get(base + usize::from(start))
-            .and_then(|value| value.as_object());
-        if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
-            let kind = kind.clone();
-            return Ok(new_array(vm, kind));
-        }
-    }
     if count == 1
         && let Some(value) = vm.regs.get(base + usize::from(start)).copied()
     {
-        if crate::builtins::array::from::can_collect_plain(vm, value)
-            && let Some(array) = collect_plain_after_direct(vm, host, value)?
-        {
-            return Ok(array);
-        }
-        let base_roots = vm.enter_roots();
-        vm.root_temp(value);
-        let outcome = (|| -> Result<Value, JsError> {
-            let (iterator, next) = get_iterator(vm, host, value)?;
-            let mut items = Vec::new();
-            flatten_iterator(vm, host, iterator, next, &mut items)?;
-            for &item in &items {
-                if item.is_gc_managed() {
-                    vm.root_temp(item);
-                }
-            }
-            let kind = kind_from_values_owned(items);
-            Ok(new_array(vm, kind))
-        })();
-        vm.exit_roots(base_roots);
-        return outcome;
+        return array_from_single_spread(vm, host, base, start, value);
     }
-    let values = spread_arguments(vm, host, base, start, count)?;
-    Ok(array_from_values(vm, &values))
+    let base_roots = vm.enter_roots();
+    let outcome =
+        spread_arguments(vm, host, base, start, count).map(|values| array_from_values(vm, &values));
+    vm.exit_roots(base_roots);
+    outcome
 }
 
 /// Creates an object with `properties` on a shape that all objects made this way share. The

@@ -36,7 +36,7 @@ fn stack_error() -> JsError {
     JsError::new(ErrorKind::RangeError, crate::vm::call::ERR_MAX_STACK)
 }
 #[rustfmt::skip]
-fn iterator_atom() -> Atom { Atom::from_symbol(SYMBOL_ITERATOR) }
+pub(crate) fn iterator_atom() -> Atom { Atom::from_symbol(SYMBOL_ITERATOR) }
 mod async_fn;
 mod async_gen;
 pub(super) mod builtin;
@@ -61,10 +61,13 @@ mod resume;
 mod seq;
 pub(crate) use resume::{
     ParkedSlot, abandon_generator, call_next, finish_generator, park_first_yield,
-    resume_parked_fast, spill_parked, step_object_iter, yield_parked_running, yield_plain,
+    resume_parked_fast, spill_parked, step_object_iter, yield_collect_fast, yield_parked_running,
+    yield_plain,
 };
 mod result;
-pub(crate) use result::{iter_result_shape, make_iter_result, make_iter_result_raw};
+pub(crate) use result::{
+    iter_result_shape, make_iter_result, make_iter_result_fast, make_iter_result_raw,
+};
 
 /// Steps an in-bounds packed array cursor inline in `run_u32` to avoid calling
 /// `step_array_iter` on every round of a `for-of` loop.

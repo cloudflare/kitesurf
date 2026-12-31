@@ -275,6 +275,29 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
     Some(())
 }
 
+/// Pushes a `FRAME_COLLECTS` generator yield directly onto `vm.handle_stack` inside `fast_step`.
+/// Avoids bouncing every yielded item through `cold_step` because spreads never send values back.
+#[inline(always)]
+pub(crate) fn yield_collect_fast(
+    vm: &mut Vm,
+    pin: crate::vm::dispatch_cold::Pin,
+    word: u32,
+    payload: u32,
+) -> bool {
+    const WANT: u16 = FRAME_IS_GENERATOR | FRAME_COLLECTS;
+    const MASK: u16 = WANT | FRAME_HAS_COLD;
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    if frame.flags() & MASK != WANT {
+        return false;
+    }
+    let value = pin.reg(usize::from(payload as u8));
+    pin.set_reg(usize::from(decode_bx(word) as u8), Value::UNDEFINED);
+    vm.handle_stack.push(value);
+    true
+}
+
 /// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,
 /// and no closure shares a variable. `None` leaves everything as it was, for `handle_yield`.
 #[inline]
@@ -823,6 +846,9 @@ fn step(
     if vm.parked_gen.is_some() {
         spill_parked(vm);
     }
+    if resume_plain(vm, generator, sent, consumer).is_some() {
+        return Ok(Step::Running);
+    }
     let delegate = match begin(vm, generator, sent, consumer)? {
         ControlFlow::Break(step) => return Ok(step),
         ControlFlow::Continue(delegate) => delegate,
@@ -1009,6 +1035,46 @@ pub(super) fn collect(
     })
 }
 
+/// Runs a generator under `FRAME_COLLECTS` and builds the result array straight from handles.
+/// Returns `Continue(items)` when delegation pauses early so `flatten_iterator` can finish it.
+pub(super) fn collect_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+) -> Result<ControlFlow<Value, Vec<Value>>, JsError> {
+    const KEPT: usize = 1024;
+    let first = vm.handle_stack.len();
+    let step = match step_nested(vm, host, generator, FRAME_COLLECTS) {
+        Ok(step) => step,
+        Err(error) => {
+            vm.handle_stack.truncate(first);
+            return Err(error);
+        }
+    };
+    let ended = match step {
+        Step::Running => has_ended(vm, generator),
+        step => matches!(step, Step::Item(None)),
+    };
+    if ended {
+        let kind = crate::builtins::array_ops::kind_from_values(&vm.handle_stack[first..]);
+        let array = super::new_array(vm, kind);
+        vm.handle_stack.truncate(first);
+        if vm.handle_stack.capacity() > KEPT {
+            vm.handle_stack.shrink_to(KEPT);
+        }
+        return Ok(ControlFlow::Break(array));
+    }
+    let added = vm.handle_stack.len() - first;
+    let mut items = Vec::new();
+    let copied = collect_handles(vm, first, added, &mut items);
+    vm.handle_stack.truncate(first);
+    if vm.handle_stack.capacity() > KEPT {
+        vm.handle_stack.shrink_to(KEPT);
+    }
+    copied?;
+    Ok(ControlFlow::Continue(items))
+}
+
 fn collect_handles(
     vm: &mut Vm,
     first: usize,
@@ -1018,7 +1084,9 @@ fn collect_handles(
     out.try_reserve(added).map_err(|_| range_error())?;
     for index in first..first + added {
         let value = vm.handle_stack[index];
-        vm.root_temp(value);
+        if value.is_gc_managed() {
+            vm.root_temp(value);
+        }
         out.push(value);
     }
     Ok(())

@@ -12,7 +12,13 @@ use super::*;
 
 #[rustfmt::skip]
 pub(super) fn iterator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Option<Value>, JsError> {
-    let method = property::get_property(vm, host, value, iterator_atom())?;
+    let method = if let Some(id) = value.as_object()
+        && let Some(found) = crate::vm::plain_object::read_cached(vm, id, iterator_atom())
+    {
+        found
+    } else {
+        property::get_property(vm, host, value, iterator_atom())?
+    };
     if method.is_nullish() {
         return Ok(None);
     }
@@ -45,7 +51,13 @@ fn iterator_pair_from_method(
     }
     with_roots(vm, |vm| {
         vm.root_temp(iterator);
-        let next = property::get_property(vm, host, iterator, Atom::NEXT)?;
+        let next = if let Some(iter_id) = iterator.as_object()
+            && let Some(found) = crate::vm::plain_object::read_cached(vm, iter_id, Atom::NEXT)
+        {
+            found
+        } else {
+            property::get_property(vm, host, iterator, Atom::NEXT)?
+        };
         if !property::is_callable(vm, next) {
             return Err(value_not_a_function(vm, next));
         }

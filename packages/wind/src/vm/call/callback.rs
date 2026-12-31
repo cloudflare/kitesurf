@@ -27,11 +27,13 @@ use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_B
 use super::start::{Place, Target, closure_parts, find_plain, pass, push, target_cached};
 use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
 
+mod collect_custom;
 #[path = "driver.rs"]
 mod driver;
 mod map_iter;
 #[path = "replace.rs"]
 mod replace;
+pub(crate) use collect_custom::{CustomCollect, collect_custom_iterable_to_array};
 pub(crate) use map_iter::map_js_iterator;
 pub(crate) use replace::{ActiveReplace, replace_in_loop};
 

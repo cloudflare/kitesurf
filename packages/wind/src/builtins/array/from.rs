@@ -114,6 +114,28 @@ pub(crate) fn from_plain_unmapped(
     with_roots(vm, |vm| {
         vm.root_temp(items);
         vm.root_temp(this);
+        if let Some(id) = items.as_object()
+            && !can_collect_plain(vm, items)
+        {
+            match crate::vm::collect_custom_iterable_to_array(vm, host, items, id)? {
+                crate::vm::CustomCollect::Array(array) => return Ok(array),
+                crate::vm::CustomCollect::Fallback(iterator, next) => {
+                    let target = array_with_len(vm, 0)?;
+                    vm.root_temp(target);
+                    from_iterable_loop(
+                        vm,
+                        host,
+                        iterator,
+                        next,
+                        Value::UNDEFINED,
+                        Value::UNDEFINED,
+                        target,
+                    )?;
+                    return Ok(target);
+                }
+                crate::vm::CustomCollect::None => {}
+            }
+        }
         let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
         let method = get_property(vm, host, items, iterator_atom)?;
         if !method.is_nullish() && !is_callable(vm, method) {

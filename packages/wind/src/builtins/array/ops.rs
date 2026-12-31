@@ -814,83 +814,85 @@ pub(crate) fn array_values_iter_shortcut(vm: &mut Vm, this: Value) -> Value {
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, shape, proto);
         vm.heap.set_inline_value(id, FIELD_TARGET, this);
         vm.heap
-            .set_inline_value(id, FIELD_INDEX, Value::from_i32(0));
-        vm.heap.set_inline_value(id, FIELD_KIND, Value::from_i32(1));
+            .set_inline_primitive(id, FIELD_INDEX, Value::from_i32(0));
+        vm.heap
+            .set_inline_primitive(id, FIELD_KIND, Value::from_i32(1));
         Value::from_object(id)
     }
 }
 
-#[inline(never)]
+/// Advances a plain dense-array values iterator and builds `{ value, done }` in one step.
+/// Stays out of line on Wasm to keep `call_map_slot` compact while inlining on native.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn array_iter_next_shortcut(vm: &mut Vm, this: Value) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
     };
-    if Some(vm.heap.header(id).shape) != vm.intrinsics.array_iterator_shape {
+    let Some(iter_shape) = vm.intrinsics.array_iterator_shape else {
+        return Value::EMPTY;
+    };
+    let start = id.raw() as usize;
+    let Some(&[g0, _, g2, g3]) = vm.heap.cells.get(start..start + 4) else {
+        return Value::EMPTY;
+    };
+    if g0[0] as u32 != iter_shape.0 || g3[0] != Value::from_i32(1).to_bits() {
         return Value::EMPTY;
     }
-    if vm.heap.inline_value(id, FIELD_KIND).as_i32() != Some(1) {
-        return Value::EMPTY;
-    }
-    let target = vm.heap.inline_value(id, FIELD_TARGET);
+    let target = Value(g2[0]);
     if target.is_undefined() {
-        return crate::vm::make_iter_result_raw(vm, Value::UNDEFINED, Value::TRUE);
+        return crate::vm::make_iter_result_fast(vm, Value::UNDEFINED, Value::TRUE);
     }
     let Some(source) = target.as_object() else {
         return Value::EMPTY;
     };
-    let Some(index) = vm.heap.inline_value(id, FIELD_INDEX).as_i32() else {
+    let Some(index) = Value(g2[1]).as_i32() else {
         return Value::EMPTY;
     };
     if index < 0 || index == i32::MAX {
         return Value::EMPTY;
     }
-    let header = vm.heap.header(source);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
+    let Some((s_w0, s_w1, s_w3)) = vm.heap.array_header_words(source) else {
+        return Value::EMPTY;
+    };
+    if s_w0 as u32 != ShapeId::DENSE_ARRAY.0 || ((s_w3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
         return Value::EMPTY;
     }
-    let step = {
-        let dense = match vm.heap.elements_of(source) {
-            None => DenseView::Empty,
-            Some(eid) => {
-                let Some(kind) = vm.heap.elements.get(eid) else {
-                    return Value::EMPTY;
-                };
-                let Some(dense) = kind.as_dense() else {
-                    return Value::EMPTY;
-                };
-                dense
-            }
-        };
-        if (index as usize) < dense.len() {
-            let value = match dense {
-                DenseView::Empty => Value::UNDEFINED,
-                DenseView::I32(data) => Value::from_i32(data[index as usize]),
-                DenseView::F64(data) => Value::from_f64(data[index as usize]),
-                DenseView::Values(data) => {
-                    let value = data[index as usize];
-                    if value.is_empty() {
-                        return Value::EMPTY;
-                    }
-                    value
-                }
+    let dense = match crate::value::ElementsId::from_raw(s_w1 as u32) {
+        None => DenseView::Empty,
+        Some(eid) => {
+            let Some(kind) = vm.heap.elements.get(eid) else {
+                return Value::EMPTY;
             };
-            Some(value)
-        } else {
-            None
+            let Some(dense) = kind.as_dense() else {
+                return Value::EMPTY;
+            };
+            dense
         }
     };
-    match step {
-        Some(value) => {
-            vm.heap
-                .set_inline_primitive(id, FIELD_INDEX, Value::from_i32(index + 1));
-            crate::vm::make_iter_result_raw(vm, value, Value::FALSE)
+    let idx = index as usize;
+    if idx >= dense.len() {
+        if let Some(cell) = vm.heap.cells.get_mut(start + 2) {
+            cell[0] = Value::UNDEFINED.to_bits();
         }
-        None => {
-            vm.heap
-                .set_inline_primitive(id, FIELD_TARGET, Value::UNDEFINED);
-            crate::vm::make_iter_result_raw(vm, Value::UNDEFINED, Value::TRUE)
-        }
+        return crate::vm::make_iter_result_fast(vm, Value::UNDEFINED, Value::TRUE);
     }
+    let value = match dense {
+        DenseView::Empty => Value::UNDEFINED,
+        DenseView::I32(data) => Value::from_i32(data[idx]),
+        DenseView::F64(data) => Value::from_f64(data[idx]),
+        DenseView::Values(data) => {
+            let value = data[idx];
+            if value.is_empty() {
+                return Value::EMPTY;
+            }
+            value
+        }
+    };
+    if let Some(cell) = vm.heap.cells.get_mut(start + 2) {
+        cell[1] = Value::from_i32(index + 1).to_bits();
+    }
+    crate::vm::make_iter_result_fast(vm, value, Value::FALSE)
 }
 
 pub(crate) fn entries(

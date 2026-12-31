@@ -469,7 +469,14 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     Some(resume)
 }
 
-fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterReturn> {
+#[inline(always)]
+fn try_return_to_collect(
+    vm: &mut Vm,
+    flags: u16,
+    reg_base: u32,
+    val_reg: u8,
+    done_reg: u8,
+) -> Option<IterReturn> {
     const BLOCKED: u16 = FRAME_IS_ENTRY
         | FRAME_IS_GENERATOR
         | FRAME_IS_ASYNC
@@ -480,14 +487,19 @@ fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterR
         | FRAME_IS_TRAP
         | FRAME_IS_SAMPLED;
     const NEEDED: u16 = FRAME_IS_INVOKE | FRAME_COLLECTS;
-    let frame = vm.frames.last()?;
-    let (flags, reg_base) = (frame.flags(), frame.reg_base());
     if flags & (BLOCKED | NEEDED) != NEEDED {
         return None;
     }
     let value = *vm.regs.get(reg_base as usize + usize::from(val_reg))?;
     let done_val = *vm.regs.get(reg_base as usize + usize::from(done_reg))?;
-    if super::super::ops::to_boolean(vm, done_val) {
+    let is_done = if done_val == Value::FALSE {
+        false
+    } else if done_val == Value::TRUE {
+        true
+    } else {
+        super::super::ops::to_boolean(vm, done_val)
+    };
+    if is_done {
         return Some(IterReturn::Object(Value::EMPTY));
     }
     let rounds = vm.tier_up.rounds.wrapping_add(1);
@@ -503,8 +515,13 @@ fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterR
         vm.fuel -= 1;
     }
     vm.handle_stack.push(value);
-    let regs = vm.regs.as_mut_ptr();
     vm.frames.last_mut()?.set_pc(0);
+    if core::ptr::eq(vm, super::super::slot::addr()) {
+        return PackedResume::same_frame(vm, reg_base as usize, 0)
+            .into_option()
+            .map(IterReturn::Resumed);
+    }
+    let regs = vm.regs.as_mut_ptr();
     let frame = vm.frames.last()?;
     Some(IterReturn::Resumed(Resume::at_regs(vm, regs, frame)))
 }
@@ -513,11 +530,16 @@ fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterR
 /// marked `next()` call, and otherwise allocates the result object for the caller.
 #[inline(never)]
 pub(crate) fn return_iter_result(vm: &mut Vm, val_reg: u8, done_reg: u8) -> IterReturn {
+    if let Some(frame) = vm.frames.last()
+        && frame.flags() & FRAME_COLLECTS != 0
+    {
+        let (flags, reg_base) = (frame.flags(), frame.reg_base());
+        if let Some(outcome) = try_return_to_collect(vm, flags, reg_base, val_reg, done_reg) {
+            return outcome;
+        }
+    }
     if let Some(resume) = try_return_to_for_of(vm, val_reg, done_reg) {
         return IterReturn::Resumed(resume);
-    }
-    if let Some(outcome) = try_return_to_collect(vm, val_reg, done_reg) {
-        return outcome;
     }
     let base = vm.top_reg_base();
     let value = vm

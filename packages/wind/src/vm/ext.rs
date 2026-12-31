@@ -254,6 +254,12 @@ fn cold_step(
     if op == ExtOp::AsyncIterStep {
         return iter::async_iter_step_op(vm, host, args.arg0, args.payload, instr_pc);
     }
+    if op == ExtOp::NewArrayWithSpread {
+        return match iter::array_from_spread(vm, host, base, args.b0(), args.b1()) {
+            Ok(value) => put(vm, base, args.reg0(), value),
+            Err(error) => error_outcome(vm, instr_pc, error),
+        };
+    }
     // With a payload it makes the error itself, and the register only holds what that is about.
     if op == ExtOp::Throw
         && args.payload == 0

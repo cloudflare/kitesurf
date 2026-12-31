@@ -43,6 +43,20 @@ pub(crate) fn make_iter_result_raw(vm: &mut Vm, value: Value, done: Value) -> Va
     Value::from_object(id)
 }
 
+/// Builds `{ value, done }` via the pre-packed Class1 fast path when intrinsics are ready.
+/// Falls back to `make_iter_result_raw` under `gc_zeal` or before `iter_result_shape` exists.
+#[inline(always)]
+pub(crate) fn make_iter_result_fast(vm: &mut Vm, value: Value, done: Value) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    if let (Some(shape), Some(proto)) =
+        (vm.intrinsics.iter_result_shape, vm.intrinsics.object_proto)
+    {
+        let word0 = u64::from(shape.0) | (u64::from(proto.raw()) << 32);
+        return vm.heap.alloc_iter_result(word0, value, done);
+    }
+    make_iter_result_raw(vm, value, done)
+}
+
 /// Creates the result object `{ value, done }`. It cannot fail, but most callers pass it on where
 /// an error of the page could be as well.
 pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> {

@@ -10,10 +10,11 @@ mod clone;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    collect_js_iterator, fast_prototype, find_plain, map_js_iterator, mark_shortcuts,
-    raise_regexp_error, replace_in_loop, resolve_bound_new_target, sort_in_loop,
-    trivial_sub_comparator, with_callback_dyn, with_microtask_drain,
+    Callback, CustomCollect, bound_function, call_reaction_handler, call_reaction_handler_slot,
+    closure_payload, collect_custom_iterable_to_array, collect_js_iterator, fast_prototype,
+    find_plain, map_js_iterator, mark_shortcuts, raise_regexp_error, replace_in_loop,
+    resolve_bound_new_target, sort_in_loop, trivial_sub_comparator, with_callback_dyn,
+    with_microtask_drain,
 };
 pub(crate) use call::{
     call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
@@ -61,7 +62,7 @@ pub(crate) mod property_errors;
 mod keyed;
 pub use iter::plain_array_items;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
-pub(crate) use iter::{iter_result_shape, make_iter_result, make_iter_result_raw, remember_generators};
+pub(crate) use iter::{iter_result_shape, make_iter_result, make_iter_result_fast, remember_generators};
 pub(crate) use iter::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, array_concat_intact, array_from_direct_shortcut,
     array_from_values, array_species_intact, arrays_are_intact, collect_plain,

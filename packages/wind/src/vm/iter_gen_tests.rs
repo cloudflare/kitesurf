@@ -1614,4 +1614,244 @@ mod tests {
             "undefined,undefined,undefined,undefined|0,2,4,6|1,3,5|20,41,62|10,21,32|stop|true"
         );
     }
+
+    #[test]
+    fn generator_spread_and_from_direct_handle_stack_and_yield_star() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let script = r#"
+(() => {
+  function* ints(n) { for (let i = 0; i < n; i++) yield i; }
+  for (const n of [0, 1, 2, 3, 4, 12]) {
+    const a = [...ints(n)], b = Array.from(ints(n));
+    if (a.length !== n || b.length !== n) throw new Error("len " + n);
+    for (let i = 0; i < n; i++) {
+      if (a[i] !== i || b[i] !== i) throw new Error("int " + n + ":" + i);
+    }
+  }
+  function* floats() { yield -0; yield NaN; yield 1.5; }
+  const fa = [...floats()], fb = Array.from(floats());
+  if (!Object.is(fa[0], -0) || !Number.isNaN(fa[1]) || fa[2] !== 1.5) throw new Error("fa");
+  if (!Object.is(fb[0], -0) || !Number.isNaN(fb[1]) || fb[2] !== 1.5) throw new Error("fb");
+  function* objs() {
+    for (let i = 0; i < 6; i++) yield { id: i, tag: "s" + i };
+  }
+  const oa = [...objs()], ob = Array.from(objs());
+  if (oa.map((o) => o.tag + o.id).join(",") !== "s00,s11,s22,s33,s44,s55") throw new Error("oa");
+  if (ob.map((o) => o.tag + o.id).join(",") !== "s00,s11,s22,s33,s44,s55") throw new Error("ob");
+  function* mixed() { yield 1; yield "two"; yield { k: 3 }; yield -0; }
+  const ma = [...mixed()];
+  if (ma[0] !== 1 || ma[1] !== "two" || ma[2].k !== 3 || !Object.is(ma[3], -0)) throw new Error("ma");
+  function* outer() {
+    yield 1;
+    yield [...ints(3)].join("-");
+    yield 2;
+  }
+  if ([...outer()].join("|") !== "1|0-1-2|2") throw new Error("nested");
+  const custom = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return { next() { return i < 3 ? { value: "c" + i++, done: false } : { done: true }; } };
+    },
+  };
+  function* delegator() {
+    yield* ints(2);
+    yield* [10, 20];
+    yield* custom;
+  }
+  if ([...delegator()].join(",") !== "0,1,10,20,c0,c1,c2") throw new Error("yield*");
+  if (Array.from(delegator()).join(",") !== "0,1,10,20,c0,c1,c2") throw new Error("from yield*");
+  function* boom() { yield 1; yield 2; throw new Error("mid"); }
+  let caught = "";
+  try { [...boom()]; } catch (e) { caught = e.message; }
+  if (caught !== "mid") throw new Error("boom");
+  const partial = ints(4);
+  if (partial.next().value !== 0) throw new Error("partial0");
+  if ([...partial].join(",") !== "1,2,3") throw new Error("partial rest");
+  if ([...partial].length !== 0) throw new Error("exhausted");
+  const ownNext = ints(3);
+  let ownCount = 0;
+  ownNext.next = () => ownCount < 2 ? { value: 90 + ownCount++, done: false } : { done: true };
+  if ([...ownNext].join(",") !== "90,91") throw new Error("ownNext");
+  const ag = (async function* () { yield 1; })();
+  if (Array.from(ag).length !== 0) throw new Error("async gen");
+  const genProto = Object.getPrototypeOf(ints(0));
+  const origNext = genProto.next;
+  try {
+    let p = 0;
+    genProto.next = function () { return p < 1 ? { value: 77 + p++, done: false } : { done: true }; };
+    if ([...ints(3)].join(",") !== "77") throw new Error("patched proto");
+  } finally {
+    genProto.next = origNext;
+  }
+  return "ok";
+})()
+"#;
+        assert_eq!(engine.eval_script(script).expect("generator tests"), "ok");
+        assert!(engine.realm().vm.handle_stack.is_empty());
+
+        let mut fuel_engine = crate::Engine::new().expect("engine");
+        fuel_engine.realm_mut().vm.reset_fuel(200);
+        let err = fuel_engine
+            .eval_script("[...(function* () { while (true) yield 1; })()]")
+            .expect_err("generator fuel exhaustion");
+        assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert!(fuel_engine.realm().vm.handle_stack.is_empty());
+    }
+
+    #[test]
+    fn custom_iterable_direct_collect_edge_cases_and_gc() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let script = r#"
+(() => {
+  const makeInts = (n) => ({
+    [Symbol.iterator]() {
+      let i = 0;
+      return { next() { return i < n ? { value: i++, done: false } : { done: true }; } };
+    },
+  });
+  for (const n of [0, 1, 2, 3, 4, 12]) {
+    const a = [...makeInts(n)], b = Array.from(makeInts(n));
+    if (a.length !== n || b.length !== n) throw new Error("len " + n);
+    for (let i = 0; i < n; i++) {
+      if (a[i] !== i || b[i] !== i) throw new Error("val " + n + ":" + i);
+    }
+  }
+  const special = {
+    [Symbol.iterator]() {
+      const vals = [-0, NaN, 2.5];
+      let i = 0;
+      return { next() { return i < vals.length ? { value: vals[i++], done: false } : { done: true }; } };
+    },
+  };
+  const sa = [...special], sb = Array.from(special);
+  if (!Object.is(sa[0], -0) || !Number.isNaN(sa[1]) || sa[2] !== 2.5) throw new Error("sa");
+  if (!Object.is(sb[0], -0) || !Number.isNaN(sb[1]) || sb[2] !== 2.5) throw new Error("sb");
+  const freshObjs = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i >= 6) return { done: true };
+          const cur = i++;
+          return { value: { n: cur, s: "o" + cur }, done: false };
+        },
+      };
+    },
+  };
+  if ([...freshObjs].map((x) => x.s + x.n).join(",") !== "o00,o11,o22,o33,o44,o55") throw new Error("objs");
+  const proto = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return { next() { return i < 2 ? { value: i++ + 5, done: false } : { done: true }; } };
+    },
+  };
+  if ([...Object.create(proto)].join(",") !== "5,6") throw new Error("inherited");
+  const log = [];
+  const getterIter = {};
+  Object.defineProperty(getterIter, Symbol.iterator, {
+    get() {
+      log.push("getIter");
+      return function () {
+        log.push("callIter");
+        let i = 0;
+        const it = {};
+        Object.defineProperty(it, "next", {
+          get() {
+            log.push("getNext");
+            return () => i < 2 ? { value: i++, done: false } : { done: true };
+          },
+        });
+        return it;
+      };
+    },
+  });
+  if ([...getterIter].join(",") !== "0,1" || log.join(",") !== "getIter,callIter,getNext") {
+    throw new Error("getter order: " + log.join(","));
+  }
+  if (Array.from({ length: 2 }).length !== 2) throw new Error("array-like");
+  const assertTypeError = (fn, tag) => {
+    try { fn(); } catch (e) { if (e instanceof TypeError) return; }
+    throw new Error("expected TypeError: " + tag);
+  };
+  assertTypeError(() => [...{}], "plain obj");
+  assertTypeError(() => [...{ [Symbol.iterator]: 123 }], "non-callable iter");
+  assertTypeError(() => [...{ [Symbol.iterator]() { return 42; } }], "non-obj iterator");
+  assertTypeError(() => [...{ [Symbol.iterator]() { return {}; } }], "missing next");
+  assertTypeError(() => [...{ [Symbol.iterator]() { return { next: 7 }; } }], "non-callable next");
+  assertTypeError(() => [...{ [Symbol.iterator]() { return { next() { return 9; } }; } }], "non-obj step");
+  const boundIter = {
+    [Symbol.iterator]: (function (tag) {
+      let i = 0;
+      return { next() { return i < 2 ? { value: tag + i++, done: false } : { done: true }; } };
+    }).bind(null, "b"),
+  };
+  if ([...boundIter].join(",") !== "b0,b1") throw new Error("bound");
+  const genIter = { *[Symbol.iterator]() { yield 3; yield 4; } };
+  if ([...genIter].join(",") !== "3,4") throw new Error("genIter");
+  let paramCalls = 0;
+  const paramNext = {
+    [Symbol.iterator]() {
+      paramCalls++;
+      let i = 0;
+      return { next(a = 10) { return i < 2 ? { value: a + i++, done: false } : { done: true }; } };
+    },
+  };
+  if ([...paramNext].join(",") !== "10,11" || paramCalls !== 1) throw new Error("paramNext");
+  const makeStep = (value, done) => ({ value, done });
+  const helperStep = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return { next() { return i < 4 ? makeStep(i++ * 2, false) : makeStep(undefined, true); } };
+    },
+  };
+  if ([...helperStep].join(",") !== "0,2,4,6") throw new Error("helperStep");
+  const throwing = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i === 2) throw new Error("next boom");
+          return { value: i++, done: false };
+        },
+      };
+    },
+  };
+  let errMsg = "";
+  try { [...throwing]; } catch (e) { errMsg = e.message; }
+  if (errMsg !== "next boom") throw new Error("throwing");
+  const nested = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i >= 2) return { done: true };
+          const cur = i++;
+          return { value: [...makeInts(cur + 1)].join("-"), done: false };
+        },
+      };
+    },
+  };
+  if ([...nested].join("|") !== "0|0-1") throw new Error("nested");
+  return "ok";
+})()
+"#;
+        assert_eq!(
+            engine.eval_script(script).expect("custom iterable tests"),
+            "ok"
+        );
+        assert!(engine.realm().vm.handle_stack.is_empty());
+
+        for expr in [
+            "[...{ [Symbol.iterator]() { return { next() { return { value: 1, done: false }; } }; } }]",
+            "Array.from({ [Symbol.iterator]() { return { next() { return { value: 1, done: false }; } }; } })",
+        ] {
+            let mut fuel_engine = crate::Engine::new().expect("engine");
+            fuel_engine.realm_mut().vm.reset_fuel(200);
+            let err = fuel_engine
+                .eval_script(expr)
+                .expect_err("custom fuel exhaustion");
+            assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+            assert!(fuel_engine.realm().vm.handle_stack.is_empty());
+        }
+    }
 }

@@ -630,3 +630,102 @@ fn splice_keeps_a_species_value_while_the_proxy_trap_getter_runs() {
     let wrapped = format!("(() => {{ try {{ {source} }} catch (e) {{ return 'threw ' + e }} }})()");
     assert_eq!(engine.eval_script(&wrapped).expect("eval"), "kept");
 }
+
+#[test]
+fn manual_iterator_proto_shortcut_and_invalidation() {
+    let source = r#"
+(() => {
+  function drain(it) {
+    const out = [];
+    let step;
+    while (!(step = it.next()).done) {
+      if (Object.keys(step).join(",") !== "value,done") throw new Error("keys");
+      if (Object.getPrototypeOf(step) !== Object.prototype) throw new Error("proto");
+      out.push(step.value);
+    }
+    if (Object.keys(step).join(",") !== "value,done") throw new Error("done keys");
+    if (Object.getPrototypeOf(step) !== Object.prototype) throw new Error("done proto");
+    return out;
+  }
+  if (drain([][Symbol.iterator]()).length !== 0) throw new Error("empty");
+  if (drain([1, 2, 3][Symbol.iterator]()).join(",") !== "1,2,3") throw new Error("i32");
+  const flt = drain([-0, NaN, 3.5][Symbol.iterator]());
+  if (!Object.is(flt[0], -0) || !Number.isNaN(flt[1]) || flt[2] !== 3.5) throw new Error("f64");
+  const objs = drain(["a", { k: 2 }][Symbol.iterator]());
+  if (objs[0] !== "a" || objs[1].k !== 2) throw new Error("objs");
+  const grow = [10, 20];
+  const growIt = grow[Symbol.iterator]();
+  if (drain(growIt).join(",") !== "10,20") throw new Error("grow");
+  grow.push(99);
+  if (!growIt.next().done) throw new Error("stayed done");
+
+  function stepOnce(it) { return it.next(); }
+  for (let i = 0; i < 16; i++) {
+    const w = [i][Symbol.iterator]();
+    if (stepOnce(w).value !== i || !stepOnce(w).done) throw new Error("warm");
+  }
+  const ownIt = [1, 2][Symbol.iterator]();
+  ownIt.next = () => ({ value: 777, done: false });
+  if (stepOnce(ownIt).value !== 777) throw new Error("own next");
+  const reProto = [1, 2][Symbol.iterator]();
+  Object.setPrototypeOf(reProto, { next: () => ({ value: 888, done: false }) });
+  if (stepOnce(reProto).value !== 888) throw new Error("setPrototypeOf");
+  const frozen = [4, 5][Symbol.iterator]();
+  Object.freeze(frozen);
+  if (stepOnce(frozen).value !== 4 || stepOnce(frozen).value !== 5 || !stepOnce(frozen).done) {
+    throw new Error("frozen");
+  }
+  const holey = [1, , 3];
+  Array.prototype[1] = 42;
+  try {
+    if (drain(holey[Symbol.iterator]()).join(",") !== "1,42,3") throw new Error("holey");
+  } finally {
+    delete Array.prototype[1];
+  }
+  const arrIterProto = Object.getPrototypeOf([].values());
+  const origArrNext = arrIterProto.next;
+  try {
+    arrIterProto.next = () => ({ value: 555, done: false });
+    if (stepOnce([1][Symbol.iterator]()).value !== 555) throw new Error("patched arr proto");
+  } finally {
+    arrIterProto.next = origArrNext;
+  }
+
+  function stepMap(it) { return it.next(); }
+  const m = new Map([["a", 1], ["b", 2]]);
+  for (let i = 0; i < 16; i++) {
+    const mi = m.values();
+    if (stepMap(mi).value !== 1 || stepMap(mi).value !== 2 || !stepMap(mi).done) {
+      throw new Error("warm map");
+    }
+  }
+  const mapIterProto = Object.getPrototypeOf(m.values());
+  const origMapNext = mapIterProto.next;
+  try {
+    mapIterProto.next = () => ({ value: 901, done: false });
+    if (stepMap(m.values()).value !== 901) throw new Error("patched map proto");
+  } finally {
+    mapIterProto.next = origMapNext;
+  }
+
+  function stepSet(it) { return it.next(); }
+  const s = new Set([3, 4]);
+  for (let i = 0; i < 16; i++) {
+    const si = s.values();
+    if (stepSet(si).value !== 3 || stepSet(si).value !== 4 || !stepSet(si).done) {
+      throw new Error("warm set");
+    }
+  }
+  const setIterProto = Object.getPrototypeOf(s.values());
+  const origSetNext = setIterProto.next;
+  try {
+    setIterProto.next = () => ({ value: 902, done: false });
+    if (stepSet(s.values()).value !== 902) throw new Error("patched set proto");
+  } finally {
+    setIterProto.next = origSetNext;
+  }
+  return "ok";
+})()
+"#;
+    assert_eq!(eval(source), "ok");
+}

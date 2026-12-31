@@ -425,6 +425,68 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
+    /// Allocates a `Class1` `{ value, done }` result directly from pre-packed header words.
+    /// Skips `ObjHeader` decoding and clean-bit checks because fresh slab cells are never clean.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_iter_result(&mut self, word0: u64, value: Value, done: Value) -> Value {
+        const IDX: usize = 1;
+        const WORD3: u64 = (FLAG_EXTENSIBLE as u64)
+            | ((ObjectKind::Ordinary as u64) << 16)
+            | ((SlabClass::Class1.inline_slots() as u64) << 24);
+        let head = self.free_heads[IDX];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            if let Some([g0, g1, g2]) = self.cells.get_mut(start..start + 3) {
+                self.free_heads[IDX] = g0[0] as u32;
+                *g0 = [word0, 0];
+                *g1 = [0, WORD3];
+                *g2 = [value.to_bits(), done.to_bits()];
+                self.live_bytes += SlabClass::Class1.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[IDX] = self.allocs_since_gc[IDX].saturating_add(1);
+                return Value::from_object(id);
+            }
+        }
+        let granule = self.bump_next[IDX];
+        let next = granule + SlabClass::Class1.granules_per_cell();
+        if next <= self.bump_end[IDX]
+            && let Some(id) = ObjectId::from_raw(granule)
+            && let Some([g0, g1, g2]) = self.cells.get_mut(granule as usize..granule as usize + 3)
+        {
+            self.bump_next[IDX] = next;
+            *g0 = [word0, 0];
+            *g1 = [0, WORD3];
+            *g2 = [value.to_bits(), done.to_bits()];
+            self.live_bytes += SlabClass::Class1.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[IDX] = self.allocs_since_gc[IDX].saturating_add(1);
+            return Value::from_object(id);
+        }
+        self.alloc_iter_result_slow(word0, WORD3, value, done)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_iter_result_slow(
+        &mut self,
+        word0: u64,
+        word3: u64,
+        value: Value,
+        done: Value,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class1);
+        let start = granule as usize;
+        self.cells[start] = [word0, 0];
+        self.cells[start + 1] = [0, word3];
+        self.cells[start + 2] = [value.to_bits(), done.to_bits()];
+        self.live_bytes += SlabClass::Class1.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[1] = self.allocs_since_gc[1].saturating_add(1);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
     #[inline]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
         let index = class.index();
