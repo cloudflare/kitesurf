@@ -1,0 +1,311 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+_VM_REGS_PROOF_SRCS = [
+    "harnesses.inc.rs",
+    "//packages/wind:src/error.rs",
+    "//packages/wind:src/value.rs",
+    "//packages/wind:src/vm/frame.rs",
+]
+
+# Extract real drop_unused_registers verbatim from start.rs and check LOOP_HEADROOM.
+# Grep guards fail the build if the extracted method or headroom constant drifts.
+genrule(
+    name = "drop_unused_real_rs",
+    srcs = [
+        "//packages/wind:src/vm/call/start.rs",
+        "//packages/wind:src/vm/iter/resume/parked.rs",
+    ],
+    outs = ["drop_unused_real.inc.rs"],
+    cmd = r"""
+src=$(location //packages/wind:src/vm/call/start.rs)
+parked=$(location //packages/wind:src/vm/iter/resume/parked.rs)
+out=$(location drop_unused_real.inc.rs)
+grep -Fq 'pub fn drop_unused_registers(&mut self) {' "$$src"
+grep -Fq 'gap.fill(Value::UNDEFINED);' "$$src"
+grep -Fq 'pub(super) const LOOP_HEADROOM: usize = 16;' "$$parked"
+{
+    printf 'impl Vm {\n'
+    awk '
+        /^    pub fn drop_unused_registers\(&mut self\) \{$$/ { f = 1 }
+        f { print }
+        f && /^    \}$$/ { exit }
+    ' "$$src"
+    printf '}\n'
+} > "$$out"
+grep -Fq 'pub fn drop_unused_registers(&mut self) {' "$$out"
+grep -Fq 'gap.fill(Value::UNDEFINED);' "$$out"
+grep -Fq 'self.regs.truncate(covered);' "$$out"
+""",
+    tags = ["manual"],
+)
+
+# Extract real visit_data_roots verbatim from collect.rs for root-set agreement proofs.
+# Input and output grep guards keep the extraction bound to the live frame walk.
+genrule(
+    name = "visit_data_roots_real_rs",
+    srcs = ["//packages/wind:src/vm/collect.rs"],
+    outs = ["visit_data_roots_real.inc.rs"],
+    cmd = r"""
+src=$(location //packages/wind:src/vm/collect.rs)
+out=$(location visit_data_roots_real.inc.rs)
+grep -Fq 'pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {' "$$src"
+grep -Fq 'let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));' "$$src"
+{
+    printf 'impl Vm {\n'
+    awk '
+        /^    pub\(super\) fn visit_data_roots\(&self,/ { f = 1 }
+        f { print }
+        f && /^    \}$$/ { exit }
+    ' "$$src"
+    printf '}\n'
+} > "$$out"
+grep -Fq 'pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {' "$$out"
+grep -Fq 'let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));' "$$out"
+""",
+    tags = ["manual"],
+)
+
+# Mutate drop_unused_registers to disable inter-frame gap clearing (tail-only truncate).
+# Fails the build if the expected gap-fill statement is absent so mutation cannot no-op.
+genrule(
+    name = "drop_unused_mutant_tail_only_rs",
+    srcs = [":drop_unused_real.inc.rs"],
+    outs = ["drop_unused_mutant_tail_only.inc.rs"],
+    cmd = r"""
+src=$(location :drop_unused_real.inc.rs)
+out=$(location drop_unused_mutant_tail_only.inc.rs)
+grep -Fq 'gap.fill(Value::UNDEFINED);' "$$src"
+sed 's|gap\.fill(Value::UNDEFINED);|let _ = gap;|' "$$src" > "$$out"
+grep -Fq 'let _ = gap;' "$$out"
+""",
+    tags = ["manual"],
+)
+
+# Mutate drop_unused_registers to drop the generator owner-slot offset (reg_base - 1).
+# Confirms the proof catches clobbering a generator frame's preceding owner slot.
+genrule(
+    name = "drop_unused_mutant_no_gen_slot_rs",
+    srcs = [":drop_unused_real.inc.rs"],
+    outs = ["drop_unused_mutant_no_gen_slot.inc.rs"],
+    cmd = r"""
+src=$(location :drop_unused_real.inc.rs)
+out=$(location drop_unused_mutant_no_gen_slot.inc.rs)
+old='let generator = usize::from(frame.has_flag(FRAME_IS_GENERATOR));'
+grep -Fq "$$old" "$$src"
+sed 's|let generator = usize::from(frame\.has_flag(FRAME_IS_GENERATOR));|let generator = 0usize;|' \
+    "$$src" > "$$out"
+grep -Fq 'let generator = 0usize;' "$$out"
+""",
+    tags = ["manual"],
+)
+
+# Mutate drop_unused_registers to overwrite covered instead of taking the running maximum.
+# Confirms the proof catches clobbering or truncating an outer overlapping frame.
+genrule(
+    name = "drop_unused_mutant_covered_overwrite_rs",
+    srcs = [":drop_unused_real.inc.rs"],
+    outs = ["drop_unused_mutant_covered_overwrite.inc.rs"],
+    cmd = r"""
+src=$(location :drop_unused_real.inc.rs)
+out=$(location drop_unused_mutant_covered_overwrite.inc.rs)
+grep -Fq 'covered = covered.max(frame.reg_end() as usize);' "$$src"
+sed 's|covered = covered\.max(frame\.reg_end() as usize);|covered = frame.reg_end() as usize;|' \
+    "$$src" > "$$out"
+grep -Fq 'covered = frame.reg_end() as usize;' "$$out"
+""",
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_empty_frames",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_empty_frames_truncates_all"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_ownership_n1",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "3 of 3 cover properties satisfied",
+    harnesses = ["prove_ownership_n1"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_ownership_n2",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "4 of 4 cover properties satisfied",
+    harnesses = ["prove_ownership_n2"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_ownership_n3",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "4 of 4 cover properties satisfied",
+    harnesses = ["prove_ownership_n3"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_ownership_n4",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "4 of 4 cover properties satisfied",
+    harnesses = ["prove_ownership_n4"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_arbitrary_values",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "3 of 3 cover properties satisfied",
+    harnesses = ["prove_drop_unused_arbitrary_values"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_gen_boundaries",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "3 of 3 cover properties satisfied",
+    harnesses = ["prove_generator_at_zero_and_cold"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_loop_headroom",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "2 of 2 cover properties satisfied",
+    harnesses = ["prove_loop_headroom_gap"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_overlap_and_tail",
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_real.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_output = "4 of 4 cover properties satisfied",
+    harnesses = ["prove_overlap_back_to_back_and_tail"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_mutant_tail_only_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_mutant_tail_only.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    harnesses = ["prove_mutant_n2"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_mutant_no_gen_slot_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_mutant_no_gen_slot.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    harnesses = ["prove_mutant_n2"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_mutant_covered_overwrite_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_DROP_UNUSED_REGS": ":drop_unused_mutant_covered_overwrite.inc.rs",
+        "WIND_VISIT_DATA_ROOTS": ":visit_data_roots_real.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    harnesses = ["prove_mutant_n2"],
+    kani_timeout = 180,
+    size = "medium",
+    src = "verify_vm_regs.rs",
+    srcs = _VM_REGS_PROOF_SRCS,
+)
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":verify_empty_frames",
+        ":verify_ownership_n1",
+        ":verify_ownership_n2",
+        ":verify_ownership_n3",
+        ":verify_ownership_n4",
+        ":verify_arbitrary_values",
+        ":verify_gen_boundaries",
+        ":verify_loop_headroom",
+        ":verify_overlap_and_tail",
+        ":verify_mutant_tail_only_fails",
+        ":verify_mutant_no_gen_slot_fails",
+        ":verify_mutant_covered_overwrite_fails",
+    ],
+    visibility = ["//packages/wind/proofs:__pkg__"],
+)
