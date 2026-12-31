@@ -414,6 +414,7 @@ test_suite(
         ":smoke_fail",
         ":smoke_fail_playback",
         ":hot_opcodes",
+        "//packages/wind/proofs/heap_gc:suite",
         "//packages/wind/proofs/jumps_scan:suite",
         "//packages/wind/proofs/simple_rest:suite",
         "//packages/wind/proofs/tail_scan:suite",
