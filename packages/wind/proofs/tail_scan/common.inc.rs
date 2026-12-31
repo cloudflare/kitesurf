@@ -9,9 +9,9 @@ use std::string::String;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
     CALL_ITER_NEXT, ChunkBody, ChunkCold, ChunkFlags, ClassDef, ClassMember, ClassMemberKind,
-    ConstArray, ExtOp, ITER_STEP_SKIP_DONE, IcKind, InlineCache, Opcode, PicEntry, PicTable,
-    RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, decode_a, decode_b, decode_bx, decode_c, decode_op,
-    encode_abc, encode_abx,
+    ConstArray, ExtOp, ITER_STEP_SKIP_DONE, IcKind, InlineCache, METHOD_LEN, Opcode, PicEntry,
+    PicTable, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, decode_a, decode_b, decode_bx, decode_c,
+    decode_op, encode_abc, encode_abx,
 };
 use crate::value::{ChunkId, ShapeId, Value};
 
@@ -538,6 +538,10 @@ fn assert_pic_entry_bounds(raw_kind: u8, meta: u32, slot: u32) {
             meta <= 1 && slot <= u32::from(u16::MAX),
             "OwnAccessor pic bounds"
         ),
+        19 => assert!(
+            meta == 0 && slot < METHOD_LEN as u32,
+            "ProtoMethod pic bounds"
+        ),
         _ => assert!(false, "unknown PIC kind"),
     }
 }
@@ -554,7 +558,10 @@ fn assert_valid_pic_table(table: &PicTable) {
         let aux = (shape_aux >> 32) as u32;
         let raw_kind = (aux & 0xFF) as u8;
         let meta = aux >> 8;
-        let allowed = matches!(raw_kind, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 10 | 12 | 13 | 14 | 18);
+        let allowed = matches!(
+            raw_kind,
+            0 | 1 | 2 | 3 | 4 | 5 | 6 | 10 | 12 | 13 | 14 | 18 | 19
+        );
         assert!(allowed, "PIC kind must be one of the allowed variants");
         assert!(
             IcKind::from_raw(raw_kind) as u8 == raw_kind,

@@ -12,8 +12,9 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::decode::{instruction_words, jump_target};
 use crate::compiler::bytecode::{
     BinaryConstOp, CALL_ITER_NEXT, ChunkBody, ChunkFlags, ClassDef, ConstArray, ExceptionHandler,
-    ExtOp, IcKind, InlineCache, Opcode, PicEntry, PicTable, PrimKind, RETURN_ITER_RESULT,
-    UpvalueDesc, VerifiedChunkBody, encode_abc, encode_abci, encode_abx, encode_sjx,
+    ExtOp, IcKind, InlineCache, METHOD_LEN, Opcode, PicEntry, PicTable, PrimKind,
+    RETURN_ITER_RESULT, UpvalueDesc, VerifiedChunkBody, encode_abc, encode_abci, encode_abx,
+    encode_sjx,
 };
 use crate::compiler::verify::verify_recorded_jumps;
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
@@ -820,11 +821,7 @@ fn verify_rejects_malformed_pic_entries() {
     reject(table_with(IcKind::OwnAccessor as u32, 2, 0));
     reject(table_with(IcKind::OwnAccessor as u32, 0, 0x1_0000));
     reject(table_with(IcKind::ProtoMethod as u32, 1, 0));
-    reject(table_with(
-        IcKind::ProtoMethod as u32,
-        0,
-        crate::vm::METHOD_LEN as u32,
-    ));
+    reject(table_with(IcKind::ProtoMethod as u32, 0, METHOD_LEN as u32));
     let mut bad_empty = PicTable::default();
     bad_empty.set_entry(
         0,
@@ -848,7 +845,7 @@ fn verify_rejects_malformed_pic_entries() {
         (IcKind::TypedLength, 2, 0),
         (IcKind::OwnAccessor, 1, 5),
         (IcKind::ProtoMethod, 0, 0),
-        (IcKind::ProtoMethod, 0, (crate::vm::METHOD_LEN - 1) as u32),
+        (IcKind::ProtoMethod, 0, (METHOD_LEN - 1) as u32),
     ] {
         accept(table_with(kind as u32, meta, slot));
     }

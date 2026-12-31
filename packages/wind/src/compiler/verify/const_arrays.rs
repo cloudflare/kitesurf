@@ -9,7 +9,7 @@ use alloc::string::String;
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    ChunkBody, ClassMember, ClassMemberKind, IcKind, Opcode, PicEntry, PicTable,
+    ChunkBody, ClassMember, ClassMemberKind, IcKind, METHOD_LEN, Opcode, PicEntry, PicTable,
     TYPEOF_SWITCH_TABLE, decode_op, decode_sjx,
 };
 use crate::compiler::case_table::strict_key;
@@ -99,7 +99,7 @@ pub(crate) fn verify_pic_table(table: &PicTable) -> Result<(), &'static str> {
             ACCESSOR => meta <= 1,
             TYPED_LENGTH => meta <= 2 && slot_or_target == 0,
             OWN_ACCESSOR => meta <= 1 && slot_or_target <= u32::from(u16::MAX),
-            PROTO_METHOD => meta == 0 && slot_or_target < crate::vm::METHOD_LEN as u32,
+            PROTO_METHOD => meta == 0 && slot_or_target < METHOD_LEN as u32,
             _ => false,
         };
         if !valid {

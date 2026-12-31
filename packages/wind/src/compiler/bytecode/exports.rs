@@ -7,6 +7,7 @@
 
 pub use body::{ChunkBody, ChunkFlags, ExceptionHandler, UpvalueDesc};
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
+pub(crate) use cache::METHOD_LEN;
 pub(crate) use cold::*;
 pub use const_array::ConstArray;
 pub(crate) use entry::Entry;
