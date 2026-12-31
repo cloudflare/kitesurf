@@ -34,7 +34,7 @@ mod shape_cache;
 #[path = "json_string_cache.rs"]
 mod string_cache;
 #[path = "json_stringify.rs"]
-mod stringify;
+pub(super) mod stringify;
 #[path = "json_validator.rs"]
 mod validator;
 use shape_cache::{CacheSlot, KeyMatch, NO_HINT, ShapeHint};
@@ -45,9 +45,7 @@ pub use raw::json_stringify_value;
 pub(crate) use picked::json_stringify_picked_direct;
 pub(crate) use members::read_plain_property_fast;
 pub(crate) use buf::JsonBuf;
-pub(crate) use stringify::{
-    DirectResult, Indent, json_stringify_direct, push_f64_buf, push_i32_buf, write_string,
-};
+pub(crate) use stringify::{DirectResult, Indent, json_stringify_direct, write_string};
 use scan::{
     hex_value, push_utf8_units, scan_ascii_stop, scan_utf16_stop, short_ascii_clean, simple_escape,
 };

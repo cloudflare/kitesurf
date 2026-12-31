@@ -285,7 +285,6 @@ impl Serializer<'_> {
                     None
                 };
                 if let Some(inline) = inline_array {
-                    crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
                     self.out.push_ascii(key);
                     *first = false;
                     if let Some((len, data)) = inline {
@@ -652,7 +651,6 @@ pub(super) fn try_inline_values_cur(
     pos: usize,
     items: &[Value],
     ctx: &Ctx<'_>,
-    depth: usize,
     rem_budget: usize,
 ) -> Result<Option<usize>, FastError> {
     if items.len() > 4 || !items.iter().all(|&v| inline_value_ok(v, ctx)) {
@@ -661,7 +659,6 @@ pub(super) fn try_inline_values_cur(
     if cur.len() - pos < items.len() * 16 + 2 + rem_budget {
         return Ok(None);
     }
-    crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
     cur[pos] = b'[';
     let mut at = pos + 1;
     for (index, &value) in items.iter().enumerate() {
@@ -697,7 +694,6 @@ pub(super) fn try_inline_array_cur(
     pos: usize,
     header: &ObjHeader,
     ctx: &Ctx<'_>,
-    depth: usize,
     ap: Option<ObjectId>,
     app: bool,
     rem_budget: usize,
@@ -712,13 +708,11 @@ pub(super) fn try_inline_array_cur(
     let kind = header.elements.and_then(|eid| ctx.heap.elements.get(eid));
     match kind {
         None | Some(ElementsKind::Empty) => {
-            crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
             cur[pos] = b'[';
             cur[pos + 1] = b']';
             Ok(Some(pos + 2))
         }
         Some(ElementsKind::InlineI32 { len, data }) => {
-            crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
             let items = ElementsKind::inline_i32_slice(*len, data);
             if cur.len() - pos < usize::from(*len) * 12 + 2 + rem_budget {
                 return Ok(None);
@@ -736,10 +730,10 @@ pub(super) fn try_inline_array_cur(
             Ok(Some(at + 1))
         }
         Some(ElementsKind::PackedValues(items)) => {
-            try_inline_values_cur(cur, pos, items, ctx, depth, rem_budget)
+            try_inline_values_cur(cur, pos, items, ctx, rem_budget)
         }
         Some(ElementsKind::InlineValue(v)) => {
-            try_inline_values_cur(cur, pos, core::slice::from_ref(v), ctx, depth, rem_budget)
+            try_inline_values_cur(cur, pos, core::slice::from_ref(v), ctx, rem_budget)
         }
         _ => Ok(None),
     }

@@ -257,7 +257,7 @@ fn stringify_whole_array_past_shape_plan_threshold() {
 #[test]
 fn stringify_depth_guard_proto_invalidation_layout_omissions_and_chunking() {
     let error = crate::eval_fresh(
-        "var o = {}; for (var i = 0; i < 600; i++) o = { a: o }; JSON.stringify(o)",
+        "var o = {}; for (var i = 0; i < 600; i++) o = { a: o }; JSON.stringify(o, null, 1)",
     )
     .expect_err("depth");
     assert_eq!(error.kind, crate::error::ErrorKind::RangeError);

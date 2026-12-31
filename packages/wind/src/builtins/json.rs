@@ -10,9 +10,10 @@ use alloc::vec::Vec;
 use super::array::{is_array_value, sparse};
 use crate::collections::SeededHashSet;
 
+use super::json_codec::stringify::{push_f64_buf, push_i32_buf};
 use super::json_codec::{
-    Indent, JsonBuf, json_parse_string_with_sources, push_f64_buf, push_i32_buf, type_error,
-    validate_json_primitive, write_string,
+    Indent, JsonBuf, json_parse_string_with_sources, type_error, validate_json_primitive,
+    write_string,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -34,6 +35,8 @@ use crate::vm::{
 
 #[path = "json_revive.rs"]
 mod revive;
+#[path = "json_stringify_deep.rs"]
+mod stringify_deep;
 
 pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
@@ -566,6 +569,10 @@ struct StringifyState<'a> {
 }
 
 impl StringifyState<'_> {
+    fn can_deep_stringify(&self) -> bool {
+        self.replacer.is_none() && self.property_list.is_none() && self.indent.is_empty()
+    }
+
     #[optimize(size)]
     fn write_value(
         &mut self,
@@ -602,6 +609,13 @@ impl StringifyState<'_> {
         let Some(id) = value.as_object() else {
             return Ok(());
         };
+        // Switch before native_depth approaches MAX_NATIVE_DEPTH so toJSON, getters,
+        // and proxies called from the loop keep full native call headroom.
+        if self.can_deep_stringify()
+            && (depth >= crate::builtins::json_codec::MAX_JSON_DEPTH || vm.native_depth >= 256)
+        {
+            return self.write_deep(value, id, vm, host);
+        }
         let guard = enter_stringify_guard(vm)?;
         let vm = &mut *guard.vm;
         self.stack.push(id);
@@ -848,7 +862,7 @@ fn stringify_native(
     args: &[Value],
 ) -> R<Value> {
     let value = arg(args, 0);
-    if args.len() <= 1 {
+    if args.len() <= 1 && vm.native_depth < 256 {
         match super::json_codec::json_stringify_direct(vm, value, "")? {
             super::json_codec::DirectResult::Value(id) => return Ok(Value::from_string(id)),
             super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
@@ -880,7 +894,11 @@ fn stringify_native(
         } else {
             (None, build_property_list(vm, host, replacer)?)
         };
-        if replacer_fn.is_none() && property_list.is_none() {
+        if args.len() > 1
+            && vm.native_depth < 256
+            && replacer_fn.is_none()
+            && property_list.is_none()
+        {
             match super::json_codec::json_stringify_direct(vm, value, &gap)? {
                 super::json_codec::DirectResult::Value(id) => {
                     return Ok(Value::from_string(id));
@@ -925,7 +943,7 @@ pub(crate) fn json_parse_shortcut(vm: &mut Vm, id: crate::value::StringId) -> Va
 #[inline(never)]
 pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> u64 {
     let plain_call = argc == 1 || (argc == 2 && !second.is_object());
-    if !plain_call {
+    if !plain_call || vm.native_depth >= 256 {
         return Value::EMPTY.to_bits();
     }
     match super::json_codec::json_stringify_direct(vm, first, "") {

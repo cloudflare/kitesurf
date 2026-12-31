@@ -356,8 +356,12 @@ fn enforces_depth_limit_and_rejects_bad_json() {
 }
 #[test]
 fn stringify_rejects_deep_acyclic_nesting_with_range_error() {
-    let source = "var a = 1; for (var i = 0; i < 2000; i++) a = [a]; JSON.stringify(a)";
-    assert_eq!(eval_err(source), ErrorKind::RangeError);
+    let source = "var a = 1; for (var i = 0; i < 2000; i++) a = [a]; JSON.stringify(a).length";
+    assert_eq!(eval(source), "4001");
+    let indent = "var a = 1; for (var i = 0; i < 2000; i++) a = [a]; JSON.stringify(a, null, 1)";
+    assert_eq!(eval_err(indent), ErrorKind::RangeError);
+    let replacer = "var a = 1; for (var i = 0; i < 2000; i++) a = [a]; JSON.stringify(a, function(k, v) { return v; })";
+    assert_eq!(eval_err(replacer), ErrorKind::RangeError);
 }
 #[test]
 fn stringify_formats_and_rejects_cycles_and_bigint() {

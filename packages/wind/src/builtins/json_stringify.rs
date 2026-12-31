@@ -193,6 +193,17 @@ pub(crate) fn json_stringify_direct(
 }
 
 impl Serializer<'_> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn depth_overflow(&self) -> FastError {
+        if self.indent.is_empty() && self.picked.is_none() {
+            return FastError::Fallback;
+        }
+        FastError::Error(crate::error::range_error(
+            "Maximum call stack size exceeded",
+        ))
+    }
+
     pub(super) fn newline_indent(&mut self, depth: usize) {
         self.indent.newline(&mut self.out, depth);
     }
@@ -233,7 +244,9 @@ impl Serializer<'_> {
         depth: usize,
         layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
-        crate::builtins::check_json_depth(depth).map_err(FastError::Error)?;
+        if depth > super::MAX_JSON_DEPTH {
+            return Err(self.depth_overflow());
+        }
         match write_primitive_json(&mut self.out, value, ctx.heap) {
             PrimitiveOutcome::Written => Ok(true),
             PrimitiveOutcome::Omitted => Ok(false),
@@ -285,7 +298,9 @@ impl Serializer<'_> {
     ) -> Result<bool, FastError> {
         // write_layout calls this directly without re-entering write_value,
         // so the depth limit has to be enforced here as well.
-        crate::builtins::check_json_depth(depth).map_err(FastError::Error)?;
+        if depth > super::MAX_JSON_DEPTH {
+            return Err(self.depth_overflow());
+        }
         if self.picked.is_some() {
             return self.write_picked_entry(id, header, ctx, depth);
         }
@@ -857,7 +872,7 @@ fn push_unicode_escape(out: &mut JsonBuf, unit: u16) {
     out.push_ascii(&escape);
 }
 
-pub(super) fn write_json_key(out: &mut JsonBuf, key: &str) {
+pub(crate) fn write_json_key(out: &mut JsonBuf, key: &str) {
     if key.is_ascii() {
         write_ascii_json(out, key.as_bytes());
     } else if is_latin1_key(key) {

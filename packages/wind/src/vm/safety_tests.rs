@@ -206,10 +206,10 @@ fn json_scratch_reuse_hides_tail_bytes_after_long_wide_and_range_error() {
         "[1,2]"
     );
 
-    let depth_err = engine
+    let deep = engine
         .eval_script(r#"let a = 1; for (let i = 0; i < 520; i++) a = [a]; JSON.stringify(a)"#)
-        .expect_err("depth limit RangeError");
-    assert_eq!(depth_err.kind, ErrorKind::RangeError);
+        .expect("deep stringify");
+    assert_eq!(deep.len(), 1041);
     assert!(engine.realm().vm.scratch.json_bytes.len() >= 512);
     assert!(engine.realm().vm.scratch.json_bytes.capacity() <= 4096);
     assert_eq!(

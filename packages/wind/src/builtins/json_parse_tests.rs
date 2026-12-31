@@ -575,23 +575,6 @@ fn stringify_deferred_stack_borrowing_ints_strings_and_cycles() {
         out.join('|')
     "#;
     assert_eq!(eval(cycles), "TypeError|TypeError|TypeError|TypeError");
-    let depth_guard = r#"
-        function wrap(inner, n) {
-            var d = inner;
-            for (var i = 0; i < n; i++) d = { a: d };
-            return d;
-        }
-        var e = JSON.stringify(wrap({ a: [] }, 511));
-        var n = JSON.stringify(wrap({ a: [1, 2, 3] }, 511));
-        var ok1 = e.length === 3074 && e.endsWith('{"a":[]}' + '}'.repeat(511));
-        var ok2 = n.length === 3079 && n.endsWith('{"a":[1,2,3]}' + '}'.repeat(511));
-        function rangeErr(inner) {
-            try { JSON.stringify(wrap(inner, 512)); return 'no'; }
-            catch (err) { return err.name; }
-        }
-        [ok1, ok2, rangeErr({ a: [] }), rangeErr({ a: [1, 2, 3] })].join('|')
-    "#;
-    assert_eq!(eval(depth_guard), "true|true|RangeError|RangeError");
     assert_eq!(
         eval("JSON.stringify({ a: 1, b: { toJSON() { return 99; } } })"),
         r#"{"a":1,"b":99}"#

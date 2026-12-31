@@ -11,7 +11,7 @@ use super::members::{ShapeWalk, build_shape_plan, read_plain_property_fast, try_
 use super::stringify::{FastError, Serializer, has_own, is_exotic, write_json_key, write_string};
 use super::{Ctx, is_callable};
 use crate::atom::Atom;
-use crate::builtins::check_json_depth;
+use super::MAX_JSON_DEPTH;
 use crate::heap::{DenseView, ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry, JsonPlainLayout, JsonShapePlan, NameLists};
@@ -150,7 +150,9 @@ impl Serializer<'_> {
             self.push_stack(parent_id)?;
             *parent_stacked = true;
         }
-        check_json_depth(depth + 1).map_err(FastError::Error)?;
+        if depth >= MAX_JSON_DEPTH {
+            return Err(FastError::Fallback);
+        }
         let slots = match self.walk_shape_direct(child_header.shape, ctx)? {
             ShapeWalk::Indexed => {
                 self.write_object_with_header(child_id, child_header, ctx, depth + 1, None)?;
@@ -242,7 +244,9 @@ impl Serializer<'_> {
             self.array_proto_plain,
         );
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
-            check_json_depth(d + 1).map_err(FastError::Error)?;
+            if d >= MAX_JSON_DEPTH {
+                return Err(FastError::Fallback);
+            }
             let kind = h.elements.and_then(|eid| ctx.heap.elements.get(eid));
             let Some(dense) = kind.and_then(ElementsKind::as_dense) else {
                 if kind.is_some() {
@@ -293,7 +297,9 @@ impl Serializer<'_> {
             if entry.shape == h.shape {
                 match &entry.plan {
                     JsonShapePlan::Plain(l) if l.ascii => {
-                        check_json_depth(d + 1).map_err(FastError::Error)?;
+                        if d >= MAX_JSON_DEPTH {
+                            return Err(FastError::Fallback);
+                        }
                         if !*st {
                             self.push_stack(id)?;
                             *st = true;
@@ -401,7 +407,7 @@ impl Serializer<'_> {
                         p = copy_padded_key(cur, p, &layout.bytes, ks, kl);
                         *first = false;
                         let rem = rem_budget(layout, i, entries.len());
-                        match try_inline_array_cur(cur, p, &oh, ctx, d, ap, app, rem) {
+                        match try_inline_array_cur(cur, p, &oh, ctx, ap, app, rem) {
                             Ok(Some(n)) => {
                                 p = n;
                                 i += 1;
@@ -805,7 +811,9 @@ impl Serializer<'_> {
                 _ => 1u8,
             };
             if route == 0 {
-                check_json_depth(d + 1).map_err(FastError::Error)?;
+                if d >= MAX_JSON_DEPTH {
+                    return Err(FastError::Fallback);
+                }
                 self.out.push_ascii_byte(b'{');
                 let mut first = true;
                 self.write_planned_fast(oid, &h, ctx, d + 1, &mut first, arr, slot, false)?;
