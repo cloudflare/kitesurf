@@ -155,6 +155,7 @@ impl Clone for ArrayBufferData {
 }
 
 impl ArrayBufferData {
+    #[inline(always)]
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes: bytes.into_boxed_slice(),

@@ -518,3 +518,49 @@ fn flat_descriptor_depths_species_and_array_like() {
         "[1,2,3]"
     );
 }
+
+#[test]
+fn flat_depth1_inline_arrays_holes_proxies_and_gc() {
+    let script = r#"(function(){
+        var basic = JSON.stringify([[1, 2], [3, 4, 5], [], [6]].flat());
+        var mixedNum = JSON.stringify([[1, 1.5], [2, 2.5]].flat());
+        var depth2 = JSON.stringify([[[1, 2]], [[3], 4]].flat(2));
+        var negZero = Object.is([[-0]].flat()[0], -0);
+        var hits = 0;
+        Object.defineProperty(Array.prototype, 1, {
+            configurable: true,
+            get: function(){ hits++; return 88; }
+        });
+        var outerHole = JSON.stringify([[1], , [3]].flat());
+        var innerHole = JSON.stringify([[1, , 3], [4]].flat());
+        delete Array.prototype[1];
+        var rev = Proxy.revocable([1, 2], {});
+        rev.revoke();
+        var proxyErr = 'none';
+        try { [rev.proxy].flat(); } catch (e) { proxyErr = e.name; }
+        class Sub extends Array {}
+        var sub = new Sub([1, 2], [3, 4]).flat();
+        return [
+            basic, mixedNum, depth2, negZero, outerHole, innerHole, hits, proxyErr,
+            (sub instanceof Sub) + ':' + JSON.stringify(sub)
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        eval(script),
+        "[1,2,3,4,5,6]|[1,1.5,2,2.5]|[1,2,3,4]|true|[1,88,3]|[1,88,3,4]|2|TypeError|true:[1,2,3,4]"
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("globalThis.flatGc = [['alpha', { v: 1 }], ['beta', { v: 2 }]].flat();")
+        .expect("flatGc");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    assert_eq!(
+        engine
+            .eval_script("flatGc[0] + ':' + flatGc[1].v + ':' + flatGc[2] + ':' + flatGc[3].v")
+            .expect("check"),
+        "alpha:1:beta:2"
+    );
+}

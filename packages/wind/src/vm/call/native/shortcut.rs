@@ -117,7 +117,6 @@ impl Shortcut {
     pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(0x103);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTIES: Self = Self(0x104);
     pub(in crate::vm::call) const TA_SUBARRAY: Self = Self(0x118);
-    pub(in crate::vm::call) const TA_SET: Self = Self(0x119);
     pub(in crate::vm::call) const TA_FILL: Self = Self(0x11A);
 
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
@@ -186,6 +185,7 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_PAD_START: Self = Self(0xE2);
     pub(in crate::vm::call) const JOIN: Self = Self(0xE3);
     pub(in crate::vm::call) const ARRAY_FILL: Self = Self(0xE4);
+    pub(in crate::vm::call) const TA_SET: Self = Self(0xE5);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {

@@ -11,11 +11,11 @@ use super::MIN_GC_THRESHOLD;
 /// come up for each few hundred kilobytes if young objects had no room of their own.
 const MIN_YOUNG_BYTES: usize = 1024 * 1024;
 /// Native small heaps store inline arrays in slab cells, so a 512 KiB young floor below
-/// 8 MiB live prevents `Heap::cells` doubling without shifting large-heap full GCs.
+/// 2 MiB live prevents `Heap::cells` doubling without shifting medium or large-heap full GCs.
 #[cfg(not(target_arch = "wasm32"))]
 const SMALL_YOUNG_BYTES: usize = 512 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-const SMALL_HEAP_KEPT_MAX: usize = 8 * 1024 * 1024;
+const SMALL_HEAP_KEPT_MAX: usize = 2 * 1024 * 1024;
 /// A young collection reads what survives and nothing else, so waiting for more garbage than this
 /// saves hardly any time. It would only take memory, and a page has 128 MiB for everything.
 const MAX_YOUNG_BYTES: usize = 4 * MIN_YOUNG_BYTES;
@@ -268,10 +268,14 @@ impl Pace {
             self.backed_off = false;
             #[cfg(target_arch = "wasm32")]
             let young_cap = MAX_YOUNG_BYTES;
-            // Native heaps keep small inline arrays in slab pages, so capping young growth at
-            // half of `kept` avoids 2-4 MiB bursts on ~1 MiB heaps without shifting large ones.
+            // Native small heaps keep inline objects in slab cells, so capping young growth below
+            // 2 MiB live prevents slab doubling without shifting medium or large-heap full GCs.
             #[cfg(not(target_arch = "wasm32"))]
-            let young_cap = (self.kept / 2).clamp(self.min_young_bytes(), MAX_YOUNG_BYTES);
+            let young_cap = if self.kept < SMALL_HEAP_KEPT_MAX {
+                (self.kept / 2).clamp(self.min_young_bytes(), MAX_YOUNG_BYTES)
+            } else {
+                MAX_YOUNG_BYTES
+            };
             self.young_room = (self.young_room * 2).min(young_cap);
             return;
         }
@@ -598,16 +602,23 @@ mod tests {
         }
         assert_eq!(pace.young_room, SMALL_YOUNG_BYTES);
         assert_eq!(pace.next_at(), MB + SMALL_YOUNG_BYTES);
-        pace.after_young(2 * MB, 2 * MB, 0);
-        assert!(pace.wants_full());
-        assert_eq!(pace.next_at(), 2 * MB + MIN_YOUNG_BYTES);
+
+        let mut mid_small = Pace::default();
+        mid_small.after_full(1536 * 1024, 1536 * 1024, 0, 0, 0, false);
+        for _ in 0..4 {
+            mid_small.after_young(1536 * 1024 + 768 * 1024, 1536 * 1024, 0);
+        }
+        assert_eq!(mid_small.young_room, 768 * 1024);
 
         let mut medium = Pace::default();
         medium.after_full(4 * MB, 4 * MB, 0, 0, 0, false);
         for _ in 0..4 {
-            medium.after_young(6 * MB, 4 * MB, 0);
+            medium.after_young(8 * MB, 4 * MB, 0);
         }
-        assert_eq!(medium.young_room, 2 * MB);
+        assert_eq!(medium.young_room, MAX_YOUNG_BYTES);
+        medium.after_young(10 * MB, 10 * MB, 0);
+        assert!(medium.wants_full());
+        assert_eq!(medium.next_at(), 10 * MB + MIN_YOUNG_BYTES);
 
         let mut large = Pace::default();
         large.after_full(16 * MB, 16 * MB, 0, 0, 0, false);

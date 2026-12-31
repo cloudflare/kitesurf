@@ -657,22 +657,41 @@ fn slice_i32_fast(
 }
 
 #[inline(never)]
+#[cfg_attr(feature = "gc_zeal", allow(unused_variables))]
 fn concat_inline_fast(
     vm: &mut Vm,
     this: Value,
     other: Value,
+    proto: ObjectId,
     ls: PlainSource,
     rs: PlainSource,
 ) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    if let (PlainSource::Inline(lid, llen), PlainSource::Inline(rid, rlen)) = (ls, rs)
+        && llen + rlen > 0
+        && let Some(li) = vm.heap.inline_array_i32s(lid, llen)
+        && let Some(ri) = if lid == rid {
+            Some(li)
+        } else {
+            vm.heap.inline_array_i32s(rid, rlen)
+        }
+    {
+        return vm.concat_i32_slices_vm(&li[..llen as usize], &ri[..rlen as usize], Some(proto));
+    }
+    let same = other.to_bits() == this.to_bits();
     let mut lbuf = [Value::EMPTY; 4];
     let mut rbuf = [Value::EMPTY; 4];
     let llen = match ls {
         PlainSource::Inline(id, len) => vm.heap.copy_inline_elements(id, len, &mut lbuf).len(),
         _ => 0,
     };
-    let rlen = match rs {
-        PlainSource::Inline(id, len) => vm.heap.copy_inline_elements(id, len, &mut rbuf).len(),
-        _ => 0,
+    let rlen = if same {
+        llen
+    } else {
+        match rs {
+            PlainSource::Inline(id, len) => vm.heap.copy_inline_elements(id, len, &mut rbuf).len(),
+            _ => 0,
+        }
     };
     let (kind, total) = {
         let left = match ls {
@@ -685,6 +704,7 @@ fn concat_inline_fast(
         };
         let right = match rs {
             PlainSource::Empty => SideData::Empty,
+            PlainSource::Inline(..) if same => SideData::Inline(&lbuf[..llen]),
             PlainSource::Inline(..) => SideData::Inline(&rbuf[..rlen]),
             PlainSource::Arena(id) => match vm.heap.elements.get(id) {
                 Some(kind) => SideData::Arena(kind),
@@ -763,8 +783,14 @@ pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
         };
         rs
     };
+    #[cfg(not(feature = "gc_zeal"))]
+    if let (PlainSource::Arena(le_id), PlainSource::Arena(re_id)) = (ls, rs)
+        && let Some(out) = vm.concat_i32_arrays_vm(le_id, re_id, Some(proto))
+    {
+        return out;
+    }
     if matches!(ls, PlainSource::Inline(..)) || matches!(rs, PlainSource::Inline(..)) {
-        return concat_inline_fast(vm, this, other, ls, rs);
+        return concat_inline_fast(vm, this, other, proto, ls, rs);
     }
     let le = match ls {
         PlainSource::Arena(id) => Some(id),
@@ -774,12 +800,6 @@ pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
         PlainSource::Arena(id) => Some(id),
         _ => None,
     };
-    #[cfg(not(feature = "gc_zeal"))]
-    if let (Some(le_id), Some(re_id)) = (le, re)
-        && let Some(out) = vm.concat_i32_arrays_vm(le_id, re_id, Some(proto))
-    {
-        return out;
-    }
     concat_fast_other(vm, this, other, le, re)
 }
 
@@ -1230,5 +1250,23 @@ mod tests {
         let concat_err = engine.eval_script("big.concat(big)").unwrap_err();
         assert_eq!(concat_err.kind, crate::error::ErrorKind::InternalError);
         assert_eq!(engine.realm().vm.fuel, 0);
+    }
+
+    #[test]
+    fn inline_i32_self_concat_and_holes() {
+        let source = r#"(function() {
+            const a = [1, 2, 3, 4].concat([1, 2, 3, 4]).join();
+            const l = [1, 2, 3, 4];
+            const selfConcat = l.concat(l).join();
+            const small = [1, 2].concat([3]).join();
+            const hole = [1, , 3].concat([4]);
+            const holePreserved = !(1 in hole) && hole.length === 4 && hole[3] === 4;
+            const num = [1, 2.5].concat([3, 4]).join();
+            return [a, selfConcat, small, holePreserved, num].join("|");
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "1,2,3,4,1,2,3,4|1,2,3,4,1,2,3,4|1,2,3|true|1,2.5,3,4"
+        );
     }
 }

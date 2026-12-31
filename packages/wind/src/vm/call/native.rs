@@ -449,7 +449,6 @@ pub(super) fn run_shortcut(
         if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::TA_FILL.0 {
             return match shortcut {
                 Shortcut::TA_SUBARRAY => typed_array::subarray(vm, argc, this, first, second),
-                Shortcut::TA_SET => typed_array::set(vm, argc, this, first, second),
                 Shortcut::TA_FILL => typed_array::fill(vm, arg_window, argc, this, first, second),
                 _ => Value::EMPTY,
             }

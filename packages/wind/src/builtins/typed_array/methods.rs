@@ -17,8 +17,9 @@ use super::view::{
     ResolvedView, TAG_TA, alloc_inline_typed, alloc_ta_filled, alloc_view_flags,
     buffer_is_immutable, buffer_meta, buffer_mut, buffer_ref, copy_view_bytes, element_to_value,
     external_buffer_handle, from_end, invalid_ta_length, norm_rel, re, read_values, reserved_vec,
-    resolve_ta, species_constructor, sync_external_buffer, sync_view_buffer, ta_checked,
-    ta_checked_write, te, to_length, to_trunc, typed_array_proto_for_kind, value_to_element,
+    resolve_ta, resolve_ta_borrowed, species_constructor, sync_external_buffer, sync_view_buffer,
+    ta_checked, ta_checked_write, te, to_length, to_trunc, typed_array_proto_for_kind,
+    value_to_element,
 };
 use super::callback_this;
 use crate::atom::Atom;
@@ -139,6 +140,21 @@ pub(super) fn species_create(
     let default = default_ta_ctor(vm, kind)?;
     let ctor = species_constructor(vm, host, this, default, value_is_constructor)?;
     let result = construct_value_inner(vm, host, ctor, args)?;
+    if let Some(res_id) = result.as_object()
+        && let Some((res_code, res_len)) = vm.heap.inline_typed_meta(res_id)
+    {
+        let res_kind = Kind::from_code(res_code)
+            .ok_or_else(|| te("species constructor returned a non-TypedArray"))?;
+        if res_kind.is_bigint() != kind.is_bigint() {
+            return Err(te("mismatched TypedArray content type"));
+        }
+        if let Some(min_len) = min_len
+            && res_len < min_len
+        {
+            return Err(te("species result length is too small"));
+        }
+        return Ok(result);
+    }
     let parts =
         resolve_ta(vm, result).map_err(|_| te("species constructor returned a non-TypedArray"))?;
     if parts.kind.is_bigint() != kind.is_bigint() {
@@ -253,6 +269,14 @@ fn construct_from_ctor(vm: &mut Vm, host: HostRef<'_>, ctor: Value, len: u32) ->
         let len_value = Value::from_number(f64::from(len));
         let result = construct_value_inner(vm, host, ctor, &[len_value])?;
         vm.root_temp(result);
+        if let Some(res_id) = result.as_object()
+            && let Some((_, res_len)) = vm.heap.inline_typed_meta(res_id)
+        {
+            if res_len < len {
+                return Err(te("TypedArray result length is too small"));
+            }
+            return Ok(result);
+        }
         let parts =
             resolve_ta(vm, result).map_err(|_| te("constructor did not return a TypedArray"))?;
         if buffer_is_immutable(vm, parts.buf) {
@@ -416,62 +440,182 @@ fn store_current(
     store_attached(vm, host, this, index, element)
 }
 
-pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = resolve_ta(vm, this)?;
-    if buffer_is_immutable(vm, parts.buf) {
-        return Err(te("immutable ArrayBuffer"));
-    }
-    let offset_value = arg(args, 1);
-    let offset_int = if offset_value.is_undefined() {
-        0.0
-    } else {
-        let number = to_num(vm, host, offset_value)?;
-        number_ops::to_integer_or_infinity(number)
+fn try_set_inline_target(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this_id: ObjectId,
+    offset_int: f64,
+    source: Value,
+) -> R<Option<()>> {
+    let Some((dst_code, dst_len)) = vm.heap.inline_typed_meta(this_id) else {
+        return Ok(None);
     };
-    if offset_int < 0.0 {
-        return Err(re("offset is out of bounds"));
-    }
-    let target = ta_checked_write(vm, this)?;
-    let source = arg(args, 0);
-    if let Some(id) = source.as_object() {
-        sync_view_buffer(vm, host, id);
-    }
-    if source.is_object()
-        && let Ok(src_parts) = resolve_ta(vm, source)
-    {
-        if buffer_ref(vm, src_parts.buf)?.is_detached() || src_parts.oob {
-            return Err(te("source TypedArray is out of bounds"));
-        }
-        if src_parts.kind.is_bigint() != target.kind.is_bigint() {
+    let Some(dst_kind) = Kind::from_code(dst_code) else {
+        return Ok(None);
+    };
+    let Some(src_id) = source.as_object() else {
+        return Ok(None);
+    };
+    if let Some((src_code, src_len)) = vm.heap.inline_typed_meta(src_id) {
+        let Some(src_kind) = Kind::from_code(src_code) else {
+            return Ok(None);
+        };
+        if src_kind.is_bigint() != dst_kind.is_bigint() {
             return Err(te("cannot convert between BigInt and Number TypedArrays"));
         }
-        let source_len = src_parts.view.length;
-        if offset_int + f64::from(source_len) > f64::from(target.view.length) {
+        if offset_int + f64::from(src_len) > f64::from(dst_len) {
             return Err(re("source is too large"));
         }
-        let offset = offset_int as u32;
-        if src_parts.kind == target.kind {
-            let size = target.kind.elem_size() as usize;
-            let byte_len = (source_len as usize)
-                .checked_mul(size)
-                .ok_or_else(|| re("source is too large"))?;
-            let src_start = src_parts.view.byte_offset as usize;
-            let dst_start = target.view.byte_offset as usize + offset as usize * size;
-            super::bytes::copy_between(
-                vm,
-                host,
-                src_parts.buf,
-                src_start,
-                target.buf,
-                dst_start,
-                byte_len,
-            )?;
+        if src_code != dst_code {
+            return Ok(None);
+        }
+        let size = dst_kind.elem_size() as usize;
+        let byte_len = src_len as usize * size;
+        let mut buf = [0u8; 64];
+        vm.heap
+            .inline_typed_read_bytes(src_id, &mut buf[..byte_len]);
+        vm.heap
+            .inline_typed_write_bytes(this_id, offset_int as usize * size, &buf[..byte_len]);
+        return Ok(Some(()));
+    }
+    if vm.heap.external.has_host_objects() {
+        sync_view_buffer(vm, host, src_id);
+    }
+    let Ok(src_parts) = resolve_ta_borrowed(vm, source) else {
+        return Ok(None);
+    };
+    if buffer_ref(vm, src_parts.buf)?.is_detached() || src_parts.oob {
+        return Err(te("source TypedArray is out of bounds"));
+    }
+    if src_parts.kind.is_bigint() != dst_kind.is_bigint() {
+        return Err(te("cannot convert between BigInt and Number TypedArrays"));
+    }
+    let src_len = src_parts.view.length;
+    if offset_int + f64::from(src_len) > f64::from(dst_len) {
+        return Err(re("source is too large"));
+    }
+    if src_parts.kind != dst_kind || external_buffer_handle(vm, src_parts.buf).is_some() {
+        return Ok(None);
+    }
+    let size = dst_kind.elem_size() as usize;
+    let byte_len = src_len as usize * size;
+    let mut buf = [0u8; 64];
+    {
+        let src = buffer_ref(vm, src_parts.buf)?;
+        if !src.is_local() {
+            return Ok(None);
+        }
+        let src_start = src_parts.view.byte_offset as usize;
+        let Some(committed) = src.committed() else {
+            return Ok(None);
+        };
+        if src_start < committed.len() {
+            let copy_len = (committed.len() - src_start).min(byte_len);
+            buf[..copy_len].copy_from_slice(&committed[src_start..src_start + copy_len]);
+        }
+    }
+    vm.heap
+        .inline_typed_write_bytes(this_id, offset_int as usize * size, &buf[..byte_len]);
+    Ok(Some(()))
+}
+
+pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let this_id = this
+        .as_object()
+        .ok_or_else(|| te("TypedArray method receiver is invalid"))?;
+    let offset_value = arg(args, 1);
+    let source = arg(args, 0);
+    let (target, offset_int) = if vm.heap.is_inline_typed(this_id) {
+        let offset_int = if offset_value.is_undefined() {
+            0.0
+        } else {
+            let number = to_num(vm, host, offset_value)?;
+            number_ops::to_integer_or_infinity(number)
+        };
+        if offset_int < 0.0 {
+            return Err(re("offset is out of bounds"));
+        }
+        if try_set_inline_target(vm, host, this_id, offset_int, source)?.is_some() {
             return Ok(Value::UNDEFINED);
         }
-        let start = target.view.byte_offset + offset * target.kind.elem_size();
-        let bytes = copy_view_as(vm, host, &src_parts, target.kind)?;
-        store_bytes(vm, host, target.buf, start as usize, &bytes)?;
-        return Ok(Value::UNDEFINED);
+        (ta_checked_write(vm, this)?, offset_int)
+    } else if offset_value.is_undefined() {
+        (ta_checked_write(vm, this)?, 0.0)
+    } else {
+        let parts = resolve_ta(vm, this)?;
+        if buffer_is_immutable(vm, parts.buf) {
+            return Err(te("immutable ArrayBuffer"));
+        }
+        let number = to_num(vm, host, offset_value)?;
+        let offset_int = number_ops::to_integer_or_infinity(number);
+        if offset_int < 0.0 {
+            return Err(re("offset is out of bounds"));
+        }
+        (ta_checked_write(vm, this)?, offset_int)
+    };
+    if let Some(id) = source.as_object() {
+        if let Some((src_code, src_len)) = vm.heap.inline_typed_meta(id) {
+            let src_kind = Kind::from_code(src_code)
+                .ok_or_else(|| te("TypedArray method receiver is invalid"))?;
+            if src_kind.is_bigint() != target.kind.is_bigint() {
+                return Err(te("cannot convert between BigInt and Number TypedArrays"));
+            }
+            if offset_int + f64::from(src_len) > f64::from(target.view.length) {
+                return Err(re("source is too large"));
+            }
+            if src_code == target.kind.code() {
+                let size = target.kind.elem_size() as usize;
+                let byte_len = src_len as usize * size;
+                let mut buf = [0u8; 64];
+                vm.heap.inline_typed_read_bytes(id, &mut buf[..byte_len]);
+                let dst_start = target.view.byte_offset as usize + offset_int as usize * size;
+                store_bytes(vm, host, target.buf, dst_start, &buf[..byte_len])?;
+                return Ok(Value::UNDEFINED);
+            }
+        }
+        if vm.heap.external.has_host_objects() {
+            sync_view_buffer(vm, host, id);
+        }
+        let src_result = if vm.heap.is_inline_typed(id) {
+            resolve_ta(vm, source)
+        } else {
+            resolve_ta_borrowed(vm, source)
+        };
+        if let Ok(src_parts) = src_result {
+            if buffer_ref(vm, src_parts.buf)?.is_detached() || src_parts.oob {
+                return Err(te("source TypedArray is out of bounds"));
+            }
+            if src_parts.kind.is_bigint() != target.kind.is_bigint() {
+                return Err(te("cannot convert between BigInt and Number TypedArrays"));
+            }
+            let source_len = src_parts.view.length;
+            if offset_int + f64::from(source_len) > f64::from(target.view.length) {
+                return Err(re("source is too large"));
+            }
+            let offset = offset_int as u32;
+            if src_parts.kind == target.kind {
+                let size = target.kind.elem_size() as usize;
+                let byte_len = (source_len as usize)
+                    .checked_mul(size)
+                    .ok_or_else(|| re("source is too large"))?;
+                let src_start = src_parts.view.byte_offset as usize;
+                let dst_start = target.view.byte_offset as usize + offset as usize * size;
+                super::bytes::copy_between(
+                    vm,
+                    host,
+                    src_parts.buf,
+                    src_start,
+                    target.buf,
+                    dst_start,
+                    byte_len,
+                )?;
+                return Ok(Value::UNDEFINED);
+            }
+            let start = target.view.byte_offset + offset * target.kind.elem_size();
+            let bytes = copy_view_as(vm, host, &src_parts, target.kind)?;
+            store_bytes(vm, host, target.buf, start as usize, &bytes)?;
+            return Ok(Value::UNDEFINED);
+        }
     }
     if source.is_nullish() {
         return Err(te("source is null or undefined"));

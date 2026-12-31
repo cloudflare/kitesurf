@@ -402,3 +402,99 @@ fn data_view_small_shortcuts_match_endianness_offsets_and_errors() {
          772,1|true,true|RangeError,RangeError,RangeError,TypeError,TypeError"
     );
 }
+
+#[test]
+fn inline_typed_array_set_fill_slice_and_copy_stay_inline() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            var a = new Uint8Array(16);
+            var b = new Uint8Array([1, 2, 3, 4]);
+            var heapSmall = new Uint8Array(new ArrayBuffer(4));
+            heapSmall[0] = 10; heapSmall[1] = 20; heapSmall[2] = 30; heapSmall[3] = 40;
+            var heapBig = new Uint8Array(128);
+            var heapBig2 = new Uint8Array(128);
+            for (var i = 0; i < 128; i++) heapBig2[i] = i & 255;
+
+            a.set(b);
+            var rSet = a.slice(0, 6).join();
+            a.set(a.slice(0, 4), 2);
+            var rOverlap = a.slice(0, 6).join();
+            var c = new Uint8Array([1, 2, 3, 4, 5, 6]);
+            c.set(c, 0);
+            var d = new Uint8Array([1, 2, 3, 4, 5, 6]);
+            d.set(d.slice(0, 4), 2);
+            a.set(heapSmall, 8);
+            heapBig.set(b, 4);
+            a.fill(7, 1, 5);
+            var sl1 = a.slice(1, 5);
+            var sl2 = heapBig2.slice(0, 16);
+            var cp = new Uint8Array(b);
+            0;
+            "#,
+        )
+        .expect("setup");
+
+    let check_inline = |engine: &mut Engine, expr: &str| {
+        let id = engine
+            .eval_value(expr)
+            .expect(expr)
+            .as_object()
+            .expect("object");
+        assert!(
+            engine.realm().vm.heap.is_inline_typed(id),
+            "{expr} should remain inline"
+        );
+    };
+    check_inline(&mut engine, "a");
+    check_inline(&mut engine, "b");
+    check_inline(&mut engine, "c");
+    check_inline(&mut engine, "d");
+    check_inline(&mut engine, "sl1");
+    check_inline(&mut engine, "sl2");
+    check_inline(&mut engine, "cp");
+
+    assert_eq!(
+        engine
+            .eval_script(
+                "[rSet, rOverlap, c.join(), d.join(), a.slice(0, 12).join(), \
+                  heapBig.slice(4, 8).join(), sl1.join(), sl2.slice(0, 4).join(), cp.join()].join('|')"
+            )
+            .expect("verify"),
+        "1,2,3,4,0,0|1,2,1,2,3,4|1,2,3,4,5,6|1,2,1,2,3,4|\
+         1,7,7,7,7,4,0,0,10,20,30,40|1,2,3,4|7,7,7,7|0,1,2,3|1,2,3,4"
+    );
+
+    let detach_src = r#"(() => {
+        const errs = [];
+        const t1 = new Uint8Array([1, 2, 3, 4]);
+        try {
+            t1.set(new Uint8Array([9]), {
+                valueOf() { t1.buffer.transfer(); return 0; }
+            });
+        } catch (e) { errs.push(e.name); }
+        const t2 = new Uint8Array([1, 2, 3, 4]);
+        try {
+            t2.fill(5, {
+                valueOf() { t2.buffer.transfer(); return 0; }
+            });
+        } catch (e) { errs.push(e.name); }
+        return errs.join("|");
+    })()"#;
+    assert_eq!(eval(detach_src), "TypeError|TypeError");
+
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        engine
+            .eval_script(
+                "(function(){ for (var i = 0; i < 20; i++) { \
+                    a.set(b, 0); heapBig.set(heapBig2, 0); \
+                } })()",
+            )
+            .expect("hot set");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+        check_inline(&mut engine, "a");
+        check_inline(&mut engine, "b");
+    }
+}

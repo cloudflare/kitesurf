@@ -317,6 +317,8 @@ pub(crate) fn alloc_inline_typed(
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn materialize_inline_typed(vm: &mut Vm, id: ObjectId) -> R<()> {
     let Some((code, len)) = vm.heap.inline_typed_meta(id) else {
         return Ok(());
@@ -422,7 +424,7 @@ fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>, u16
     raw_view(vm, this).ok_or_else(|| te("TypedArray method receiver is invalid"))
 }
 /// Resolves a TypedArray receiver for prototype methods.
-fn resolve_ta_borrowed(vm: &Vm, this: Value) -> R<ResolvedView> {
+pub(super) fn resolve_ta_borrowed(vm: &Vm, this: Value) -> R<ResolvedView> {
     let bad = || te("TypedArray method receiver is invalid");
     let (view, proto, flags) = typed_parts(vm, this)?;
     let kind = Kind::from_code(view.kind).ok_or_else(bad)?;
@@ -438,12 +440,32 @@ fn resolve_ta_borrowed(vm: &Vm, this: Value) -> R<ResolvedView> {
 }
 
 pub(crate) fn resolve_ta(vm: &mut Vm, this: Value) -> R<ResolvedView> {
-    if let Some(id) = this.as_object()
-        && vm.heap.is_inline_typed(id)
-    {
-        materialize_inline_typed(vm, id)?;
+    let bad = || te("TypedArray method receiver is invalid");
+    let id = this.as_object().ok_or_else(bad)?;
+    let mut header = vm.heap.header(id);
+    if header.kind != ObjectKind::TypedArray {
+        return Err(bad());
     }
-    resolve_ta_borrowed(vm, this)
+    if header.flags & FLAG_INLINE_TYPED != 0 {
+        materialize_inline_typed(vm, id)?;
+        header = vm.heap.header(id);
+    }
+    let view = vm
+        .heap
+        .typed_arrays
+        .get_raw(header.payload as u32)
+        .copied()
+        .ok_or_else(bad)?;
+    let kind = Kind::from_code(view.kind).ok_or_else(bad)?;
+    let buf = view.buffer.ok_or_else(bad)?;
+    Ok(ResolvedView {
+        buf,
+        view,
+        kind,
+        proto: header.proto,
+        oob: header.flags & VIEW_OOB != 0,
+        tracking: header.flags & VIEW_TRACKING != 0,
+    })
 }
 pub(super) fn super_proto_for(vm: &Vm, this: Value, base_proto: ObjectId) -> Option<ObjectId> {
     let id = this.as_object()?;
@@ -936,9 +958,83 @@ pub(super) fn ta_at(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value])
     super::get_iter_value(vm, host, this, index)
 }
 
+fn try_slice_inline(
+    vm: &mut Vm,
+    this: Value,
+    result: Value,
+    start: u32,
+    end: u32,
+    count: u32,
+) -> R<Option<Value>> {
+    let Some(result_id) = result.as_object() else {
+        return Ok(None);
+    };
+    let Some((dst_code, dst_len)) = vm.heap.inline_typed_meta(result_id) else {
+        return Ok(None);
+    };
+    if dst_len < count {
+        return Ok(None);
+    }
+    let Some(dst_kind) = Kind::from_code(dst_code) else {
+        return Ok(None);
+    };
+    let size = dst_kind.elem_size() as usize;
+    let byte_len = count as usize * size;
+    if byte_len > 64 {
+        return Ok(None);
+    }
+    if let Some(src_id) = this.as_object()
+        && let Some((src_code, src_len)) = vm.heap.inline_typed_meta(src_id)
+    {
+        if src_code != dst_code || src_len < end {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 64];
+        vm.heap
+            .inline_typed_read_bytes(src_id, &mut buf[..src_len as usize * size]);
+        let src_start = start as usize * size;
+        vm.heap
+            .inline_typed_write_bytes(result_id, 0, &buf[src_start..src_start + byte_len]);
+        return Ok(Some(result));
+    }
+    let current = ta_checked(vm, this)?;
+    if current.kind.code() != dst_code
+        || current.view.length < end
+        || external_buffer_handle(vm, current.buf).is_some()
+    {
+        return Ok(None);
+    }
+    let mut buf = [0u8; 64];
+    {
+        let data = buffer_ref(vm, current.buf)?;
+        if data.is_detached() || !data.is_local() {
+            return Ok(None);
+        }
+        let src_start = current.view.byte_offset as usize + start as usize * size;
+        let Some(committed) = data.committed() else {
+            return Ok(None);
+        };
+        if src_start < committed.len() {
+            let copy_len = (committed.len() - src_start).min(byte_len);
+            buf[..copy_len].copy_from_slice(&committed[src_start..src_start + copy_len]);
+        }
+    }
+    vm.heap
+        .inline_typed_write_bytes(result_id, 0, &buf[..byte_len]);
+    Ok(Some(result))
+}
+
 pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
+    let (kind, len) = if let Some(id) = this.as_object()
+        && let Some((code, len)) = vm.heap.inline_typed_meta(id)
+    {
+        let kind =
+            Kind::from_code(code).ok_or_else(|| te("TypedArray method receiver is invalid"))?;
+        (kind, len)
+    } else {
+        let parts = ta_checked(vm, this)?;
+        (parts.kind, parts.view.length)
+    };
     let start = norm_rel(vm, host, arg(args, 0), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), len, len)?.max(start);
     let count = end - start;
@@ -946,12 +1042,15 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
         vm,
         host,
         this,
-        parts.kind,
+        kind,
         &[Value::from_number(f64::from(count))],
         Some(count),
     )?;
     if count == 0 {
         return Ok(result);
+    }
+    if let Some(done) = try_slice_inline(vm, this, result, start, end, count)? {
+        return Ok(done);
     }
     let current = ta_checked(vm, this)?;
     let result_parts =
@@ -1008,23 +1107,14 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
     })
 }
 
-pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked_write(vm, this)?;
-    let len = parts.view.length;
-    let value_arg = arg(args, 0);
-    let start_arg = arg(args, 1);
-    let end_arg = arg(args, 2);
-    let may_run_code = value_arg.is_object() || start_arg.is_object() || end_arg.is_object();
-    let element = value_to_element(vm, host, parts.kind, value_arg)?;
-    let start = norm_rel(vm, host, start_arg, len, 0)?;
-    let end = norm_rel(vm, host, end_arg, len, len)?;
-    let (current, end) = if may_run_code {
-        let current = ta_checked_write(vm, this)?;
-        let end = end.min(current.view.length);
-        (current, end)
-    } else {
-        (parts, end.min(len))
-    };
+fn finish_heap_fill(
+    vm: &mut Vm,
+    this: Value,
+    current: ResolvedView,
+    element: TypedElement,
+    start: u32,
+    end: u32,
+) -> R<Value> {
     if start >= end {
         return Ok(this);
     }
@@ -1045,6 +1135,57 @@ pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
     let mut data = buffer_mut(vm, current.buf)?;
     ops::fill(&mut data, &current.view, start, end, element)?;
     Ok(this)
+}
+
+pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let value_arg = arg(args, 0);
+    let start_arg = arg(args, 1);
+    let end_arg = arg(args, 2);
+    if let Some(id) = this.as_object()
+        && let Some((code, len)) = vm.heap.inline_typed_meta(id)
+    {
+        let kind =
+            Kind::from_code(code).ok_or_else(|| te("TypedArray method receiver is invalid"))?;
+        let element = value_to_element(vm, host, kind, value_arg)?;
+        let start = norm_rel(vm, host, start_arg, len, 0)?;
+        let end = norm_rel(vm, host, end_arg, len, len)?;
+        if vm.heap.is_inline_typed(id) {
+            let end = end.min(len);
+            if start >= end {
+                return Ok(this);
+            }
+            vm.charge_work(u64::from(end - start))?;
+            let raw = ops::element_to_bits(kind, element)?;
+            let size = kind.elem_size() as usize;
+            let mut elem_bytes = [0u8; 8];
+            ops::write_le(&mut elem_bytes[..size], raw);
+            let byte_len = (end - start) as usize * size;
+            let mut fill_buf = [0u8; 64];
+            for chunk in fill_buf[..byte_len].chunks_exact_mut(size) {
+                chunk.copy_from_slice(&elem_bytes[..size]);
+            }
+            vm.heap
+                .inline_typed_write_bytes(id, start as usize * size, &fill_buf[..byte_len]);
+            return Ok(this);
+        }
+        let current = ta_checked_write(vm, this)?;
+        let end = end.min(current.view.length);
+        return finish_heap_fill(vm, this, current, element, start, end);
+    }
+    let parts = ta_checked_write(vm, this)?;
+    let len = parts.view.length;
+    let may_run_code = value_arg.is_object() || start_arg.is_object() || end_arg.is_object();
+    let element = value_to_element(vm, host, parts.kind, value_arg)?;
+    let start = norm_rel(vm, host, start_arg, len, 0)?;
+    let end = norm_rel(vm, host, end_arg, len, len)?;
+    let (current, end) = if may_run_code {
+        let current = ta_checked_write(vm, this)?;
+        let end = end.min(current.view.length);
+        (current, end)
+    } else {
+        (parts, end.min(len))
+    };
+    finish_heap_fill(vm, this, current, element, start, end)
 }
 
 pub(super) fn ta_reverse(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {

@@ -263,3 +263,41 @@ fn bulk_map_and_set_constructors_handle_tombstones_duplicates_and_growth() {
     );
     assert_eq!(&eval_fresh_text(script), expected, "{script}");
 }
+
+#[test]
+fn new_map_and_set_from_inline_arrays_and_fallbacks() {
+    let script = r#"(function(){
+        var m1 = new Map([['a', 1], ['b', 2]]);
+        var list = ['x', 'y', 'z', 'w'];
+        var m2 = new Map(list.map(function(v, i){ return [v, i]; }));
+        var m3 = new Map([...m2].filter(function(p){ return p[1] & 1; }));
+        var hits = 0;
+        Object.defineProperty(Array.prototype, 1, {
+            configurable: true,
+            get: function(){ hits++; return 77; }
+        });
+        var mHole = new Map([['a', ,]]);
+        var mShort = new Map([['a']]);
+        var sHole = new Set([1, , 3]);
+        delete Array.prototype[1];
+        var badErr = 'none';
+        try { new Map([1]); } catch (e) { badErr = e.name; }
+        var s1 = new Set([1, -0, 0, 2]);
+        var s1Zero = Object.is([...s1][1], 0);
+        return [
+            m1.size + ':' + m1.get('a') + ',' + m1.get('b'),
+            m2.size + ':' + m2.get('x') + ',' + m2.get('w'),
+            m3.size + ':' + [...m3.keys()].join(','),
+            mHole.get('a'),
+            mShort.get('a'),
+            [...sHole].join(','),
+            hits,
+            badErr,
+            s1.size + ':' + [...s1].join(',') + ':' + s1Zero
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        &eval_fresh_text(script),
+        "2:1,2|4:0,3|2:y,w|77|77|1,77,3|3|TypeError|3:1,0,2:true"
+    );
+}

@@ -242,6 +242,39 @@ fn insert_dense_values_into_set(
     wrote_gc
 }
 
+fn insert_inline_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId, len: u32) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let mut buf = [Value::EMPTY; 4];
+    let items = vm.heap.copy_inline_elements(arr_id, len, &mut buf);
+    if items.iter().any(|v| v.is_empty()) {
+        return false;
+    }
+    let payload = super::keyed::ensure_slot::<Value>(vm, set_id);
+    let sets = &mut vm.heap.sets;
+    let strings = &mut vm.heap.strings;
+    let bigints = &vm.heap.bigints;
+    let Some(mut table) = sets.get_raw_mut_removing(payload) else {
+        return true;
+    };
+    table.reserve(items.len());
+    let seed = strings.seed();
+    if !table.is_indexed() && table.len() + items.len() > EAGER_INDEX {
+        if table.is_empty() {
+            table.init_empty_index(items.len());
+        } else {
+            table.build_index(|stored| hash_parts_with_seed(seed, stored, strings, bigints));
+        }
+    }
+    let wrote_gc = insert_dense_values_into_set(&mut table, items, seed, strings, bigints);
+    drop(table);
+    if wrote_gc {
+        sets.note_write(payload);
+    }
+    true
+}
+
 fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) -> bool {
     let header = vm.heap.header(arr_id);
     if header.kind != ObjectKind::Array
@@ -250,8 +283,8 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
     {
         return false;
     }
-    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
-        return false;
+    if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        return insert_inline_array_into_set(vm, set_id, arr_id, header.aux_u32);
     }
     let Some(elements_id) = header.elements else {
         return true;
@@ -423,6 +456,15 @@ fn dense_entry_pairs(vm: &mut Vm, id: ObjectId) -> Option<SmallVec<[(Value, Valu
     {
         return None;
     }
+    if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32;
+        let mut pairs = SmallVec::with_capacity(len as usize);
+        for index in 0..len {
+            let item = vm.heap.inline_value(id, index as u8);
+            pairs.push(dense_entry_pair(vm, item.as_object()?)?);
+        }
+        return Some(pairs);
+    }
     let elements = header.elements?;
     let Some(ElementsKind::PackedValues(items)) = vm.heap.elements.get(elements) else {
         return None;
@@ -477,6 +519,9 @@ fn insert_pairs(vm: &mut Vm, map_id: ObjectId, pairs: &[(Value, Value)]) {
 }
 
 fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
+    if let Some(pair) = vm.heap.inline_array_pair(id) {
+        return Some(pair);
+    }
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DENSE_ARRAY {
         return None;

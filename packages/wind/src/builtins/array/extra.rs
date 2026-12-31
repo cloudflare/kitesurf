@@ -425,33 +425,53 @@ impl RootedList {
     }
 
     fn extend_dense(&mut self, vm: &mut Vm, value: Value, len: u64) -> R<bool> {
-        let Some((src_id, has_gc)) = dense_concat_info(vm, value, len) else {
+        let Some((source, has_gc)) = dense_concat_info(vm, value, len) else {
             return Ok(false);
         };
         if let RootedStorage::Local(data) = &mut self.storage
             && !has_gc
         {
-            let Some(kind) = vm.heap.elements.get(src_id) else {
-                return Ok(false);
-            };
-            return Ok(append_dense_kind(kind, data));
+            return Ok(match source {
+                DenseConcatSource::Arena(src_id) => vm
+                    .heap
+                    .elements
+                    .get(src_id)
+                    .is_some_and(|kind| append_dense_kind(kind, data)),
+                DenseConcatSource::Inline { len, values, .. } => {
+                    data.extend_from_slice(&values[..usize::from(len)]);
+                    true
+                }
+            });
         }
-        self.extend_dense_heap(vm, value, src_id)
+        self.extend_dense_heap(vm, value, source)
     }
 
     #[cold]
     #[inline(never)]
-    fn extend_dense_heap(&mut self, vm: &mut Vm, value: Value, src_id: ElementsId) -> R<bool> {
+    fn extend_dense_heap(
+        &mut self,
+        vm: &mut Vm,
+        value: Value,
+        source: DenseConcatSource,
+    ) -> R<bool> {
         let dst_id = match self.storage {
             RootedStorage::Local(_) => self.spill_to_heap(vm, value)?,
             RootedStorage::Heap { elements, .. } => elements,
         };
         let mut taken = take_heap_elements(vm, dst_id)?;
-        let result = vm
-            .heap
-            .elements
-            .get(src_id)
-            .is_some_and(|kind| append_dense_kind(kind, &mut taken));
+        let result = match source {
+            DenseConcatSource::Arena(src_id) => vm
+                .heap
+                .elements
+                .get(src_id)
+                .is_some_and(|kind| append_dense_kind(kind, &mut taken)),
+            DenseConcatSource::Inline { id, len, .. } => {
+                let mut buf = [Value::EMPTY; 4];
+                let items = vm.heap.copy_inline_elements(id, u32::from(len), &mut buf);
+                taken.extend_from_slice(items);
+                true
+            }
+        };
         put_heap_elements(vm, dst_id, taken)?;
         Ok(result)
     }
@@ -823,6 +843,333 @@ fn flatten_into(
     Ok(())
 }
 
+enum FlatOuter<'a> {
+    Slice(&'a [Value]),
+    Inline([Value; 4], usize),
+}
+
+impl FlatOuter<'_> {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Slice(items) => items,
+            Self::Inline(buf, len) => &buf[..*len],
+        }
+    }
+}
+
+struct FlatPlan {
+    total: usize,
+    work: u64,
+    all_i32: bool,
+    all_num: bool,
+}
+
+fn flat_outer_slice(vm: &Vm, id: ObjectId, len: u64) -> Option<FlatOuter<'_>> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
+        return None;
+    }
+    if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let count = header.aux_u32;
+        if u64::from(count) != len || count > 4 {
+            return None;
+        }
+        let mut buf = [Value::EMPTY; 4];
+        for (index, slot) in buf.iter_mut().take(count as usize).enumerate() {
+            let val = vm.heap.inline_value(id, index as u8);
+            if val.is_empty() {
+                return None;
+            }
+            *slot = val;
+        }
+        return Some(FlatOuter::Inline(buf, count as usize));
+    }
+    let eid = header.elements?;
+    match vm.heap.elements.get(eid)? {
+        ElementsKind::PackedValues(items)
+            if items.len() as u64 == len && !items.iter().any(|v| v.is_empty()) =>
+        {
+            Some(FlatOuter::Slice(items))
+        }
+        ElementsKind::InlineValue(val) if len == 1 && !val.is_empty() => {
+            Some(FlatOuter::Slice(core::slice::from_ref(val)))
+        }
+        _ => None,
+    }
+}
+
+fn scan_flat_inner_array(vm: &Vm, sub_id: ObjectId, plan: &mut FlatPlan) -> bool {
+    let header = vm.heap.header(sub_id);
+    if header.shape != ShapeId::DENSE_ARRAY {
+        return false;
+    }
+    if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let count = header.aux_u32 as usize;
+        if count > 4 {
+            return false;
+        }
+        for index in 0..count {
+            let val = vm.heap.inline_value(sub_id, index as u8);
+            if val.is_empty() {
+                return false;
+            }
+            plan.all_i32 &= val.is_i32();
+            plan.all_num &= val.is_number();
+        }
+        plan.total += count;
+        plan.work += count as u64 * 2 * ELEMENT_ACCESS_WORK;
+        return true;
+    }
+    let Some(eid) = header.elements else {
+        return true;
+    };
+    let Some(kind) = vm.heap.elements.get(eid) else {
+        return true;
+    };
+    match kind {
+        ElementsKind::Empty => true,
+        ElementsKind::InlineI32 { len, .. } => {
+            let n = usize::from(*len);
+            plan.total += n;
+            plan.work += n as u64 * 2 * ELEMENT_ACCESS_WORK;
+            true
+        }
+        ElementsKind::PackedI32(data) => {
+            plan.total += data.len();
+            plan.work += data.len() as u64 * 2 * ELEMENT_ACCESS_WORK;
+            true
+        }
+        ElementsKind::PackedF64(data) => {
+            plan.all_i32 = false;
+            plan.total += data.len();
+            plan.work += data.len() as u64 * 2 * ELEMENT_ACCESS_WORK;
+            true
+        }
+        ElementsKind::InlineValue(val) => {
+            if val.is_empty() {
+                return false;
+            }
+            plan.all_i32 &= val.is_i32();
+            plan.all_num &= val.is_number();
+            plan.total += 1;
+            plan.work += 2 * ELEMENT_ACCESS_WORK;
+            true
+        }
+        ElementsKind::PackedValues(data) => {
+            for &val in data {
+                if val.is_empty() {
+                    return false;
+                }
+                plan.all_i32 &= val.is_i32();
+                plan.all_num &= val.is_number();
+            }
+            plan.total += data.len();
+            plan.work += data.len() as u64 * 2 * ELEMENT_ACCESS_WORK;
+            true
+        }
+        ElementsKind::Sparse(_) => false,
+    }
+}
+
+fn scan_flat_depth1(vm: &Vm, items: &[Value]) -> Option<FlatPlan> {
+    let mut plan = FlatPlan {
+        total: 0,
+        work: 0,
+        all_i32: true,
+        all_num: true,
+    };
+    for &item in items {
+        plan.work += 2 * ELEMENT_ACCESS_WORK;
+        if let Some(sub_id) = item.as_object() {
+            let kind = vm.heap.kind_of(sub_id);
+            if kind == ObjectKind::Proxy {
+                return None;
+            }
+            if kind == ObjectKind::Array {
+                if !scan_flat_inner_array(vm, sub_id, &mut plan) {
+                    return None;
+                }
+                if plan.total > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+                    return None;
+                }
+                continue;
+            }
+        }
+        plan.all_i32 &= item.is_i32();
+        plan.all_num &= item.is_number();
+        plan.total += 1;
+        if plan.total > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+            return None;
+        }
+    }
+    Some(plan)
+}
+
+fn fill_flat_i32(vm: &Vm, items: &[Value], out: &mut Vec<i32>) {
+    for &item in items {
+        let Some(sub_id) = item.as_object() else {
+            out.push(item.as_i32().unwrap_or(0));
+            continue;
+        };
+        let header = vm.heap.header(sub_id);
+        if header.kind != ObjectKind::Array {
+            out.push(item.as_i32().unwrap_or(0));
+            continue;
+        }
+        if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+            for index in 0..header.aux_u32 {
+                out.push(
+                    vm.heap
+                        .inline_value(sub_id, index as u8)
+                        .as_i32()
+                        .unwrap_or(0),
+                );
+            }
+            continue;
+        }
+        let Some(eid) = header.elements else {
+            continue;
+        };
+        match vm.heap.elements.get(eid) {
+            Some(ElementsKind::InlineI32 { len, data }) => {
+                out.extend_from_slice(ElementsKind::inline_i32_slice(*len, data));
+            }
+            Some(ElementsKind::PackedI32(data)) => out.extend_from_slice(data),
+            Some(ElementsKind::InlineValue(val)) => out.push(val.as_i32().unwrap_or(0)),
+            Some(ElementsKind::PackedValues(data)) => {
+                out.extend(data.iter().map(|v| v.as_i32().unwrap_or(0)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fill_flat_f64(vm: &Vm, items: &[Value], out: &mut Vec<f64>) {
+    for &item in items {
+        let Some(sub_id) = item.as_object() else {
+            out.push(item.as_f64().unwrap_or(0.0));
+            continue;
+        };
+        let header = vm.heap.header(sub_id);
+        if header.kind != ObjectKind::Array {
+            out.push(item.as_f64().unwrap_or(0.0));
+            continue;
+        }
+        if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+            for index in 0..header.aux_u32 {
+                out.push(
+                    vm.heap
+                        .inline_value(sub_id, index as u8)
+                        .as_f64()
+                        .unwrap_or(0.0),
+                );
+            }
+            continue;
+        }
+        let Some(eid) = header.elements else {
+            continue;
+        };
+        match vm.heap.elements.get(eid) {
+            Some(ElementsKind::InlineI32 { len, data }) => {
+                out.extend(
+                    ElementsKind::inline_i32_slice(*len, data)
+                        .iter()
+                        .map(|&v| f64::from(v)),
+                );
+            }
+            Some(ElementsKind::PackedI32(data)) => {
+                out.extend(data.iter().map(|&v| f64::from(v)));
+            }
+            Some(ElementsKind::PackedF64(data)) => out.extend_from_slice(data),
+            Some(ElementsKind::InlineValue(val)) => out.push(val.as_f64().unwrap_or(0.0)),
+            Some(ElementsKind::PackedValues(data)) => {
+                out.extend(data.iter().map(|v| v.as_f64().unwrap_or(0.0)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fill_flat_values(vm: &Vm, items: &[Value], out: &mut Vec<Value>) {
+    for &item in items {
+        let Some(sub_id) = item.as_object() else {
+            out.push(item);
+            continue;
+        };
+        let header = vm.heap.header(sub_id);
+        if header.kind != ObjectKind::Array {
+            out.push(item);
+            continue;
+        }
+        if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+            for index in 0..header.aux_u32 {
+                out.push(vm.heap.inline_value(sub_id, index as u8));
+            }
+            continue;
+        }
+        let Some(eid) = header.elements else {
+            continue;
+        };
+        if let Some(kind) = vm.heap.elements.get(eid) {
+            append_dense_kind(kind, out);
+        }
+    }
+}
+
+fn try_flat_depth1(vm: &mut Vm, this: Value, len: u64) -> R<Option<Value>> {
+    if len == 0 {
+        return Ok(Some(crate::vm::new_array(vm, ElementsKind::Empty)));
+    }
+    let Some(id) = this.as_object() else {
+        return Ok(None);
+    };
+    let Some(plan) = flat_outer_slice(vm, id, len).and_then(|o| scan_flat_depth1(vm, o.as_slice()))
+    else {
+        return Ok(None);
+    };
+    vm.charge_work(plan.work)?;
+    let kind = if plan.total == 0 {
+        ElementsKind::Empty
+    } else if plan.all_i32 {
+        let mut out = Vec::with_capacity(plan.total);
+        if let Some(outer) = flat_outer_slice(vm, id, len) {
+            fill_flat_i32(vm, outer.as_slice(), &mut out);
+        }
+        match out.as_slice() {
+            [a] => ElementsKind::InlineI32 {
+                len: 1,
+                data: [*a, 0, 0],
+            },
+            [a, b] => ElementsKind::InlineI32 {
+                len: 2,
+                data: [*a, *b, 0],
+            },
+            [a, b, c] => ElementsKind::InlineI32 {
+                len: 3,
+                data: [*a, *b, *c],
+            },
+            _ => ElementsKind::PackedI32(out),
+        }
+    } else if plan.all_num {
+        let mut out = Vec::with_capacity(plan.total);
+        if let Some(outer) = flat_outer_slice(vm, id, len) {
+            fill_flat_f64(vm, outer.as_slice(), &mut out);
+        }
+        ElementsKind::PackedF64(out)
+    } else {
+        let mut out = Vec::with_capacity(plan.total);
+        if let Some(outer) = flat_outer_slice(vm, id, len) {
+            fill_flat_values(vm, outer.as_slice(), &mut out);
+        }
+        if out.len() == 1 {
+            ElementsKind::InlineValue(out[0])
+        } else {
+            ElementsKind::PackedValues(out)
+        }
+    };
+    Ok(Some(crate::vm::new_array(vm, kind)))
+}
+
 fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
@@ -830,6 +1177,12 @@ fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let len = length_of(vm, host, this)?;
         let depth = flat_depth(vm, host, arg(args, 0))?;
         let target = species_target(vm, host, this, 0)?;
+        if depth == 1
+            && target.is_none()
+            && let Some(result) = try_flat_depth1(vm, this, len)?
+        {
+            return Ok(result);
+        }
         let mut out = RootedList::new(vm, len.min(4096) as usize);
         flatten_into(vm, host, this, len, depth, &mut out)?;
         match target {
@@ -967,13 +1320,47 @@ fn concat_item_into(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DenseConcatSource {
+    Arena(ElementsId),
+    Inline {
+        id: ObjectId,
+        len: u8,
+        values: [Value; 4],
+    },
+}
+
 /// Identifies a hole-free dense array matching `len` and whether any element is GC-managed,
 /// so `RootedList` checks the source once and stays local for non-GC values.
-fn dense_concat_info(vm: &Vm, item: Value, len: u64) -> Option<(ElementsId, bool)> {
+fn dense_concat_info(vm: &Vm, item: Value, len: u64) -> Option<(DenseConcatSource, bool)> {
     let id = item.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;
+    }
+    if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let count = header.aux_u32;
+        if u64::from(count) != len || count == 0 || count > 4 {
+            return None;
+        }
+        let mut gc = false;
+        let mut values = [Value::EMPTY; 4];
+        for (index, slot) in values.iter_mut().take(count as usize).enumerate() {
+            let val = vm.heap.inline_value(id, index as u8);
+            if val.is_empty() {
+                return None;
+            }
+            gc |= val.is_gc_managed();
+            *slot = val;
+        }
+        return Some((
+            DenseConcatSource::Inline {
+                id,
+                len: count as u8,
+                values,
+            },
+            gc,
+        ));
     }
     let elements = header.elements?;
     let kind = vm.heap.elements.get(elements)?;
@@ -1002,7 +1389,7 @@ fn dense_concat_info(vm: &Vm, item: Value, len: u64) -> Option<(ElementsId, bool
         | ElementsKind::PackedF64(_)
         | ElementsKind::InlineI32 { .. } => false,
     };
-    Some((elements, has_gc))
+    Some((DenseConcatSource::Arena(elements), has_gc))
 }
 
 fn array_concat(

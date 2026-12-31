@@ -521,17 +521,20 @@ fn step_cursor_iter(
             if ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY || cursor_u32 >= CURSOR_MASK {
                 return None;
             }
-            let inline = (word1 as u32) == 0
-                && ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
-                && word3 & u64::from(FLAG_INLINE_ELEMENTS) != 0;
-            let elements = ElementsId::from_raw(word1 as u32).and_then(|e| vm.heap.elements.get(e));
-            if matches!(elements, Some(ElementsKind::Sparse(_))) {
-                return None;
-            }
-            let len = if inline {
-                (word3 >> 32) as u32
+            let (len, elements) = if let Some(eid) = ElementsId::from_raw(word1 as u32) {
+                let elements = vm.heap.elements.get(eid);
+                if matches!(elements, Some(ElementsKind::Sparse(_))) {
+                    return None;
+                }
+                let len = match elements {
+                    Some(k) => k.len(),
+                    None => 0,
+                };
+                (len, elements)
+            } else if word3 & u64::from(FLAG_INLINE_ELEMENTS) != 0 {
+                ((word3 >> 32) as u32, None)
             } else {
-                elements.map_or(0, ElementsKind::len)
+                (0, None)
             };
             if cursor_u32 >= len {
                 pin.set_reg(val_reg, Value::UNDEFINED);
@@ -541,14 +544,15 @@ fn step_cursor_iter(
             let value = if tag == 1 {
                 Value::from_i32(cursor_u32 as i32)
             } else if tag == 3 {
-                let elem = if inline {
-                    vm.heap.inline_array_get(id, len, cursor_u32)?
-                } else {
-                    let elem = elements.and_then(|k| k.get(cursor_u32))?;
-                    if elem.is_empty() {
-                        return None;
+                let elem = match elements {
+                    Some(k) => {
+                        let elem = k.get(cursor_u32)?;
+                        if elem.is_empty() {
+                            return None;
+                        }
+                        elem
                     }
-                    elem
+                    None => vm.heap.inline_array_get(id, len, cursor_u32)?,
                 };
                 pair_array(vm, Value::from_i32(cursor_u32 as i32), elem)
             } else {

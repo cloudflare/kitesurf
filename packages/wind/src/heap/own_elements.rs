@@ -8,11 +8,9 @@ use alloc::vec::Vec;
 
 use super::arena::BufferBytes;
 use super::elements::{ElementsArena, ElementsKind};
-use crate::value::{ElementsId, ObjectId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 #[cfg(not(feature = "gc_zeal"))]
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
-#[cfg(not(feature = "gc_zeal"))]
-use crate::value::ShapeId;
 use super::spare_elements::{SPARE_I32_CAP, SPARE_MATCH_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP};
 use crate::builtins::array_ops::kind_from_values;
 #[cfg(not(feature = "gc_zeal"))]
@@ -202,6 +200,73 @@ impl super::Heap {
             self.inline_array_get(id, h.aux_u32, i)
         } else {
             None
+        }
+    }
+    /// Reads a two-element hole-free inline array pair in one slice lookup.
+    /// Avoids full header decoding and extra bounds checks during `Map` construction.
+    #[inline(always)]
+    pub(crate) fn inline_array_pair(&self, id: ObjectId) -> Option<(Value, Value)> {
+        let raw = id.raw() as usize;
+        let &[g0, g1, g2] = self.cells.get(raw..raw + 3)? else {
+            return None;
+        };
+        let word3 = g1[1];
+        if g0[0] as u32 != ShapeId::DENSE_ARRAY.0
+            || g0[1] as u32 != 0
+            || ((word3 >> 16) & 0xFF) != super::ObjectKind::Array as u64
+            || word3 & u64::from(super::FLAG_INLINE_ELEMENTS) == 0
+            || ((word3 >> 32) as u32) < 2
+        {
+            return None;
+        }
+        let key = Value::from_bits(g2[0]);
+        let value = Value::from_bits(g2[1]);
+        (!key.is_empty() && !value.is_empty()).then_some((key, value))
+    }
+    /// Reads up to four inline `i32` array elements in a single `cells` slice lookup.
+    /// Avoids per-element bounds checks when concatenating small inline integer arrays.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn inline_array_i32s(&self, id: ObjectId, len: u32) -> Option<[i32; 4]> {
+        let base = id.raw() as usize + 2;
+        match len {
+            0 => Some([0; 4]),
+            1 => {
+                let g2 = self.cells.get(base)?;
+                Some([Value::from_bits(g2[0]).as_i32()?, 0, 0, 0])
+            }
+            2 => {
+                let g2 = self.cells.get(base)?;
+                Some([
+                    Value::from_bits(g2[0]).as_i32()?,
+                    Value::from_bits(g2[1]).as_i32()?,
+                    0,
+                    0,
+                ])
+            }
+            3 => {
+                let &[g2, g3] = self.cells.get(base..base + 2)? else {
+                    return None;
+                };
+                Some([
+                    Value::from_bits(g2[0]).as_i32()?,
+                    Value::from_bits(g2[1]).as_i32()?,
+                    Value::from_bits(g3[0]).as_i32()?,
+                    0,
+                ])
+            }
+            4 => {
+                let &[g2, g3] = self.cells.get(base..base + 2)? else {
+                    return None;
+                };
+                Some([
+                    Value::from_bits(g2[0]).as_i32()?,
+                    Value::from_bits(g2[1]).as_i32()?,
+                    Value::from_bits(g3[0]).as_i32()?,
+                    Value::from_bits(g3[1]).as_i32()?,
+                ])
+            }
+            _ => None,
         }
     }
     /// Copies the live inline elements of `id` into `buf` and returns the active slice.
@@ -718,6 +783,51 @@ impl crate::vm::Vm {
             }
         };
         Some(self.heap.alloc_dense_array_cell_raw(elem_raw, proto))
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn concat_i32_slices_vm(
+        &mut self,
+        left: &[i32],
+        right: &[i32],
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let total = left.len() + right.len();
+        if total == 0 || total > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+            return Value::EMPTY;
+        }
+        let plan = if self.fuel != u64::MAX {
+            let sum = self.work_remainder.saturating_add(total as u64);
+            let steps = sum / crate::vm::NATIVE_WORK_PER_STEP;
+            if self.fuel <= steps {
+                ConcatI32::OutOfFuel
+            } else {
+                self.work_remainder = sum % crate::vm::NATIVE_WORK_PER_STEP;
+                self.fuel -= steps;
+                build_concat_i32(&mut self.heap.elements.spares, left, right, total)
+            }
+        } else {
+            build_concat_i32(&mut self.heap.elements.spares, left, right, total)
+        };
+        let elem_raw = match plan {
+            ConcatI32::OutOfFuel => {
+                let _ = self.exhaust_fuel();
+                return Value::EMPTY;
+            }
+            ConcatI32::Inline(len, data) => self
+                .heap
+                .alloc_inline_i32_slot(len, data[0], data[1], data[2]),
+            ConcatI32::Packed(out) => {
+                let large = out.capacity() > SPARE_I32_CAP;
+                let raw = self.heap.alloc_packed_i32_slot(out);
+                if large && self.heap.elements.slots.has_grown() {
+                    self.heap.ask_for_look();
+                }
+                raw
+            }
+        };
+        self.heap.alloc_dense_array_cell_raw(elem_raw, proto)
     }
 
     /// Overwrites a dense array element, fills a `PackedValues` hole, or appends to a `PackedF64`

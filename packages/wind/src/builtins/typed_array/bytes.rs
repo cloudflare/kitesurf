@@ -146,12 +146,30 @@ pub(super) fn copy_between(
             }
             src.committed_len().saturating_sub(from_start).min(len)
         };
-        let mut offset = 0;
-        while offset < active {
-            let step = (active - offset).min(CHUNK);
-            let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
-            store_bytes(vm, host, to, to_start + offset, &bytes)?;
-            offset += step;
+        if active > 0 && active <= 512 {
+            let mut scratch = [0u8; 512];
+            {
+                let src = buffer_ref(vm, from)?;
+                let committed = src.committed().ok_or_else(|| te(OUT_OF_BOUNDS))?;
+                scratch[..active].copy_from_slice(&committed[from_start..from_start + active]);
+            }
+            let dst_slot = vm.heap.header(to).payload as u32;
+            match vm
+                .heap
+                .write_array_buffer_bytes(dst_slot, to_start, &scratch[..active])
+            {
+                Some(true) => {}
+                Some(false) => return Err(re("ArrayBuffer allocation failed")),
+                None => return Err(te(OUT_OF_BOUNDS)),
+            }
+        } else {
+            let mut offset = 0;
+            while offset < active {
+                let step = (active - offset).min(CHUNK);
+                let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
+                store_bytes(vm, host, to, to_start + offset, &bytes)?;
+                offset += step;
+            }
         }
         let to_committed = buffer_ref(vm, to)?.committed_len();
         let zero_start = to_start + active;

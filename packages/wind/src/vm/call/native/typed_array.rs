@@ -133,12 +133,23 @@ pub(super) fn subarray(vm: &mut Vm, argc: u8, this: Value, first: Value, second:
 }
 
 /// Copies same-kind local TypedArray bytes directly via `copy_bytes_raw` without a temp `Vec`.
-/// Packed views skip `typed_arrays` lookups; subarrays fall into `set_unpacked`.
+/// Packed views skip `typed_arrays` lookups; inline and subarray views use dedicated helpers.
 #[inline(never)]
-pub(super) fn set(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) -> Value {
+pub(super) fn set_window(vm: &mut Vm, window: usize, argc: u8) -> Value {
     if argc == 0 {
         return Value::EMPTY;
     }
+    let (this, first, second) = if argc == 1 {
+        let Some(&[this, first]) = vm.regs.get(window + 1..window + 3) else {
+            return Value::EMPTY;
+        };
+        (this, first, Value::UNDEFINED)
+    } else {
+        let Some(&[this, first, second]) = vm.regs.get(window + 1..window + 4) else {
+            return Value::EMPTY;
+        };
+        (this, first, second)
+    };
     let offset = if argc < 2 || second.is_undefined() {
         0u32
     } else if let Some(int) = second.as_i32()
@@ -191,6 +202,18 @@ pub(super) fn set(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Valu
         );
         return if ok { Value::UNDEFINED } else { Value::EMPTY };
     }
+    if (dst_word3 | src_word3) & u64::from(crate::heap::FLAG_INLINE_TYPED) != 0 {
+        return set_inline(
+            vm,
+            dst_id,
+            dst_payload,
+            dst_word3,
+            src_id,
+            src_payload,
+            src_word3,
+            offset,
+        );
+    }
     set_unpacked(
         vm,
         dst_payload as u32,
@@ -199,6 +222,117 @@ pub(super) fn set(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Valu
         src_word3 as u16,
         offset,
     )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn set_inline(
+    vm: &mut Vm,
+    dst_id: crate::value::ObjectId,
+    dst_payload: u64,
+    dst_word3: u64,
+    src_id: crate::value::ObjectId,
+    src_payload: u64,
+    src_word3: u64,
+    offset: u32,
+) -> Value {
+    let dst_inline = dst_word3 & u64::from(crate::heap::FLAG_INLINE_TYPED) != 0;
+    let src_inline = src_word3 & u64::from(crate::heap::FLAG_INLINE_TYPED) != 0;
+    if dst_inline && src_inline {
+        let dst_code = ((dst_word3 >> 40) & 0xFF) as u8;
+        let src_code = ((src_word3 >> 40) & 0xFF) as u8;
+        if dst_code != src_code || dst_code > TYPED_FLOAT64 {
+            return Value::EMPTY;
+        }
+        let dst_len = ((dst_word3 >> 32) & 0xFF) as u32;
+        let src_len = ((src_word3 >> 32) & 0xFF) as u32;
+        let Some(end) = offset.checked_add(src_len) else {
+            return Value::EMPTY;
+        };
+        if end > dst_len {
+            return Value::EMPTY;
+        }
+        let Some(kind) = Kind::from_code(dst_code) else {
+            return Value::EMPTY;
+        };
+        let size = kind.elem_size() as usize;
+        let byte_len = src_len as usize * size;
+        let mut buf = [0u8; 64];
+        vm.heap
+            .inline_typed_read_bytes(src_id, &mut buf[..byte_len]);
+        vm.heap
+            .inline_typed_write_bytes(dst_id, offset as usize * size, &buf[..byte_len]);
+        return Value::UNDEFINED;
+    }
+    if src_inline {
+        let dst_fast = (dst_payload >> 32) as u32;
+        let src_code = ((src_word3 >> 40) & 0xFF) as u8;
+        if dst_fast == 0 || (dst_fast & 0xF) as u8 != src_code || src_code > TYPED_FLOAT64 {
+            return Value::EMPTY;
+        }
+        let dst_len = (dst_word3 >> 32) as u32;
+        let src_len = ((src_word3 >> 32) & 0xFF) as u32;
+        let Some(end) = offset.checked_add(src_len) else {
+            return Value::EMPTY;
+        };
+        if end > dst_len {
+            return Value::EMPTY;
+        }
+        let Some(kind) = Kind::from_code(src_code) else {
+            return Value::EMPTY;
+        };
+        let size = kind.elem_size() as usize;
+        let byte_len = src_len as usize * size;
+        let mut buf = [0u8; 64];
+        vm.heap
+            .inline_typed_read_bytes(src_id, &mut buf[..byte_len]);
+        return match vm.heap.write_array_buffer_bytes(
+            dst_fast >> 4,
+            offset as usize * size,
+            &buf[..byte_len],
+        ) {
+            Some(true) => Value::UNDEFINED,
+            _ => Value::EMPTY,
+        };
+    }
+    let src_fast = (src_payload >> 32) as u32;
+    let dst_code = ((dst_word3 >> 40) & 0xFF) as u8;
+    if src_fast == 0 || (src_fast & 0xF) as u8 != dst_code || dst_code > TYPED_FLOAT64 {
+        return Value::EMPTY;
+    }
+    let dst_len = ((dst_word3 >> 32) & 0xFF) as u32;
+    let src_len = (src_word3 >> 32) as u32;
+    let Some(end) = offset.checked_add(src_len) else {
+        return Value::EMPTY;
+    };
+    if end > dst_len {
+        return Value::EMPTY;
+    }
+    let Some(kind) = Kind::from_code(dst_code) else {
+        return Value::EMPTY;
+    };
+    let size = kind.elem_size() as usize;
+    let byte_len = src_len as usize * size;
+    if byte_len > 64 {
+        return Value::EMPTY;
+    }
+    let mut buf = [0u8; 64];
+    {
+        let Some(src_buf) = vm.heap.array_buffers.get_raw(src_fast >> 4) else {
+            return Value::EMPTY;
+        };
+        if !src_buf.is_local() {
+            return Value::EMPTY;
+        }
+        let Some(committed) = src_buf.committed() else {
+            return Value::EMPTY;
+        };
+        let copy_len = committed.len().min(byte_len);
+        buf[..copy_len].copy_from_slice(&committed[..copy_len]);
+    }
+    vm.heap
+        .inline_typed_write_bytes(dst_id, offset as usize * size, &buf[..byte_len]);
+    Value::UNDEFINED
 }
 
 #[cold]

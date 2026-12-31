@@ -405,7 +405,13 @@ pub(super) fn external_typed_call(
     method: &str,
     args: &[Value],
 ) -> Option<R<Value>> {
+    if !vm.heap.external.has_host_objects() {
+        return None;
+    }
     let id = this.as_object()?;
+    if vm.heap.is_inline_typed(id) {
+        return None;
+    }
     let parts = resolve_ta(vm, this).ok()?;
     let handle = external_buffer_handle(vm, parts.buf)?;
     sync_external_buffer(vm, host, parts.buf);

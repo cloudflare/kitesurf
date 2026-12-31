@@ -425,6 +425,23 @@ fn copy_typed_source(
     proto_source: ProtoSource,
 ) -> R<Value> {
     let proto = proto_source.resolve(vm, host, kind)?;
+    if let Some((src_code, len)) = vm.heap.inline_typed_meta(id)
+        && src_code == kind.code()
+        && src_code <= crate::realm::TYPED_FLOAT64
+    {
+        let byte_len = len * kind.elem_size();
+        let mut buf = [0u8; 64];
+        vm.heap
+            .inline_typed_read_bytes(id, &mut buf[..byte_len as usize]);
+        let mut words = [0u64; 8];
+        for (dst, chunk) in words.iter_mut().zip(buf.chunks_exact(8)) {
+            let mut lane = [0u8; 8];
+            lane.copy_from_slice(chunk);
+            *dst = u64::from_le_bytes(lane);
+        }
+        let view = alloc_inline_typed(vm, proto, src_code, len, byte_len, Some(&words));
+        return Ok(Value::from_object(view));
+    }
     sync_view_buffer(vm, host, id);
     let parts = resolve_ta(vm, source)?;
     if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
