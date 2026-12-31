@@ -38,6 +38,7 @@ use native::Native;
 pub(super) use native::{
     SHORTCUT_DIRECT, SHORTCUT_FN_CALL, SHORTCUT_FN_CALL_NATIVE, SHORTCUT_MAP, is_string_replace,
 };
+pub(in crate::vm) use native::math_min_max_tag;
 pub(super) use native::shortcut_id_of as native_shortcut_id;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
@@ -137,8 +138,8 @@ pub(crate) use accessor::{
 };
 pub(crate) use callback::{
     ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
-    collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, trivial_sub_comparator,
-    with_callback_dyn, with_microtask_drain,
+    collect_js_iterator, finish_invoked, map_js_iterator, replace_in_loop, sort_in_loop,
+    trivial_sub_comparator, with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use enter::{FastCall, push_call, push_closure_fast, push_fn_call_fast};
 pub(crate) use forward::{

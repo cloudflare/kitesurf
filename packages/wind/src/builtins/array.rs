@@ -16,7 +16,10 @@ mod ops;
 use alloc::format;
 use alloc::boxed::Box;
 
-pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys};
+pub(crate) use ops::{
+    array_iter_next_shortcut, array_values_iter_shortcut, entries, iterator_at, iterator_at_kind,
+    iterator_step, keys,
+};
 mod sort_host;
 #[cfg(test)]
 mod callback_tests;
@@ -56,13 +59,12 @@ use crate::vm::{
 };
 use from::array_from;
 pub(crate) use generic::{
-    array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at,
-    species_create, value_at,
+    array_species_is_default, check_array_protocol_flags, create_data_property_or_throw,
+    makes_plain_arrays, present_at, species_create, value_at,
 };
 use generic::{
-    array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
-    delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at, shiftable,
-    to_object,
+    array_length_writable, charged_dense, charged_dense_range, delete_at, dense_mutable,
+    index_atom, is_callable, proto_range_clear, put_at, shiftable, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;

@@ -16,7 +16,6 @@ use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, UpvalId, Value};
 
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
-use crate::vm::iter::object_with;
 use crate::vm::{exception, upvalue, OpResult, Vm};
 
 /// Payload bit 0 of `CreateArguments` requests a mapped object.
@@ -274,6 +273,52 @@ pub(crate) fn get_element(
     }
 }
 
+/// Returns the shared shape of an unmapped sloppy arguments object, building it once per
+/// realm so every unmapped arguments object keeps the same hidden class.
+pub(crate) fn sloppy_arguments_shape(vm: &mut Vm) -> ShapeId {
+    if let Some(shape) = vm.intrinsics.sloppy_arguments_shape {
+        return shape;
+    }
+    let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+    let shapes = &mut vm.heap.shapes;
+    let s = shapes.transition_engine(ShapeId::EMPTY, Atom::LENGTH, flags);
+    let s = shapes.transition_engine(s, Atom::CALLEE, flags);
+    let shape = shapes.transition_engine(s, Atom::from_symbol(SYMBOL_ITERATOR), flags);
+    vm.intrinsics.sloppy_arguments_shape = Some(shape);
+    shape
+}
+
+/// Builds an unmapped sloppy arguments object directly from the frame's registers, without
+/// a temporary vector or dictionary shape transitions.
+fn build_unmapped_sloppy(
+    vm: &mut Vm,
+    base: usize,
+    frame: CallFrame,
+    argc: usize,
+) -> Result<Value, JsError> {
+    let start = base.saturating_add(1);
+    let end = start.saturating_add(argc).min(vm.regs.len());
+    let slice = vm.regs.get(start..end).unwrap_or(&[]);
+    let kind = crate::builtins::array_ops::kind_from_values(slice);
+    let elements = (!matches!(kind, ElementsKind::Empty)).then(|| vm.heap.alloc_elements(kind));
+    let shape = sloppy_arguments_shape(vm);
+    let array_iter = vm
+        .intrinsics
+        .array_values
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = shape;
+    header.proto = vm.intrinsics.object_proto;
+    header.elements = elements;
+    let id = vm.rooted_alloc_object(SlabClass::Class2, header);
+    vm.heap
+        .set_inline_primitive(id, 0, Value::from_i32(argc as i32));
+    vm.heap
+        .set_inline_value(id, 1, Value::from_object(frame.closure()));
+    vm.heap.set_inline_value(id, 2, array_iter);
+    Ok(Value::from_object(id))
+}
+
 /// Builds the arguments object for the frame at `base`; `payload` is `CreateArguments`' word.
 pub(crate) fn create(
     vm: &mut Vm,
@@ -285,6 +330,10 @@ pub(crate) fn create(
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ArgumentsObject);
     let argc = usize::from(frame.argc());
+    let restricted = frame.has_flag(FRAME_IS_STRICT) || payload & RESTRICTED_CALLEE != 0;
+    if !restricted && (payload & MAPPED_REQUEST == 0 || argc == 0) {
+        return build_unmapped_sloppy(vm, base, frame, argc);
+    }
     let (mut values, root) = rooted_values(vm, base, argc);
     let mut mapping: Vec<Option<UpvalId>> = Vec::new();
     if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
@@ -314,7 +363,6 @@ pub(crate) fn create(
             mapping = slots;
         }
     }
-    let restricted = frame.has_flag(FRAME_IS_STRICT) || payload & RESTRICTED_CALLEE != 0;
     let result = build(vm, host, frame, values, mapping, restricted);
     vm.exit_roots(root);
     result
@@ -335,25 +383,27 @@ fn build(
         .intrinsics
         .array_values
         .map_or(Value::UNDEFINED, Value::from_object);
-    let elements =
-        (!values.is_empty()).then(|| vm.heap.alloc_elements(ElementsKind::PackedValues(values)));
     let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     let length = Value::from_i32(argc as i32);
     let callee = Value::from_object(frame.closure());
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.elements = elements;
     header.proto = vm.intrinsics.object_proto;
     // Only the other two kinds need a dictionary: the strict one has an accessor, and the
     // mapped one keeps attributes per index.
     if !restricted && mapping.is_empty() {
-        let properties = [
-            (Atom::LENGTH, length),
-            (Atom::CALLEE, callee),
-            (iter_atom, array_iter),
-        ];
-        let id = object_with(vm, SlabClass::Class2, header, hidden, properties);
+        let kind = crate::builtins::array_ops::kind_from_values_owned(values);
+        header.elements =
+            (!matches!(kind, ElementsKind::Empty)).then(|| vm.heap.alloc_elements(kind));
+        header.shape = sloppy_arguments_shape(vm);
+        let id = vm.rooted_alloc_object(SlabClass::Class2, header);
+        vm.heap.set_inline_primitive(id, 0, length);
+        vm.heap.set_inline_value(id, 1, callee);
+        vm.heap.set_inline_value(id, 2, array_iter);
         return Ok(Value::from_object(id));
     }
+    let elements =
+        (!values.is_empty()).then(|| vm.heap.alloc_elements(ElementsKind::PackedValues(values)));
+    header.elements = elements;
     let mut dict = DictObject::new();
     dict.insert(Atom::LENGTH, hidden, length, Value::UNDEFINED);
     if restricted {

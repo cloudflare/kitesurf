@@ -50,17 +50,22 @@ fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsI
     {
         return None;
     }
-    let len = header
-        .elements
-        .map_or(0, |elements| vm.heap.elements.len(elements));
-    let entry = own_entry(vm, id, Atom::LENGTH)?;
-    if entry.flags.is_accessor()
-        || len > i32::MAX as u32
-        || entry.value.as_i32() != Some(len as i32)
-    {
+    let elements = vm.heap.elements_of(id);
+    let len = elements.map_or(0, |elements| vm.heap.elements.len(elements));
+    let len_val =
+        if Some(header.shape) == vm.intrinsics.sloppy_arguments_shape && header.inline_cap >= 3 {
+            vm.heap.inline_value(id, 0)
+        } else {
+            let entry = own_entry(vm, id, Atom::LENGTH)?;
+            if entry.flags.is_accessor() {
+                return None;
+            }
+            entry.value
+        };
+    if len > i32::MAX as u32 || len_val.as_i32() != Some(len as i32) {
         return None;
     }
-    Some(header.elements)
+    Some(elements)
 }
 
 /// Returns true when `value` is callable, unwrapping live proxies.
@@ -715,7 +720,7 @@ pub(super) fn delete_at(
 }
 
 /// Implements `CreateDataPropertyOrThrow(O, Pk, V)` for an array index.
-pub(super) fn create_data_property_or_throw(
+pub(crate) fn create_data_property_or_throw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,

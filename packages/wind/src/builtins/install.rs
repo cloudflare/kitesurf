@@ -229,6 +229,7 @@ pub fn install_all(
     intrinsics.set_values = vm.intrinsics.set_values;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
+    intrinsics.collection_iterator_shape = vm.intrinsics.collection_iterator_shape;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
     super::disposable::install_disposable_builtins(vm);
     #[cfg(feature = "temporal")]

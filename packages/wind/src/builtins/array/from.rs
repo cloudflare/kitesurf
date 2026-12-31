@@ -53,6 +53,9 @@ pub(super) fn array_from(
     {
         return from_plain_set_mapped(vm, host, items, set_id, mapfn, this_arg);
     }
+    if !mapfn.is_undefined() && plain_target {
+        return from_plain_mapped(vm, host, items, mapfn, this_arg, this);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(items);
         vm.root_temp(mapfn);
@@ -93,8 +96,10 @@ pub(crate) fn can_collect_plain(vm: &Vm, items: Value) -> bool {
     let header = vm.heap.header(id);
     header.kind != crate::heap::ObjectKind::Ordinary
         || header.shape == crate::value::ShapeId::DICT
+        || Some(header.shape) == vm.intrinsics.collection_iterator_shape
         || Some(header.shape) == vm.intrinsics.array_iterator_shape
-        || header.elements.is_some()
+        || Some(header.shape) == vm.intrinsics.sloppy_arguments_shape
+        || vm.heap.elements_of(id).is_some()
 }
 
 /// Handles unmapped `Array.from(items)` for a plain target after `collect_plain` did not
@@ -225,44 +230,49 @@ pub(crate) fn from_plain_set_mapped(
     })
 }
 
-/// Runs mapped `Array.from` over a custom iterable without the size-optimized generic
-/// loop, reusing cached next callbacks and dense append storage for the common case.
-pub(crate) fn from_plain_iterable_mapped(
+fn cursor_of(value: Value) -> Option<u64> {
+    if let Some(int) = value.as_i32() {
+        return u64::try_from(int).ok();
+    }
+    value.is_f64().then(|| value.as_f64_unchecked() as u64)
+}
+
+fn encode_cursor(cursor: u64) -> Value {
+    i32::try_from(cursor).map_or_else(|_| Value::from_f64(cursor as f64), Value::from_i32)
+}
+
+pub(crate) fn from_set_iterator_mapped(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    items: Value,
+    iterator: Value,
+    iter_id: ObjectId,
     mapfn: Value,
     this_arg: Value,
-    this_ctor: Value,
 ) -> R<Value> {
     with_roots(vm, |vm| {
-        vm.root_temp(items);
+        vm.root_temp(iterator);
         vm.root_temp(mapfn);
         vm.root_temp(this_arg);
-        vm.root_temp(this_ctor);
-        let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
-        let method = get_property(vm, host, items, iterator_atom)?;
-        if method.is_nullish() {
-            return from_array_like(vm, host, items, mapfn, this_arg, this_ctor);
+        let position = vm.heap.inline_value(iter_id, 1);
+        if cursor_of(position).is_none() {
+            return array_with_len(vm, 0);
         }
-        if !is_callable(vm, method) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "iterator method is not a function",
-            ));
+        let target_set = vm.heap.inline_value(iter_id, 0);
+        let Some(set_id) = target_set.as_object() else {
+            return array_with_len(vm, 0);
+        };
+        let init_cap = {
+            let payload = vm.heap.header(set_id).payload as u32;
+            vm.heap.sets.get_raw(payload).map_or(0, |table| table.len())
+        };
+        if init_cap == 0 {
+            vm.heap.set_inline_primitive(iter_id, 1, Value::UNDEFINED);
+            return array_with_len(vm, 0);
         }
-        vm.root_temp(method);
-        let iterator = vm.call_value(method, items, &[], host)?;
-        if !iterator.is_object() {
-            return Err(err(ErrorKind::TypeError, "iterator is not an object"));
-        }
-        vm.root_temp(iterator);
-        let next = get_property(vm, host, iterator, Atom::NEXT)?;
-        if !is_callable(vm, next) {
-            return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
-        }
-        vm.root_temp(next);
-        let target = crate::vm::new_array(vm, ElementsKind::PackedValues(Vec::new()));
+        let target = crate::vm::new_array(
+            vm,
+            ElementsKind::PackedValues(Vec::with_capacity(init_cap.min(1024))),
+        );
         vm.root_temp(target);
         let target_id = target.as_object().expect("array");
         let elements_id = vm.heap.elements_of(target_id).expect("packed elements");
@@ -273,83 +283,248 @@ pub(crate) fn from_plain_iterable_mapped(
                     "Maximum call stack size exceeded",
                 ));
             };
-            with_callback_dyn(
-                &mut *guard.vm,
-                host,
-                next,
-                iterator,
-                &mut |vm, host, next_cb| {
-                    let mut index = 0u64;
-                    let mut fell_back = false;
-                    loop {
-                        let roots = vm.heap.roots.len();
-                        vm.charge_work(NATIVE_WORK_PER_STEP)?;
-                        let value = match advance_builtin(vm, host, iterator, next)? {
-                            Some(Some(value)) => value,
-                            Some(None) => break,
-                            None => {
-                                let step = next_cb.call(vm, host, &[])?;
-                                let Some(step_id) = step.as_object() else {
-                                    return Err(err(
-                                        ErrorKind::TypeError,
-                                        "iterator result is not an object",
-                                    ));
-                                };
-                                if Some(vm.heap.header(step_id).shape)
-                                    == vm.intrinsics.iter_result_shape
-                                {
-                                    let done = vm.heap.inline_value(step_id, 1);
-                                    if to_bool(vm, done) {
-                                        break;
-                                    }
-                                    vm.heap.inline_value(step_id, 0)
-                                } else {
-                                    vm.root_temp(step);
-                                    let done =
-                                        crate::vm::step_property(vm, host, step, Atom::DONE)?;
-                                    if to_bool(vm, done) {
-                                        break;
-                                    }
-                                    crate::vm::step_property(vm, host, step, Atom::VALUE)?
-                                }
-                            }
-                        };
-                        let mapped = match mapper.call(vm, host, &[value, index_key(index)]) {
-                            Ok(mapped) => mapped,
-                            Err(error) => {
-                                close_iterator(vm, host, iterator, &error);
-                                return Err(error);
-                            }
-                        };
-                        let stored = !fell_back
-                            && index < u64::from(MAX_DENSE_ARRAY_LEN)
-                            && vm
-                                .heap
-                                .fill_or_append_element(elements_id, index as u32, mapped)
-                                == Some(true);
-                        if !stored {
-                            fell_back = true;
-                            vm.root_temp(mapped);
-                            if let Err(error) =
-                                create_data_property_or_throw(vm, host, target, index, mapped)
-                            {
-                                close_iterator(vm, host, iterator, &error);
-                                return Err(error);
-                            }
+            let vm = &mut *guard.vm;
+            let mut index = 0u64;
+            loop {
+                let roots = vm.heap.roots.len();
+                vm.charge_work(NATIVE_WORK_PER_STEP)?;
+                let value = if vm.heap.header(iter_id).shape != ShapeId::DICT {
+                    let Some(mut cursor) = cursor_of(vm.heap.inline_value(iter_id, 1)) else {
+                        return Ok(());
+                    };
+                    let payload = vm.heap.header(set_id).payload as u32;
+                    let Some(value) = crate::builtins::collections::keyed::next_entry::<Value>(
+                        vm,
+                        payload,
+                        &mut cursor,
+                    ) else {
+                        vm.heap.set_inline_primitive(iter_id, 1, Value::UNDEFINED);
+                        return Ok(());
+                    };
+                    vm.heap
+                        .set_inline_primitive(iter_id, 1, encode_cursor(cursor));
+                    value
+                } else {
+                    let Some(value) =
+                        crate::builtins::collections::set_iterator_step(vm, iterator)?
+                    else {
+                        return Ok(());
+                    };
+                    value
+                };
+                let mapped = match mapper.call(vm, host, &[value, index_key(index)]) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        let intact = crate::vm::sets_are_intact(vm)
+                            && Some(vm.heap.header(iter_id).shape)
+                                == vm.intrinsics.collection_iterator_shape;
+                        if !intact {
+                            close_iterator(vm, host, iterator, &error);
                         }
-                        vm.heap.roots.truncate(roots);
-                        index = index
-                            .checked_add(1)
-                            .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
+                        return Err(error);
                     }
-                    if fell_back {
-                        set_length(vm, host, target, index)?;
+                };
+                let stored = index < u64::from(MAX_DENSE_ARRAY_LEN)
+                    && vm
+                        .heap
+                        .fill_or_append_element(elements_id, index as u32, mapped)
+                        == Some(true);
+                if !stored {
+                    vm.root_temp(mapped);
+                    if let Err(error) =
+                        create_data_property_or_throw(vm, host, target, index, mapped)
+                    {
+                        let intact = crate::vm::sets_are_intact(vm)
+                            && Some(vm.heap.header(iter_id).shape)
+                                == vm.intrinsics.collection_iterator_shape;
+                        if !intact {
+                            close_iterator(vm, host, iterator, &error);
+                        }
+                        return Err(error);
                     }
-                    Ok(())
-                },
-            )
+                }
+                vm.heap.roots.truncate(roots);
+                index = index
+                    .checked_add(1)
+                    .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
+            }
         })?;
         Ok(target)
+    })
+}
+
+/// Runs mapped `Array.from` over an opened iterator without the size-optimized loop,
+/// reusing cached next callbacks, `advance_builtin`, and dense append storage.
+fn from_iterable_mapped_fast(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+    mapfn: Value,
+    this_arg: Value,
+) -> R<Value> {
+    let target = crate::vm::new_array(vm, ElementsKind::PackedValues(Vec::new()));
+    vm.root_temp(target);
+    let target_id = target.as_object().expect("array");
+    let elements_id = vm.heap.elements_of(target_id).expect("packed elements");
+    with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
+        let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 2) else {
+            return Err(err(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded",
+            ));
+        };
+        with_callback_dyn(
+            &mut *guard.vm,
+            host,
+            next,
+            iterator,
+            &mut |vm, host, next_cb| {
+                let mut index = 0u64;
+                let mut fell_back = false;
+                loop {
+                    let roots = vm.heap.roots.len();
+                    vm.charge_work(NATIVE_WORK_PER_STEP)?;
+                    let value = match advance_builtin(vm, host, iterator, next)? {
+                        Some(Some(value)) => value,
+                        Some(None) => break,
+                        None => {
+                            let step = next_cb.call(vm, host, &[])?;
+                            let Some(step_id) = step.as_object() else {
+                                return Err(err(
+                                    ErrorKind::TypeError,
+                                    "iterator result is not an object",
+                                ));
+                            };
+                            if Some(vm.heap.header(step_id).shape)
+                                == vm.intrinsics.iter_result_shape
+                            {
+                                let done = vm.heap.inline_value(step_id, 1);
+                                if to_bool(vm, done) {
+                                    break;
+                                }
+                                vm.heap.inline_value(step_id, 0)
+                            } else {
+                                vm.root_temp(step);
+                                let done = crate::vm::step_property(vm, host, step, Atom::DONE)?;
+                                if to_bool(vm, done) {
+                                    break;
+                                }
+                                crate::vm::step_property(vm, host, step, Atom::VALUE)?
+                            }
+                        }
+                    };
+                    let mapped = match mapper.call(vm, host, &[value, index_key(index)]) {
+                        Ok(mapped) => mapped,
+                        Err(error) => {
+                            close_iterator(vm, host, iterator, &error);
+                            return Err(error);
+                        }
+                    };
+                    let stored = !fell_back
+                        && index < u64::from(MAX_DENSE_ARRAY_LEN)
+                        && vm
+                            .heap
+                            .fill_or_append_element(elements_id, index as u32, mapped)
+                            == Some(true);
+                    if !stored {
+                        fell_back = true;
+                        vm.root_temp(mapped);
+                        if let Err(error) =
+                            create_data_property_or_throw(vm, host, target, index, mapped)
+                        {
+                            close_iterator(vm, host, iterator, &error);
+                            return Err(error);
+                        }
+                    }
+                    vm.heap.roots.truncate(roots);
+                    index = index
+                        .checked_add(1)
+                        .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
+                }
+                if fell_back {
+                    set_length(vm, host, target, index)?;
+                }
+                Ok(())
+            },
+        )
+    })?;
+    Ok(target)
+}
+
+pub(crate) fn from_plain_mapped(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    mapfn: Value,
+    this_arg: Value,
+    this: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(items);
+        vm.root_temp(mapfn);
+        vm.root_temp(this_arg);
+        vm.root_temp(this);
+        let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+        let method = get_property(vm, host, items, iterator_atom)?;
+        if method.is_nullish() {
+            return from_array_like(vm, host, items, mapfn, this_arg, this);
+        }
+        if !is_callable(vm, method) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "iterator method is not a function",
+            ));
+        }
+        vm.root_temp(method);
+        let iterator = vm.call_value(method, items, &[], host)?;
+        vm.root_temp(iterator);
+        if !iterator.is_object() {
+            return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+        }
+        let iter_id = iterator.as_object().expect("checked object");
+        let iter_header = vm.heap.header(iter_id);
+        let is_set_values = iter_header.kind == ObjectKind::Ordinary
+            && iter_header.shape != ShapeId::DICT
+            && iter_header.aux_u32 == crate::builtins::collections::weak::SET_VALUES;
+        if is_set_values
+            && Some(iter_header.shape) == vm.intrinsics.collection_iterator_shape
+            && iter_header.proto == vm.intrinsics.set_iterator.proto
+            && crate::vm::sets_are_intact(vm)
+        {
+            return from_set_iterator_mapped(vm, host, iterator, iter_id, mapfn, this_arg);
+        }
+        let next = get_property(vm, host, iterator, Atom::NEXT)?;
+        if !is_callable(vm, next) {
+            return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+        }
+        if is_set_values
+            && vm.heap.header(iter_id).shape != ShapeId::DICT
+            && next.as_object() == vm.intrinsics.set_iterator.next
+        {
+            return from_set_iterator_mapped(vm, host, iterator, iter_id, mapfn, this_arg);
+        }
+        vm.root_temp(next);
+        let mut close_on_err = false;
+        match crate::vm::map_js_iterator(
+            vm,
+            host,
+            iterator,
+            next,
+            mapfn,
+            this_arg,
+            &mut close_on_err,
+        ) {
+            Ok(Some(array)) => return Ok(array),
+            Err(error) => {
+                if close_on_err {
+                    close_iterator(vm, host, iterator, &error);
+                }
+                return Err(error);
+            }
+            Ok(None) => {}
+        }
+        from_iterable_mapped_fast(vm, host, iterator, next, mapfn, this_arg)
     })
 }
 

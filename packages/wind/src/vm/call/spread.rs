@@ -64,14 +64,20 @@ pub(super) fn push_spread_resume(
             caller.call_depth(vm.heap.call_limit()),
         )
     };
-    if vm.frames.len() >= depth_limit || !iter::arrays_are_intact(vm) {
-        return None;
-    }
     let arg0 = decode_bx(word);
     let a = arg0 as u8;
     let first = payload as u8;
     let prefix = (payload >> 8) as u8;
     if usize::from(first) != usize::from(a) + 2 {
+        return None;
+    }
+    let window = caller_base + usize::from(a);
+    let callee = vm.regs.get(window)?.as_object()?;
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    if vm.frames.len() >= depth_limit || !iter::arrays_are_intact(vm) {
         return None;
     }
     let source = if mode == SPREAD_TAIL_MODE {
@@ -84,12 +90,6 @@ pub(super) fn push_spread_resume(
     };
     let total = usize::from(prefix) + source.len();
     if usize::from(first) + total > usize::from(u8::MAX) {
-        return None;
-    }
-    let window = caller_base + usize::from(a);
-    let callee = vm.regs.get(window)?.as_object()?;
-    let (index, chunk, marks) = closure_parts(vm, callee)?;
-    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
     let target = target_cached(vm, callee, index, chunk, marks)?;

@@ -10,11 +10,11 @@ use core::num::NonZeroI32;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, decode_bx,
+    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, SPREAD_TAIL_MODE, decode_bx,
 };
 use crate::heap::{
-    CompiledHandle, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED,
-    ObjectKind,
+    CompiledHandle, DenseView, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO,
+    FLAG_SEALED, ObjectKind,
 };
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
@@ -50,6 +50,8 @@ pub(super) fn fast_step(
         ExtOp::IterSkipClose => {
             iter::builtin::skip_close_array_fast(vm, pin, word, payload).map(NonZeroI32::get)
         }
+        ExtOp::NewArrayWithSpread => iter::spread_array_fast(vm, pin, word, payload).then_some(2),
+        ExtOp::CallSpread => call_spread_math_fast(vm, pin, word, payload).then_some(2),
         ExtOp::NewArray => Some(new_array_in_loop(vm, pin, word, payload).get()),
         ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),
         ExtOp::DefineComputedProp => define_computed_prop_in_loop(vm, pin, payload).then_some(2),
@@ -130,6 +132,169 @@ pub(super) fn fast_step(
             Some(2)
         }
         _ => None,
+    }
+}
+
+fn fold_dense_i32<const IS_MIN: bool>(acc: &mut f64, data: &[i32]) {
+    for &value in data {
+        *acc = crate::builtins::math_ops::extreme::<IS_MIN>(*acc, f64::from(value));
+    }
+}
+
+fn fold_dense_f64<const IS_MIN: bool>(acc: &mut f64, data: &[f64]) {
+    for &value in data {
+        *acc = crate::builtins::math_ops::extreme::<IS_MIN>(*acc, value);
+    }
+}
+
+fn fold_dense_values<const IS_MIN: bool>(acc: &mut f64, data: &[Value]) -> bool {
+    for &value in data {
+        if value.is_empty() {
+            return false;
+        }
+        let Some(number) = value.as_f64() else {
+            return false;
+        };
+        *acc = crate::builtins::math_ops::extreme::<IS_MIN>(*acc, number);
+    }
+    true
+}
+
+fn i32_extreme<const IS_MIN: bool>(data: &[i32]) -> i32 {
+    let mut best = data[0];
+    if IS_MIN {
+        for &value in &data[1..] {
+            if value < best {
+                best = value;
+            }
+        }
+    } else {
+        for &value in &data[1..] {
+            if value > best {
+                best = value;
+            }
+        }
+    }
+    best
+}
+
+fn call_spread_math_dir<const IS_MIN: bool>(
+    vm: &mut Vm,
+    pin: Pin,
+    dst: usize,
+    first: usize,
+    prefix: usize,
+    tail_id: ObjectId,
+) -> bool {
+    let mut acc = if IS_MIN {
+        f64::INFINITY
+    } else {
+        f64::NEG_INFINITY
+    };
+    for offset in 0..prefix {
+        let Some(value) = pin.reg(first + offset).as_f64() else {
+            return false;
+        };
+        acc = crate::builtins::math_ops::extreme::<IS_MIN>(acc, value);
+    }
+    let header = vm.heap.header(tail_id);
+    if header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && header.proto == vm.intrinsics.array_proto
+        && iter::arrays_are_intact(vm)
+    {
+        let special = {
+            let dense = match vm.heap.elements_of(tail_id) {
+                None => DenseView::Empty,
+                Some(eid) => {
+                    let Some(kind) = vm.heap.elements.get(eid) else {
+                        return false;
+                    };
+                    let Some(dense) = kind.as_dense() else {
+                        return false;
+                    };
+                    dense
+                }
+            };
+            if dense.len() >= 1024 {
+                return false;
+            }
+            if prefix == 0
+                && let DenseView::I32(data) = dense
+                && !data.is_empty()
+            {
+                Some(Value::from_i32(i32_extreme::<IS_MIN>(data)))
+            } else {
+                match dense {
+                    DenseView::Empty => {}
+                    DenseView::I32(data) => fold_dense_i32::<IS_MIN>(&mut acc, data),
+                    DenseView::F64(data) => fold_dense_f64::<IS_MIN>(&mut acc, data),
+                    DenseView::Values(data) => {
+                        if !fold_dense_values::<IS_MIN>(&mut acc, data) {
+                            return false;
+                        }
+                    }
+                }
+                None
+            }
+        };
+        if let Some(value) = special {
+            pin.set_reg(dst, value);
+            return true;
+        }
+    } else if header.kind == ObjectKind::Set
+        && header.shape == ShapeId::EMPTY
+        && header.proto == vm.intrinsics.set_proto
+        && iter::sets_are_intact(vm)
+    {
+        let payload = header.payload as u32;
+        if let Some(table) = vm.heap.sets.get_raw(payload) {
+            if table.entries().len() >= 1024 {
+                return false;
+            }
+            for &value in table.entries() {
+                if value.is_empty() {
+                    continue;
+                }
+                let Some(number) = value.as_f64() else {
+                    return false;
+                };
+                acc = crate::builtins::math_ops::extreme::<IS_MIN>(acc, number);
+            }
+        }
+    } else {
+        return false;
+    }
+    let result = if acc == 0.0 && acc.is_sign_negative() {
+        Value::from_f64(acc)
+    } else {
+        Value::from_number(acc)
+    };
+    pin.set_reg(dst, result);
+    true
+}
+
+#[inline(never)]
+fn call_spread_math_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bool {
+    if (payload >> 16) as u8 != SPREAD_TAIL_MODE {
+        return false;
+    }
+    let dst = usize::from(decode_bx(word) as u8);
+    let Some(callee_id) = pin.reg(dst).as_object() else {
+        return false;
+    };
+    let Some(is_min) = crate::vm::call::math_min_max_tag(vm, callee_id) else {
+        return false;
+    };
+    let first = usize::from(payload as u8);
+    let prefix = usize::from((payload >> 8) as u8);
+    let Some(tail_id) = pin.reg(first + prefix).as_object() else {
+        return false;
+    };
+    if is_min {
+        call_spread_math_dir::<true>(vm, pin, dst, first, prefix, tail_id)
+    } else {
+        call_spread_math_dir::<false>(vm, pin, dst, first, prefix, tail_id)
     }
 }
 

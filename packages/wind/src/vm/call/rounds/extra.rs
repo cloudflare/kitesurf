@@ -838,7 +838,7 @@ fn collect_array_from(
     if crate::builtins::array::from::can_collect_plain(vm, items) {
         let base = vm.enter_roots();
         vm.root_temp(items);
-        let collected = crate::vm::collect_plain(vm, host, items);
+        let collected = crate::vm::collect_plain_after_direct(vm, host, items);
         vm.exit_roots(base);
         match collected {
             Ok(Some(array)) => return array.to_bits(),
@@ -868,7 +868,7 @@ fn mapped_array_from_fallback(
     if let Some(caller) = vm.frames.last_mut() {
         caller.set_pc(resume_pc);
     }
-    match crate::builtins::array::from::from_plain_iterable_mapped(
+    match crate::builtins::array::from::from_plain_mapped(
         vm, host, items, callback, this_arg, this_ctor,
     ) {
         Ok(array) => array.to_bits(),
@@ -932,6 +932,22 @@ pub(super) fn start_array_from(
             caller.set_pc(resume_pc);
         }
         return match crate::builtins::array::from::from_plain_set_mapped(
+            vm, host, items, items_id, callback, this_arg,
+        ) {
+            Ok(array) => array.to_bits(),
+            Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+        };
+    }
+    if header.kind == ObjectKind::Ordinary
+        && Some(header.shape) == vm.intrinsics.collection_iterator_shape
+        && header.proto == vm.intrinsics.set_iterator.proto
+        && header.aux_u32 == crate::builtins::collections::weak::SET_VALUES
+        && crate::vm::iter::builtin::set_iter_self_intact(vm)
+    {
+        if let Some(caller) = vm.frames.last_mut() {
+            caller.set_pc(resume_pc);
+        }
+        return match crate::builtins::array::from::from_set_iterator_mapped(
             vm, host, items, items_id, callback, this_arg,
         ) {
             Ok(array) => array.to_bits(),

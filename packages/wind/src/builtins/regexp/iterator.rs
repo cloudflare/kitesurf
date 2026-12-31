@@ -445,6 +445,89 @@ fn try_fast_ascii_ranges(
     })
 }
 
+fn try_fast_ascii_ranges_direct(
+    vm: &mut Vm,
+    plain: plain::PlainRx,
+    input: Sid,
+    max_len: usize,
+) -> Option<Vec<Range<u32>>> {
+    engine::with_cached_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        let fast = compiled
+            .fast_ascii()
+            .filter(|f| f.supports_capture_free())?;
+        let (len, ranges) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+            let slice = bytes.as_bytes();
+            (slice.len(), fast.find_all(slice))
+        })?;
+        if ranges.len() > max_len {
+            return None;
+        }
+        let work = (len.max(1) as u64)
+            .saturating_add((ranges.len() as u64).saturating_mul(crate::vm::NATIVE_WORK_PER_STEP));
+        let units = u32::try_from(work).ok()?;
+        if !vm.try_charge_work(units) {
+            return None;
+        }
+        if let Some(last) = ranges.last() {
+            legacy::record_match_only(vm, input, last.start, last.end);
+        }
+        Some(ranges)
+    })
+}
+
+fn finish_fast_match_all(vm: &mut Vm, id: Oid, input: Sid, ranges: Vec<Range<u32>>) -> V {
+    set_iter_done(vm, id);
+    if ranges.is_empty() {
+        return crate::vm::new_array(vm, ElementsKind::Empty);
+    }
+    #[cfg(feature = "gc_zeal")]
+    let root_base = {
+        let base = vm.enter_roots();
+        vm.root_temp(sv(input));
+        base
+    };
+    let mut out = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let packed = u64::from(range.start) | (u64::from(range.end) << 32);
+        let item = fast_exec::build_match_array_0(vm, input, packed, fast_exec::NO_SINGLE);
+        #[cfg(feature = "gc_zeal")]
+        vm.root_temp(item);
+        out.push(item);
+    }
+    let array = crate::vm::new_array(vm, kind_from_values_owned(out));
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(root_base);
+    array
+}
+
+/// Collects an intact fast-ASCII `%RegExpStringIterator%` directly, skipping `collect_plain`.
+/// Returns `None` without mutating state on misses, captures, non-ASCII, or insufficient fuel.
+#[inline(never)]
+pub(crate) fn collect_match_all_direct(vm: &mut Vm, id: Oid, max_len: usize) -> Option<V> {
+    if !is_intact_match_all_iter(vm, id) {
+        return None;
+    }
+    let header = vm.heap.header(id);
+    if header.payload & ITER_DONE != 0 {
+        return Some(crate::vm::new_array(vm, ElementsKind::Empty));
+    }
+    let rx = vm.heap.inline_value(id, SLOT_MATCHER);
+    let input = vm.heap.inline_value(id, SLOT_INPUT).as_string()?;
+    let plain = plain::plain_rx(vm, rx)?;
+    let global = header.payload & ITER_GLOBAL != 0;
+    let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+    let start = if tracked {
+        plain::length_of(plain.last_index)
+    } else {
+        0
+    };
+    if !global || start != 0 || plain.flags.0 & Flags::STICKY != 0 {
+        return None;
+    }
+    let ranges = try_fast_ascii_ranges_direct(vm, plain, input, max_len)?;
+    Some(finish_fast_match_all(vm, id, input, ranges))
+}
+
 /// Collects every remaining match of an intact `%RegExpStringIterator%` into a dense array.
 /// Checks `header.aux_u32` inline so `Map` and `Set` iterators skip the call in `collect_plain`.
 #[inline(always)]
@@ -487,28 +570,7 @@ fn collect_match_all_iter_inner(vm: &mut Vm, host: H<'_>, id: Oid) -> R<Option<V
         if ranges.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
             return Ok(None);
         }
-        set_iter_done(vm, id);
-        if ranges.is_empty() {
-            return Ok(Some(crate::vm::new_array(vm, ElementsKind::Empty)));
-        }
-        #[cfg(feature = "gc_zeal")]
-        let root_base = {
-            let base = vm.enter_roots();
-            vm.root_temp(sv(input));
-            base
-        };
-        let mut out = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let packed = u64::from(range.start) | (u64::from(range.end) << 32);
-            let item = fast_exec::build_match_array_0(vm, input, packed, fast_exec::NO_SINGLE);
-            #[cfg(feature = "gc_zeal")]
-            vm.root_temp(item);
-            out.push(item);
-        }
-        let array = crate::vm::new_array(vm, kind_from_values_owned(out));
-        #[cfg(feature = "gc_zeal")]
-        vm.exit_roots(root_base);
-        return Ok(Some(array));
+        return Ok(Some(finish_fast_match_all(vm, id, input, ranges)));
     }
     collect_plain_loop(vm, host, id, rx, input, global, unicode)
 }

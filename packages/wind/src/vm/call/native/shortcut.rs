@@ -6,7 +6,7 @@
 //! Stored in the function header payload so replacing a method drops its shortcut automatically.
 
 use crate::heap::ObjectKind;
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 use super::super::rounds::Method;
 
@@ -185,6 +185,15 @@ impl Shortcut {
     pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(0xD1);
     pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
     pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(0xD3);
+    pub(in crate::vm::call) const MAP_KEYS_ITER: Self = Self(0xD4);
+    pub(in crate::vm::call) const MAP_VALUES_ITER: Self = Self(0xD5);
+    pub(in crate::vm::call) const MAP_ENTRIES_ITER: Self = Self(0xD6);
+    pub(in crate::vm::call) const SET_VALUES_ITER: Self = Self(0xD7);
+    pub(in crate::vm::call) const SET_ENTRIES_ITER: Self = Self(0xD8);
+    pub(in crate::vm::call) const MAP_ITER_NEXT: Self = Self(0xD9);
+    pub(in crate::vm::call) const SET_ITER_NEXT: Self = Self(0xDA);
+    pub(in crate::vm::call) const ARRAY_ITER_NEXT: Self = Self(0xDB);
+    pub(in crate::vm::call) const ARRAY_VALUES_ITER: Self = Self(0xDC);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
@@ -204,6 +213,20 @@ impl Shortcut {
     /// and `call::rounds` numbers them after all others.
     pub(in crate::vm::call) const fn round(method: Method) -> Self {
         Self(method.number())
+    }
+}
+
+/// Returns `Some(true)` for `Math.min`, `Some(false)` for `Math.max`, and `None` otherwise,
+/// keeping the shortcut tag check out of the call sites that only need the extreme kind.
+#[inline(always)]
+pub(in crate::vm) fn math_min_max_tag(vm: &Vm, callee: ObjectId) -> Option<bool> {
+    let id = super::shortcut_id_of(vm, callee);
+    if id == Shortcut::MIN.0 {
+        Some(true)
+    } else if id == Shortcut::MAX.0 {
+        Some(false)
+    } else {
+        None
     }
 }
 
