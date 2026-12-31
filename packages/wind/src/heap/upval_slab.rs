@@ -229,6 +229,19 @@ impl UpvalSlab {
                 return UpvalListId::pack(1, idx as u32);
             }
         }
+        let off = usize::from(self.bump_off[0]);
+        if off < usize::from(CHUNK_LIMIT[0]) {
+            let c = self.bump_chunk[0] as usize;
+            if let Some(chunk) = self.chunks.get(c).and_then(Option::as_deref)
+                && let Some(live) = self.chunk_live.get_mut(c)
+            {
+                chunk[off].set(u0);
+                self.bump_off[0] = (off + 1) as u16;
+                *live += 1;
+                self.live_bytes += size_of::<UpvalId>();
+                return UpvalListId::pack(1, ((c << CHUNK_SHIFT) | off) as u32);
+            }
+        }
         self.alloc_one_slow(u0)
     }
 
@@ -262,45 +275,41 @@ impl UpvalSlab {
         debug_assert!((1..=5).contains(&k));
         let cls = k - 1;
         let head = self.free_head[cls];
-        let (c, off) = if head != EMPTY_HEAD {
+        if head != EMPTY_HEAD {
             let idx = (head - 1) as usize;
             let c = idx >> CHUNK_SHIFT;
             let off = idx & CHUNK_MASK;
-            let next = self
-                .chunks
-                .get(c)
-                .and_then(Option::as_deref)?
-                .get(off)?
-                .raw();
+            let chunk = self.chunks.get(c).and_then(Option::as_deref)?;
+            let next = chunk.get(off)?.raw();
+            let dst = chunk.get(off..off + k)?;
             self.free_head[cls] = next;
             if let Some(live) = self.chunk_live.get_mut(c) {
                 *live += 1;
             }
             self.live_bytes += k * size_of::<UpvalId>();
-            (c, off)
-        } else {
-            let off = usize::from(self.bump_off[cls]);
-            if off < usize::from(CHUNK_LIMIT[cls]) {
-                let c = self.bump_chunk[cls] as usize;
-                self.bump_off[cls] = (off + k) as u16;
-                if let Some(live) = self.chunk_live.get_mut(c) {
-                    *live += 1;
-                }
-                self.live_bytes += k * size_of::<UpvalId>();
-                (c, off)
-            } else {
-                (self.open_chunk(k), 0)
+            return Some((
+                dst,
+                UpvalListId::pack(k as u32, ((c << CHUNK_SHIFT) | off) as u32),
+            ));
+        }
+        let off = usize::from(self.bump_off[cls]);
+        if off < usize::from(CHUNK_LIMIT[cls]) {
+            let c = self.bump_chunk[cls] as usize;
+            let chunk = self.chunks.get(c).and_then(Option::as_deref)?;
+            let dst = chunk.get(off..off + k)?;
+            self.bump_off[cls] = (off + k) as u16;
+            if let Some(live) = self.chunk_live.get_mut(c) {
+                *live += 1;
             }
-        };
-        let dst = self
-            .chunks
-            .get(c)
-            .and_then(Option::as_deref)?
-            .get(off..off + k)?;
-        Some((
-            dst,
-            UpvalListId::pack(k as u32, ((c << CHUNK_SHIFT) | off) as u32),
-        ))
+            self.live_bytes += k * size_of::<UpvalId>();
+            return Some((
+                dst,
+                UpvalListId::pack(k as u32, ((c << CHUNK_SHIFT) | off) as u32),
+            ));
+        }
+        let c = self.open_chunk(k);
+        let dst = self.chunks.get(c).and_then(Option::as_deref)?.get(0..k)?;
+        Some((dst, UpvalListId::pack(k as u32, (c << CHUNK_SHIFT) as u32)))
     }
 
     #[inline(never)]

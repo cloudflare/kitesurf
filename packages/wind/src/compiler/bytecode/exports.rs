@@ -9,7 +9,10 @@ pub use body::{ChunkBody, ChunkFlags, ExceptionHandler, UpvalueDesc};
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use cold::*;
 pub use const_array::ConstArray;
-pub(crate) use entry::Entry;
+pub(crate) use entry::{
+    Entry, PROMISE_RESOLVE_ARG_MASK, PROMISE_RESOLVE_CONST, PROMISE_RESOLVE_KIND_MASK,
+    PROMISE_RESOLVE_PRIM, PROMISE_RESOLVE_SMI, PROMISE_RESOLVE_UPVAL,
+};
 pub use isa::{BINARY_CONST_LEFT, BinaryConstOp, ExtOp, Opcode, PrimKind};
 pub(crate) use isa::{
     DEFINE_FUNCTION_NAME, DEFINE_OWN, DEFINE_SETTER, HAS_THROUGH_CACHE, ITER_STEP_SKIP_DONE,

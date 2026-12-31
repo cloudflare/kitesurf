@@ -85,8 +85,8 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("await done.then(f);", cost(0, 0, 1, 2)),
         ("Promise.resolve(i);", cost(0, 0, 1, 0)),
         ("new Promise(start);", cost(0, 0, 1, 0)),
-        ("new Promise(one);", cost(0, 1, 2, 0)),
-        ("new Promise(two);", cost(0, 2, 3, 0)),
+        ("new Promise(one);", cost(0, 0, 1, 0)),
+        ("new Promise(two);", cost(0, 0, 1, 0)),
         ("leaf();", cost(0, 0, 1, 0)),
         ("await leaf();", cost(0, 0, 0, 1)),
         ("waits();", cost(0, 0, 2, 1)),
@@ -236,6 +236,9 @@ fn plain_finally_shortcut_and_fallback_edge_cases() {
 fn job_queue_wraparound_growth_and_shrink() {
     let job = |i: u32| Job::report_rejection(ObjectId::from_raw(i + 1).expect("id"));
     let mut queue = JobQueue::new();
+    queue.discard_front();
+    assert_eq!(queue.len(), 0);
+    assert!(queue.front().is_none());
     for i in 0..20 {
         queue.push_back(job(i));
     }
@@ -266,6 +269,25 @@ fn job_queue_wraparound_growth_and_shrink() {
     queue.shrink_to_fit();
     assert_eq!(queue.capacity(), 0);
     assert_eq!(queue.iter().count(), 0);
+    for i in 0..20 {
+        queue.push_back(job(i));
+    }
+    for i in 0..10 {
+        assert_eq!(queue.pop_front(), Some(job(i)));
+    }
+    for i in 20..40 {
+        queue.push_back(job(i));
+    }
+    for i in 10..20 {
+        assert_eq!(queue.pop_front(), Some(job(i)));
+    }
+    assert_eq!(queue.len(), 20);
+    for i in 20..40 {
+        assert_eq!(queue.front(), Some(&job(i)));
+        queue.discard_front();
+    }
+    assert_eq!(queue.len(), 0);
+    assert!(queue.front().is_none());
 }
 
 /// Plain `all` and `allSettled` on plain arrays allocate only the combinator record and one

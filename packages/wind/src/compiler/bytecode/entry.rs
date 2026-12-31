@@ -69,6 +69,17 @@ impl Entry {
         }
     }
 
+    /// Returns the packed sync-resolve argument when the function only calls its first parameter.
+    /// Returns `None` for any other function so `new Promise` runs the normal executor frame.
+    #[inline(always)]
+    pub(crate) const fn trivial_promise_resolve(self) -> Option<u16> {
+        if self.trivial_tag() == TRIVIAL_PROMISE_RESOLVE {
+            Some(self.trivial_arg())
+        } else {
+            None
+        }
+    }
+
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
     fn of(body: &ChunkBody) -> Option<Self> {
@@ -126,7 +137,7 @@ impl Entry {
         if !is_lazy && !flags.has(UNUSUAL) {
             if body.param_count == 0 {
                 word |= trivial_bits_of(body);
-            } else if body.param_count == 2
+            } else if (body.param_count == 1 || body.param_count == 2)
                 && !flags.has(
                     ChunkFlags::CONSTRUCTOR
                         | ChunkFlags::DERIVED_CTOR
@@ -135,7 +146,16 @@ impl Entry {
                 )
                 && body.handlers().is_empty()
             {
-                word |= trivial_sub_bits_of(body);
+                let sub = if body.param_count == 2 {
+                    trivial_sub_bits_of(body)
+                } else {
+                    0
+                };
+                if sub != 0 {
+                    word |= sub;
+                } else if body.child_chunks().is_empty() {
+                    word |= trivial_promise_resolve_bits_of(body);
+                }
             }
         }
         Some(Self(word))
@@ -204,8 +224,15 @@ impl TrivialTag {
 const TRIVIAL_TAG_SHIFT: u32 = 45;
 const TRIVIAL_ARG_SHIFT: u32 = 48;
 // Reserves tag 6 for `(a, b) => a - b` and `b - a` so getter binding still sees `None`.
-// Leaves tag 7 free while keeping `Entry` within one 64-bit word.
+// Tag 7 holds trivial sync-resolve promise executors within the same 64-bit word.
 const TRIVIAL_SUB_ARGS: u8 = 6;
+const TRIVIAL_PROMISE_RESOLVE: u8 = 7;
+pub(crate) const PROMISE_RESOLVE_KIND_MASK: u16 = 0b11 << 14;
+pub(crate) const PROMISE_RESOLVE_ARG_MASK: u16 = (1 << 14) - 1;
+pub(crate) const PROMISE_RESOLVE_PRIM: u16 = 0 << 14;
+pub(crate) const PROMISE_RESOLVE_SMI: u16 = 1 << 14;
+pub(crate) const PROMISE_RESOLVE_CONST: u16 = 2 << 14;
+pub(crate) const PROMISE_RESOLVE_UPVAL: u16 = 3 << 14;
 
 /// Whether a constant can stand in for running a getter: no object, and not the empty sentinel.
 #[inline(always)]
@@ -310,6 +337,119 @@ fn trivial_sub_bits_of(body: &ChunkBody) -> u64 {
         (2, 1) => (u64::from(TRIVIAL_SUB_ARGS) << TRIVIAL_TAG_SHIFT) | (1u64 << TRIVIAL_ARG_SHIFT),
         _ => 0,
     }
+}
+
+/// Matches `(r[, j]) => r()`, `r(prim|smi|const|upval)`, or block `{ r(...); }` executors.
+/// Rejects any prologue, extra instructions, or nested closures so escaping resolves fall back.
+fn trivial_promise_resolve_bits_of(body: &ChunkBody) -> u64 {
+    let code = &body.code[..];
+    let Some(&w0) = code.first() else {
+        return 0;
+    };
+    if decode_op(w0) != Opcode::Mov || decode_bx(w0) != 1 {
+        return 0;
+    }
+    let base = decode_a(w0);
+    if base < 2 {
+        return 0;
+    }
+    let mut pc = 1usize;
+    if code.get(pc).is_some_and(|&w| {
+        decode_op(w) == Opcode::LoadPrim && decode_a(w) == base + 1 && decode_bx(w) == 0
+    }) {
+        pc += 1;
+    }
+    let Some(&word) = code.get(pc) else {
+        return 0;
+    };
+    let (encoded, after_call) = if decode_op(word) == Opcode::Call
+        && decode_a(word) == base
+        && decode_b(word) == 0
+        && (decode_c(word) == 0 || decode_c(word) == super::NO_RECEIVER)
+    {
+        (PROMISE_RESOLVE_PRIM, pc + 1)
+    } else {
+        let arg_reg = base + 2;
+        if decode_a(word) != arg_reg {
+            return 0;
+        }
+        let (encoded, call_pc) = match decode_op(word) {
+            Opcode::LoadPrim if decode_bx(word) <= 3 => {
+                (PROMISE_RESOLVE_PRIM | decode_bx(word), pc + 1)
+            }
+            Opcode::LoadSmi => {
+                let smi = decode_bx(word) as i16;
+                if !(-8192..=8191).contains(&smi) {
+                    return 0;
+                }
+                (
+                    PROMISE_RESOLVE_SMI | (decode_bx(word) & PROMISE_RESOLVE_ARG_MASK),
+                    pc + 1,
+                )
+            }
+            Opcode::LoadConst => {
+                let idx = decode_bx(word);
+                let ok = idx <= PROMISE_RESOLVE_ARG_MASK
+                    && body
+                        .consts
+                        .get(usize::from(idx))
+                        .is_some_and(|&v| is_trivial_const(v));
+                if !ok {
+                    return 0;
+                }
+                (PROMISE_RESOLVE_CONST | idx, pc + 1)
+            }
+            Opcode::GetUpval => {
+                let idx = decode_bx(word);
+                if idx > PROMISE_RESOLVE_ARG_MASK {
+                    return 0;
+                }
+                let has_tdz = code.get(pc + 1).is_some_and(|&w| {
+                    decode_op(w) == Opcode::Ext
+                        && decode_a(w) == ExtOp::CheckTdz as u8
+                        && (decode_bx(w) as u8) == arg_reg
+                });
+                (
+                    PROMISE_RESOLVE_UPVAL | idx,
+                    if has_tdz { pc + 3 } else { pc + 1 },
+                )
+            }
+            _ => return 0,
+        };
+        let Some(&call) = code.get(call_pc) else {
+            return 0;
+        };
+        if decode_op(call) != Opcode::Call
+            || decode_a(call) != base
+            || decode_b(call) != 1
+            || (decode_c(call) != 0 && decode_c(call) != super::NO_RECEIVER)
+        {
+            return 0;
+        }
+        (encoded, call_pc + 1)
+    };
+    let mut ret_pc = after_call;
+    let mut result_reg = base;
+    if let Some(&mov) = code.get(ret_pc)
+        && decode_op(mov) == Opcode::Mov
+        && decode_bx(mov) == u16::from(base)
+    {
+        result_reg = decode_a(mov);
+        ret_pc += 1;
+    }
+    let Some(&ret) = code.get(ret_pc) else {
+        return 0;
+    };
+    if ret_pc + 1 != code.len() || decode_op(ret) != Opcode::Return {
+        return 0;
+    }
+    let ret_ok =
+        decode_bx(ret) == RETURN_UNDEFINED || (decode_bx(ret) == 0 && decode_a(ret) == result_reg);
+    if !ret_ok {
+        return 0;
+    }
+    (u64::from(TRIVIAL_PROMISE_RESOLVE) << TRIVIAL_TAG_SHIFT)
+        | (u64::from(encoded) << TRIVIAL_ARG_SHIFT)
 }
 
 fn is_default_derived_body(body: &ChunkBody) -> bool {

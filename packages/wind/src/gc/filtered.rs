@@ -166,11 +166,15 @@ pub(super) fn scan_closure_fast(
     if slot == 0 {
         return;
     }
-    let upval_id = if word3 & u64::from(FLAG_INLINE_UPVALS) != 0 {
+    let upvals = if word3 & u64::from(FLAG_INLINE_UPVALS) != 0 {
         let Some(id) = UpvalListId::from_raw(slot) else {
             return;
         };
-        id
+        if slot & 7 <= 5 {
+            upval_lists.slice_small(id)
+        } else {
+            upval_lists.slice(id)
+        }
     } else {
         let Some(&closure) = closures.settle(slot) else {
             return;
@@ -181,9 +185,9 @@ pub(super) fn scan_closure_fast(
         if let Some(home) = closure.home {
             push_obj_raw(marks, &mut work.gray, next, home.raw());
         }
-        closure.upvalues
+        upval_lists.slice(closure.upvalues)
     };
-    for id in upval_lists.slice(upval_id) {
+    for id in upvals {
         if let Some(cell) = upvalues.settle(id.raw())
             && let Some(value) = cell.closed_value()
         {

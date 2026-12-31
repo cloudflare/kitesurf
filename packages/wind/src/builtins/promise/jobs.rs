@@ -150,6 +150,14 @@ impl JobQueue {
         Some(job)
     }
 
+    #[inline(always)]
+    pub(crate) fn discard_front(&mut self) {
+        if self.len != 0 {
+            self.head = self.head.wrapping_add(1);
+            self.len -= 1;
+        }
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Job> {
         (0..self.len).map(move |i| &self.buf[self.head.wrapping_add(i) & (self.buf.len() - 1)])
     }
@@ -211,9 +219,17 @@ pub(super) fn enqueue(vm: &mut Vm, host: Host<'_>, job: Job) {
 
 #[inline(always)]
 fn enqueue_local(vm: &mut Vm, job: Job) {
-    if vm.microtasks.len() == vm.microtasks.capacity() {
-        reserve_microtask_room(vm);
+    if vm.microtasks.len() < vm.microtasks.capacity() {
+        vm.microtasks.push_back(job);
+    } else {
+        enqueue_local_grow(vm, job);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn enqueue_local_grow(vm: &mut Vm, job: Job) {
+    reserve_microtask_room(vm);
     vm.microtasks.push_back(job);
 }
 
@@ -866,7 +882,7 @@ fn drain_call_then_wave(vm: &mut Vm, count: &mut usize, max_steps: usize) -> R<(
         };
         let tag = (word >> 32) as u32;
         vm.charge_one_step()?;
-        let _ = vm.microtasks.pop_front();
+        vm.microtasks.discard_front();
         if tag == PROMISE_INLINE_FULFILLED {
             enqueue_local(
                 vm,
@@ -929,7 +945,7 @@ fn drain_adopt_wave(vm: &mut Vm, count: &mut usize, max_steps: usize) -> R<()> {
         };
         let tag = (word >> 32) as u32;
         vm.charge_one_step()?;
-        let _ = vm.microtasks.pop_front();
+        vm.microtasks.discard_front();
         if tag != PROMISE_INLINE_FULFILLED {
             let reaction = state::decode_fulfilled_inline_reaction(tag, payload);
             let mut new_word = (word & 0xFFFF_FFFF) | (u64::from(PROMISE_INLINE_FULFILLED) << 32);
@@ -983,7 +999,7 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
                         continue;
                     }
                 }
-                let _ = vm.microtasks.pop_front();
+                vm.microtasks.discard_front();
                 call_then_job(vm, host, promise, thenable, then, root_base)?;
             }
             Kind::React {
@@ -996,7 +1012,7 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
                 if count != before {
                     continue;
                 }
-                let _ = vm.microtasks.pop_front();
+                vm.microtasks.discard_front();
                 run_react(
                     vm,
                     host,
@@ -1014,14 +1030,14 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
                 rejected,
                 result,
             } => {
-                let _ = vm.microtasks.pop_front();
+                vm.microtasks.discard_front();
                 run_react(
                     vm, host, reaction, rejected, result, root_base, &mut cache, &mut count,
                     max_steps,
                 )?;
             }
             Kind::Callback(_) | Kind::ReportRejection(_) => {
-                let _ = vm.microtasks.pop_front();
+                vm.microtasks.discard_front();
                 run_cold_job(vm, host, front, root_base)?;
             }
         }

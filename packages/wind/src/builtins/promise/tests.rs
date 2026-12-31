@@ -580,3 +580,82 @@ fn resolving_functions_work_in_every_closure_position_and_survive_gc() {
     );
     assert!(host.events.is_empty());
 }
+
+#[test]
+fn trivial_promise_resolve_shortcut_and_fallbacks() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var res = {};
+        var saved;
+        function makeExecutor(value) { return r => r(value); }
+        new Promise(r => r()).then(v => { res.z = String(v); });
+        new Promise(r => r(undefined)).then(v => { res.u = String(v); });
+        new Promise(r => r(null)).then(v => { res.n = String(v); });
+        new Promise(r => r(false)).then(v => { res.f = v; });
+        new Promise(r => r(true)).then(v => { res.t = v; });
+        new Promise(r => r(0)).then(v => { res.s0 = v; });
+        new Promise(r => r(8191)).then(v => { res.s8191 = v; });
+        new Promise(r => r(-8192)).then(v => { res.sneg = v; });
+        new Promise(r => r(9000)).then(v => { res.s9000 = v; });
+        new Promise(r => r(-9000)).then(v => { res.sneg9000 = v; });
+        new Promise(r => r(1.5)).then(v => { res.f15 = v; });
+        new Promise(r => r(-0)).then(v => { res.negZero = Object.is(v, -0); });
+        new Promise(r => r(NaN)).then(v => { res.nan = Number.isNaN(v); });
+        var loopSum = 0;
+        for (let i = 0; i < 5; i++) {
+          new Promise(r => r(i)).then(v => { loopSum += v; });
+        }
+        var eNum = makeExecutor(42), eStr = makeExecutor("hi"), eBig = makeExecutor(7n);
+        new Promise(eNum).then(v => { res.closedNum = v; });
+        new Promise(eStr).then(v => { res.closedStr = v; });
+        new Promise(eBig).then(v => { res.closedBig = String(v); });
+        new Promise((r, j) => r(11)).then(v => { res.two = v; });
+        new Promise((r) => { r(12); }).then(v => { res.block = v; });
+        new Promise(function (r) { r(13); }).then(v => { res.nonStrict = v; });
+        var thenExec = makeExecutor({ then(ok) { ok("th-ok"); } });
+        new Promise(thenExec).then(v => { res.thenable = v; });
+        var obj = {};
+        var objExec = makeExecutor(obj);
+        new Promise(objExec).then(v => { res.obj = v === obj; });
+        (() => { const p = new Promise(r => r(late)); let late = 1; return p; })()
+          .catch(e => { res.tdz = e.name; });
+        new Promise(r => { saved = r; }).then(v => { res.escape = v; });
+        saved("late");
+        new Promise((r, j) => j("bad")).catch(e => { res.reject = e; });
+        new Promise((r = () => {}) => r(21)).then(v => { res.defaultParam = v; });
+        class Sub extends Promise {}
+        var sp = new Sub(r => r(31));
+        res.subInstance = sp instanceof Sub;
+        sp.then(v => { res.subValue = v; });
+        Promise.resolve().then(() => { res.loopSum = loopSum; });
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    let summary = eval_drain(
+        &mut realm,
+        &mut host,
+        r#"[
+            res.z, res.u, res.n, res.f, res.t,
+            res.s0, res.s8191, res.sneg, res.s9000, res.sneg9000,
+            res.f15, res.negZero, res.nan, res.loopSum,
+            res.closedNum, res.closedStr, res.closedBig,
+            res.two, res.block, res.nonStrict,
+            res.thenable, res.obj,
+            res.tdz, res.escape, res.reject,
+            res.defaultParam, res.subInstance, res.subValue
+        ].map(String).join("|")"#,
+    )
+    .expect("summary");
+    assert_eq!(
+        summary,
+        "undefined|undefined|null|false|true|0|8191|-8192|9000|-9000|\
+         1.5|true|true|10|42|hi|7|11|12|13|th-ok|true|ReferenceError|late|bad|21|true|31"
+    );
+    assert!(host.events.is_empty());
+    realm.vm.collect_garbage(&mut host);
+    assert!(realm.vm.heap.miscounted().is_empty());
+}

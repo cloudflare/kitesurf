@@ -497,6 +497,57 @@ pub(crate) fn construct_native_with_shim(
     Some(result)
 }
 
+#[inline(always)]
+fn eval_trivial_promise_resolve(
+    vm: &mut Vm,
+    target: &super::Target,
+    encoded: u16,
+) -> Option<Value> {
+    use crate::compiler::bytecode::{
+        PROMISE_RESOLVE_ARG_MASK, PROMISE_RESOLVE_CONST, PROMISE_RESOLVE_KIND_MASK,
+        PROMISE_RESOLVE_PRIM, PROMISE_RESOLVE_SMI, PROMISE_RESOLVE_UPVAL,
+    };
+    let arg = encoded & PROMISE_RESOLVE_ARG_MASK;
+    let val = match encoded & PROMISE_RESOLVE_KIND_MASK {
+        PROMISE_RESOLVE_PRIM => match arg {
+            0 => Value::UNDEFINED,
+            1 => Value::NULL,
+            2 => Value::FALSE,
+            3 => Value::TRUE,
+            _ => return None,
+        },
+        PROMISE_RESOLVE_SMI => Value::from_i32(i32::from(((arg as i16) << 2) >> 2)),
+        PROMISE_RESOLVE_CONST => *vm
+            .chunk_body(target.chunk)
+            .ok()?
+            .consts
+            .get(usize::from(arg))?,
+        PROMISE_RESOLVE_UPVAL => {
+            let &[payload, word] = vm.heap.cells.get(target.closure.raw() as usize + 1)?;
+            let slot = payload as u32;
+            let list = if (word as u16) & crate::heap::FLAG_INLINE_UPVALS != 0 {
+                crate::heap::UpvalListId::from_raw(slot)?
+            } else {
+                vm.heap.closures.get_raw(slot)?.upvalues
+            };
+            let upval_id = vm
+                .heap
+                .upval_lists
+                .slice(list)
+                .get(usize::from(arg))?
+                .try_get()?;
+            let cell = *vm.heap.upvalues.get_raw(upval_id.raw())?;
+            if let Some(open) = cell.open_slot() {
+                *vm.regs.get(open as usize)?
+            } else {
+                cell.closed_value()?
+            }
+        }
+        _ => return None,
+    };
+    (!val.is_empty() && !val.is_object()).then_some(val)
+}
+
 /// Enters `new Promise(executor)` inside `run_u32` for plain JS closure executors.
 /// Keeps the promise in caller slot `a` and omits `reject` when the executor cannot read it.
 #[inline(never)]
@@ -527,6 +578,27 @@ pub(super) fn push_construct_promise(
     let Some(target) = super::find_plain(vm, exec_id) else {
         return PackedResume::NONE;
     };
+    if let Some(encoded) = target.entry.trivial_promise_resolve()
+        && let Some(val) = eval_trivial_promise_resolve(vm, &target, encoded)
+    {
+        #[cfg(not(feature = "gc_zeal"))]
+        let promise = {
+            let Some(proto) = vm.intrinsics.promise.proto else {
+                return PackedResume::NONE;
+            };
+            vm.heap.alloc_class0_payload_fast(
+                ObjectKind::Promise,
+                Some(proto),
+                val.to_bits(),
+                crate::heap::promise::PROMISE_INLINE_FULFILLED,
+            )
+        };
+        #[cfg(feature = "gc_zeal")]
+        let promise = crate::builtins::promise::new_fulfilled_promise(vm, val);
+        vm.regs[slot] = Value::from_object(promise);
+        set_caller_pc(vm, resume_pc);
+        return PackedResume::same_frame(vm, caller_base, resume_pc);
+    }
     let this = if !target.entry.has(Entry::CONVERTS_THIS) {
         Value::UNDEFINED
     } else {
