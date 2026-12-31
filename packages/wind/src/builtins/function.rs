@@ -16,7 +16,9 @@ use crate::compiler::bytecode::{
     encode_abx,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
+use crate::heap::{
+    ClosureData, FLAG_CALLABLE, FLAG_INLINE_BOUND, ObjHeader, ObjectKind, SlabClass, UpvalueCell,
+};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -70,6 +72,9 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure || header.flags & FLAG_BOUND == 0 {
         return None;
+    }
+    if header.flags & FLAG_INLINE_BOUND != 0 {
+        return ObjectId::from_raw(header.payload as u32).map(Value::from_object);
     }
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
     data.env.map(Value::from_object)
@@ -622,7 +627,7 @@ fn bound_chunk(vm: &mut Vm) -> R<ChunkId> {
 /// reach keeps that code and its helper alive, so that `bind` need not create them.
 #[optimize(size)]
 #[inline(never)]
-fn install_bound_template(vm: &mut Vm) -> R<Value> {
+fn install_bound_template(vm: &mut Vm) -> R<(Value, ChunkId)> {
     let name = vm.atoms.intern("boundCall");
     let helper = vm.register_native(name, bound_call_trampoline);
     let chunk = bound_chunk(vm)?;
@@ -636,7 +641,7 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         Ok(Value::from_object(object))
     })?;
     vm.native_objects.push(template);
-    Ok(template)
+    Ok((template, chunk))
 }
 
 fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
@@ -705,25 +710,50 @@ fn bound_args_overflow() -> crate::error::JsError {
     err(ErrorKind::RangeError, "Maximum call stack size exceeded")
 }
 
+type FlattenedBound = (Value, Value, SmallVec<[UpvalId; 5]>, Option<Value>, bool);
+
 /// Flattens an already-bound target so no bound closure ever points at another bound closure.
 fn flatten_bound_target(
     vm: &Vm,
     target: Value,
     this: Value,
     new_args_len: usize,
-) -> R<(Value, Value, SmallVec<[UpvalId; 5]>, bool)> {
+) -> R<FlattenedBound> {
     let Some(id) = target.as_object() else {
-        return Ok((target, this, SmallVec::new(), false));
+        return Ok((target, this, SmallVec::new(), None, false));
     };
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure || header.flags & FLAG_BOUND == 0 {
-        return Ok((target, this, SmallVec::new(), false));
+        return Ok((target, this, SmallVec::new(), None, false));
+    }
+    if header.flags & FLAG_INLINE_BOUND != 0 {
+        let Some(inner_target) = ObjectId::from_raw(header.payload as u32).map(Value::from_object)
+        else {
+            return Ok((target, this, SmallVec::new(), None, false));
+        };
+        let Some(&[this_bits, arg0_bits]) = vm.heap.cells.get(id.raw() as usize + 2) else {
+            return Ok((target, this, SmallVec::new(), None, false));
+        };
+        let has_arg0 = header.flags & FLAG_BOUND_ARGS != 0;
+        let total = usize::from(has_arg0)
+            .checked_add(new_args_len)
+            .ok_or_else(bound_args_overflow)?;
+        if total > MAX_BOUND_ARGS {
+            return Err(bound_args_overflow());
+        }
+        return Ok((
+            inner_target,
+            Value(this_bits),
+            SmallVec::new(),
+            has_arg0.then_some(Value(arg0_bits)),
+            header.flags & FLAG_NON_CONSTRUCTIBLE != 0,
+        ));
     }
     let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
-        return Ok((target, this, SmallVec::new(), false));
+        return Ok((target, this, SmallVec::new(), None, false));
     };
     let Some(inner_target) = data.env.map(Value::from_object) else {
-        return Ok((target, this, SmallVec::new(), false));
+        return Ok((target, this, SmallVec::new(), None, false));
     };
     let upvals = vm.heap.upval_lists.slice(data.upvalues);
     let inner_this = match data.home {
@@ -746,7 +776,7 @@ fn flatten_bound_target(
         existing.push(slot.try_get().ok_or_else(bound_args_overflow)?);
     }
     let non_ctor = header.flags & FLAG_NON_CONSTRUCTIBLE != 0;
-    Ok((inner_target, inner_this, existing, non_ctor))
+    Ok((inner_target, inner_this, existing, None, non_ctor))
 }
 
 /// Creates a bound function. Without `meta`, its `length` and `name` follow from the target
@@ -758,7 +788,7 @@ fn alloc_bound_closure(
     meta: Option<[Value; 2]>,
     proto: Option<ObjectId>,
 ) -> R<Value> {
-    let (flat_target, flat_this, existing_args, inherit_non_ctor) =
+    let (flat_target, flat_this, existing_args, inline_arg, inherit_non_ctor) =
         flatten_bound_target(vm, target, this, args.len())?;
     let parent = target.as_object().filter(|&id| {
         let header = vm.heap.header(id);
@@ -766,7 +796,8 @@ fn alloc_bound_closure(
     });
     let total_args = existing_args
         .len()
-        .checked_add(args.len())
+        .checked_add(usize::from(inline_arg.is_some()))
+        .and_then(|n| n.checked_add(args.len()))
         .ok_or_else(bound_args_overflow)?;
     if total_args > MAX_BOUND_ARGS {
         return Err(bound_args_overflow());
@@ -779,6 +810,32 @@ fn alloc_bound_closure(
     vm.root_temp(flat_target);
     vm.root_temp(flat_this);
     vm.root_temp(parent.map_or(Value::UNDEFINED, Value::from_object));
+    if let Some(arg0) = inline_arg {
+        vm.root_temp(arg0);
+    }
+    if meta.is_none()
+        && parent.is_none()
+        && !inherit_non_ctor
+        && total_args <= 1
+        && let Some(target_id) = flat_target.as_object()
+        && let Some(bound_chunk) = vm.intrinsics.bound_chunk
+    {
+        let target_len =
+            closure_chunk_of(vm, target_id).map_or(0, |c| usize::from(vm.chunk_length(c)));
+        let flags = crate::heap::FLAG_EXTENSIBLE
+            | FLAG_CALLABLE
+            | FLAG_BOUND
+            | FLAG_INLINE_BOUND
+            | if total_args == 1 { FLAG_BOUND_ARGS } else { 0 };
+        let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let payload = closure_payload(target_id.raw(), Some(bound_chunk));
+        let aux_u32 = target_len.saturating_sub(total_args) as u32;
+        if let Some(object) =
+            vm.alloc_inline_bound_cell(proto, payload, flags, aux_u32, flat_this, arg0)
+        {
+            return Ok(Value::from_object(object));
+        }
+    }
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
@@ -808,6 +865,9 @@ fn alloc_bound_closure(
     upvalues.push(helper);
     upvalues.push(this_cell);
     upvalues.push(parent.map_or(undef, |id| closed_cell(vm, Value::from_object(id))));
+    if let Some(arg0) = inline_arg {
+        upvalues.push(closed_cell(vm, arg0));
+    }
     upvalues.extend_from_slice(&existing_args);
     for &value in args {
         upvalues.push(closed_cell(vm, value));
@@ -848,50 +908,53 @@ pub(crate) fn bind_plain_closure(
     let Some(target_chunk) = target_chunk else {
         return Value::EMPTY;
     };
-    if vm.chunk_flags(target_chunk).is_none() {
-        return Value::EMPTY;
-    }
-    let target_len = usize::from(vm.chunk_length(target_chunk));
-    let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {
+    let Some(target_len) = vm.chunk_plain_length(target_chunk) else {
         return Value::EMPTY;
     };
     let bound_count = usize::from(argc).saturating_sub(1);
+    if bound_count <= 1 {
+        let Some(chunk) = vm.intrinsics.bound_chunk else {
+            return Value::EMPTY;
+        };
+        let mut flags =
+            crate::heap::FLAG_EXTENSIBLE | FLAG_CALLABLE | FLAG_BOUND | FLAG_INLINE_BOUND;
+        let arg0 = if bound_count == 1 {
+            flags |= FLAG_BOUND_ARGS;
+            first_bound
+        } else {
+            Value::UNDEFINED
+        };
+        let payload = closure_payload(target_id.raw(), Some(chunk));
+        let aux_u32 = usize::from(target_len).saturating_sub(bound_count) as u32;
+        let Some(object) = vm.alloc_inline_bound_cell(
+            target_header.proto,
+            payload,
+            flags,
+            aux_u32,
+            this_arg,
+            arg0,
+        ) else {
+            return Value::EMPTY;
+        };
+        return Value::from_object(object);
+    }
+    let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {
+        return Value::EMPTY;
+    };
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = target_header.proto;
-    header.flags |= FLAG_CALLABLE | FLAG_BOUND;
-    if bound_count > 0 {
-        header.flags |= FLAG_BOUND_ARGS;
-    }
-    header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
+    header.flags |= FLAG_CALLABLE | FLAG_BOUND | FLAG_BOUND_ARGS;
+    header.aux_u32 = usize::from(target_len).saturating_sub(bound_count) as u32;
     let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
-    match bound_count {
-        0 => set_bound_data(
-            vm,
-            object,
-            chunk,
-            (Some(target_id), home),
-            &[helper, this_cell, undef],
-        ),
-        1 => {
-            let arg0 = closed_cell(vm, first_bound);
-            set_bound_data(
-                vm,
-                object,
-                chunk,
-                (Some(target_id), home),
-                &[helper, this_cell, undef, arg0],
-            );
-        }
-        _ => bind_plain_many(
-            vm,
-            object,
-            chunk,
-            (target_id, home),
-            (helper, this_cell, undef, first_bound),
-            (window + 4, bound_count - 1),
-        ),
-    }
+    bind_plain_many(
+        vm,
+        object,
+        chunk,
+        (target_id, home),
+        (helper, this_cell, undef, first_bound),
+        (window + 4, bound_count - 1),
+    );
     Value::from_object(object)
 }
 
@@ -1206,10 +1269,13 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             *method = super::object::own_entry(vm, function_proto, atom)
                 .and_then(|entry| entry.value.as_object());
         }
-        intrinsics.bound_template = install_bound_template(vm)?.as_object();
+        let (template, bound_chunk) = install_bound_template(vm)?;
+        intrinsics.bound_template = template.as_object();
+        intrinsics.bound_chunk = Some(bound_chunk);
         vm.intrinsics.function_call = intrinsics.function_call;
         vm.intrinsics.function_apply = intrinsics.function_apply;
         vm.intrinsics.bound_template = intrinsics.bound_template;
+        vm.intrinsics.bound_chunk = intrinsics.bound_chunk;
         add_method(vm, proto_value, "toString", function_to_string, 0);
         let thrower_key = vm.atoms.intern("__ks_arguments_thrower");
         let thrower = if let Some(value) = vm.hidden_global(thrower_key) {

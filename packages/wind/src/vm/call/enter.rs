@@ -8,7 +8,7 @@
 use crate::atom::Atom;
 use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::compiler::bytecode::{ChunkStorage, Entry, IcKind, PicEntry, WIDE_SLOT_BASE};
-use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_INLINE_UPVALS, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_INLINE_BOUND, FLAG_INLINE_UPVALS, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
 use super::super::Vm;
@@ -75,7 +75,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     argc: u8,
     resume_pc: u32,
 ) -> FastCall {
-    let Some(callee) = callee.as_object() else {
+    let Some(mut callee) = callee.as_object() else {
         return FastCall::Other(0);
     };
     let Some(&[payload, word]) = vm.heap.cells.get(callee.raw() as usize + 1) else {
@@ -104,24 +104,61 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
         return FastCall::Other(0);
     }
     let caller_base = caller.reg_base() as usize;
-    let index = payload as u32;
-    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
+    let mut index = payload as u32;
+    let Some(mut chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)
+    else {
         return FastCall::Other(0);
     };
-    let marks = word as u16;
+    let mut marks = word as u16;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         if marks & FLAG_CTOR != 0 {
             return FastCall::Other(0);
         }
-        let resumed = if marks & FLAG_BOUND_ARGS != 0 {
-            push_bound_args(vm, index, caller_base, a, argc, resume_pc)
+        if !METHOD && marks & (FLAG_INLINE_BOUND | FLAG_BOUND_ARGS) == FLAG_INLINE_BOUND {
+            let Some(target_id) = ObjectId::from_raw(index) else {
+                return FastCall::Other(0);
+            };
+            let Some(&[this_bits, _]) = vm.heap.cells.get(callee.raw() as usize + 2) else {
+                return FastCall::Other(0);
+            };
+            let Some(&[t_payload, t_word]) = vm.heap.cells.get(target_id.raw() as usize + 1) else {
+                return FastCall::Other(0);
+            };
+            if (t_word >> 16) & 0xFF != ObjectKind::Closure as u64
+                || (t_word as u16) & (FLAG_CTOR | FLAG_BOUND) != 0
+            {
+                return FastCall::Other(0);
+            }
+            let Some(t_chunk) =
+                core::num::NonZeroU32::new((t_payload >> 32) as u32).map(ChunkId::new)
+            else {
+                return FastCall::Other(0);
+            };
+            let this = Value(this_bits);
+            let Some(slot) = vm.regs.get_mut(caller_base + usize::from(a) + 1) else {
+                return FastCall::Other(0);
+            };
+            *slot = this;
+            callee = target_id;
+            index = t_payload as u32;
+            chunk = t_chunk;
+            marks = t_word as u16;
         } else {
-            push_bound_fast(vm, index, caller_base, a, argc, resume_pc)
-        };
-        return match resumed.into_option() {
-            Some(resume) => FastCall::Pushed(resume),
-            None => FastCall::Other(0),
-        };
+            let callee_target = u64::from(callee.raw()) | (u64::from(index) << 32);
+            let site = u64::from(a)
+                | (u64::from(argc) << 8)
+                | (u64::from(marks) << 16)
+                | (u64::from(resume_pc) << 32);
+            let resumed = if marks & FLAG_BOUND_ARGS != 0 {
+                push_bound_args(vm, callee_target, caller_base as u32, site)
+            } else {
+                push_bound_fast(vm, callee_target, caller_base as u32, site)
+            };
+            return match resumed.into_option() {
+                Some(resume) => FastCall::Pushed(resume),
+                None => FastCall::Other(0),
+            };
+        }
     }
     let Some(target) = target_cached(vm, callee, index, chunk, marks) else {
         return FastCall::Other(0);
@@ -197,6 +234,10 @@ fn push_proto_method_target_packed(
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
+// High bit of `slot` telling `push_proto_method_miss` the `apply` sentinel already matched.
+// Valid method slots are `< METHOD_LEN` (512), so bit 31 is always free on miss entry.
+const APPLY_VERIFIED_BIT: u32 = 1 << 31;
+
 /// Enters a monomorphic inherited JS method by borrowing its cached entry in place.
 /// No 64-byte copy or prototype lookup runs on the hit path.
 #[inline(always)]
@@ -211,6 +252,7 @@ pub(crate) fn push_proto_method_fast(
     let ic_index = (site >> 16) as u8;
     let resume_pc = (site >> 32) as u32;
     let atom = active_ic(vm, ic_index).atom;
+    let mut miss_slot = slot as u32;
     let target = vm.call_cache.methods_ref().and_then(|entries| {
         let cached = &entries[slot & METHOD_MASK];
         let cells = vm.heap.cells.as_ptr() as *mut u64;
@@ -223,9 +265,13 @@ pub(crate) fn push_proto_method_fast(
         {
             return None;
         }
-        let (Some(chunk), Some(closure)) = (cached.chunk, cached.closure) else {
+        let Some(chunk) = cached.chunk else {
+            if cached.closure.is_some() {
+                miss_slot |= APPLY_VERIFIED_BIT;
+            }
             return None;
         };
+        let closure = cached.closure?;
         Some(Target {
             chunk,
             closure,
@@ -237,7 +283,7 @@ pub(crate) fn push_proto_method_fast(
         })
     });
     let Some(target) = target else {
-        return match refill_proto_method(vm, id.raw(), slot as u32, site).into_option() {
+        return match push_proto_method_miss(vm, id.raw(), miss_slot, site).into_option() {
             Some(resume) => ProtoMethodCall::Pushed(resume),
             None => {
                 let callee = vm.call_cache.take_refill_callee();
@@ -321,14 +367,13 @@ fn push_poly_method_fast_body(vm: &mut Vm, id_raw: u32, pic_index: u32, site: u6
         let atom_epoch =
             (u64::from(vm.heap.shapes.global_proto_epoch_u32()) << 32) | u64::from(atom.0);
         let evictions = vm.chunks.evictions();
-        let target = vm.call_cache.methods_ref().and_then(|entries| {
+        if let Some(entries) = vm.call_cache.methods_ref() {
             let cached = &entries[(slot_or_target as usize) & METHOD_MASK];
-            if cached.expected_word0 == word0
-                && cached.atom_epoch == atom_epoch
-                && cached.code_epoch == evictions
-            {
-                match (cached.chunk, cached.closure) {
-                    (Some(chunk), Some(closure)) => Some(Target {
+            if cached.expected_word0 == word0 && cached.atom_epoch == atom_epoch {
+                if let (Some(chunk), Some(closure)) = (cached.chunk, cached.closure)
+                    && cached.code_epoch == evictions
+                {
+                    let target = Target {
                         chunk,
                         closure,
                         entry: cached.entry,
@@ -336,23 +381,24 @@ fn push_poly_method_fast_body(vm: &mut Vm, id_raw: u32, pic_index: u32, site: u6
                         code: cached.code,
                         upvals: cached.upvals,
                         upvals_len: cached.upvals_len,
-                    }),
-                    _ => None,
+                    };
+                    return push_proto_method_target_packed(vm, &target, a, argc, resume_pc);
                 }
-            } else {
-                None
+                if cached.chunk.is_none()
+                    && cached.closure.is_some()
+                    && cached.closure == vm.intrinsics.function_apply
+                {
+                    return push_apply_cached_body(vm, id, site);
+                }
             }
-        });
-        let Some(target) = target else {
-            return refill_proto_method_with_shape::<false>(
-                vm,
-                id,
-                ShapeId(shape),
-                slot_or_target as usize,
-                site,
-            );
-        };
-        return push_proto_method_target_packed(vm, &target, a, argc, resume_pc);
+        }
+        return refill_proto_method_with_shape::<false>(
+            vm,
+            id,
+            ShapeId(shape),
+            slot_or_target as usize,
+            site,
+        );
     }
     if is_own(aux) {
         let word3 = header_word(cells, id, 3);
@@ -403,14 +449,37 @@ fn push_poly_method_fast_body(vm: &mut Vm, id_raw: u32, pic_index: u32, site: u6
     PackedResume::NONE
 }
 
+slot_dispatch! {
+    fn push_proto_method_miss -> (
+        push_proto_method_miss_slot,
+        push_proto_method_miss_slow,
+        push_proto_method_miss_body
+    )(vm: &mut Vm, id_raw: u32, slot: u32, site: u64) -> PackedResume
+}
+
+#[inline(always)]
+fn push_proto_method_miss_body(vm: &mut Vm, id_raw: u32, slot: u32, site: u64) -> PackedResume {
+    let Some(id) = ObjectId::from_raw(id_raw) else {
+        return PackedResume::NONE;
+    };
+    if slot & APPLY_VERIFIED_BIT != 0 {
+        if let Some(resume) = push_apply_cached_body(vm, id, site).into_option() {
+            return PackedResume::some(resume);
+        }
+        if let Some(apply_fn) = vm.intrinsics.function_apply {
+            vm.call_cache
+                .set_refill_callee(Value::from_object(apply_fn));
+        }
+        return PackedResume::NONE;
+    }
+    refill_proto_method_cold(vm, id, slot, site)
+}
+
 /// Refills a monomorphic method slot after an epoch miss or GC sweep.
 /// Reuses the active IC shape so the entry can be validated without a property miss.
 #[cold]
 #[inline(never)]
-fn refill_proto_method(vm: &mut Vm, id_raw: u32, slot: u32, site: u64) -> PackedResume {
-    let Some(id) = ObjectId::from_raw(id_raw) else {
-        return PackedResume::NONE;
-    };
+fn refill_proto_method_cold(vm: &mut Vm, id: ObjectId, slot: u32, site: u64) -> PackedResume {
     let ic_index = (site >> 16) as u8;
     let shape = active_ic(vm, ic_index).shape;
     refill_proto_method_with_shape::<true>(vm, id, shape, slot as usize, site)
@@ -470,6 +539,37 @@ fn refill_proto_method_with_shape<const MONO: bool>(
     let Some(callee_id) = value.as_object() else {
         return PackedResume::NONE;
     };
+    if Some(callee_id) == vm.intrinsics.function_apply
+        && header.kind == ObjectKind::Closure
+        && header.flags & (FLAG_CTOR | FLAG_BOUND) == 0
+    {
+        watch(vm, proto, None);
+        let proto_epoch = vm.fresh_global_proto_epoch_u32();
+        let code_epoch = vm.chunks.evictions();
+        if code_epoch == u32::MAX {
+            return PackedResume::NONE;
+        }
+        if !vm.call_cache.record_apply_method_at(
+            slot,
+            header.shape,
+            proto,
+            atom,
+            proto_epoch,
+            code_epoch,
+            callee_id,
+        ) {
+            return PackedResume::NONE;
+        }
+        let resumed = push_apply_cached_body(vm, id, site);
+        if let Some(resume) = resumed.into_option() {
+            return PackedResume::some(resume);
+        }
+        if MONO {
+            vm.call_cache
+                .set_refill_callee(Value::from_object(callee_id));
+        }
+        return PackedResume::NONE;
+    }
     let Some((_, callee_chunk, marks)) = closure_parts(vm, callee_id) else {
         return PackedResume::NONE;
     };
@@ -637,42 +737,65 @@ pub(super) fn resolve_bound_callee(
     Some((target, this))
 }
 
-/// Enters a bound plain closure with no bound arguments without leaving `run_u32`.
-/// Callers dispatch `FLAG_BOUND_ARGS` straight to `push_bound_args`, keeping this frame tiny.
+slot_dispatch! {
+    fn push_bound_fast -> (
+        push_bound_fast_slot,
+        push_bound_fast_slow,
+        push_bound_fast_body
+    )(vm: &mut Vm, callee_target: u64, caller_base: u32, site: u64) -> PackedResume
+}
+
+#[cold]
 #[inline(never)]
-fn push_bound_fast(
-    vm: &mut Vm,
-    index: u32,
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> PackedResume {
-    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
-        return PackedResume::NONE;
-    };
-    let Some(target_id) = data.env else {
-        return PackedResume::NONE;
-    };
+fn read_spilled_bound_zero(vm: &Vm, index: u32) -> Option<(ObjectId, Value)> {
+    let data = vm.heap.closures.get_raw(index).copied()?;
+    let target_id = data.env?;
     let this = match data.home {
         Some(object) => Value::from_object(object),
         None => {
             let upvals = vm.heap.upval_lists.slice_small(data.upvalues);
-            let Some(cell) = upvals.get(1) else {
-                return PackedResume::NONE;
-            };
-            let Some(upval) = vm.heap.upvalues.get_raw(cell.raw()) else {
-                return PackedResume::NONE;
-            };
-            upval.value()
+            let cell = upvals.get(1)?;
+            vm.heap.upvalues.get_raw(cell.raw())?.value()
         }
+    };
+    Some((target_id, this))
+}
+
+/// Enters a bound plain closure with no bound arguments without leaving `run_u32`.
+/// Reads inline Class1 bound cells directly and outlines spilled `ClosureData` lookups.
+#[inline(always)]
+fn push_bound_fast_body(
+    vm: &mut Vm,
+    callee_target: u64,
+    caller_base: u32,
+    site: u64,
+) -> PackedResume {
+    let callee_raw = callee_target as u32;
+    let index = (callee_target >> 32) as u32;
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let marks = (site >> 16) as u16;
+    let resume_pc = (site >> 32) as u32;
+    let (target_id, this) = if marks & FLAG_INLINE_BOUND != 0 {
+        let Some(target_id) = ObjectId::from_raw(index) else {
+            return PackedResume::NONE;
+        };
+        let Some(&[this_bits, _]) = vm.heap.cells.get(callee_raw as usize + 2) else {
+            return PackedResume::NONE;
+        };
+        (target_id, Value(this_bits))
+    } else {
+        let Some(pair) = read_spilled_bound_zero(vm, index) else {
+            return PackedResume::NONE;
+        };
+        pair
     };
     let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {
         return PackedResume::NONE;
     };
-    let base = caller_base + usize::from(a) + 1;
+    let base = caller_base as usize + usize::from(a) + 1;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.set_pc(resume_pc);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
     }
     let place = Place {
         ret_dst: u16::from(a),
@@ -851,9 +974,114 @@ fn push_apply_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -
 }
 
 #[inline(always)]
+fn push_apply_cached_body(vm: &mut Vm, id: ObjectId, site: u64) -> PackedResume {
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let Some(&[payload, word]) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return PackedResume::NONE;
+    };
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64
+        || (word as u16) & (FLAG_CTOR | FLAG_BOUND) != 0
+    {
+        return PackedResume::NONE;
+    }
+    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
+        return PackedResume::NONE;
+    };
+    let (limit, depth) = (vm.heap.call_limit(), vm.frames.len());
+    let Some(caller) = vm.frames.last_mut() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let caller_base = caller.reg_base() as usize;
+    let base = caller_base + usize::from(a) + 1;
+    let (this, list) = if argc >= 2 {
+        let Some(&[this, list]) = vm.regs.get(base + 1..base + 3) else {
+            return PackedResume::NONE;
+        };
+        (this, list)
+    } else if argc == 1 {
+        let Some(&this) = vm.regs.get(base + 1) else {
+            return PackedResume::NONE;
+        };
+        (this, Value::UNDEFINED)
+    } else {
+        (Value::UNDEFINED, Value::UNDEFINED)
+    };
+    let Some(target) = target_cached_parts(
+        &mut vm.chunks,
+        &mut vm.call_cache,
+        &vm.heap,
+        id,
+        payload as u32,
+        chunk,
+        word as u16,
+    ) else {
+        return PackedResume::NONE;
+    };
+    if target.entry.has(Entry::ASYNC_SYNC) {
+        return PackedResume::NONE;
+    }
+    let Some(this) = bound_this_val(vm.global_object, target.entry, this) else {
+        return PackedResume::NONE;
+    };
+    let args = if list.is_nullish() {
+        ApplyArgs::Zero
+    } else {
+        let Some(args) = read_apply_args_heap(&vm.heap, list) else {
+            return PackedResume::NONE;
+        };
+        args
+    };
+    caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(base, args.len())
+    };
+    let frame = push(vm, &target, place);
+    match args {
+        ApplyArgs::Zero => vm.regs[base] = this,
+        ApplyArgs::One(v0) => {
+            if let Some(dst) = vm.regs.get_mut(base..base + 2) {
+                dst[0] = this;
+                dst[1] = v0;
+            }
+        }
+        ApplyArgs::Two(v0, v1) => {
+            if let Some(dst) = vm.regs.get_mut(base..base + 3) {
+                dst[0] = this;
+                dst[1] = v0;
+                dst[2] = v1;
+            }
+        }
+        ApplyArgs::Three(v0, v1, v2) => {
+            if let Some(dst) = vm.regs.get_mut(base..base + 4) {
+                dst[0] = this;
+                dst[1] = v0;
+                dst[2] = v1;
+                dst[3] = v2;
+            }
+        }
+        ApplyArgs::More(elements, count) => {
+            vm.regs[base] = this;
+            super::copy_elements_to_regs(vm, elements, base + 1, count);
+        }
+    }
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
+}
+
+#[inline(always)]
 pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
+    read_apply_args_heap(&vm.heap, list)
+}
+
+#[inline(always)]
+fn read_apply_args_heap(heap: &crate::heap::Heap, list: Value) -> Option<ApplyArgs> {
     let id = list.as_object()?;
-    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let (word0, word1, word3) = heap.array_header_words(id)?;
     if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 || word0 as u32 != ShapeId::DENSE_ARRAY.0
     {
         return None;
@@ -861,7 +1089,22 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return Some(ApplyArgs::Zero);
     };
-    match vm.heap.elements.get(elements)? {
+    match heap.elements.get(elements)? {
+        ElementsKind::InlineI32 { len, data } => match *len {
+            1 => Some(ApplyArgs::One(Value::from_i32(data[0]))),
+            2 => Some(ApplyArgs::Two(
+                Value::from_i32(data[0]),
+                Value::from_i32(data[1]),
+            )),
+            3 => Some(ApplyArgs::Three(
+                Value::from_i32(data[0]),
+                Value::from_i32(data[1]),
+                Value::from_i32(data[2]),
+            )),
+            0 => Some(ApplyArgs::Zero),
+            _ => None,
+        },
+        ElementsKind::InlineValue(value) => Some(ApplyArgs::One(*value)),
         ElementsKind::Empty => Some(ApplyArgs::Zero),
         ElementsKind::PackedI32(items) => match items.as_slice() {
             [] => Some(ApplyArgs::Zero),
@@ -899,21 +1142,6 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
             }
             _ => None,
         },
-        ElementsKind::InlineI32 { len, data } => {
-            let items = ElementsKind::inline_i32_slice(*len, data);
-            match items {
-                [] => Some(ApplyArgs::Zero),
-                &[a] => Some(ApplyArgs::One(Value::from_i32(a))),
-                &[a, b] => Some(ApplyArgs::Two(Value::from_i32(a), Value::from_i32(b))),
-                &[a, b, c] => Some(ApplyArgs::Three(
-                    Value::from_i32(a),
-                    Value::from_i32(b),
-                    Value::from_i32(c),
-                )),
-                _ => Some(ApplyArgs::More(elements, items.len())),
-            }
-        }
-        ElementsKind::InlineValue(value) => Some(ApplyArgs::One(*value)),
         ElementsKind::Sparse(_) => None,
     }
 }

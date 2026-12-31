@@ -60,6 +60,9 @@ pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
 }
 fn bound_target(vm: &Vm, header: ObjHeader) -> Option<Value> {
+    if header.flags & crate::heap::FLAG_INLINE_BOUND != 0 {
+        return ObjectId::from_raw(header.payload as u32).map(Value::from_object);
+    }
     vm.heap
         .closures
         .get_raw(header.payload as u32)

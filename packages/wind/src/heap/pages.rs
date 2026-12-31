@@ -534,6 +534,59 @@ impl Heap {
         ObjectId::from_raw(granule)
     }
 
+    // Allocates a `Class1` inline bound closure cell with `inline_cap = 0` and `[this, arg0]`
+    // in granule 2, avoiding `ClosureData`, `UpvalList`, and `UpvalueCell` arena allocations.
+    #[inline(always)]
+    pub(crate) fn alloc_inline_bound_cell(
+        &mut self,
+        proto: Option<ObjectId>,
+        payload: u64,
+        flags: u16,
+        aux_u32: u32,
+        this_arg: Value,
+        arg0: Value,
+    ) -> Option<ObjectId> {
+        #[cfg(feature = "gc_zeal")]
+        let granule = {
+            crate::gc::collect_before_allocation(self);
+            self.take_granule(SlabClass::Class1)
+        };
+        #[cfg(not(feature = "gc_zeal"))]
+        let granule = {
+            let head = self.free_heads[1];
+            if head != 0 {
+                let next = self.cells.get(head as usize)?[0] as u32;
+                self.free_heads[1] = next;
+                head
+            } else {
+                let cur = self.bump_next[1];
+                let next = cur + 3;
+                if next > self.bump_end[1] {
+                    self.take_from_next_page(SlabClass::Class1)
+                } else {
+                    self.bump_next[1] = next;
+                    cur
+                }
+            }
+        };
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(flags)
+            | (u64::from(ObjectKind::Closure.as_u8()) << 16)
+            | (u64::from(aux_u32) << 32);
+        let start = granule as usize;
+        let [g0, g1, g2] = self.cells.get_mut(start..start + 3)? else {
+            return None;
+        };
+        *g0 = [word0, 0];
+        *g1 = [payload, word3];
+        *g2 = [this_arg.0, arg0.0];
+        self.live_bytes += SlabClass::Class1.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[1] = self.allocs_since_gc[1].saturating_add(1);
+        ObjectId::from_raw(granule)
+    }
+
     /// Writes inline slot `slot` on a freshly allocated or already-dirty cell.
     /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
     #[inline(always)]

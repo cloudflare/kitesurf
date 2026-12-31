@@ -735,11 +735,14 @@ impl InitialMeta {
         if header.flags & FLAG_BOUND != 0 {
             found.bound = true;
             found.length = header.aux_u32 as i32;
-            let target = vm
-                .heap
-                .closures
-                .get_raw(header.payload as u32)
-                .and_then(|data| data.env);
+            let target = if header.flags & crate::heap::FLAG_INLINE_BOUND != 0 {
+                ObjectId::from_raw(header.payload as u32)
+            } else {
+                vm.heap
+                    .closures
+                    .get_raw(header.payload as u32)
+                    .and_then(|data| data.env)
+            };
             if let Some(chunk) = target.and_then(|id| closure_chunk(vm.heap.header(id))) {
                 found.name = vm.chunk_property_name(chunk);
             }

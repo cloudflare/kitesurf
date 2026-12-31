@@ -895,6 +895,12 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
             };
             super::date_string::date_set_time(vm, this, first)
         }
+        Shortcut::BIND => {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::function::bind_plain_closure(vm, window, argc, this, first, second)
+        }
         _ => Value::EMPTY,
     }
 }

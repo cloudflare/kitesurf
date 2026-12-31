@@ -739,30 +739,50 @@ fn cache_proto_method(
         }
     }
     let callee_id = value.as_object()?;
-    let (_, callee_chunk, marks) = closure_parts(vm, callee_id)?;
-    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
-        return None;
-    }
-    match vm.chunks.get(callee_chunk).map(|c| &c.storage) {
-        Some(ChunkStorage::Lazy(_)) => return Some(fresh),
-        Some(ChunkStorage::Resident(body)) if body.lazy_id().is_none() => {}
-        _ => return None,
-    }
-    let target = find_plain(vm, callee_id)?;
-    watch(vm, proto, None);
-    let proto_epoch = vm.fresh_global_proto_epoch_u32();
-    let code_epoch = vm.chunks.evictions();
-    if code_epoch == u32::MAX {
-        return None;
-    }
-    let slot = vm.call_cache.record_method(
-        header.shape,
-        proto,
-        fresh.atom,
-        proto_epoch,
-        code_epoch,
-        target,
-    );
+    let slot = if Some(callee_id) == vm.intrinsics.function_apply
+        && header.kind == ObjectKind::Closure
+        && header.flags & (FLAG_CTOR | FLAG_BOUND) == 0
+    {
+        watch(vm, proto, None);
+        let proto_epoch = vm.fresh_global_proto_epoch_u32();
+        let code_epoch = vm.chunks.evictions();
+        if code_epoch == u32::MAX {
+            return None;
+        }
+        vm.call_cache.record_apply_method(
+            header.shape,
+            proto,
+            fresh.atom,
+            proto_epoch,
+            code_epoch,
+            callee_id,
+        )
+    } else {
+        let (_, callee_chunk, marks) = closure_parts(vm, callee_id)?;
+        if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+            return None;
+        }
+        match vm.chunks.get(callee_chunk).map(|c| &c.storage) {
+            Some(ChunkStorage::Lazy(_)) => return Some(fresh),
+            Some(ChunkStorage::Resident(body)) if body.lazy_id().is_none() => {}
+            _ => return None,
+        }
+        let target = find_plain(vm, callee_id)?;
+        watch(vm, proto, None);
+        let proto_epoch = vm.fresh_global_proto_epoch_u32();
+        let code_epoch = vm.chunks.evictions();
+        if code_epoch == u32::MAX {
+            return None;
+        }
+        vm.call_cache.record_method(
+            header.shape,
+            proto,
+            fresh.atom,
+            proto_epoch,
+            code_epoch,
+            target,
+        )
+    };
     if let Some(rebinds) = mono_rebinds {
         let aux = pack_kind(IcKind::ProtoMethod) | (rebinds << 8);
         return Some(InlineCache::with_fields(

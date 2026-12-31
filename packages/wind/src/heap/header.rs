@@ -35,6 +35,9 @@ pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
 /// Header flag on `ObjectKind::Array`: `elements` is shared with `payload`'s owner array.
 /// Every write must copy the buffer, clear this bit and zero `payload` before mutating.
 pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
+// Header flag on `ObjectKind::Closure` (with `FLAG_BOUND`): `payload` low 32 bits hold
+// target `ObjectId` directly and granule 2 holds `[this, arg0]` with `inline_cap = 0`.
+pub(crate) const FLAG_INLINE_BOUND: u16 = 1 << 12;
 /// Header flag on `ObjectKind::Closure`: low 32 bits of `payload` hold `UpvalListId` directly.
 /// Only set when `env` and `home` are `None` and `FLAG_BOUND` is clear; spills on mutation.
 pub(crate) const FLAG_INLINE_UPVALS: u16 = 1 << 13;

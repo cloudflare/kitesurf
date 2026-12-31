@@ -283,6 +283,13 @@ fn push_js_frame(
     } else if header.flags & FLAG_CTOR != 0 {
         let error = call_text::class_without_new(vm, callee, chunk);
         return fail_call(vm, instr_pc, error);
+    } else if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
+        store_pc(vm, resume_pc);
+        let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
+        return match forward::invoke_bound(vm, host, callee, &args) {
+            Ok(value) => CallOutcome::Value(value),
+            Err(error) => fail_call(vm, instr_pc, error),
+        };
     }
     let (strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,

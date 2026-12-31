@@ -307,6 +307,111 @@ impl CallCache {
         };
         chosen as u32
     }
+
+    // Overwrites a specific method slot with a `Function.prototype.apply` sentinel entry.
+    // Shares the same live-prototype guard as `record_method_at` to avoid slot ping-pong.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_apply_method_at(
+        &mut self,
+        slot: usize,
+        shape: ShapeId,
+        proto: ObjectId,
+        atom: Atom,
+        proto_epoch: u32,
+        code_epoch: u32,
+        apply_fn: ObjectId,
+    ) -> bool {
+        let expected_word0 = u64::from(shape.0) | (u64::from(proto.raw()) << 32);
+        let atom_epoch = (u64::from(proto_epoch) << 32) | u64::from(atom.0);
+        let entries = self
+            .methods
+            .get_or_insert_with(|| Box::new([MethodEntry::EMPTY; METHOD_LEN]));
+        let entry = &mut entries[slot & METHOD_MASK];
+        let same = entry.expected_word0 == expected_word0 && entry.atom_epoch as u32 == atom.0;
+        let stale =
+            (entry.atom_epoch >> 32) != u64::from(proto_epoch) || entry.code_epoch != code_epoch;
+        if entry.expected_word0 != u64::MAX && !same && !stale {
+            return false;
+        }
+        *entry = MethodEntry {
+            expected_word0,
+            atom_epoch,
+            entry: Entry::from_raw(0),
+            body: 0,
+            code: 0,
+            upvals: 0,
+            upvals_len: 0,
+            code_epoch,
+            chunk: None,
+            closure: Some(apply_fn),
+            #[cfg(target_pointer_width = "32")]
+            _pad: [0; 3],
+        };
+        true
+    }
+
+    // Probes the hashed method table and records a `Function.prototype.apply` sentinel.
+    // Lets `f.apply(...)` stay on `ProtoMethod` without altering the JS-method hit path.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_apply_method(
+        &mut self,
+        shape: ShapeId,
+        proto: ObjectId,
+        atom: Atom,
+        proto_epoch: u32,
+        code_epoch: u32,
+        apply_fn: ObjectId,
+    ) -> u32 {
+        let mixed = shape.0.wrapping_mul(0x9E37_79B1)
+            ^ proto.raw().wrapping_mul(0x85EB_CA6B)
+            ^ atom.0.wrapping_mul(0xC2B2_AE35);
+        let base = ((mixed ^ (mixed >> 16)) as usize) & METHOD_MASK;
+        let expected_word0 = u64::from(shape.0) | (u64::from(proto.raw()) << 32);
+        let atom_epoch = (u64::from(proto_epoch) << 32) | u64::from(atom.0);
+        let entries = self
+            .methods
+            .get_or_insert_with(|| Box::new([MethodEntry::EMPTY; METHOD_LEN]));
+        let mut chosen = base;
+        let mut fallback = None;
+        let mut found = false;
+        for probe in 0..METHOD_PROBE {
+            let slot = (base + probe) & METHOD_MASK;
+            let entry = &entries[slot];
+            if entry.expected_word0 == expected_word0 && entry.atom_epoch as u32 == atom.0 {
+                chosen = slot;
+                found = true;
+                break;
+            }
+            if fallback.is_none()
+                && (entry.expected_word0 == u64::MAX
+                    || (entry.atom_epoch >> 32) != u64::from(proto_epoch)
+                    || entry.code_epoch != code_epoch)
+            {
+                fallback = Some(slot);
+            }
+        }
+        if !found && let Some(slot) = fallback {
+            chosen = slot;
+        }
+        entries[chosen] = MethodEntry {
+            expected_word0,
+            atom_epoch,
+            entry: Entry::from_raw(0),
+            body: 0,
+            code: 0,
+            upvals: 0,
+            upvals_len: 0,
+            code_epoch,
+            chunk: None,
+            closure: Some(apply_fn),
+            #[cfg(target_pointer_width = "32")]
+            _pad: [0; 3],
+        };
+        chosen as u32
+    }
 }
 
 impl Clone for CallCache {

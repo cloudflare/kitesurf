@@ -31,6 +31,7 @@ struct BoundSite {
     base: usize,
     own: usize,
     upvalues: UpvalListId,
+    inline_arg: Option<Value>,
     site: u64,
 }
 
@@ -39,6 +40,7 @@ struct BoundSite {
 #[inline(never)]
 pub(super) fn push_construct_bound_slot(
     vm: &mut Vm,
+    callee: ObjectId,
     index: u32,
     marks: u16,
     site: u64,
@@ -50,34 +52,58 @@ pub(super) fn push_construct_bound_slot(
     if depth >= caller.call_depth(vm.heap.call_limit()) {
         return PackedResume::NONE;
     }
-    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
-        return PackedResume::NONE;
-    };
-    let Some(target_id) = data.env else {
-        return PackedResume::NONE;
-    };
     let argc = (site >> 8) as u8;
-    let own = if marks & FLAG_BOUND_ARGS == 0 {
-        0
-    } else {
-        let Some(own) = vm
-            .heap
-            .upval_lists
-            .slice(data.upvalues)
-            .len()
-            .checked_sub(BOUND_CELLS)
-        else {
+    let (target_id, own, upvalues, inline_arg) = if marks & crate::heap::FLAG_INLINE_BOUND != 0 {
+        let Some(target_id) = ObjectId::from_raw(index) else {
             return PackedResume::NONE;
         };
-        if own == 0 || own > MAX_FAST_BOUND_ARGS || own + usize::from(argc) > usize::from(u8::MAX) {
+        let own = usize::from(marks & FLAG_BOUND_ARGS != 0);
+        if own + usize::from(argc) > usize::from(u8::MAX) {
             return PackedResume::NONE;
         }
-        own
+        let inline_arg = if own == 1 {
+            let Some(&[_, arg0_bits]) = vm.heap.cells.get(callee.raw() as usize + 2) else {
+                return PackedResume::NONE;
+            };
+            Some(Value(arg0_bits))
+        } else {
+            None
+        };
+        (target_id, own, UpvalListId::EMPTY, inline_arg)
+    } else {
+        let Some(data) = vm.heap.closures.get_raw(index).copied() else {
+            return PackedResume::NONE;
+        };
+        let Some(target_id) = data.env else {
+            return PackedResume::NONE;
+        };
+        let own = if marks & FLAG_BOUND_ARGS == 0 {
+            0
+        } else {
+            let Some(own) = vm
+                .heap
+                .upval_lists
+                .slice(data.upvalues)
+                .len()
+                .checked_sub(BOUND_CELLS)
+            else {
+                return PackedResume::NONE;
+            };
+            if own == 0
+                || own > MAX_FAST_BOUND_ARGS
+                || own + usize::from(argc) > usize::from(u8::MAX)
+            {
+                return PackedResume::NONE;
+            }
+            own
+        };
+        (target_id, own, data.upvalues, None)
     };
     let bound = BoundSite {
         base: caller.reg_base() as usize + usize::from(site as u8),
         own,
-        upvalues: data.upvalues,
+        upvalues,
+        inline_arg,
         site,
     };
     if let Some((cache_slot, proto_bits, slot_class)) = cached_ctor_slot(vm, target_id) {
@@ -137,6 +163,7 @@ fn push_bound_cached(
         bound.own,
         usize::from(argc),
         bound.upvalues,
+        bound.inline_arg,
         Value::from_object(inst),
     );
     PackedResume::some(Resume::at_code(vm, &frame, code))
@@ -216,6 +243,7 @@ fn push_bound_miss(vm: &mut Vm, target_id: ObjectId, bound: BoundSite) -> Packed
         bound.own,
         usize::from(argc),
         bound.upvalues,
+        bound.inline_arg,
         this,
     );
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
@@ -228,6 +256,7 @@ fn write_bound_ctor_regs(
     own: usize,
     argc: usize,
     upvalues: UpvalListId,
+    inline_arg: Option<Value>,
     this: Value,
 ) {
     if own > 0 {
@@ -244,14 +273,18 @@ fn write_bound_ctor_regs(
                 .regs
                 .copy_within(base + 1..base + 1 + argc, base + 1 + own),
         }
-        let cells = vm.heap.upval_lists.slice(upvalues);
-        for (i, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
-            let value = vm
-                .heap
-                .upvalues
-                .get_raw(cell.raw())
-                .map_or(Value::UNDEFINED, |upval| upval.value());
-            vm.regs[base + 1 + i] = value;
+        if let Some(arg0) = inline_arg {
+            vm.regs[base + 1] = arg0;
+        } else {
+            let cells = vm.heap.upval_lists.slice(upvalues);
+            for (i, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
+                let value = vm
+                    .heap
+                    .upvalues
+                    .get_raw(cell.raw())
+                    .map_or(Value::UNDEFINED, |upval| upval.value());
+                vm.regs[base + 1 + i] = value;
+            }
         }
     }
     vm.regs[base] = this;

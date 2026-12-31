@@ -14,12 +14,13 @@ use super::arena::{Arena, BufferBytes};
 use super::header::FLAG_INLINE_RESOLVING;
 use super::parts::clip;
 use super::{
-    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_BOUND, FLAG_INLINE_UPVALS,
     FLAG_SHARED_ELEMENTS, FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData,
     NativeSlots, ObjHeader, ObjectKind, PromiseData, ProxyData, SetData, StackTraceData,
     SymbolData, TypedArrayData, UpvalListId, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
     payload_index,
 };
+use crate::builtins::function::FLAG_BOUND_ARGS;
 use crate::gc::{FilteredEdges, Work};
 use crate::heap::promise::{PROMISE_SPILLED, trace_inline_promise};
 use crate::shape::DictObject;
@@ -411,7 +412,7 @@ impl Heap {
         let payload = payload_index(header);
         if header.kind == ObjectKind::Closure
             && payload != 0
-            && header.flags & FLAG_INLINE_UPVALS == 0
+            && header.flags & (FLAG_INLINE_UPVALS | FLAG_INLINE_BOUND) == 0
             && let Some(closure) = self.closures.get_raw(payload)
         {
             trace_closure(&self.upval_lists, closure, edges);
@@ -464,6 +465,17 @@ impl Heap {
             if let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32) {
                 edges.code(ChunkId::new(raw));
             }
+            if header.flags & FLAG_INLINE_BOUND != 0 {
+                if let Some(target) = ObjectId::from_raw(header.payload as u32) {
+                    edges.value(Value::from_object(target));
+                }
+                if let Some(&[this_bits, arg0_bits]) = self.cells.get(id.raw() as usize + 2) {
+                    edges.value(Value(this_bits));
+                    if header.flags & FLAG_BOUND_ARGS != 0 {
+                        edges.value(Value(arg0_bits));
+                    }
+                }
+            }
             if header.flags & FLAG_INLINE_UPVALS != 0
                 && let Some(id) = UpvalListId::from_raw(header.payload as u32)
             {
@@ -487,7 +499,8 @@ impl Heap {
             || header.kind == ObjectKind::AccessorPair
             || header.kind == ObjectKind::NativeFn
             || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
-            || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
+            || (header.kind == ObjectKind::Closure
+                && (header.payload as u32 == 0 || header.flags & FLAG_INLINE_BOUND != 0));
         inline_kind
             && header.elements.is_none()
             && header.aux == 0
@@ -526,7 +539,7 @@ impl Heap {
             settle(&mut self.stack_traces, slot, &mut edges);
         }
         if header.kind == ObjectKind::Closure && header.payload as u32 != 0 {
-            if header.flags & FLAG_INLINE_UPVALS != 0 {
+            if header.flags & (FLAG_INLINE_UPVALS | FLAG_INLINE_BOUND) != 0 {
                 return false;
             }
             if let Some(&closure) = self.closures.settle(payload) {
@@ -820,7 +833,7 @@ impl Heap {
         let payload = Some(payload_index(header));
         let payload_known = if header.kind == ObjectKind::Closure
             && header.payload as u32 != 0
-            && header.flags & FLAG_INLINE_UPVALS == 0
+            && header.flags & (FLAG_INLINE_UPVALS | FLAG_INLINE_BOUND) == 0
         {
             known(&self.closures, payload)
         } else {

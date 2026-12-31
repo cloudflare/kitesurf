@@ -6,9 +6,11 @@
 //! work list, which would otherwise fill with old values in young collections.
 
 use super::{Work, bit_contains, mark_proto_words, push_obj_raw, push_slot_words, scan_plain_fast};
+use crate::builtins::function::FLAG_BOUND_ARGS;
 use crate::heap::upval_slab::UpvalSlab;
 use crate::heap::{
-    Arena, ClosureData, Edges, FLAG_INLINE_UPVALS, GeneratorData, UpvalListId, UpvalueCell,
+    Arena, ClosureData, Edges, FLAG_INLINE_BOUND, FLAG_INLINE_UPVALS, GeneratorData, UpvalListId,
+    UpvalueCell,
     data::{GEN_FLAG_INLINE_THIS, GenExtra},
 };
 use crate::string::StringArena;
@@ -164,6 +166,16 @@ pub(super) fn scan_closure_fast(
     }
     let slot = payload as u32;
     if slot == 0 {
+        return;
+    }
+    if word3 & u64::from(FLAG_INLINE_BOUND) != 0 {
+        push_obj_raw(marks, &mut work.gray, next, slot);
+        if let Some(&[this_bits, arg0_bits]) = cells.get(index + 2) {
+            push_slot_words(marks, str_clean, str_compound, work, next, Value(this_bits));
+            if word3 & u64::from(FLAG_BOUND_ARGS) != 0 {
+                push_slot_words(marks, str_clean, str_compound, work, next, Value(arg0_bits));
+            }
+        }
         return;
     }
     let upval_id = if word3 & u64::from(FLAG_INLINE_UPVALS) != 0 {

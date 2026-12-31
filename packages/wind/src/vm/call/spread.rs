@@ -18,7 +18,7 @@ use super::super::slot::slot_dispatch;
 use super::super::{Vm, iter};
 use super::instance;
 use super::leave::PackedResume;
-use super::start::{Place, closure_parts, push, target_cached};
+use super::start::{Place, closure_parts, push, target_cached, target_cached_parts};
 
 #[derive(Clone, Copy)]
 enum SpreadSource {
@@ -351,39 +351,51 @@ slot_dispatch! {
 /// Caller already checked the `arguments` slot is undefined; `NONE` leaves state untouched.
 #[inline(always)]
 fn push_apply_arguments_fast_body(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedResume {
-    let (caller_base, argc, depth_limit) = {
-        let Some(caller) = vm.frames.last() else {
-            return PackedResume::NONE;
-        };
-        (
-            caller.reg_base() as usize,
-            usize::from(caller.argc()),
-            caller.call_depth(vm.heap.call_limit()),
-        )
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last_mut() else {
+        return PackedResume::NONE;
     };
-    if vm.frames.len() >= depth_limit || usize::from(a) + 2 + argc > usize::from(u8::MAX) {
+    let caller_base = caller.reg_base() as usize;
+    let argc = usize::from(caller.argc());
+    if depth >= caller.call_depth(limit) || usize::from(a) + 2 + argc > usize::from(u8::MAX) {
         return PackedResume::NONE;
     }
     let window = caller_base + usize::from(a);
-    let Some(apply_fn) = vm.regs.get(window).and_then(|value| value.as_object()) else {
+    let Some(&[apply_val, target_val, mut this]) = vm.regs.get(window..window + 3) else {
         return PackedResume::NONE;
     };
-    if Some(apply_fn) != vm.intrinsics.function_apply {
+    if apply_val.as_object() != vm.intrinsics.function_apply {
         return PackedResume::NONE;
     }
-    let Some(target_id) = vm.regs.get(window + 1).and_then(|value| value.as_object()) else {
+    let Some(target_id) = target_val.as_object() else {
         return PackedResume::NONE;
     };
-    let Some((index, chunk, marks)) = closure_parts(vm, target_id) else {
+    let Some(&[payload, word]) = vm.heap.cells.get(target_id.raw() as usize + 1) else {
         return PackedResume::NONE;
     };
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
+        return PackedResume::NONE;
+    }
+    let index = payload as u32;
+    let Some(chunk) =
+        core::num::NonZeroU32::new((payload >> 32) as u32).map(crate::value::ChunkId::new)
+    else {
+        return PackedResume::NONE;
+    };
+    let marks = word as u16;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return PackedResume::NONE;
     }
-    let Some(target) = target_cached(vm, target_id, index, chunk, marks) else {
-        return PackedResume::NONE;
-    };
-    let Some(mut this) = vm.regs.get(window + 2).copied() else {
+    let Some(target) = target_cached_parts(
+        &mut vm.chunks,
+        &mut vm.call_cache,
+        &vm.heap,
+        target_id,
+        index,
+        chunk,
+        marks,
+    ) else {
         return PackedResume::NONE;
     };
     if target.entry.has(Entry::CONVERTS_THIS) {
@@ -398,9 +410,7 @@ fn push_apply_arguments_fast_body(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedR
     }
     const ASYNC_SHIFT: u32 = Entry::ASYNC_SYNC.trailing_zeros() - FRAME_IS_ASYNC.trailing_zeros();
     let flags = ((target.entry.raw() >> ASYNC_SHIFT) as u16) & FRAME_IS_ASYNC;
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
-    }
+    caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
     let base = window + 1;
     let place = Place {
         ret_dst: u16::from(a),
@@ -408,8 +418,29 @@ fn push_apply_arguments_fast_body(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedR
         ..Place::new(base, argc)
     };
     let frame = push(vm, &target, place);
-    vm.regs[base] = this;
-    copy_rest_regs(vm, caller_base + 1, base + 1, argc);
+    match argc {
+        0 => vm.regs[base] = this,
+        1 => {
+            let arg0 = vm.regs[caller_base + 1];
+            if let Some(dst) = vm.regs.get_mut(base..base + 2) {
+                dst[0] = this;
+                dst[1] = arg0;
+            }
+        }
+        2 => {
+            if let Some(&[a0, a1]) = vm.regs.get(caller_base + 1..caller_base + 3)
+                && let Some(dst) = vm.regs.get_mut(base..base + 3)
+            {
+                dst[0] = this;
+                dst[1] = a0;
+                dst[2] = a1;
+            }
+        }
+        _ => {
+            vm.regs[base] = this;
+            copy_rest_regs(vm, caller_base + 1, base + 1, argc);
+        }
+    }
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 

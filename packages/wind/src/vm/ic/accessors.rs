@@ -1026,6 +1026,16 @@ pub(super) fn view_elsewhere(
         }
         let proto = ObjectId::from_raw((word0 >> 32) as u32);
         let meta = aux >> 8;
+        if meta == 0 {
+            let word3 = super::header_word(cells, id, 3);
+            let flags = word3 as u16;
+            if ((word3 >> 16) & 0xFF) == ObjectKind::Closure as u64
+                && flags & crate::builtins::object::CLOSURE_META_FLAG == 0
+                && flags & crate::builtins::function::FLAG_BOUND != 0
+            {
+                return Value::from_i32((word3 >> 32) as i32);
+            }
+        }
         if meta != FAST_NATIVE_GETTER {
             let value = read_packed_view_len(vm, cells, meta, id, proto);
             if !value.is_empty() {

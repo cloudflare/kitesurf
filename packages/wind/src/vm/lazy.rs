@@ -150,6 +150,22 @@ impl Vm {
         }
     }
 
+    // Returns a chunk's parameter length when its flags are still present, in one lookup.
+    // Combines `chunk_flags().is_some()` and `chunk_length()` for `bind_plain_closure`.
+    #[inline(always)]
+    pub(crate) fn chunk_plain_length(&self, id: ChunkId) -> Option<u16> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+            | crate::compiler::bytecode::ChunkStorage::Swapped(_) => Some(chunk.length()),
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                Some(self.lazy_store.length_of(*lazy_id, entry))
+            }
+            crate::compiler::bytecode::ChunkStorage::Freed(_) => None,
+        }
+    }
+
     /// Assigns `url` to every chunk that was added after `mark`.
     pub fn set_source_url(&mut self, mark: ChunkMark, url: impl Into<Arc<str>>) {
         self.set_source_url_arc(mark, url.into());

@@ -809,6 +809,42 @@ impl Vm {
         }
     }
 
+    // Allocates a `Class1` inline bound closure cell, snapshotting VM roots under `gc_zeal`.
+    // Outside `gc_zeal` this forwards directly to the inline slab path with zero rooting cost.
+    #[inline(always)]
+    pub(crate) fn alloc_inline_bound_cell(
+        &mut self,
+        proto: Option<ObjectId>,
+        payload: u64,
+        flags: u16,
+        aux_u32: u32,
+        this_arg: Value,
+        arg0: Value,
+    ) -> Option<ObjectId> {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = self.enter_roots();
+            if let Some(proto) = proto {
+                self.root_temp(Value::from_object(proto));
+            }
+            if let Some(target) = ObjectId::from_raw(payload as u32) {
+                self.root_temp(Value::from_object(target));
+            }
+            self.root_temp(this_arg);
+            self.root_temp(arg0);
+            let id = self
+                .heap
+                .alloc_inline_bound_cell(proto, payload, flags, aux_u32, this_arg, arg0);
+            self.exit_roots(base);
+            id
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            self.heap
+                .alloc_inline_bound_cell(proto, payload, flags, aux_u32, this_arg, arg0)
+        }
+    }
+
     /// Opens a root frame holding a snapshot of all live VM roots.
     pub fn enter_roots(&mut self) -> usize {
         let base = self.heap.roots.push_frame();

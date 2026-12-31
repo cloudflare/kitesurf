@@ -851,3 +851,296 @@ fn fn_call_computed_arg_targets_and_edge_cases() {
         ),
     ]);
 }
+
+#[test]
+fn inline_bound_closure_calls_meta_flattening_construct_and_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let res = engine
+        .eval_script(
+            r#"
+            function strictFn(a, b) {
+                'use strict';
+                const self = this && typeof this === 'object' ? this.v : String(this);
+                const av = a && typeof a === 'object' ? a.a : String(a);
+                return self + ':' + av + ':' + String(b);
+            }
+            function sloppyFn(a, b) {
+                const self = this === globalThis ? 'g'
+                    : typeof this === 'object' && this !== null
+                        ? (this.v !== undefined ? this.v : 'box:' + String(this))
+                        : String(this);
+                const av = a && typeof a === 'object' ? a.a : String(a);
+                return self + ':' + av + ':' + String(b);
+            }
+            const box = { v: 10 };
+            const argObj = { a: 7 };
+            const sObj = strictFn.bind(box);
+            const sNullObj = strictFn.bind(null, argObj);
+            const sUndefStr = strictFn.bind(undefined, 's');
+            const sPrim = strictFn.bind('prim');
+            const lObj = sloppyFn.bind(box);
+            const lNullObj = sloppyFn.bind(null, argObj);
+            const lUndefStr = sloppyFn.bind(undefined, 's');
+            const lPrim = sloppyFn.bind('prim');
+
+            const asyncBound = (async function (x) { return this.v + x; }).bind({ v: 10 });
+            var asyncOut = 0;
+            asyncBound(5).then(v => { asyncOut = v; });
+
+            const metaB = strictFn.bind(box, argObj);
+            const lenBefore = metaB.length;
+            const nameVal = metaB.name;
+            metaB.extra = 42;
+            metaB.foo = 99;
+            const lenAfter = metaB.length;
+            const metaCall = metaB(5);
+
+            function add3(a, b, c) { 'use strict'; return this.v + a + b + c; }
+            const flatRes = add3.bind(box, 1).bind({ v: 999 }, 2)(3);
+
+            function Ctor(a, b) { this.sum = a + b; }
+            const BoundCtor = Ctor.bind(null, 10);
+            const inst = new BoundCtor(20);
+            const isInst = inst instanceof Ctor.bind(null);
+
+            class Cls { constructor(x) { this.x = x; } }
+            const boundCls = Cls.bind(null, 1);
+            let clsErr = 'none';
+            try { boundCls(); } catch (e) { clsErr = e.name; }
+
+            let callViaFnCall = '';
+            for (let i = 0; i < 4; i++) {
+                callViaFnCall = sObj.call({ v: 999 }, 7, 8) + '/' + metaB.call({ v: 999 }, 5);
+            }
+
+            let warm = '';
+            for (let i = 0; i < 4; i++) {
+                warm = [
+                    sObj(1, 2),
+                    sNullObj(2),
+                    sUndefStr(3),
+                    sPrim(4, 5),
+                    lObj(1, 2),
+                    lNullObj(2),
+                    lUndefStr(3),
+                    lPrim(4, 5),
+                ].join(',');
+            }
+            [
+                warm,
+                lenBefore,
+                lenAfter,
+                nameVal,
+                metaB.extra + ':' + metaB.foo,
+                metaCall,
+                flatRes,
+                inst.sum + ':' + isInst,
+                clsErr,
+                callViaFnCall,
+            ].join('|')
+            "#,
+        )
+        .expect("inline bound eval");
+    assert_eq!(
+        res,
+        "10:1:2,null:7:2,undefined:s:3,prim:4:5,10:1:2,g:7:2,g:s:3,box:prim:4:5\
+         |1|1|bound strictFn|42:99|10:7:5|16|30:true|TypeError|10:7:8/10:7:5"
+    );
+    assert_eq!(engine.eval_script("asyncOut").expect("async result"), "15");
+
+    engine
+        .eval_script(
+            "function target(a, b) { 'use strict'; return this.v + a.v + b; } \
+             var kept0 = null, kept1 = null; \
+             function makeInline() { \
+               kept0 = target.bind({ v: 100 }); \
+               kept1 = target.bind({ v: 200 }, { v: 30 }); \
+             } \
+             makeInline();",
+        )
+        .expect("setup inline gc");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut crate::DefaultHost);
+    vm.collect_garbage(&mut crate::DefaultHost);
+    let closures_before = vm.heap.closures.held_bytes();
+    let upvals_before = vm.heap.upval_lists.held_bytes();
+
+    engine.eval_script("makeInline();").expect("rebind inline");
+    let vm = &mut engine.realm_mut().vm;
+    assert!(vm.heap.closures.held_bytes() <= closures_before);
+    assert!(vm.heap.upval_lists.held_bytes() <= upvals_before);
+
+    // Young and full collections must preserve inline bound target, this, and arg0
+    // stored in granule 2 even when no ClosureData or UpvalList was allocated.
+    vm.collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("kept0({ v: 5 }, 6) + ':' + kept1(7)")
+            .expect("after young gc"),
+        "111:237"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut crate::DefaultHost);
+    vm.collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("kept0({ v: 8 }, 9) + ':' + kept1(11)")
+            .expect("after full gc"),
+        "117:241"
+    );
+}
+
+#[test]
+fn cached_proto_apply_and_apply_arguments_fast_paths_and_invalidations() {
+    use crate::compiler::bytecode::IcKind;
+    use crate::counters::{Event, total};
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            const box = { v: 10 };
+            function sumStrict(a, b, c, d) {
+                'use strict';
+                const base = this && typeof this === 'object' ? this.v : 0;
+                return base + (a || 0) + (b || 0) + (c || 0) + (d || 0);
+            }
+            function sumSloppy(a, b, c, d) {
+                const base = this === globalThis ? 100 : this.v;
+                return base + (a || 0) + (b || 0) + (c || 0) + (d || 0);
+            }
+            const a1 = [1], a3 = [1, 2, 3], a4 = [1, 2, 3, 4];
+            function runMono(f, recv, x1, x3, x4) {
+                return [
+                    f.apply(recv, x1),
+                    f.apply(recv, x3),
+                    f.apply(null, null),
+                    f.apply(recv),
+                    f.apply(),
+                    f.apply(recv, x4),
+                ].join(',');
+            }
+            for (let i = 0; i < 4; i++) runMono(sumStrict, box, a1, a3, a4);
+            "#,
+        )
+        .expect("warm mono apply");
+
+    let has_proto_method = {
+        let vm = &engine.realm().vm;
+        let atom = vm.atoms.find("runMono").expect("runMono atom");
+        let id = vm
+            .global_binding(atom)
+            .expect("runMono global")
+            .value
+            .as_object()
+            .expect("runMono closure");
+        let chunk = crate::vm::call::closure_parts(vm, id)
+            .expect("closure parts")
+            .1;
+        vm.chunks
+            .get(chunk)
+            .and_then(|entry| entry.as_resident())
+            .is_some_and(|body| {
+                body.ics
+                    .iter()
+                    .any(|cache| cache.kind() == IcKind::ProtoMethod)
+            })
+    };
+    assert!(has_proto_method, "expected ProtoMethod IC on f.apply");
+
+    let misses_before = total(Event::ReadMiss);
+    let mono_out = engine
+        .eval_script("runMono(sumStrict, box, a1, a3, a4)")
+        .expect("hot mono apply");
+    assert_eq!(mono_out, "11,16,0,10,0,20");
+    assert_eq!(total(Event::ReadMiss) - misses_before, 0);
+
+    let mixed_out = engine
+        .eval_script(
+            r#"
+            function callMixed(fn, recv, args) { return fn.apply(recv, args); }
+            const bound1 = sumStrict.bind({ v: 50 }, 2);
+            const bad = Object.create(Function.prototype);
+            for (let i = 0; i < 4; i++) callMixed(sumStrict, box, [1, 2]);
+            let badErr = 'none';
+            try { callMixed(bad, box, [1]); } catch (e) { badErr = e.name; }
+            [
+                callMixed(sumStrict, box, [3, 4]),
+                callMixed(bound1, box, [5]),
+                callMixed(Math.max, null, [2, 9, 4]),
+                badErr,
+            ].join('|')
+            "#,
+        )
+        .expect("mixed apply");
+    assert_eq!(mixed_out, "17|57|9|TypeError");
+
+    // Invalidation: eviction + GC, shadowing f.apply, changing prototype, and replacing
+    // Function.prototype.apply must all observe the updated callee without stale hits.
+    engine.realm_mut().vm.chunks.note_eviction();
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("runMono(sumStrict, box, a1, a3, a4)")
+            .expect("after eviction and gc"),
+        "11,16,0,10,0,20"
+    );
+
+    let inv_out = engine
+        .eval_script(
+            r#"
+            const args2 = [2, 3];
+            function callOne(f, recv, args) { return f.apply(recv, args); }
+            for (let i = 0; i < 4; i++) callOne(sumStrict, box, args2);
+            const shadowed = function (a, b) { 'use strict'; return this.v + a + b; };
+            shadowed.apply = () => 'shadowed';
+            const rShadow = callOne(shadowed, box, args2);
+            const customProto = Object.create(Function.prototype);
+            customProto.apply = () => 'proto';
+            const reproto = function (a, b) { 'use strict'; return this.v + a + b; };
+            Object.setPrototypeOf(reproto, customProto);
+            const rProto = callOne(reproto, box, args2);
+            const origApply = Function.prototype.apply;
+            Function.prototype.apply = function () { return 'replaced'; };
+            const rReplaced = callOne(sumStrict, box, args2);
+            Function.prototype.apply = origApply;
+            const rRestored = callOne(sumStrict, box, args2);
+            [rShadow, rProto, rReplaced, rRestored].join('|')
+            "#,
+        )
+        .expect("apply invalidations");
+    assert_eq!(inv_out, "shadowed|proto|replaced|15");
+
+    let args_out = engine
+        .eval_script(
+            r#"
+            function fwdStrict() { return sumStrict.apply(this, arguments); }
+            function fwdSloppy() { return sumSloppy.apply(this, arguments); }
+            function fwdCustom() { return targetApply.apply(this, arguments); }
+            const targetApply = function (a, b) { 'use strict'; return this.v + (a || 0) + (b || 0); };
+            let out = '';
+            for (let i = 0; i < 4; i++) {
+                out = [
+                    fwdStrict.call(box),
+                    fwdStrict.call(box, 1),
+                    fwdStrict.call(box, 1, 2),
+                    fwdStrict.call(box, 1, 2, 3),
+                    fwdStrict.call(box, 1, 2, 3, 4, 5),
+                    fwdSloppy.call(null),
+                    fwdSloppy.call(null, 1),
+                    fwdSloppy.call(box, 1, 2),
+                    fwdSloppy.call(box, 1, 2, 3),
+                    fwdSloppy.call(box, 1, 2, 3, 4, 5),
+                    fwdCustom.call(box, 4, 5),
+                ].join(',');
+            }
+            targetApply.apply = function (recv, args) { return 'over:' + recv.v + ':' + args.length; };
+            out + '|' + fwdCustom.call(box, 4, 5)
+            "#,
+        )
+        .expect("apply arguments");
+    assert_eq!(args_out, "10,11,13,16,20,100,101,13,16,20,19|over:10:2");
+}

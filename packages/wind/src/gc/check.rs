@@ -265,7 +265,13 @@ fn check_weak(heap: &Heap, kind: ObjectKind, flags: u16, payload: u32) {
     let kept = |value: Value| assert!(heap.exists(value), "{kind:?} still has {value:?}");
     match kind {
         ObjectKind::Closure if payload != 0 => {
-            if flags & crate::heap::FLAG_INLINE_UPVALS != 0 {
+            if flags & crate::heap::FLAG_INLINE_BOUND != 0 {
+                let target = crate::value::ObjectId::from_raw(payload);
+                assert!(
+                    target.is_some_and(|id| heap.is_live(id)),
+                    "inline bound target was freed too early"
+                );
+            } else if flags & crate::heap::FLAG_INLINE_UPVALS != 0 {
                 assert!(
                     crate::heap::UpvalListId::from_raw(payload).is_some(),
                     "inline closure upvalue list handle must be nonzero"

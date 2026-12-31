@@ -381,7 +381,7 @@ pub(super) fn run_shortcut(
             return val.to_bits();
         }
     }
-    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
+    if shortcut.0 >= Shortcut::DV_BYTE_LENGTH.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
         if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
             return get_prototype_of_shortcut(vm, first).to_bits();
         }

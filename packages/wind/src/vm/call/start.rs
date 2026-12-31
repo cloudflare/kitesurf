@@ -9,12 +9,13 @@ use core::num::NonZeroU32;
 
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ChunkFlags, ChunkStorage, Entry};
-use crate::heap::{FLAG_CTOR, Heap, ObjectKind};
+use crate::heap::{FLAG_CTOR, FLAG_INLINE_BOUND, Heap, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::super::slot::slot_dispatch;
 use super::cache::CallCache;
 use super::enter::resolve_bound_callee;
 use super::leave::PackedResume;
@@ -82,67 +83,86 @@ pub(crate) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
     Some((index, chunk, word as u16))
 }
 
-/// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
-/// Called directly on `FLAG_BOUND_ARGS`, loading `ClosureData` and its upvalue slice once.
+slot_dispatch! {
+    pub(super) fn push_bound_args -> (
+        push_bound_args_slot,
+        push_bound_args_slow,
+        push_bound_args_body
+    )(vm: &mut Vm, callee_target: u64, caller_base: u32, site: u64) -> PackedResume
+}
+
+#[cold]
 #[inline(never)]
-pub(super) fn push_bound_args(
-    vm: &mut Vm,
-    index: u32,
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> PackedResume {
-    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
-        return PackedResume::NONE;
-    };
-    let Some(target_id) = data.env else {
-        return PackedResume::NONE;
-    };
-    let Some(own) = data
+fn read_spilled_bound_args(vm: &Vm, index: u32) -> Option<(ObjectId, usize, Value, Value, Value)> {
+    let data = vm.heap.closures.get_raw(index).copied()?;
+    let target_id = data.env?;
+    let own = data
         .upvalues
         .small_len()
-        .and_then(|len| len.checked_sub(BOUND_CELLS))
-    else {
-        return PackedResume::NONE;
-    };
+        .and_then(|len| len.checked_sub(BOUND_CELLS))?;
     if own == 0 || own > 2 {
-        return PackedResume::NONE;
+        return None;
     }
     let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
     let (this_raw, c0_raw, c1_raw) = match (own, upvalues) {
         (1, [_, this_cell, _, c0]) => (this_cell.raw(), c0.raw(), None),
         (2, [_, this_cell, _, c0, c1]) => (this_cell.raw(), c0.raw(), Some(c1.raw())),
-        _ => return PackedResume::NONE,
+        _ => return None,
     };
     let this = match data.home {
         Some(object) => Value::from_object(object),
-        None => {
-            let Some(upval) = vm.heap.upvalues.get_raw(this_raw) else {
-                return PackedResume::NONE;
-            };
-            upval.value()
-        }
+        None => vm.heap.upvalues.get_raw(this_raw)?.value(),
     };
-    let Some(b0) = vm.heap.upvalues.get_raw(c0_raw).map(|u| u.value()) else {
-        return PackedResume::NONE;
-    };
+    let b0 = vm.heap.upvalues.get_raw(c0_raw)?.value();
     let b1 = match c1_raw {
-        Some(c1_raw) => {
-            let Some(b1) = vm.heap.upvalues.get_raw(c1_raw).map(|u| u.value()) else {
-                return PackedResume::NONE;
-            };
-            b1
-        }
+        Some(c1_raw) => vm.heap.upvalues.get_raw(c1_raw)?.value(),
         None => Value::UNDEFINED,
+    };
+    Some((target_id, own, this, b0, b1))
+}
+
+/// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
+/// Reads inline Class1 bound cells directly and outlines spilled `ClosureData` lookups.
+#[inline(always)]
+fn push_bound_args_body(
+    vm: &mut Vm,
+    callee_target: u64,
+    caller_base: u32,
+    site: u64,
+) -> PackedResume {
+    let callee_raw = callee_target as u32;
+    let index = (callee_target >> 32) as u32;
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let marks = (site >> 16) as u16;
+    let resume_pc = (site >> 32) as u32;
+    let (target_id, own, this, b0, b1) = if marks & FLAG_INLINE_BOUND != 0 {
+        let Some(target_id) = ObjectId::from_raw(index) else {
+            return PackedResume::NONE;
+        };
+        let Some(&[this_bits, b0_bits]) = vm.heap.cells.get(callee_raw as usize + 2) else {
+            return PackedResume::NONE;
+        };
+        (
+            target_id,
+            1,
+            Value(this_bits),
+            Value(b0_bits),
+            Value::UNDEFINED,
+        )
+    } else {
+        let Some(parts) = read_spilled_bound_args(vm, index) else {
+            return PackedResume::NONE;
+        };
+        parts
     };
     let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {
         return PackedResume::NONE;
     };
-    let base = caller_base + usize::from(a) + 1;
+    let base = caller_base as usize + usize::from(a) + 1;
     let argc = usize::from(argc);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.set_pc(resume_pc);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
     }
     let place = Place {
         ret_dst: u16::from(a),
