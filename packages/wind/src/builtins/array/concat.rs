@@ -14,7 +14,7 @@ use crate::atom::Atom;
 use crate::builtins::R;
 use crate::builtins::{MAX_DENSE_ARRAY_LEN, elements_from_owned};
 use crate::heap::{DenseView, ElementsKind, ObjectKind};
-use crate::value::{ElementsId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::{Vm, new_array, plain_object};
 
 use super::SYMBOL_CONCAT_SPREADABLE;
@@ -24,9 +24,17 @@ const SPREADABLE: Atom = Atom::from_symbol(SYMBOL_CONCAT_SPREADABLE);
 
 static EMPTY_ELEMENTS: ElementsKind = ElementsKind::Empty;
 
+#[derive(Clone, Copy)]
+enum PlainSource {
+    Empty,
+    Arena(ElementsId),
+    Inline(ObjectId, u32),
+}
+
 enum Part {
     One(Value),
     All(Option<ElementsId>),
+    Inline(ObjectId, u32),
 }
 
 /// Joins `this` and `args`, or returns `None` when one of them is unusual. The caller keeps
@@ -55,6 +63,10 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
                 length = length.saturating_add(kind.len() as u64);
                 integers &= matches!(kind.as_dense(), Some(DenseView::I32(_) | DenseView::Empty));
             }
+            Part::Inline(id, len) => {
+                length = length.saturating_add(u64::from(*len));
+                integers &= (0..*len).all(|index| vm.heap.inline_value(*id, index as u8).is_i32());
+            }
         }
         if length > u64::from(MAX_DENSE_ARRAY_LEN) {
             return None;
@@ -74,6 +86,11 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
                         joined.extend_from_slice(data);
                     }
                 }
+                Part::Inline(id, len) => {
+                    for index in 0..*len {
+                        joined.push(vm.heap.inline_value(*id, index as u8).as_i32_unchecked());
+                    }
+                }
             }
         }
         ElementsKind::PackedI32(joined)
@@ -83,6 +100,11 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
             match part {
                 Part::One(value) => joined.push(*value),
                 Part::All(elements) => part_kind(vm, *elements).append_to(&mut joined),
+                Part::Inline(id, len) => {
+                    for index in 0..*len {
+                        joined.push(vm.heap.inline_value(*id, index as u8));
+                    }
+                }
             }
         }
         elements_from_owned(joined)
@@ -127,6 +149,13 @@ fn part(vm: &Vm, item: Value) -> Option<Part> {
         && header.proto == vm.intrinsics.array_proto;
     if !plain {
         return None;
+    }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let len = header.aux_u32;
+        if (0..len).any(|index| vm.heap.inline_value(id, index as u8).is_empty()) {
+            return None;
+        }
+        return Some(Part::Inline(id, len));
     }
     let Some(elements) = header.elements else {
         return Some(Part::All(None));
@@ -181,22 +210,170 @@ fn pack_value_slice(slice: &[Value]) -> ElementsKind {
 }
 
 #[inline(always)]
-fn plain_array_elements_with_proto(
-    vm: &Vm,
-    value: Value,
-    proto: crate::value::ObjectId,
-) -> Option<Option<ElementsId>> {
+fn pack_inline_slice(slice: &[Value]) -> ElementsKind {
+    if slice.iter().all(|value| value.is_i32()) {
+        let mut ints = [0i32; 4];
+        for (slot, &value) in ints.iter_mut().zip(slice) {
+            *slot = value.as_i32_unchecked();
+        }
+        return pack_i32_slice(&ints[..slice.len()]);
+    }
+    if slice.iter().all(|value| value.is_number()) {
+        let mut floats = Vec::with_capacity(slice.len());
+        for &value in slice {
+            if let Some(number) = value.as_f64() {
+                floats.push(number);
+            }
+        }
+        return if floats.is_empty() {
+            ElementsKind::Empty
+        } else {
+            ElementsKind::PackedF64(floats)
+        };
+    }
+    pack_value_slice(slice)
+}
+
+#[derive(Clone, Copy)]
+enum SideData<'a> {
+    Empty,
+    Inline(&'a [Value]),
+    Arena(&'a ElementsKind),
+}
+
+fn side_info(side: SideData<'_>) -> Option<(usize, bool, bool)> {
+    match side {
+        SideData::Empty => Some((0, true, true)),
+        SideData::Inline(items) => {
+            if items.iter().any(|value| value.is_empty()) {
+                return None;
+            }
+            Some((
+                items.len(),
+                items.iter().all(|value| value.is_i32()),
+                items.iter().all(|value| value.is_number()),
+            ))
+        }
+        SideData::Arena(kind) => match kind.as_dense()? {
+            DenseView::Empty => Some((0, true, true)),
+            DenseView::I32(data) => Some((data.len(), true, true)),
+            DenseView::F64(data) => Some((data.len(), false, true)),
+            DenseView::Values(data) => {
+                if data.iter().any(|value| value.is_empty()) {
+                    return None;
+                }
+                Some((
+                    data.len(),
+                    data.iter().all(|value| value.is_i32()),
+                    data.iter().all(|value| value.is_number()),
+                ))
+            }
+        },
+    }
+}
+
+fn extend_i32(side: SideData<'_>, out: &mut Vec<i32>) {
+    match side {
+        SideData::Empty => {}
+        SideData::Inline(items) => {
+            for &value in items {
+                if let Some(int) = value.as_i32() {
+                    out.push(int);
+                }
+            }
+        }
+        SideData::Arena(kind) => match kind.as_dense() {
+            Some(DenseView::I32(data)) => out.extend_from_slice(data),
+            Some(DenseView::Values(data)) => {
+                for &value in data {
+                    if let Some(int) = value.as_i32() {
+                        out.push(int);
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn extend_f64(side: SideData<'_>, out: &mut Vec<f64>) {
+    match side {
+        SideData::Empty => {}
+        SideData::Inline(items) => {
+            for &value in items {
+                if let Some(number) = value.as_f64() {
+                    out.push(number);
+                }
+            }
+        }
+        SideData::Arena(kind) => match kind.as_dense() {
+            Some(DenseView::I32(data)) => {
+                for &value in data {
+                    out.push(f64::from(value));
+                }
+            }
+            Some(DenseView::F64(data)) => out.extend_from_slice(data),
+            Some(DenseView::Values(data)) => {
+                for &value in data {
+                    if let Some(number) = value.as_f64() {
+                        out.push(number);
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn extend_values(side: SideData<'_>, out: &mut Vec<Value>) {
+    match side {
+        SideData::Empty => {}
+        SideData::Inline(items) => out.extend_from_slice(items),
+        SideData::Arena(kind) => match kind.as_dense() {
+            Some(DenseView::Empty) => {}
+            Some(DenseView::I32(data)) => {
+                for &value in data {
+                    out.push(Value::from_i32(value));
+                }
+            }
+            Some(DenseView::F64(data)) => {
+                for &value in data {
+                    out.push(Value::from_f64(value));
+                }
+            }
+            Some(DenseView::Values(data)) => out.extend_from_slice(data),
+            None => {}
+        },
+    }
+}
+
+#[inline(always)]
+fn plain_array_source_with_proto(vm: &Vm, value: Value, proto: ObjectId) -> Option<PlainSource> {
     let id = value.as_object()?;
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
-    let plain = ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
-        && word0 as u32 == ShapeId::DENSE_ARRAY.0
-        && (word0 >> 32) as u32 == proto.raw();
-    plain.then(|| ElementsId::from_raw(word1 as u32))
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64
+        || word0 as u32 != ShapeId::DENSE_ARRAY.0
+        || (word0 >> 32) as u32 != proto.raw()
+    {
+        return None;
+    }
+    let elements = word1 as u32;
+    if elements != 0 {
+        return Some(PlainSource::Arena(ElementsId::from_raw(elements)?));
+    }
+    if word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0 {
+        return Some(PlainSource::Inline(id, (word3 >> 32) as u32));
+    }
+    Some(PlainSource::Empty)
 }
 
 #[inline(always)]
 pub(super) fn plain_array_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
-    plain_array_elements_with_proto(vm, value, vm.intrinsics.array_proto?)
+    match plain_array_source_with_proto(vm, value, vm.intrinsics.array_proto?)? {
+        PlainSource::Arena(id) => Some(Some(id)),
+        PlainSource::Empty => Some(None),
+        PlainSource::Inline(..) => None,
+    }
 }
 
 #[inline(always)]
@@ -335,27 +512,71 @@ fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
 }
 
 #[inline(never)]
+fn slice_inline_fast(
+    vm: &mut Vm,
+    this: Value,
+    id: ObjectId,
+    len: u32,
+    start_arg: Value,
+    end_arg: Value,
+) -> Value {
+    let mut buf = [Value::EMPTY; 4];
+    let items = vm.heap.copy_inline_elements(id, len, &mut buf);
+    let len = items.len() as u32;
+    let Some(start) = plain_slice_bound(start_arg, len, 0) else {
+        return Value::EMPTY;
+    };
+    let Some(end) = plain_slice_bound(end_arg, len, len) else {
+        return Value::EMPTY;
+    };
+    let lo = start as usize;
+    let hi = (end as usize).max(lo);
+    let sub = &items[lo..hi];
+    if sub.iter().any(|value| value.is_empty()) {
+        return Value::EMPTY;
+    }
+    if vm.fuel != u64::MAX && vm.charge_work(sub.len() as u64).is_err() {
+        return Value::EMPTY;
+    }
+    let sliced = pack_inline_slice(sub);
+    if matches!(sliced.as_dense(), Some(DenseView::Values(_))) {
+        let base = vm.enter_roots();
+        vm.root_temp(this);
+        let out = new_array(vm, sliced);
+        vm.exit_roots(base);
+        out
+    } else {
+        new_array(vm, sliced)
+    }
+}
+
+#[inline(never)]
 pub(crate) fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
     let Some(proto) = vm.intrinsics.array_proto else {
         return Value::EMPTY;
     };
-    let elements = match plain_array_elements_with_proto(vm, this, proto) {
-        Some(elements) => elements,
+    let source = match plain_array_source_with_proto(vm, this, proto) {
+        Some(source) => source,
         None => match slice_source_elements(vm, this) {
-            Some(elements) => elements,
+            Some(Some(elements)) => PlainSource::Arena(elements),
+            Some(None) => PlainSource::Empty,
             None => return Value::EMPTY,
         },
     };
     if !array_species_is_default(vm) {
         return Value::EMPTY;
     }
-    #[cfg(not(feature = "gc_zeal"))]
-    if let Some(id) = elements
-        && let Some(out) = slice_i32_fast(vm, id, start_arg, end_arg, proto)
-    {
-        return out;
+    match source {
+        PlainSource::Inline(id, len) => slice_inline_fast(vm, this, id, len, start_arg, end_arg),
+        PlainSource::Arena(elements) => {
+            #[cfg(not(feature = "gc_zeal"))]
+            if let Some(out) = slice_i32_fast(vm, elements, start_arg, end_arg, proto) {
+                return out;
+            }
+            slice_fast_other(vm, this, Some(elements), start_arg, end_arg)
+        }
+        PlainSource::Empty => slice_fast_other(vm, this, None, start_arg, end_arg),
     }
-    slice_fast_other(vm, this, elements, start_arg, end_arg)
 }
 
 #[inline(never)]
@@ -436,6 +657,94 @@ fn slice_i32_fast(
 }
 
 #[inline(never)]
+fn concat_inline_fast(
+    vm: &mut Vm,
+    this: Value,
+    other: Value,
+    ls: PlainSource,
+    rs: PlainSource,
+) -> Value {
+    let mut lbuf = [Value::EMPTY; 4];
+    let mut rbuf = [Value::EMPTY; 4];
+    let llen = match ls {
+        PlainSource::Inline(id, len) => vm.heap.copy_inline_elements(id, len, &mut lbuf).len(),
+        _ => 0,
+    };
+    let rlen = match rs {
+        PlainSource::Inline(id, len) => vm.heap.copy_inline_elements(id, len, &mut rbuf).len(),
+        _ => 0,
+    };
+    let (kind, total) = {
+        let left = match ls {
+            PlainSource::Empty => SideData::Empty,
+            PlainSource::Inline(..) => SideData::Inline(&lbuf[..llen]),
+            PlainSource::Arena(id) => match vm.heap.elements.get(id) {
+                Some(kind) => SideData::Arena(kind),
+                None => return Value::EMPTY,
+            },
+        };
+        let right = match rs {
+            PlainSource::Empty => SideData::Empty,
+            PlainSource::Inline(..) => SideData::Inline(&rbuf[..rlen]),
+            PlainSource::Arena(id) => match vm.heap.elements.get(id) {
+                Some(kind) => SideData::Arena(kind),
+                None => return Value::EMPTY,
+            },
+        };
+        let Some((left_len, left_i32, left_num)) = side_info(left) else {
+            return Value::EMPTY;
+        };
+        let Some((right_len, right_i32, right_num)) = side_info(right) else {
+            return Value::EMPTY;
+        };
+        let total = left_len + right_len;
+        if total > MAX_DENSE_ARRAY_LEN as usize {
+            return Value::EMPTY;
+        }
+        let kind = if total == 0 {
+            ElementsKind::Empty
+        } else if left_i32 && right_i32 {
+            let mut out = Vec::with_capacity(total);
+            extend_i32(left, &mut out);
+            extend_i32(right, &mut out);
+            if total <= 3 {
+                pack_i32_slice(&out)
+            } else {
+                ElementsKind::PackedI32(out)
+            }
+        } else if left_num && right_num {
+            let mut out = Vec::with_capacity(total);
+            extend_f64(left, &mut out);
+            extend_f64(right, &mut out);
+            ElementsKind::PackedF64(out)
+        } else {
+            let mut out = Vec::with_capacity(total);
+            extend_values(left, &mut out);
+            extend_values(right, &mut out);
+            if total == 1 {
+                pack_value_slice(&out)
+            } else {
+                ElementsKind::PackedValues(out)
+            }
+        };
+        (kind, total)
+    };
+    if vm.fuel != u64::MAX && vm.charge_work(total as u64).is_err() {
+        return Value::EMPTY;
+    }
+    if matches!(kind.as_dense(), Some(DenseView::Values(_))) {
+        let base = vm.enter_roots();
+        vm.root_temp(this);
+        vm.root_temp(other);
+        let out = new_array(vm, kind);
+        vm.exit_roots(base);
+        out
+    } else {
+        new_array(vm, kind)
+    }
+}
+
+#[inline(never)]
 pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
     if !this.is_object() || !array_concat_is_default(vm) {
         return Value::EMPTY;
@@ -443,16 +752,27 @@ pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
     let Some(proto) = vm.intrinsics.array_proto else {
         return Value::EMPTY;
     };
-    let Some(le) = plain_array_elements_with_proto(vm, this, proto) else {
+    let Some(ls) = plain_array_source_with_proto(vm, this, proto) else {
         return Value::EMPTY;
     };
-    let re = if other.to_bits() == this.to_bits() {
-        le
+    let rs = if other.to_bits() == this.to_bits() {
+        ls
     } else {
-        let Some(re) = plain_array_elements_with_proto(vm, other, proto) else {
+        let Some(rs) = plain_array_source_with_proto(vm, other, proto) else {
             return Value::EMPTY;
         };
-        re
+        rs
+    };
+    if matches!(ls, PlainSource::Inline(..)) || matches!(rs, PlainSource::Inline(..)) {
+        return concat_inline_fast(vm, this, other, ls, rs);
+    }
+    let le = match ls {
+        PlainSource::Arena(id) => Some(id),
+        _ => None,
+    };
+    let re = match rs {
+        PlainSource::Arena(id) => Some(id),
+        _ => None,
     };
     #[cfg(not(feature = "gc_zeal"))]
     if let (Some(le_id), Some(re_id)) = (le, re)

@@ -35,7 +35,7 @@ use crate::error::ErrorKind;
 use crate::heap::{Entry, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback_dyn};
+use crate::vm::{NativeFnPtr, Vm, get_property, set_element, with_callback_dyn};
 use keyed::{canonical_key, clear, lookup, map_store_obj, next_entry, remove, set_add_obj, size};
 use set_ops::{capture_set_ops, set_op_dispatch};
 use weak::{
@@ -290,6 +290,18 @@ pub(crate) fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) 
     Ok(create_iterator(vm, this, SET_ENTRIES))
 }
 
+fn pair_array_value(vm: &mut Vm, first: Value, second: Value) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap
+            .alloc_pair_array(first, second, vm.intrinsics.array_proto)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        crate::vm::iter_gen::alloc_inline_array_zeal(vm, &[first, second])
+    }
+}
+
 #[derive(Clone, Copy)]
 enum IterKind {
     Map,
@@ -318,7 +330,7 @@ impl IterKind {
                 Some(match kind {
                     MAP_KEYS => key,
                     MAP_VALUES => value,
-                    _ => array_from_values(vm, &[key, value]),
+                    _ => pair_array_value(vm, key, value),
                 })
             }
             Self::Set => {
@@ -326,7 +338,7 @@ impl IterKind {
                 if kind == SET_VALUES {
                     return Some(value);
                 }
-                Some(array_from_values(vm, &[value, value]))
+                Some(pair_array_value(vm, value, value))
             }
         }
     }

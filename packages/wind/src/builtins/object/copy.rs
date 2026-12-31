@@ -5,7 +5,6 @@
 //! `Object.keys`, `values`, `entries` and `assign`. A plain object is listed at once, and the
 //! general path looks every key up again, because a getter or a proxy can change what follows.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use smallvec::SmallVec;
@@ -273,10 +272,7 @@ pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) ->
     if header.kind != ObjectKind::Array {
         return Ok(None);
     }
-    let Some(elements) = header.elements else {
-        return Ok(None);
-    };
-    if vm.heap.elements.len(elements) > 8 {
+    if vm.heap.array_elem_len(&header) > 8 {
         return Ok(None);
     }
     let Some(values) = plain_array_values(vm, iterable) else {
@@ -293,18 +289,12 @@ pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) ->
             if pair.kind != ObjectKind::Array || pair.shape != ShapeId::DENSE_ARRAY {
                 return Ok(None);
             }
-            let Some(pe) = pair.elements else {
-                return Ok(None);
-            };
             let (Some(key), Some(value)) = (
-                vm.heap.elements.get_elem(pe, 0),
-                vm.heap.elements.get_elem(pe, 1),
+                vm.heap.array_elem_get(entry_id, &pair, 0),
+                vm.heap.array_elem_get(entry_id, &pair, 1),
             ) else {
                 return Ok(None);
             };
-            if key.is_empty() || value.is_empty() {
-                return Ok(None);
-            }
             let primitive = key.as_string().is_some()
                 || key.as_symbol().is_some()
                 || key.is_i32()
@@ -592,7 +582,12 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
                 cached_names.push(name);
             }
             let value = read_own_slot(vm, id, header, key.offset);
-            let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
+            #[cfg(feature = "gc_zeal")]
+            let pair = crate::vm::iter_gen::alloc_inline_array_zeal(vm, &[name, value]);
+            #[cfg(not(feature = "gc_zeal"))]
+            let pair = vm
+                .heap
+                .alloc_pair_array(name, value, vm.intrinsics.array_proto);
             vm.root_temp(pair);
             out.push(pair);
             continue;
@@ -600,7 +595,18 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         out.push(name);
     }
     if mode == 2 {
-        let result = new_array(vm, ElementsKind::PackedValues(out));
+        #[cfg(feature = "gc_zeal")]
+        let result = if out.len() <= 4 {
+            crate::vm::iter_gen::alloc_inline_array_zeal(vm, &out)
+        } else {
+            new_array(vm, ElementsKind::PackedValues(out))
+        };
+        #[cfg(not(feature = "gc_zeal"))]
+        let result = if out.len() <= 4 {
+            vm.heap.alloc_entry_outer(&out, vm.intrinsics.array_proto)
+        } else {
+            new_array(vm, ElementsKind::PackedValues(out))
+        };
         if cache_keys {
             vm.root_temp(result);
             let owner = alloc_shared_owner_empty(vm);
@@ -685,9 +691,9 @@ fn plain_assign_keys(
     }
     let (src, dst) = (vm.heap.header(from), vm.heap.header(id));
     let plain = src.kind == ObjectKind::Ordinary
-        && src.elements.is_none()
+        && !crate::heap::Heap::has_elements(&src)
         && dst.kind == ObjectKind::Ordinary
-        && dst.elements.is_none()
+        && !crate::heap::Heap::has_elements(&dst)
         && dst.shape != ShapeId::DICT
         && dst.shape != ShapeId::PROXY
         && (dst.shape == ShapeId::EMPTY || dst.shape.is_dynamic());
@@ -778,10 +784,10 @@ pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) 
     let src = vm.heap.header(source);
     let dst = vm.heap.header(dest);
     if src.kind != ObjectKind::Ordinary
-        || src.elements.is_some()
+        || crate::heap::Heap::has_elements(&src)
         || dst.kind != ObjectKind::Ordinary
         || dst.flags != FLAG_EXTENSIBLE
-        || dst.elements.is_some()
+        || crate::heap::Heap::has_elements(&dst)
         || dst.shape != ShapeId::EMPTY
         || dst.aux != 0
     {

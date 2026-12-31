@@ -138,7 +138,7 @@ pub(crate) fn allows_fast_transition_raw(vm: &Vm, word3: u64, atom: Atom) -> boo
 #[inline(never)]
 fn transition_suited(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
     let suited = match kind {
-        ObjectKind::Array => atom != Atom::LENGTH,
+        ObjectKind::Array => atom != Atom::LENGTH && flags & crate::heap::FLAG_INLINE_ELEMENTS == 0,
         ObjectKind::Closure | ObjectKind::NativeFn => true,
         _ => false,
     };

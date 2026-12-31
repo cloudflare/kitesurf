@@ -814,7 +814,7 @@ pub(super) fn array_like_undef(
         None
     };
     (header.shape.0 == saved_shape
-        && header.elements.is_none()
+        && !crate::heap::Heap::has_elements(&header)
         && header.proto == expected_proto
         && (heap.shapes.global_proto_epoch() & ARRAY_FROM_EPOCH_MASK)
             == (saved_pos & ARRAY_FROM_EPOCH_MASK))

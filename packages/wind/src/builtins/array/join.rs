@@ -240,6 +240,41 @@ pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Value {
     {
         return Value::EMPTY;
     }
+    if ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+        && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0
+    {
+        let len = (word3 >> 32) as u32;
+        if len > SHORT_ARRAY {
+            return Value::EMPTY;
+        }
+        let separator = if separator.is_undefined() {
+            COMMA
+        } else {
+            let Some(text) = separator.as_string().and_then(|s| vm.heap.strings.text(s)) else {
+                return Value::EMPTY;
+            };
+            text
+        };
+        let sep = Separator::new(separator);
+        let mut buf = [Value::EMPTY; 4];
+        let values = vm.heap.copy_inline_elements(id, len, &mut buf);
+        let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
+        let (end, work) =
+            push_values_run(&vm.heap.strings, values, 0, u64::from(len), sep, &mut out);
+        if end != u64::from(len) {
+            vm.scratch.put_bytes(out.into_pooled_bytes());
+            return Value::EMPTY;
+        }
+        if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
+            vm.scratch.put_bytes(out.into_pooled_bytes());
+            return Value::EMPTY;
+        }
+        let Some((id, buf)) = out.finish_pooled_if_ok(&mut vm.heap.strings) else {
+            return Value::EMPTY;
+        };
+        vm.scratch.put_bytes(buf);
+        return Value::from_string(id);
+    }
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return if separator.is_undefined() || separator.is_string() {
             Value::from_string(StringId::EMPTY)

@@ -8,12 +8,13 @@ use alloc::vec::Vec;
 
 use super::arena::BufferBytes;
 use super::elements::{ElementsArena, ElementsKind};
-use crate::value::{ElementsId, Value};
+use crate::value::{ElementsId, ObjectId, Value};
 #[cfg(not(feature = "gc_zeal"))]
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 #[cfg(not(feature = "gc_zeal"))]
-use crate::value::{ObjectId, ShapeId};
+use crate::value::ShapeId;
 use super::spare_elements::{SPARE_I32_CAP, SPARE_MATCH_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP};
+use crate::builtins::array_ops::kind_from_values;
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
@@ -160,17 +161,94 @@ impl ElementsArena {
     }
 }
 
+fn kind_from_inline_slice(s: &[Value]) -> ElementsKind {
+    kind_from_values(s)
+}
 impl super::Heap {
+    #[inline(always)]
+    pub(crate) fn has_elements(header: &super::ObjHeader) -> bool {
+        header.elements.is_some()
+            || header.kind == super::ObjectKind::Array
+                && header.flags & super::FLAG_INLINE_ELEMENTS != 0
+    }
+    #[inline(always)]
+    pub(crate) fn inline_array_get(&self, id: ObjectId, len: u32, index: u32) -> Option<Value> {
+        (index < len)
+            .then(|| self.inline_value(id, index as u8))
+            .filter(|v| !v.is_empty())
+    }
+    #[inline(always)]
+    pub(crate) fn array_elem_len(&self, header: &super::ObjHeader) -> u32 {
+        if let Some(e) = header.elements {
+            self.elements.len(e)
+        } else if header.kind == super::ObjectKind::Array
+            && header.flags & super::FLAG_INLINE_ELEMENTS != 0
+        {
+            header.aux_u32
+        } else {
+            0
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn array_elem_get(
+        &self,
+        id: ObjectId,
+        h: &super::ObjHeader,
+        i: u32,
+    ) -> Option<Value> {
+        if let Some(e) = h.elements {
+            self.elements.get_elem(e, i).filter(|v| !v.is_empty())
+        } else if h.kind == super::ObjectKind::Array && h.flags & super::FLAG_INLINE_ELEMENTS != 0 {
+            self.inline_array_get(id, h.aux_u32, i)
+        } else {
+            None
+        }
+    }
+    /// Copies the live inline elements of `id` into `buf` and returns the active slice.
+    /// Lets read-only fast paths inspect inline arrays without materializing into `ElementsArena`.
+    #[inline(always)]
+    pub(crate) fn copy_inline_elements<'a>(
+        &self,
+        id: ObjectId,
+        len: u32,
+        buf: &'a mut [Value; 4],
+    ) -> &'a [Value] {
+        let count = (len as usize).min(4);
+        for (i, slot) in buf.iter_mut().take(count).enumerate() {
+            *slot = self.inline_value(id, i as u8);
+        }
+        &buf[..count]
+    }
     /// Returns an exclusively owned `ElementsId` for `id`, copying shared storage on first write.
     /// Never allocates an object, so callers need no extra roots even under `gc_zeal`.
     #[inline]
-    pub(crate) fn own_elements(&mut self, id: crate::value::ObjectId) -> Option<ElementsId> {
+    pub(crate) fn own_elements(&mut self, id: ObjectId) -> Option<ElementsId> {
         let header = self.header(id);
-        let elements = header.elements?;
-        if header.flags & super::FLAG_SHARED_ELEMENTS != 0 {
-            return Some(self.unshare_elements(id, header, elements));
+        if let Some(e) = header.elements {
+            return Some(if header.flags & super::FLAG_SHARED_ELEMENTS != 0 {
+                self.unshare_elements(id, header, e)
+            } else {
+                e
+            });
         }
-        Some(elements)
+        (header.kind == super::ObjectKind::Array && header.flags & super::FLAG_INLINE_ELEMENTS != 0)
+            .then(|| self.materialize_inline_elements(id, header))
+    }
+    #[cold]
+    #[inline(never)]
+    fn materialize_inline_elements(&mut self, id: ObjectId, mut h: super::ObjHeader) -> ElementsId {
+        let len = (h.aux_u32 as usize).min(usize::from(h.inline_cap)).min(4);
+        let mut values = [Value::EMPTY; 4];
+        for (i, v) in (0..len).zip(values.iter_mut()) {
+            *v = self.inline_value(id, i as u8);
+        }
+        let elements = self.alloc_elements(kind_from_inline_slice(&values[..len]));
+        self.clear_inline_slots(id);
+        h.elements = Some(elements);
+        h.flags &= !super::FLAG_INLINE_ELEMENTS;
+        h.aux_u32 = 0;
+        self.set_header(id, &h);
+        elements
     }
 
     /// Reports whether storing `value` over `current` leaves the slot observably unchanged,

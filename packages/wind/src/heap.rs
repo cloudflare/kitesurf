@@ -31,6 +31,8 @@ mod trim;
 mod unswept;
 pub(crate) mod upval_slab;
 #[cfg(test)]
+mod inline_array_tests;
+#[cfg(test)]
 mod tests;
 
 use alloc::vec;
@@ -66,6 +68,7 @@ pub use header::{
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
 };
 pub(crate) use header::{FLAG_CLEAN, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
+pub(crate) use header::FLAG_INLINE_ELEMENTS;
 
 use crate::bigint::BigInt;
 use crate::collections::FxHashMap;
@@ -628,6 +631,10 @@ impl Heap {
     /// Writes inline slot `slot` without rechecking the header capacity.
     #[inline]
     pub(crate) fn set_inline_value(&mut self, id: ObjectId, slot: u8, value: Value) {
+        debug_assert!(
+            self.kind_of(id) != ObjectKind::Array
+                || self.get_word(id.raw(), 3) & u64::from(FLAG_INLINE_ELEMENTS) == 0
+        );
         self.note_write(id);
         self.set_word(id.raw(), 4 + u32::from(slot), value.0);
     }
@@ -637,6 +644,10 @@ impl Heap {
     #[inline]
     pub(crate) fn set_inline_primitive(&mut self, id: ObjectId, slot: u8, value: Value) {
         debug_assert!(value.is_number() || value.is_bool() || value.is_nullish());
+        debug_assert!(
+            self.kind_of(id) != ObjectKind::Array
+                || self.get_word(id.raw(), 3) & u64::from(FLAG_INLINE_ELEMENTS) == 0
+        );
         self.set_word(id.raw(), 4 + u32::from(slot), value.0);
     }
 
@@ -671,6 +682,11 @@ impl Heap {
     /// Writes only `ObjHeader::shape`, which refers to nothing. The collector hears about it
     /// anyway, like about every change of a cell, so that nobody has to know which ones matter.
     pub(crate) fn set_shape(&mut self, id: ObjectId, shape: ShapeId) {
+        debug_assert!(
+            shape == ShapeId::DENSE_ARRAY
+                || self.kind_of(id) != ObjectKind::Array
+                || self.get_word(id.raw(), 3) & u64::from(FLAG_INLINE_ELEMENTS) == 0
+        );
         self.note_write(id);
         let word = self.get_word(id.raw(), 0);
         self.set_word(id.raw(), 0, (word >> 32) << 32 | u64::from(shape.0));
@@ -724,6 +740,10 @@ impl Heap {
 
     /// Writes inline slot `slot` of `id`, returning `false` when out of range.
     pub fn set_inline(&mut self, id: ObjectId, slot: u8, value: Value) -> bool {
+        debug_assert!(
+            self.kind_of(id) != ObjectKind::Array
+                || self.get_word(id.raw(), 3) & u64::from(FLAG_INLINE_ELEMENTS) == 0
+        );
         if slot >= self.inline_cap(id) {
             return false;
         }

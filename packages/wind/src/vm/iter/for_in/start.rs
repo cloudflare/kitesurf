@@ -58,9 +58,20 @@ pub(super) fn start_elements_regs(
     id: ObjectId,
     header: ObjHeader,
 ) -> Option<(Value, i32, Value)> {
-    let elems_id = header.elements?;
+    let inline =
+        header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0;
+    let elems_id = if inline { None } else { Some(header.elements?) };
     let epoch = vm.heap.shapes.global_proto_epoch_u32();
-    match inspect_elements(vm, elems_id) {
+    let inspected = if inline {
+        let len = header.aux_u32;
+        if (0..len).any(|index| vm.heap.inline_value(id, index as u8).is_empty()) {
+            return None;
+        }
+        StartElements::Dense(len)
+    } else {
+        inspect_elements(vm, elems_id?)
+    };
+    match inspected {
         StartElements::Empty => Some((Value::NULL, FIRST_ITEM as i32, Value::UNDEFINED)),
         StartElements::Fallback => None,
         StartElements::Dense(len) => {
@@ -107,6 +118,7 @@ pub(super) fn start_elements_regs(
             Some((source, FIRST_ITEM as i32, list))
         }
         StartElements::Present(indices) => {
+            let elems_id = elems_id?;
             if indices.last().copied().unwrap_or(0) > i32::MAX as u32 {
                 return None;
             }
@@ -206,6 +218,31 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
     let shape = ShapeId(word0 as u32);
     let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    if kind == ObjectKind::Array && word3 & u64::from(crate::heap::FLAG_INLINE_ELEMENTS) != 0 {
+        if !proto.is_none_or(|p| crate::vm::name_lists::is_known_empty_for_in_proto(vm, p)) {
+            return false;
+        }
+        let len = (word3 >> 32) as u32;
+        if len == 0 {
+            write_fast_empty(pin, d);
+            return true;
+        }
+        if (0..len).any(|index| vm.heap.inline_value(id, index as u8).is_empty()) {
+            return false;
+        }
+        let epoch = vm.heap.shapes.global_proto_epoch_u32();
+        if let Some((list, list_elems)) = vm.name_lists.find_obj_for_in(
+            crate::vm::name_lists::OBJ_FOR_IN_DENSE_LEN,
+            None,
+            len,
+            0,
+            epoch,
+        ) {
+            write_fast_list(pin, d, source, FIRST_ITEM, list, list_elems);
+            return true;
+        }
+        return false;
+    }
     let elements = ElementsId::from_raw(word1 as u32);
     if elements.is_none() && kind == ObjectKind::Ordinary && shape == ShapeId::DICT {
         if !proto.is_none_or(|p| crate::vm::name_lists::is_known_empty_for_in_proto(vm, p)) {

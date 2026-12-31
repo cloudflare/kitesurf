@@ -187,6 +187,9 @@ fn define_literal_data(
         .shapes
         .shape(next)
         .map_or(0, |s| s.last_slot().offset);
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+    }
     vm.heap.set_shape(id, next);
     property::write_own_slot(vm, id, offset, value)?;
     property::bump_proto_if_needed(vm, id);

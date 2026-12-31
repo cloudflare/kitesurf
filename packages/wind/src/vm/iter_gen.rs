@@ -158,6 +158,9 @@ fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     if header.shape == ShapeId::DICT || !builtin::is_plain_array_header(vm, id, header) {
         return None;
     }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        return None;
+    }
     let Some(elements) = header.elements else {
         return Some(&EMPTY_ELEMENTS);
     };
@@ -428,8 +431,7 @@ fn flatten_array_iterator(
                 property::typed_array_get(vm, target, i as u32).unwrap_or(Value::UNDEFINED)
             } else {
                 vm.heap
-                    .elements_of(target)
-                    .and_then(|e| vm.heap.elements.get_elem(e, i as u32))
+                    .array_elem_get(target, &vm.heap.header(target), i as u32)
                     .unwrap_or(Value::UNDEFINED)
             };
             let value = match kind {
@@ -770,6 +772,36 @@ pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
         header.elements = elements;
         Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
     }
+}
+
+#[cfg(feature = "gc_zeal")]
+pub(crate) fn alloc_inline_array_zeal(vm: &mut Vm, values: &[Value]) -> Value {
+    let base = vm.enter_roots();
+    for &value in values {
+        if value.is_gc_managed() {
+            vm.root_temp(value);
+        }
+    }
+    let class = if values.len() <= 2 {
+        crate::heap::SlabClass::Class1
+    } else {
+        crate::heap::SlabClass::Class2
+    };
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = vm.intrinsics.array_proto;
+    header.flags = crate::heap::FLAG_EXTENSIBLE;
+    let id = vm.rooted_alloc_object(class, header);
+    for slot in 0..usize::from(class.inline_slots()) {
+        let value = values.get(slot).copied().unwrap_or(Value::EMPTY);
+        vm.heap.set_inline_value(id, slot as u8, value);
+    }
+    let mut updated = vm.heap.header(id);
+    updated.flags |= crate::heap::FLAG_INLINE_ELEMENTS;
+    updated.aux_u32 = values.len() as u32;
+    vm.heap.set_header(id, &updated);
+    vm.exit_roots(base);
+    Value::from_object(id)
 }
 
 /// Joins the parts of a template that are all text or numbers and short, as most are.

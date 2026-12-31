@@ -803,7 +803,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
             let atom = vm.atoms.intern(&index.to_string());
             return crate::builtins::proxy::proxy_has(vm, host, id, atom);
         }
-        if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(true) }
+        if vm.heap.array_elem_get(id, &header, index).is_some() { return Ok(true) }
         let atom = *cached_atom.get_or_insert_with(|| vm.atoms.find(&index.to_string()));
         if let Some(atom) = atom && own_entry(vm, id, atom).is_some() { return Ok(true) }
         match header.proto { Some(proto) => id = proto, None => return Ok(false) }
@@ -819,7 +819,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         }
         let atom = *cached_atom.get_or_insert_with(|| vm.atoms.find(&index.to_string()));
         if let Some(atom) = atom && own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
-        if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(value) }
+        if let Some(value) = vm.heap.array_elem_get(id, &header, index) { return Ok(value) }
         match header.proto { Some(proto) => id = proto, None => return Ok(Value::UNDEFINED) }
     }
 }

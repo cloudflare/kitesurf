@@ -77,6 +77,19 @@ pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<SmallVec<
     if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
     }
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let values: Option<SmallVec<[Value; 8]>> = (0..header.aux_u32)
+            .map(|i| vm.heap.inline_value(id, i as u8))
+            .map(|v| (!v.is_empty()).then_some(v))
+            .collect();
+        let values = values?;
+        let length = crate::vm::property::current_array_length(vm, id, header, Atom::LENGTH);
+        return (length.as_f64() == Some(values.len() as f64)).then_some(values);
+    }
     let dense = vm.heap.elements.get(vm.heap.elements_of(id)?)?.as_dense()?;
     let values: SmallVec<[Value; 8]> = match dense {
         DenseView::I32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
@@ -84,7 +97,6 @@ pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<SmallVec<
         DenseView::Values(items) => SmallVec::from_slice(items),
         DenseView::Empty => return None,
     };
-    let header = vm.heap.header(id);
     let length = crate::vm::property::current_array_length(vm, id, header, Atom::LENGTH);
     (length.as_f64() == Some(values.len() as f64) && !values.iter().any(|value| value.is_empty()))
         .then_some(values)
@@ -236,6 +248,9 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
         || header.shape != ShapeId::DENSE_ARRAY
         || !array_fast_path_ok(vm, arr_id)
     {
+        return false;
+    }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
         return false;
     }
     let Some(elements_id) = header.elements else {

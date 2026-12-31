@@ -47,7 +47,11 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) -> R<()> {
 #[inline(always)]
 pub(in crate::vm) fn shrink_dense_array_fast(vm: &mut Vm, id: ObjectId, new_len: u32) -> bool {
     let header = vm.heap.header(id);
-    const BLOCKED: u16 = FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS | FLAG_IS_PROTO;
+    const BLOCKED: u16 = FLAG_FROZEN
+        | FLAG_SEALED
+        | FLAG_SHARED_ELEMENTS
+        | FLAG_IS_PROTO
+        | crate::heap::FLAG_INLINE_ELEMENTS;
     if header.kind != ObjectKind::Array
         || header.shape != ShapeId::DENSE_ARRAY
         || header.flags & BLOCKED != 0
@@ -133,7 +137,7 @@ pub(super) fn set_array_length(
     let mut final_len = new_len;
     let mut blocked = false;
     if new_len < current_len
-        && let Some(stop) = array_shrink_stop(vm, header, current_len, new_len)
+        && let Some(stop) = array_shrink_stop(vm, id, header, current_len, new_len)
     {
         final_len = stop.saturating_add(1);
         blocked = true;
@@ -234,38 +238,55 @@ fn resize_elements(kind: &mut ElementsKind, length: u32) -> R<()> {
     Ok(())
 }
 
-fn array_shrink_stop(vm: &Vm, header: ObjHeader, current: u32, new_len: u32) -> Option<u32> {
+fn array_shrink_stop(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    current: u32,
+    new_len: u32,
+) -> Option<u32> {
     let mut stop: Option<u32> = None;
     let mut note = |index: u32| {
         if index >= new_len && (index < current || header.shape == ShapeId::DICT) {
             stop = Some(stop.map_or(index, |s| s.max(index)));
         }
     };
-    if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0
-        && let Some(kind) = header
+    if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 {
+        if header.kind == ObjectKind::Array
+            && header.elements.is_none()
+            && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+        {
+            if let Some(last) = (0..header.aux_u32)
+                .rev()
+                .find(|&index| vm.heap.array_elem_get(id, &header, index).is_some())
+            {
+                note(last);
+            }
+        } else if let Some(kind) = header
             .elements
             .and_then(|elements| vm.heap.elements.get(elements))
-    {
-        let last = match kind {
-            ElementsKind::PackedI32(data) => data.len().checked_sub(1).map(|i| i as u32),
-            ElementsKind::PackedF64(data) => data.len().checked_sub(1).map(|i| i as u32),
-            ElementsKind::PackedValues(data) => data
-                .iter()
-                .rposition(|value| !value.is_empty())
-                .map(|i| i as u32),
-            ElementsKind::InlineI32 { len, .. } => {
-                usize::from(*len).checked_sub(1).map(|i| i as u32)
+        {
+            let last = match kind {
+                ElementsKind::PackedI32(data) => data.len().checked_sub(1).map(|i| i as u32),
+                ElementsKind::PackedF64(data) => data.len().checked_sub(1).map(|i| i as u32),
+                ElementsKind::PackedValues(data) => data
+                    .iter()
+                    .rposition(|value| !value.is_empty())
+                    .map(|i| i as u32),
+                ElementsKind::InlineI32 { len, .. } => {
+                    usize::from(*len).checked_sub(1).map(|i| i as u32)
+                }
+                ElementsKind::InlineValue(_) => Some(0),
+                ElementsKind::Sparse(map) => map
+                    .iter()
+                    .filter(|entry| !entry.1.is_empty())
+                    .map(|(index, _)| *index)
+                    .max(),
+                ElementsKind::Empty => None,
+            };
+            if let Some(index) = last {
+                note(index);
             }
-            ElementsKind::InlineValue(_) => Some(0),
-            ElementsKind::Sparse(map) => map
-                .iter()
-                .filter(|entry| !entry.1.is_empty())
-                .map(|(index, _)| *index)
-                .max(),
-            ElementsKind::Empty => None,
-        };
-        if let Some(index) = last {
-            note(index);
         }
     }
     if header.shape == ShapeId::DICT

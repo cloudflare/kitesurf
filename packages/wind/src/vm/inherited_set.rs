@@ -169,16 +169,15 @@ fn unnamed_property(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) ->
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         return Some(super::reflect_api::is_array_length_writable(vm, header));
     }
-    let elements = header.elements;
-    if elements.is_none() && header.kind != ObjectKind::Arguments {
+    if !crate::heap::Heap::has_elements(&header) && header.kind != ObjectKind::Arguments {
         return None;
     }
     let index = atom_index(vm, atom)?;
     if let Some((flags, _)) = super::arguments::mapped_props(vm, id, index) {
         return Some(flags.is_writable());
     }
-    let element = vm.heap.elements.get_elem(elements?, index)?;
-    (!element.is_empty()).then(|| element_flags(header).is_writable())
+    vm.heap.array_elem_get(id, &header, index)?;
+    Some(element_flags(header).is_writable())
 }
 
 fn invoke_proto_setter(

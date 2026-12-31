@@ -61,6 +61,9 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return Ok(None);
     }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        return Ok(None);
+    }
     let Some(elements) = header.elements else {
         return Ok((len == 0).then(|| (Vec::new(), 0)));
     };

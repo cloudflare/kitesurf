@@ -84,10 +84,7 @@ pub(in crate::vm::iter) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
         let len = property::current_array_length(vm, id, header, Atom::LENGTH);
         return len.as_f64().is_some_and(|len| len <= f64::from(i32::MAX));
     }
-    header
-        .elements
-        .map_or(0, |elements| vm.heap.elements.len(elements))
-        <= i32::MAX as u32
+    vm.heap.array_elem_len(&header) <= i32::MAX as u32
 }
 
 /// Whether leaving a loop over an array early calls nothing. Array iterators inherit no

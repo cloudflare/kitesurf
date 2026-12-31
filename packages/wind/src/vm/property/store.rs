@@ -150,6 +150,9 @@ fn enter_shape_known(
         .shapes
         .shape(next)
         .map_or(0, |shape| shape.last_slot().offset);
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+    }
     vm.heap.set_shape(id, next);
     if offset < u16::from(header.inline_cap) {
         if value.is_gc_managed() {
@@ -170,6 +173,10 @@ fn enter_shape_known(
 fn enter_shape(vm: &mut Vm, id: ObjectId, next: ShapeId, value: Value) -> Result<(), JsError> {
     let shape = vm.heap.shapes.shape(next);
     let offset = shape.map_or(0, |shape| shape.last_slot().offset);
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+    }
     vm.heap.set_shape(id, next);
     write_own_slot(vm, id, offset, value)?;
     bump_proto_if_needed(vm, id);
@@ -184,7 +191,11 @@ pub(crate) fn close_gap(
     offset: u16,
     next: ShapeId,
 ) -> Result<(), JsError> {
-    let header = vm.heap.header(id);
+    let mut header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+        header = vm.heap.header(id);
+    }
     let shape = vm.heap.shapes.shape(header.shape);
     let last = shape.map_or(offset, |shape| shape.last_slot().offset);
     for slot in offset..last {

@@ -29,6 +29,23 @@ pub(crate) fn copy_elements(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
     if length > MAX_ITEMS {
         return None;
     }
+    if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        if length > header.aux_u32 as usize {
+            return None;
+        }
+        let mut items = Vec::with_capacity(length);
+        for index in 0..length {
+            let value = vm.heap.inline_value(id, index as u8);
+            if value.is_empty() {
+                return None;
+            }
+            items.push(value);
+        }
+        return Some(items);
+    }
     match vm.heap.elements.get(header.elements?)? {
         ElementsKind::PackedValues(data) => {
             let items = data.get(..length)?;

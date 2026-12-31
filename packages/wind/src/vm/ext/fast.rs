@@ -168,7 +168,15 @@ fn new_array_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI
     #[cfg(not(feature = "gc_zeal"))]
     let result = new_array_fast(vm, pin, first, count);
     #[cfg(feature = "gc_zeal")]
-    let result = new_array_slow(vm, first, count);
+    let result = if (2..=4).contains(&count) {
+        let mut values = [Value::EMPTY; 4];
+        for (i, value) in values.iter_mut().take(usize::from(count)).enumerate() {
+            *value = pin.reg(usize::from(first) + i);
+        }
+        iter::alloc_inline_array_zeal(vm, &values[..usize::from(count)])
+    } else {
+        new_array_slow(vm, first, count)
+    };
     pin.set_reg(usize::from(decode_bx(word) as u8), result);
     STEP_TWO
 }
@@ -178,39 +186,29 @@ fn new_array_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI
 fn new_array_fast(vm: &mut Vm, pin: Pin, first: u8, count: u8) -> Value {
     let start = usize::from(first);
     let proto = vm.intrinsics.array_proto;
-    let elem_raw = if count == 0 {
-        0
-    } else if count <= 3 {
-        let v0 = pin.reg(start);
-        let (d0, d1, d2) = match count {
-            1 if v0.is_i32() => (v0.as_i32_unchecked(), 0, 0),
-            1 if !v0.is_empty() => return vm.heap.alloc_inline_value_array(v0, proto),
-            2 => {
-                let v1 = pin.reg(start + 1);
-                if !v0.is_i32() || !v1.is_i32() {
-                    return new_array_slow(vm, first, count);
-                }
-                (v0.as_i32_unchecked(), v1.as_i32_unchecked(), 0)
+    let v = |i: usize| pin.reg(start + i);
+    match count {
+        0 => vm.heap.alloc_dense_array_cell_raw(0, proto),
+        1 => {
+            let v0 = v(0);
+            if v0.is_i32() {
+                let elem_raw = vm
+                    .heap
+                    .alloc_inline_i32_slot(1, v0.as_i32_unchecked(), 0, 0);
+                vm.heap.alloc_dense_array_cell_raw(elem_raw, proto)
+            } else if !v0.is_empty() {
+                vm.heap.alloc_inline_value_array(v0, proto)
+            } else {
+                new_array_slow(vm, first, 1)
             }
-            3 => {
-                let v1 = pin.reg(start + 1);
-                let v2 = pin.reg(start + 2);
-                if !v0.is_i32() || !v1.is_i32() || !v2.is_i32() {
-                    return new_array_slow(vm, first, count);
-                }
-                (
-                    v0.as_i32_unchecked(),
-                    v1.as_i32_unchecked(),
-                    v2.as_i32_unchecked(),
-                )
-            }
-            _ => return new_array_slow(vm, first, count),
-        };
-        vm.heap.alloc_inline_i32_slot(count, d0, d1, d2)
-    } else {
-        return new_array_slow(vm, first, count);
-    };
-    vm.heap.alloc_dense_array_cell_raw(elem_raw, proto)
+        }
+        2 => vm.heap.alloc_inline_c1(2, v(0), v(1), proto),
+        3 => vm
+            .heap
+            .alloc_inline_c2(3, v(0), v(1), v(2), Value::EMPTY, proto),
+        4 => vm.heap.alloc_inline_c2(4, v(0), v(1), v(2), v(3), proto),
+        _ => new_array_slow(vm, first, count),
+    }
 }
 
 #[inline(never)]

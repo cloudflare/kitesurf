@@ -69,7 +69,7 @@ fn date_proto_is_plain(vm: &mut Vm) -> bool {
 }
 
 pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
-    if vm.heap.elements_of(proto).is_some() {
+    if crate::heap::Heap::has_elements(&vm.heap.header(proto)) {
         return false;
     }
     let epoch = vm.heap.shapes.global_proto_epoch_u32();
@@ -83,7 +83,7 @@ pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
         && vm
             .intrinsics
             .object_proto
-            .is_none_or(|op| vm.heap.elements_of(op).is_none())
+            .is_none_or(|op| !crate::heap::Heap::has_elements(&vm.heap.header(op)))
     {
         return true;
     }
@@ -91,7 +91,7 @@ pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
         && vm
             .intrinsics
             .object_proto
-            .is_none_or(|op| vm.heap.elements_of(op).is_none())
+            .is_none_or(|op| !crate::heap::Heap::has_elements(&vm.heap.header(op)))
 }
 
 pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> bool {
@@ -117,7 +117,7 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     };
     if !ok_kind
         || header.shape == ShapeId::PROXY
-        || header.elements.is_some()
+        || crate::heap::Heap::has_elements(&header)
         || vm.global_object == Some(proto_id)
     {
         return false;

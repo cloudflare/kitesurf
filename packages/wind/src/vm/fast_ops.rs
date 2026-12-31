@@ -38,7 +38,9 @@ pub(super) fn overwrite_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
-    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS);
+    let checked = u64::from(
+        FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS | crate::heap::FLAG_INLINE_ELEMENTS,
+    );
     let (shape, _, _) = vm.heap.shape_aux_cap_of(id);
     if shape != ShapeId::DENSE_ARRAY || header_word & checked != u64::from(FLAG_EXTENSIBLE) {
         return None;
@@ -59,6 +61,26 @@ pub(super) fn append_array_element(
 ) -> Option<bool> {
     let expected = vm.heap.shapes.plain_array_word0();
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let inline_want = u64::from(FLAG_EXTENSIBLE | crate::heap::FLAG_INLINE_ELEMENTS)
+        | (u64::from(ObjectKind::Array as u8) << 16);
+    let inline_checked = u64::from(
+        FLAG_EXTENSIBLE
+            | FLAG_FROZEN
+            | FLAG_IS_PROTO
+            | FLAG_SHARED_ELEMENTS
+            | crate::heap::FLAG_INLINE_ELEMENTS,
+    ) | (0xFF << 16);
+    if word3 & inline_checked == inline_want && ShapeId(word0 as u32) == ShapeId::DENSE_ARRAY {
+        let len = (word3 >> 32) as u32;
+        if index > len {
+            return None;
+        }
+        if word0 != expected && !append_proto_clear(vm, word0, index) {
+            return None;
+        }
+        let elements = vm.heap.own_elements(id)?;
+        return vm.heap.fill_or_append_element(elements, index, value);
+    }
     if !is_plain_array_word3(word3) {
         return shared_array_write(vm, id, word0, word1, word3, index, value);
     }
@@ -152,30 +174,46 @@ pub(super) fn push_array_many(vm: &mut Vm, id: ObjectId, window: usize, count: u
     let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
         return Value::EMPTY;
     };
-    if word0 != expected || !is_plain_array_word3(word3) {
+    let checked = u64::from(
+        FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS | crate::heap::FLAG_INLINE_ELEMENTS,
+    ) | (0xFF << 16);
+    let inline_want = u64::from(FLAG_EXTENSIBLE | crate::heap::FLAG_INLINE_ELEMENTS)
+        | (u64::from(ObjectKind::Array as u8) << 16);
+    let inline = word0 == expected && word3 & checked == inline_want;
+    if word0 != expected || (!is_plain_array_word3(word3) && !inline) {
         return Value::EMPTY;
     }
     let max = super::MAX_DENSE_ARRAY_LEN as usize;
-    let (elements, start) = match ElementsId::from_raw(word1 as u32) {
-        Some(elements) => {
-            let Some(kind) = vm.heap.elements.get(elements) else {
-                return Value::EMPTY;
-            };
-            if matches!(kind, ElementsKind::Sparse(_)) || (kind.len() as usize) + count > max {
-                return Value::EMPTY;
-            }
-            (elements, 0)
+    let (elements, start) = if inline {
+        if ((word3 >> 32) as usize) + count > max {
+            return Value::EMPTY;
         }
-        None => {
-            if count > max {
-                return Value::EMPTY;
+        let Some(elements) = vm.heap.own_elements(id) else {
+            return Value::EMPTY;
+        };
+        (elements, 0)
+    } else {
+        match ElementsId::from_raw(word1 as u32) {
+            Some(elements) => {
+                let Some(kind) = vm.heap.elements.get(elements) else {
+                    return Value::EMPTY;
+                };
+                if matches!(kind, ElementsKind::Sparse(_)) || (kind.len() as usize) + count > max {
+                    return Value::EMPTY;
+                }
+                (elements, 0)
             }
-            let first = vm.regs[window + 2];
-            vm.heap.attach_first_element(id, first);
-            let Some(elements) = vm.heap.elements_of(id) else {
-                return Value::EMPTY;
-            };
-            (elements, 1)
+            None => {
+                if count > max {
+                    return Value::EMPTY;
+                }
+                let first = vm.regs[window + 2];
+                vm.heap.attach_first_element(id, first);
+                let Some(elements) = vm.heap.elements_of(id) else {
+                    return Value::EMPTY;
+                };
+                (elements, 1)
+            }
         }
     };
     let mut len = Value::EMPTY;
@@ -285,7 +323,8 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Value {
 /// A list shared with other arrays has to be copied first, so such an array is not plain.
 #[inline(always)]
 fn is_plain_array_word3(word3: u64) -> bool {
-    let flags = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS;
+    let flags =
+        FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS | crate::heap::FLAG_INLINE_ELEMENTS;
     let checked = u64::from(flags) | (0xFF << 16);
     let want = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Array as u8) << 16);
     word3 & checked == want
@@ -295,7 +334,8 @@ fn is_plain_array_word3(word3: u64) -> bool {
 /// an array inextensible, and a protected `length` gives it another shape.
 #[inline(always)]
 fn is_plain_array(header: ObjHeader) -> bool {
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS;
+    let checked =
+        FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS | crate::heap::FLAG_INLINE_ELEMENTS;
     header.kind == ObjectKind::Array
         && header.shape == ShapeId::DENSE_ARRAY
         && header.flags & checked == FLAG_EXTENSIBLE

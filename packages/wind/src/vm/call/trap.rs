@@ -376,7 +376,7 @@ pub(super) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool
 pub(super) fn reflect_set_dense_array(
     vm: &mut Vm,
     id: ObjectId,
-    header: ObjHeader,
+    mut header: ObjHeader,
     atom: Atom,
     value: Value,
     receiver: Value,
@@ -392,6 +392,10 @@ pub(super) fn reflect_set_dense_array(
     }
     if !same_target && !defines_on(vm, receiver, id) {
         return None;
+    }
+    if header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        let _ = vm.heap.own_elements(id);
+        header = vm.heap.header(id);
     }
     if atom == Atom::LENGTH {
         return set_dense_length(vm, header, value);

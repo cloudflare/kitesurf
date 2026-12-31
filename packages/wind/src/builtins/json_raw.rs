@@ -107,12 +107,23 @@ impl Raw<'_> {
         depth: usize,
     ) -> Result<(), FastError> {
         if header.kind == ObjectKind::Array || header.shape == ShapeId::DENSE_ARRAY {
-            return self.write_array(header, depth);
+            return self.write_array(id, header, depth);
         }
         self.write_plain_object(id, header, depth)
     }
 
-    fn write_array(&mut self, header: &ObjHeader, depth: usize) -> Result<(), FastError> {
+    fn write_array(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        depth: usize,
+    ) -> Result<(), FastError> {
+        if header.kind == ObjectKind::Array
+            && header.elements.is_none()
+            && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+        {
+            return self.write_inline_array(id, header.aux_u32, depth);
+        }
         let kind = header.elements.and_then(|id| self.heap.elements.get(id));
         let Some(kind) = kind else {
             self.out.push_ascii(b"[]");
@@ -140,6 +151,18 @@ impl Raw<'_> {
             }
             DenseView::Values(items) => self.write_value_array(items, depth),
         }
+    }
+
+    #[inline(never)]
+    fn write_inline_array(
+        &mut self,
+        id: ObjectId,
+        len: u32,
+        depth: usize,
+    ) -> Result<(), FastError> {
+        let mut buf = [Value::EMPTY; 4];
+        let items = self.heap.copy_inline_elements(id, len, &mut buf);
+        self.write_value_array(items, depth)
     }
 
     fn write_i32_array(&mut self, items: &[i32], depth: usize) {
@@ -254,7 +277,7 @@ impl Raw<'_> {
             write_characters(&mut self.out, &self.indent, self.heap, id, depth, first);
         }
         let named = named_members(self.heap, id, header, false)?;
-        let indexed = indexed_members(self.heap, self.atoms, header, &named);
+        let indexed = indexed_members(self.heap, self.atoms, id, header, &named);
         for (index, value) in indexed {
             if is_omitted(value, self.heap) {
                 continue;

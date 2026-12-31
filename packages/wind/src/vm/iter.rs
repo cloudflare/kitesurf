@@ -141,11 +141,13 @@ pub(crate) struct IterSite {
 }
 
 #[path = "iter_gen.rs"]
-mod iter_gen;
+pub(crate) mod iter_gen;
 #[cfg(test)]
 #[path = "iter_gen_tests.rs"]
 mod iter_gen_tests;
 pub use iter_gen::plain_array_items;
+#[cfg(feature = "gc_zeal")]
+pub(crate) use iter_gen::alloc_inline_array_zeal;
 pub(crate) use iter_gen::{
     add_join_window, array_from_const, array_from_registers, array_from_spread, array_from_values,
     array_from_window, charge_dense_spread, collect_plain, collect_window_values, is_plain_map,

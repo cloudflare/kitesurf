@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::atom::Atom;
-use crate::heap::{FLAG_IS_PROTO, ObjHeader};
+use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::property::{alloc_accessor_pair, write_own_slot};
@@ -72,6 +72,11 @@ pub(super) fn define_shortcut_accessor(
         vm.root_temp(pair_val);
         pair_val
     };
+    if target_hdr.kind == ObjectKind::Array
+        && target_hdr.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        let _ = vm.heap.own_elements(target_id);
+    }
     vm.heap.set_shape(target_id, next);
     let ok = if offset < u16::from(target_hdr.inline_cap) {
         vm.heap.set_inline_value(target_id, offset as u8, slot_val);

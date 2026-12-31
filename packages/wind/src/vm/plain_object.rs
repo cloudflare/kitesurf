@@ -132,18 +132,12 @@ pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
     Some(None)
 }
 
-fn read_dense_array(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
+fn read_dense_array(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<Value> {
     if atom == Atom::LENGTH {
-        let len = header
-            .elements
-            .map_or(0, |elements| vm.heap.elements.len(elements));
-        return Some(Value::from_u32(len));
+        return Some(Value::from_u32(vm.heap.array_elem_len(&header)));
     }
     if let Some(index) = vm.atoms.index_of(atom) {
-        let value = header
-            .elements
-            .and_then(|elements| vm.heap.elements.get_elem(elements, index))?;
-        return (!value.is_empty()).then_some(value);
+        return vm.heap.array_elem_get(id, &header, index);
     }
     let Some(proto) = header.proto else {
         return Some(Value::UNDEFINED);
@@ -160,7 +154,7 @@ pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        return read_dense_array(vm, header, atom);
+        return read_dense_array(vm, id, header, atom);
     }
     if !holds_by_name(vm, header, atom) {
         return None;
@@ -396,14 +390,14 @@ fn object_proto_lacks_define_traps(vm: &mut Vm) -> bool {
     clear
 }
 
-fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+fn has_dense_array(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> bool {
     if atom == Atom::LENGTH {
         return true;
     }
     vm.atoms
         .index_of(atom)
-        .and_then(|index| vm.heap.elements.get_elem(header.elements?, index))
-        .is_some_and(|value| !value.is_empty())
+        .and_then(|index| vm.heap.array_elem_get(id, &header, index))
+        .is_some()
 }
 
 /// Reports whether `id` or its prototypes own `atom` without calling traps, distinguishing
@@ -414,7 +408,7 @@ pub(crate) fn has_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> 
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        if has_dense_array(vm, header, atom) {
+        if has_dense_array(vm, id, header, atom) {
             return Some(true);
         }
     } else {
@@ -529,7 +523,7 @@ fn has_own_other(vm: &mut Vm, id: ObjectId, key: Value) -> Option<bool> {
         return None;
     }
     if let Some(int) = key.as_i32() {
-        return has_own_i32(vm, header, int);
+        return has_own_i32(vm, id, header, int);
     }
     let atom = if let Some(str_id) = key.as_string() {
         super::ops::find_string_atom(vm, str_id)
@@ -537,18 +531,15 @@ fn has_own_other(vm: &mut Vm, id: ObjectId, key: Value) -> Option<bool> {
         Some(Atom::from_symbol(key.as_symbol()?))
     };
     let Some(atom) = atom else {
-        return (header.elements.is_none() && header.kind != ObjectKind::RegExp).then_some(false);
+        return (!crate::heap::Heap::has_elements(&header) && header.kind != ObjectKind::RegExp)
+            .then_some(false);
     };
-    has_own_atom(vm, header, atom)
+    has_own_atom(vm, id, header, atom)
 }
 
-fn has_own_i32(vm: &Vm, header: ObjHeader, int: i32) -> Option<bool> {
+fn has_own_i32(vm: &Vm, id: ObjectId, header: ObjHeader, int: i32) -> Option<bool> {
     let index = u32::try_from(int).ok()?;
-    if header
-        .elements
-        .and_then(|e| vm.heap.elements.get_elem(e, index))
-        .is_some_and(|v| !v.is_empty())
-    {
+    if vm.heap.array_elem_get(id, &header, index).is_some() {
         return Some(true);
     }
     let no_index_prop = header.shape == ShapeId::EMPTY
@@ -556,16 +547,13 @@ fn has_own_i32(vm: &Vm, header: ObjHeader, int: i32) -> Option<bool> {
     no_index_prop.then_some(false)
 }
 
-fn has_own_atom(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
+fn has_own_atom(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<bool> {
     if header.kind == ObjectKind::Array {
         if atom == Atom::LENGTH {
             return Some(true);
         }
         if let Some(index) = vm.atoms.index_of(atom)
-            && header
-                .elements
-                .and_then(|e| vm.heap.elements.get_elem(e, index))
-                .is_some_and(|v| !v.is_empty())
+            && vm.heap.array_elem_get(id, &header, index).is_some()
         {
             return Some(true);
         }
@@ -590,12 +578,9 @@ fn has_own_atom(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
     {
         return None;
     }
-    if header.elements.is_some()
-        && let Some(index) = vm.atoms.index_of(atom)
-        && header
-            .elements
-            .and_then(|e| vm.heap.elements.get_elem(e, index))
-            .is_some_and(|v| !v.is_empty())
+    if crate::heap::Heap::has_elements(&header)
+        && let Some(i) = vm.atoms.index_of(atom)
+        && vm.heap.array_elem_get(id, &header, i).is_some()
     {
         return Some(true);
     }

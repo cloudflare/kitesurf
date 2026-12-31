@@ -485,10 +485,12 @@ pub(super) fn finish_element(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_plain_array(
     vm: &mut Vm,
     host: Host<'_>,
-    elements_id: ElementsId,
+    items_id: ObjectId,
+    elements_id: Option<ElementsId>,
     len: u32,
     all_settled: bool,
     first_rejection: Option<Value>,
@@ -505,7 +507,14 @@ fn settle_plain_array(
         Some(elements)
     };
     for index in 0..len {
-        let Some(item) = vm.heap.elements.get_elem(elements_id, index) else {
+        let item = match elements_id {
+            Some(elements) => vm.heap.elements.get_elem(elements, index),
+            None => {
+                let header = vm.heap.header(items_id);
+                vm.heap.array_elem_get(items_id, &header, index)
+            }
+        };
+        let Some(item) = item else {
             return false;
         };
         let Some(elements) = elements else {
@@ -554,12 +563,20 @@ fn settle_plain_array(
 fn react_each(
     vm: &mut Vm,
     host: Host<'_>,
-    elements_id: ElementsId,
+    items_id: ObjectId,
+    elements_id: Option<ElementsId>,
     len: u32,
     mut reaction_at: impl FnMut(u32) -> Reaction,
 ) {
     for index in 0..len {
-        let Some(item) = vm.heap.elements.get_elem(elements_id, index) else {
+        let item = match elements_id {
+            Some(elements) => vm.heap.elements.get_elem(elements, index),
+            None => {
+                let header = vm.heap.header(items_id);
+                vm.heap.array_elem_get(items_id, &header, index)
+            }
+        };
+        let Some(item) = item else {
             break;
         };
         let reaction = reaction_at(index);
@@ -594,15 +611,21 @@ fn try_combine_plain_array(
     {
         return false;
     }
+    let inline =
+        header.kind == ObjectKind::Array && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0;
     let Some(promise_proto) = vm.intrinsics.promise.proto else {
         return false;
     };
-    let (elements_id, len) = match header.elements {
-        None => (None, 0usize),
-        Some(id) => match vm.heap.elements.get(id) {
-            Some(kind) => (Some(id), kind.len() as usize),
-            None => return false,
-        },
+    let (elements_id, len) = if inline {
+        (None, header.aux_u32 as usize)
+    } else {
+        match header.elements {
+            None => (None, 0usize),
+            Some(id) => match vm.heap.elements.get(id) {
+                Some(kind) => (Some(id), kind.len() as usize),
+                None => return false,
+            },
+        }
     };
     if len == 0 {
         if vm.fuel != u64::MAX {
@@ -623,9 +646,9 @@ fn try_combine_plain_array(
         );
         return true;
     }
-    let Some(elements_id) = elements_id else {
+    if elements_id.is_none() && !inline {
         return false;
-    };
+    }
     let Ok(len_u32) = u32::try_from(len) else {
         return false;
     };
@@ -637,12 +660,15 @@ fn try_combine_plain_array(
     let mut first_rejection = None;
     let mut primitive_race = true;
     for idx in 0..len_u32 {
-        let Some(item) = vm
-            .heap
-            .elements
-            .get_elem(elements_id, idx)
-            .filter(|v| !v.is_empty())
-        else {
+        let item = match elements_id {
+            Some(elements) => vm
+                .heap
+                .elements
+                .get_elem(elements, idx)
+                .filter(|v| !v.is_empty()),
+            None => vm.heap.array_elem_get(items_id, &header, idx),
+        };
+        let Some(item) = item else {
             return false;
         };
         if mode == Mode::Race {
@@ -699,13 +725,14 @@ fn try_combine_plain_array(
             }
         };
         let count = if primitive_race { 1 } else { len_u32 };
-        react_each(vm, host, elements_id, count, |_| reaction);
+        react_each(vm, host, items_id, elements_id, count, |_| reaction);
         return true;
     }
     if all_settled {
         return settle_plain_array(
             vm,
             host,
+            items_id,
             elements_id,
             len_u32,
             mode == Mode::AllSettled,
@@ -728,9 +755,8 @@ fn try_combine_plain_array(
     let Some(combinator) = record.as_object() else {
         return false;
     };
-    react_each(vm, host, elements_id, len_u32, |index| Reaction::Element {
-        combinator,
-        index,
+    react_each(vm, host, items_id, elements_id, len_u32, |index| {
+        Reaction::Element { combinator, index }
     });
     true
 }

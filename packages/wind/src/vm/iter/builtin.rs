@@ -519,25 +519,7 @@ pub(in crate::vm::iter) fn pair_array(vm: &mut Vm, a: Value, b: Value) -> Value 
     }
     #[cfg(feature = "gc_zeal")]
     {
-        let base = vm.enter_roots();
-        if a.is_gc_managed() {
-            vm.root_temp(a);
-        }
-        if b.is_gc_managed() {
-            vm.root_temp(b);
-        }
-        let kind = if a.is_i32() && b.is_i32() {
-            ElementsKind::InlineI32 {
-                len: 2,
-                data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
-            }
-        } else {
-            let items = vec![a, b];
-            ElementsKind::PackedValues(items)
-        };
-        let array = new_array(vm, kind);
-        vm.exit_roots(base);
-        array
+        crate::vm::iter_gen::alloc_inline_array_zeal(vm, &[a, b])
     }
 }
 

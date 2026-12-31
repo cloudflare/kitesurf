@@ -93,7 +93,7 @@ pub(crate) fn own_entry(vm: &Vm, id: ObjectId, atom: Atom) -> Option<OwnEntry> {
     };
     Some(OwnEntry { flags: slot.flags.without_accessor_pair(), value, setter })
 }
-pub(crate) fn element_value(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> { let value = vm.heap.elements.get_elem(vm.heap.elements_of(id)?, index)?; (!value.is_empty()).then_some(value) }
+pub(crate) fn element_value(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> { let header = vm.heap.header(id); vm.heap.array_elem_get(id, &header, index) }
 pub(super) fn index_atom(vm: &mut Vm, index: u32) -> Atom { vm.atoms.intern_u32(index) }
 pub(crate) fn key_atom(vm: &mut Vm, key: KeyKind) -> Atom {
     match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom }
@@ -500,7 +500,7 @@ pub(super) fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKin
         && header.kind == ObjectKind::Ordinary
         && !is_proxy_header(header)
         && vm.global_object != Some(id)
-        && (header.elements.is_none() || crate::vm::property_cold::atom_index(vm, atom).is_none())
+        && (!crate::heap::Heap::has_elements(&header) || crate::vm::property_cold::atom_index(vm, atom).is_none())
     {
         return Ok(own_entry(vm, id, atom));
     }

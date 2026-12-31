@@ -33,6 +33,24 @@ pub(super) enum ShapeWalk {
     Indexed,
 }
 
+/// Extracts up to three inline `i32` elements from an array cell without allocating.
+/// Keeps `write_planned_object` off the child-object slow path for short numeric arrays.
+#[inline(always)]
+fn inline_i32_triple(heap: &Heap, id: ObjectId, len: u32) -> Option<(u8, [i32; 3])> {
+    if len > 3 {
+        return None;
+    }
+    let mut data = [0i32; 3];
+    for (index, dst) in data.iter_mut().take(len as usize).enumerate() {
+        let value = heap.inline_value(id, index as u8);
+        if !value.is_i32() {
+            return None;
+        }
+        *dst = value.as_i32_unchecked();
+    }
+    Some((len as u8, data))
+}
+
 impl Serializer<'_> {
     pub(super) fn write_cached_plain_object(
         &mut self,
@@ -271,18 +289,22 @@ impl Serializer<'_> {
                 }
                 let key =
                     &layout.bytes[entry_start as usize + usize::from(*first)..entry_end as usize];
-                let inline_array = if obj_header.kind == ObjectKind::Array
+                let plain_array = obj_header.kind == ObjectKind::Array
                     && obj_header.shape == ShapeId::DENSE_ARRAY
                     && obj_header.proto == array_proto
-                    && array_proto_plain
+                    && array_proto_plain;
+                let inline_array = if !plain_array {
+                    None
+                } else if obj_header.elements.is_none()
+                    && obj_header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
                 {
+                    inline_i32_triple(ctx.heap, obj_id, obj_header.aux_u32).map(Some)
+                } else {
                     match obj_header.elements.and_then(|id| ctx.heap.elements.get(id)) {
                         None | Some(ElementsKind::Empty) => Some(None),
                         Some(ElementsKind::InlineI32 { len, data }) => Some(Some((*len, *data))),
                         _ => None,
                     }
-                } else {
-                    None
                 };
                 if let Some(inline) = inline_array {
                     crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
@@ -384,7 +406,7 @@ impl Serializer<'_> {
             write_characters(&mut self.out, &self.indent, ctx.heap, id, depth, first);
         }
         let named = named_members(ctx.heap, id, header, true)?;
-        let indexed = indexed_members(ctx.heap, ctx.atoms, header, &named);
+        let indexed = indexed_members(ctx.heap, ctx.atoms, id, header, &named);
         for (index, value) in indexed {
             if self.is_omitted_property(value, ctx)? {
                 continue;
@@ -603,20 +625,30 @@ pub(super) fn array_index(key: &str) -> Option<u32> {
 pub(super) fn indexed_members(
     heap: &Heap,
     atoms: &AtomTable,
+    id: ObjectId,
     header: &ObjHeader,
     named: &[(Atom, Value)],
 ) -> Vec<(u32, Value)> {
-    let elements = header
-        .elements
-        .and_then(|elements| heap.elements.get(elements));
-    let mut members: Vec<(u32, Value)> = match elements {
-        Some(ElementsKind::Sparse(map)) => {
-            map.iter().map(|(&index, &value)| (index, value)).collect()
+    let mut members: Vec<(u32, Value)> = if header.kind == ObjectKind::Array
+        && header.elements.is_none()
+        && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0
+    {
+        (0..header.aux_u32)
+            .map(|index| (index, heap.inline_value(id, index as u8)))
+            .collect()
+    } else {
+        let elements = header
+            .elements
+            .and_then(|elements| heap.elements.get(elements));
+        match elements {
+            Some(ElementsKind::Sparse(map)) => {
+                map.iter().map(|(&index, &value)| (index, value)).collect()
+            }
+            Some(kind) => (0..kind.len())
+                .filter_map(|index| Some((index, kind.get(index)?)))
+                .collect(),
+            None => Vec::new(),
         }
-        Some(kind) => (0..kind.len())
-            .filter_map(|index| Some((index, kind.get(index)?)))
-            .collect(),
-        None => Vec::new(),
     };
     members.retain(|(_, value)| !value.is_empty());
     members.extend(named.iter().filter_map(|&(atom, value)| {
@@ -690,11 +722,65 @@ pub(super) fn try_inline_values_cur(
     Ok(Some(at + 1))
 }
 
+#[inline(never)]
+fn try_inline_i32_cur(
+    cur: &mut [u8],
+    pos: usize,
+    id: ObjectId,
+    len: u32,
+    ctx: &Ctx<'_>,
+    depth: usize,
+    rem_budget: usize,
+) -> Result<Option<usize>, FastError> {
+    if len <= 4 && cur.len().saturating_sub(pos) >= (len as usize) * 12 + 2 + rem_budget {
+        crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+        cur[pos] = b'[';
+        let mut at = pos + 1;
+        let mut all_i32 = true;
+        for index in 0..len {
+            let value = ctx.heap.inline_value(id, index as u8);
+            if !value.is_i32() {
+                all_i32 = false;
+                break;
+            }
+            if index > 0 {
+                cur[at] = b',';
+                at += 1;
+            }
+            at = write_i32_to_buf(cur, at, value.as_i32_unchecked());
+        }
+        if all_i32 {
+            cur[at] = b']';
+            return Ok(Some(at + 1));
+        }
+    }
+    try_inline_cell_cur(cur, pos, id, len, ctx, depth, rem_budget)
+}
+
+#[inline(never)]
+fn try_inline_cell_cur(
+    cur: &mut [u8],
+    pos: usize,
+    id: ObjectId,
+    len: u32,
+    ctx: &Ctx<'_>,
+    depth: usize,
+    rem_budget: usize,
+) -> Result<Option<usize>, FastError> {
+    let mut buf = [Value::EMPTY; 4];
+    let items = ctx.heap.copy_inline_elements(id, len, &mut buf);
+    if items.iter().any(|value| value.is_empty()) {
+        return Ok(None);
+    }
+    try_inline_values_cur(cur, pos, items, ctx, depth, rem_budget)
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_inline_array_cur(
     cur: &mut [u8],
     pos: usize,
+    id: ObjectId,
     header: &ObjHeader,
     ctx: &Ctx<'_>,
     depth: usize,
@@ -708,6 +794,9 @@ pub(super) fn try_inline_array_cur(
         || !app
     {
         return Ok(None);
+    }
+    if header.elements.is_none() && header.flags & crate::heap::FLAG_INLINE_ELEMENTS != 0 {
+        return try_inline_i32_cur(cur, pos, id, header.aux_u32, ctx, depth, rem_budget);
     }
     let kind = header.elements.and_then(|eid| ctx.heap.elements.get(eid));
     match kind {
