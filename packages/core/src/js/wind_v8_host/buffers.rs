@@ -767,7 +767,7 @@ pub(crate) fn v8_buffer_to_wind(
 /// Converts a V8 ArrayBuffer, SharedArrayBuffer, TypedArray, or DataView to Wind.
 pub(crate) fn v8_binary_to_wind(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Option<&mut dyn HostHooks<Vm>>,
     shared: &SharedRef,
     value: &JsValue,
 ) -> Option<Value> {
@@ -810,35 +810,42 @@ pub(crate) fn v8_binary_to_wind(
             (kind_code, length, byte_offset, buffer_js)
         };
         let is_shared = intrinsics.is_shared_buffer(&buffer_js).unwrap_or(false);
-        let buffer_id = v8_buffer_to_wind(vm, host, shared, &buffer_js, is_shared)?;
-        let handle = HostHandle::new(raw);
-        let mut scope = VmRootScope::enter(vm);
-        scope.root_object(buffer_id);
-        let id = if kind_code == u8::MAX {
-            let proto = scope.vm().intrinsics.data_view_proto;
-            wind_buffer::alloc_external_data_view(
-                scope.vm(),
-                buffer_id,
-                byte_offset,
-                length,
-                proto,
-                handle,
-            )
-        } else {
-            let kind = TypedArrayKind::from_code(kind_code)?;
-            let proto = wind_buffer::typed_array_proto_for_kind(scope.vm(), host, kind);
-            wind_buffer::alloc_external_typed_array(
-                scope.vm(),
-                buffer_id,
-                kind_code,
-                byte_offset,
-                length,
-                proto,
-                handle,
-                false,
-            )
+        let alloc_view = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>| -> Option<ObjectId> {
+            let buffer_id = v8_buffer_to_wind(vm, host, shared, &buffer_js, is_shared)?;
+            let handle = HostHandle::new(raw);
+            let mut scope = VmRootScope::enter(vm);
+            scope.root_object(buffer_id);
+            let id = if kind_code == u8::MAX {
+                let proto = scope.vm().intrinsics.data_view_proto;
+                wind_buffer::alloc_external_data_view(
+                    scope.vm(),
+                    buffer_id,
+                    byte_offset,
+                    length,
+                    proto,
+                    handle,
+                )
+            } else {
+                let kind = TypedArrayKind::from_code(kind_code)?;
+                let proto = wind_buffer::typed_array_proto_for_kind(scope.vm(), host, kind);
+                wind_buffer::alloc_external_typed_array(
+                    scope.vm(),
+                    buffer_id,
+                    kind_code,
+                    byte_offset,
+                    length,
+                    proto,
+                    handle,
+                    false,
+                )
+            };
+            shared.borrow_mut().binary.binary_by_v8.insert(raw, id);
+            Some(id)
         };
-        shared.borrow_mut().binary.binary_by_v8.insert(raw, id);
+        let id = match host {
+            Some(host) => alloc_view(vm, host)?,
+            None => super::convert::with_nested_host(vm, shared, |vm, host| alloc_view(vm, host))?,
+        };
         return Some(Value::from_object(id));
     }
     let inherits = {
@@ -850,7 +857,12 @@ pub(crate) fn v8_binary_to_wind(
         return None;
     }
     let is_shared = intrinsics.is_shared_buffer(value)?;
-    let id = v8_buffer_to_wind(vm, host, shared, value, is_shared)?;
+    let id = match host {
+        Some(host) => v8_buffer_to_wind(vm, host, shared, value, is_shared)?,
+        None => super::convert::with_nested_host(vm, shared, |vm, host| {
+            v8_buffer_to_wind(vm, host, shared, value, is_shared)
+        })?,
+    };
     Some(Value::from_object(id))
 }
 

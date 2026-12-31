@@ -12,7 +12,6 @@ use wind::builtins::bigint_ops;
 use wind::error::JsError;
 use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
-use wind::DefaultHost;
 use wind::vm::{Vm, define_own_property, get_element, get_property, set_element};
 
 use super::backend::V8Host;
@@ -369,7 +368,7 @@ pub(super) fn v8_intrinsic_proto(
     value: &JsValue,
 ) -> Option<Value> {
     let position = shared.borrow().intrinsic_position(value)?;
-    intrinsic_to_wind(vm, shared, position)
+    intrinsic_to_wind(vm, None, shared, position)
 }
 
 fn live_object(vm: &Vm, id: Option<ObjectId>) -> Option<Value> {
@@ -378,7 +377,12 @@ fn live_object(vm: &Vm, id: Option<ObjectId>) -> Option<Value> {
 }
 
 /// Translates the V8 intrinsic at `position` using the declarative `IntrinsicSlot` table.
-fn intrinsic_to_wind(vm: &mut Vm, shared: &SharedRef, position: u32) -> Option<Value> {
+fn intrinsic_to_wind(
+    vm: &mut Vm,
+    host: Option<&mut dyn HostHooks<Vm>>,
+    shared: &SharedRef,
+    position: u32,
+) -> Option<Value> {
     let (slot, wind_ids) = {
         let state = shared.borrow();
         (
@@ -449,7 +453,12 @@ fn intrinsic_to_wind(vm: &mut Vm, shared: &SharedRef, position: u32) -> Option<V
             let offset = slot as usize - IntrinsicSlot::ArrayEntries as usize;
             let method = vm.atoms.intern(V8_ARRAY_METHODS.get(offset)?);
             let proto = Value::from_object(vm.intrinsics.array_proto?);
-            return get_property(vm, &mut DefaultHost, proto, method).ok();
+            return match host {
+                Some(host) => get_property(vm, host, proto, method).ok(),
+                None => with_nested_host(vm, shared, |vm, host| {
+                    get_property(vm, host, proto, method).ok()
+                }),
+            };
         }
     };
     proto.map(Value::from_object)
@@ -503,7 +512,7 @@ pub(super) fn v8_kind_to_wind(
 ) -> Value {
     super::handles::drain_pending_proxy_drops(vm, shared);
     let _guard = super::buffers::BinaryCrossing::enter(shared, false);
-    classified_to_wind(vm, &mut DefaultHost, shared, value, kind)
+    classified_to_wind(vm, None, shared, value, kind)
 }
 
 pub(super) fn v8_to_wind_in(
@@ -514,12 +523,12 @@ pub(super) fn v8_to_wind_in(
     _depth: u32,
 ) -> Value {
     let kind = shared.borrow().classify(value);
-    classified_to_wind(vm, host, shared, value, kind)
+    classified_to_wind(vm, Some(host), shared, value, kind)
 }
 
 fn classified_to_wind(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    mut host: Option<&mut dyn HostHooks<Vm>>,
     shared: &SharedRef,
     value: &JsValue,
     kind: V8Kind,
@@ -533,7 +542,10 @@ fn classified_to_wind(
         V8Kind::Symbol => return v8_symbol_to_wind(vm, shared, value),
         V8Kind::BigInt => return v8_bigint_to_wind(vm, value),
         V8Kind::Proxy(id) => shared.borrow().proxy_value(id),
-        V8Kind::Intrinsic(position) => intrinsic_to_wind(vm, shared, position),
+        V8Kind::Intrinsic(position) => match host.as_mut() {
+            Some(host) => intrinsic_to_wind(vm, Some(&mut **host), shared, position),
+            None => intrinsic_to_wind(vm, None, shared, position),
+        },
         V8Kind::Handle(raw) => known_host_object(vm, shared, raw),
         V8Kind::Object | V8Kind::Function => None,
     };
