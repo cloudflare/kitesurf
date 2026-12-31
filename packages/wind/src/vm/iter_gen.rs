@@ -393,6 +393,11 @@ pub(super) fn plain_typed_len(vm: &mut Vm, target: ObjectId) -> Option<u32> {
     if !builtin::plain_typed_array(vm, target) {
         return None;
     }
+    // External buffers cannot be read without the host and may have been
+    // detached or resized externally even when cached length is zero.
+    if crate::builtins::typed_array::view::is_external_view(vm, target) {
+        return None;
+    }
     let value = Value::from_object(target);
     let len = crate::builtins::typed_array::view::iteration_length(vm, value);
     let len = u32::try_from(len.ok().flatten()?).ok()?;
