@@ -49,7 +49,7 @@ impl Vm {
     /// Suspends the current execution state while running `f`, keeping suspended values rooted.
     /// Restores frames, registers, active-frame cells, and checked pointer state even on unwind.
     pub fn with_suspended_exec_state<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.async_record_pool.clear();
+        self.clear_async_records();
         self.drop_unused_registers();
         let root_len = self.heap.roots.len();
         let root_frames = self.heap.roots.frame_len();

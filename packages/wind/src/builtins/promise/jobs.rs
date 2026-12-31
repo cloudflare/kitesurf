@@ -47,17 +47,21 @@ const _: () = assert!(size_of::<Job>() == 32);
 
 const EMPTY_JOB: Job = Job(Kind::Callback(Value::UNDEFINED));
 
+// Boxed slice plus u32 indices keeps `JobQueue` within `VecDeque<Job>` size on both targets.
+// Empty queues hold a dangling slice with zero heap allocation until the first job arrives.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JobQueue {
-    buf: alloc::vec::Vec<Job>,
-    head: usize,
-    len: usize,
+    buf: alloc::boxed::Box<[Job]>,
+    head: u32,
+    len: u32,
 }
 
+const _: () = assert!(size_of::<JobQueue>() <= size_of::<VecDeque<Job>>());
+
 impl JobQueue {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            buf: alloc::vec::Vec::new(),
+            buf: alloc::boxed::Box::default(),
             head: 0,
             len: 0,
         }
@@ -65,7 +69,7 @@ impl JobQueue {
 
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     #[inline(always)]
@@ -86,7 +90,7 @@ impl JobQueue {
 
     pub(crate) fn shrink_to_fit(&mut self) {
         if self.len == 0 {
-            self.buf = alloc::vec::Vec::new();
+            self.buf = alloc::boxed::Box::default();
             self.head = 0;
         }
     }
@@ -94,8 +98,9 @@ impl JobQueue {
     #[inline(always)]
     pub(crate) fn push_back(&mut self, job: Job) {
         let cap = self.buf.len();
-        if self.len < cap {
-            let slot = (self.head.wrapping_add(self.len)) & (cap - 1);
+        let len = self.len as usize;
+        if len < cap {
+            let slot = (self.head.wrapping_add(self.len) as usize) & (cap - 1);
             self.buf[slot] = job;
             self.len += 1;
             return;
@@ -107,14 +112,19 @@ impl JobQueue {
     #[inline(never)]
     fn push_back_grow(&mut self, job: Job) {
         let new_cap = (self.buf.len() * 2).max(16);
-        let mut new_buf = alloc::vec![EMPTY_JOB; new_cap];
-        if self.len != 0 {
+        assert!(
+            new_cap <= (1usize << 30),
+            "microtask queue capacity overflow"
+        );
+        let mut new_buf = alloc::vec![EMPTY_JOB; new_cap].into_boxed_slice();
+        let len = self.len as usize;
+        if len != 0 {
             let mask = self.buf.len() - 1;
-            for (i, slot) in new_buf.iter_mut().take(self.len).enumerate() {
-                *slot = self.buf[self.head.wrapping_add(i) & mask];
+            for (i, slot) in new_buf.iter_mut().take(len).enumerate() {
+                *slot = self.buf[(self.head.wrapping_add(i as u32) as usize) & mask];
             }
         }
-        new_buf[self.len] = job;
+        new_buf[len] = job;
         self.buf = new_buf;
         self.head = 0;
         self.len += 1;
@@ -125,17 +135,17 @@ impl JobQueue {
         if self.len == 0 {
             return None;
         }
-        self.buf.get(self.head & (self.buf.len() - 1))
+        self.buf.get((self.head as usize) & (self.buf.len() - 1))
     }
 
     #[cfg(any(test, target_arch = "x86_64"))]
     #[inline(always)]
     pub(crate) fn peek_ahead(&self, offset: usize) -> Option<&Job> {
-        if offset >= self.len {
+        if offset >= self.len as usize {
             return None;
         }
         self.buf
-            .get(self.head.wrapping_add(offset) & (self.buf.len() - 1))
+            .get((self.head.wrapping_add(offset as u32) as usize) & (self.buf.len() - 1))
     }
 
     #[inline(always)]
@@ -144,7 +154,7 @@ impl JobQueue {
             return None;
         }
         let mask = self.buf.len() - 1;
-        let job = self.buf[self.head & mask];
+        let job = self.buf[(self.head as usize) & mask];
         self.head = self.head.wrapping_add(1);
         self.len -= 1;
         Some(job)
@@ -159,7 +169,9 @@ impl JobQueue {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Job> {
-        (0..self.len).map(move |i| &self.buf[self.head.wrapping_add(i) & (self.buf.len() - 1)])
+        (0..self.len as usize).map(move |i| {
+            &self.buf[(self.head.wrapping_add(i as u32) as usize) & (self.buf.len() - 1)]
+        })
     }
 }
 
@@ -293,8 +305,8 @@ impl Drop for ActiveJobGuard<'_> {
     fn drop(&mut self) {
         self.vm.active_job = self.prev;
         self.vm.skip_host_microtask = self.prev_skip;
-        self.vm.await_fast_depth = self.prev_await_depth;
-        self.vm.await_fast_steps = self.prev_await_steps;
+        self.vm
+            .set_await_fast(self.prev_await_depth, self.prev_await_steps);
     }
 }
 
@@ -334,8 +346,7 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
 pub fn run_job(vm: &mut Vm, host: Host<'_>, job: Job) -> R<()> {
     let prev = vm.active_job;
     let prev_skip = vm.skip_host_microtask;
-    let prev_await_depth = vm.await_fast_depth;
-    let prev_await_steps = vm.await_fast_steps;
+    let (prev_await_depth, prev_await_steps) = vm.await_fast();
     let guard = ActiveJobGuard {
         vm,
         prev,
@@ -368,7 +379,7 @@ fn drain_slow(vm: &mut Vm, host: Host<'_>, max_steps: usize, guarded: bool) -> R
     if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {
         vm.microtasks.shrink_to_fit();
     }
-    if vm.microtasks.is_empty() && !vm.async_record_pool.is_empty() {
+    if vm.microtasks.is_empty() && vm.has_pooled_async_records() {
         crate::vm::clear_async_record_pool(vm);
     }
     Ok(count)
@@ -1055,7 +1066,7 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
     if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {
         vm.microtasks.shrink_to_fit();
     }
-    if vm.microtasks.is_empty() && !vm.async_record_pool.is_empty() {
+    if vm.microtasks.is_empty() && vm.has_pooled_async_records() {
         crate::vm::clear_async_record_pool(vm);
     }
     Ok(count)
@@ -1073,8 +1084,7 @@ pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usiz
     crate::vm::with_microtask_drain(vm, host, |vm, host, guarded| {
         let prev = vm.active_job;
         let prev_skip = vm.skip_host_microtask;
-        let prev_await_depth = vm.await_fast_depth;
-        let prev_await_steps = vm.await_fast_steps;
+        let (prev_await_depth, prev_await_steps) = vm.await_fast();
         vm.skip_host_microtask = !host.queues_microtasks();
         let guard = ActiveJobGuard {
             vm,
@@ -1107,20 +1117,24 @@ impl Vm {
     /// Queues a microtask that the embedder's own queue accepted. It stays a root until the
     /// embedder takes it back to run it.
     pub fn push_host_microtask(&mut self, job: Job) {
-        self.host_microtasks.push_back(job);
+        self.host_microtasks
+            .get_or_insert_with(|| alloc::boxed::Box::new(VecDeque::new()))
+            .push_back(job);
     }
 
     /// Pops the oldest accepted microtask for the embedder callback to run. Whatever the job
     /// refers to is no longer a root until `run_job` gets it.
     pub fn pop_host_microtask(&mut self) -> Option<Job> {
-        next_job(&mut self.host_microtasks)
+        next_job(self.host_microtasks.as_deref_mut()?)
     }
 
     /// Drops the newest accepted job when the embedder could not schedule it. Any other job
     /// at the end of the queue belongs to code that ran in between.
     pub fn drop_last_host_microtask(&mut self, job: Job) {
-        if self.host_microtasks.back() == Some(&job) {
-            self.host_microtasks.pop_back();
+        if let Some(queue) = self.host_microtasks.as_deref_mut()
+            && queue.back() == Some(&job)
+        {
+            queue.pop_back();
         }
     }
 }
@@ -1195,5 +1209,44 @@ mod tests {
             .expect("queue jobs");
         let ran = drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
         assert_eq!(ran, jobs);
+    }
+
+    #[test]
+    fn job_queue_starts_empty_and_wraps_u32_head_across_growth() {
+        let mut queue = super::JobQueue::new();
+        assert_eq!(queue.capacity(), 0);
+        assert_eq!(super::JobQueue::default().capacity(), 0);
+        assert_eq!(queue.clone().capacity(), 0);
+
+        let job = |i: u32| {
+            super::Job::report_rejection(crate::value::ObjectId::from_raw(i + 1).expect("id"))
+        };
+        queue.push_back(job(0));
+        assert_eq!(queue.pop_front(), Some(job(0)));
+        queue.head = u32::MAX - 3;
+        for i in 0..6 {
+            queue.push_back(job(i));
+        }
+        for i in 0..2 {
+            assert_eq!(queue.pop_front(), Some(job(i)));
+        }
+        for i in 6..24 {
+            queue.push_back(job(i));
+        }
+        assert_eq!(queue.len(), 22);
+        assert_eq!(queue.peek_ahead(0), Some(&job(2)));
+        assert_eq!(queue.peek_ahead(21), Some(&job(23)));
+        assert_eq!(queue.peek_ahead(22), None);
+        let seen: alloc::vec::Vec<_> = queue.iter().copied().collect();
+        assert_eq!(seen.len(), 22);
+        for (offset, actual) in seen.into_iter().enumerate() {
+            assert_eq!(actual, job((offset + 2) as u32));
+        }
+        for i in 2..24 {
+            assert_eq!(queue.pop_front(), Some(job(i)));
+        }
+        assert!(queue.is_empty());
+        queue.shrink_to_fit();
+        assert_eq!(queue.capacity(), 0);
     }
 }

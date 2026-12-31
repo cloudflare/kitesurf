@@ -1389,8 +1389,8 @@ fn solo_await_respects_max_steps_fuel_host_queue_and_nesting() {
         )
         .expect("nested setup");
     drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain before gate");
-    assert_eq!(realm.vm.await_fast_depth, 0);
-    assert_eq!(realm.vm.await_fast_steps, 0);
+    assert_eq!(realm.vm.await_fast_depth(), 0);
+    assert_eq!(realm.vm.await_fast_steps(), 0);
     realm
         .vm
         .eval_source("release(7); 0", host)
@@ -1403,8 +1403,8 @@ fn solo_await_respects_max_steps_fuel_host_queue_and_nesting() {
         "outer-start:0|outer-ready:0:1|outer-start:1|call-inner|inner-start|\
          inner-done:7|outer-inner:8|outer-start:2|outer-ready:2:1|outer-end"
     );
-    assert_eq!(realm.vm.await_fast_depth, 0);
-    assert_eq!(realm.vm.await_fast_steps, 0);
+    assert_eq!(realm.vm.await_fast_depth(), 0);
+    assert_eq!(realm.vm.await_fast_steps(), 0);
 }
 
 #[test]
@@ -1560,8 +1560,8 @@ fn solo_async_throw_respects_max_steps_fuel_host_queue_and_uncaught() {
         realm.vm.eval_source("done", host).expect("done").as_bool(),
         Some(true)
     );
-    assert_eq!(realm.vm.await_fast_depth, 0);
-    assert_eq!(realm.vm.await_fast_steps, 0);
+    assert_eq!(realm.vm.await_fast_depth(), 0);
+    assert_eq!(realm.vm.await_fast_steps(), 0);
 
     let (outcome, engine) = drain_with_fuel(
         "const fail = async () => { throw 1; }; \
@@ -1626,4 +1626,94 @@ fn solo_async_throw_respects_max_steps_fuel_host_queue_and_uncaught() {
             .to_rust_string_lossy(got.as_string().expect("string")),
         "escaped"
     );
+}
+
+#[test]
+fn async_pools_and_host_microtasks_stay_unallocated_until_used() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    assert!(realm.vm.async_pools.is_none());
+    assert!(realm.vm.host_microtasks.is_none());
+    assert_eq!(realm.vm.microtasks.capacity(), 0);
+    assert_eq!(realm.vm.await_fast_depth(), 0);
+    assert_eq!(realm.vm.await_fast_steps(), 0);
+    assert!(realm.vm.pop_host_microtask().is_none());
+    assert!(realm.vm.host_microtasks.is_none());
+
+    realm
+        .vm
+        .eval_source("let s = 0; for (let i = 0; i < 32; i++) s += i; s", host)
+        .expect("sync eval");
+    assert!(realm.vm.async_pools.is_none());
+    assert!(realm.vm.host_microtasks.is_none());
+    assert_eq!(realm.vm.microtasks.capacity(), 0);
+
+    realm
+        .vm
+        .eval_source(
+            "var pOut = 0; \
+             Promise.resolve(10).then(v => v + 5).finally(() => {}).then(v => { pOut += v; }); \
+             new Promise(r => r(3)).then(v => { pOut += v; }); 0",
+            host,
+        )
+        .expect("promise eval");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("promise drain");
+    assert_eq!(
+        realm.vm.eval_source("pOut", host).expect("pOut").as_i32(),
+        Some(18)
+    );
+    assert!(realm.vm.async_pools.is_none());
+    assert!(realm.vm.host_microtasks.is_none());
+
+    realm
+        .vm
+        .eval_source(
+            "var aOut = 0; \
+             (async () => { aOut = (await Promise.resolve(20)) + (await 7); })(); 0",
+            host,
+        )
+        .expect("async eval");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("async drain");
+    assert_eq!(
+        realm.vm.eval_source("aOut", host).expect("aOut").as_i32(),
+        Some(27)
+    );
+    assert!(realm.vm.async_pools.is_some());
+    assert_eq!(realm.vm.await_fast_depth(), 0);
+    assert_eq!(realm.vm.await_fast_steps(), 0);
+
+    let cloned = realm.vm.clone();
+    assert!(cloned.async_pools.is_none());
+    assert!(cloned.host_microtasks.is_none());
+
+    let mut host_realm = Realm::new().expect("host realm");
+    let mut qhost = QueueingHost::default();
+    host_realm
+        .vm
+        .eval_source(
+            "var hOut = ''; \
+             (() => { const tag = { s: 'kept' }; \
+               Promise.resolve(tag).then(o => { hOut = o.s; }); })(); 0",
+            &mut qhost,
+        )
+        .expect("host queue setup");
+    assert!(host_realm.vm.host_microtasks.is_some());
+    assert!(host_realm.vm.async_pools.is_none());
+    let host_clone = host_realm.vm.clone();
+    assert!(host_clone.host_microtasks.is_some());
+    host_realm.vm.collect_young(&mut qhost);
+    host_realm.vm.collect_garbage(&mut qhost);
+    while let Some(job) = host_realm.vm.pop_host_microtask() {
+        run_job(&mut host_realm.vm, &mut qhost, job).expect("host job");
+    }
+    let h_out = host_realm.vm.eval_source("hOut", &mut qhost).expect("hOut");
+    assert_eq!(
+        host_realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(h_out.as_string().expect("string")),
+        "kept"
+    );
+    assert!(host_realm.vm.heap.miscounted().is_empty());
 }

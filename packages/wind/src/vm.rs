@@ -384,9 +384,7 @@ pub struct Vm {
     pub(crate) array_iteration: iter::KnownIteration,
     pub(crate) regs: Vec<Value>,
     pub(crate) regs_limit: usize,
-    pub(crate) saved_reg_pool: Vec<Vec<Value>>,
-    pub(crate) async_record_pool: Vec<ObjectId>,
-    pub(crate) async_chunk_cache: [call::AsyncChunkEntry; 16],
+    pub(crate) async_pools: Option<Box<AsyncPools>>,
     pub(crate) parked_gen: iter::ParkedSlot,
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) cold_frames: Vec<CallFrameCold>,
@@ -423,13 +421,14 @@ pub struct Vm {
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
     pub(crate) microtasks: crate::builtins::promise::JobQueue,
-    // Jobs accepted by the embedder's queue; its callback pops them in order.
-    pub(crate) host_microtasks: alloc::collections::VecDeque<crate::builtins::promise::Job>,
+    // Jobs accepted by the embedder's queue; lazily boxed so non-embedder realms pay one pointer.
+    // Its callback pops them in FIFO order and releases capacity once empty.
+    #[allow(clippy::box_collection)]
+    pub(crate) host_microtasks:
+        Option<Box<alloc::collections::VecDeque<crate::builtins::promise::Job>>>,
     pub(crate) active_job: Option<crate::builtins::promise::Job>,
     pub(crate) skip_host_microtask: bool,
     pub(crate) await_suspend: u32,
-    pub(crate) await_fast_depth: u32,
-    pub(crate) await_fast_steps: usize,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
     pub(crate) pending_rejection: Option<ObjectId>,
@@ -522,6 +521,30 @@ impl ScratchPool {
     }
 }
 
+// Lazily allocated on first async or generator use so sync realms keep a compact `Vm`.
+// Outlining the chunk cache, pools, and solo-await budget saves >400 B per `Vm` instance.
+pub(crate) struct AsyncPools {
+    pub(crate) saved_reg_pool: Vec<Vec<Value>>,
+    pub(crate) record_pool: Vec<ObjectId>,
+    pub(crate) chunk_cache: [call::AsyncChunkEntry; 16],
+    pub(crate) await_fast_depth: u32,
+    pub(crate) await_fast_steps: usize,
+}
+
+impl AsyncPools {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self {
+            saved_reg_pool: Vec::new(),
+            record_pool: Vec::new(),
+            chunk_cache: [call::AsyncChunkEntry::EMPTY; 16],
+            await_fast_depth: 0,
+            await_fast_steps: 0,
+        })
+    }
+}
+
 impl Default for Vm {
     fn default() -> Self {
         Self::new()
@@ -583,9 +606,7 @@ impl Vm {
             array_iteration: None,
             regs: Vec::new(),
             regs_limit: 0,
-            saved_reg_pool: Vec::new(),
-            async_record_pool: Vec::new(),
-            async_chunk_cache: [call::AsyncChunkEntry::EMPTY; 16],
+            async_pools: None,
             parked_gen: iter::ParkedSlot::empty(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
@@ -613,12 +634,10 @@ impl Vm {
             #[cfg(feature = "intl")]
             shared_natives: Vec::new(),
             microtasks: crate::builtins::promise::JobQueue::new(),
-            host_microtasks: alloc::collections::VecDeque::new(),
+            host_microtasks: None,
             active_job: None,
             skip_host_microtask: false,
             await_suspend: 0,
-            await_fast_depth: 0,
-            await_fast_steps: 0,
             pending_error: None,
             pending_throw: None,
             pending_rejection: None,
@@ -646,6 +665,60 @@ impl Vm {
             has_dynamic_binding: false,
             suspended_exec_depth: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn async_pools_mut(&mut self) -> &mut AsyncPools {
+        self.async_pools.get_or_insert_with(AsyncPools::new)
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_async_records(&mut self) {
+        if let Some(pools) = self.async_pools.as_deref_mut() {
+            pools.record_pool.clear();
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_pooled_async_records(&self) -> bool {
+        self.async_pools
+            .as_deref()
+            .is_some_and(|pools| !pools.record_pool.is_empty())
+    }
+
+    #[inline(always)]
+    pub(crate) fn await_fast_depth(&self) -> u32 {
+        self.async_pools
+            .as_deref()
+            .map_or(0, |pools| pools.await_fast_depth)
+    }
+
+    #[inline(always)]
+    pub(crate) fn await_fast_steps(&self) -> usize {
+        self.async_pools
+            .as_deref()
+            .map_or(0, |pools| pools.await_fast_steps)
+    }
+
+    #[inline(always)]
+    pub(crate) fn await_fast(&self) -> (u32, usize) {
+        self.async_pools.as_deref().map_or((0, 0), |pools| {
+            (pools.await_fast_depth, pools.await_fast_steps)
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_await_fast(&mut self, depth: u32, steps: usize) {
+        if depth == 0 && steps == 0 {
+            if let Some(pools) = self.async_pools.as_deref_mut() {
+                pools.await_fast_depth = 0;
+                pools.await_fast_steps = 0;
+            }
+            return;
+        }
+        let pools = self.async_pools_mut();
+        pools.await_fast_depth = depth;
+        pools.await_fast_steps = steps;
     }
 
     /// Interns a source identifier into an atom.

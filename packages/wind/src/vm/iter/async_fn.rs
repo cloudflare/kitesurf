@@ -185,8 +185,9 @@ fn clear_dead_regs(vm: &mut Vm, reg_base: u32, from: usize, end: usize) {
 /// Handles primitives and plain fulfilled promises without parking or leaving `run_u32`.
 #[inline(never)]
 pub(crate) fn try_solo_await(vm: &mut Vm, word: u32, payload: u32) -> Option<i32> {
-    if vm.await_fast_steps == 0
-        || vm.frames.len() as u32 != vm.await_fast_depth
+    let (await_depth, await_steps) = vm.await_fast();
+    if await_steps == 0
+        || vm.frames.len() as u32 != await_depth
         || !vm.microtasks.is_empty()
         || vm.heap.call_limit() == 0
         || vm.is_terminated()
@@ -226,7 +227,9 @@ pub(crate) fn try_solo_await(vm: &mut Vm, word: u32, payload: u32) -> Option<i32
     if vm.fuel != u64::MAX {
         vm.fuel -= 1;
     }
-    vm.await_fast_steps -= 1;
+    if let Some(pools) = vm.async_pools.as_deref_mut() {
+        pools.await_fast_steps -= 1;
+    }
     if source != dest
         && can_clear_slot(vm, reg_base, base + source)
         && let Some(slot) = vm.regs.get_mut(base + source)
@@ -249,7 +252,8 @@ pub(crate) fn try_solo_await(vm: &mut Vm, word: u32, payload: u32) -> Option<i32
 /// Skips allocating an unobserved rejected promise when no other microtask is queued.
 #[inline(never)]
 pub(crate) fn try_solo_async_throw(vm: &mut Vm, value: Value) -> Option<core::num::NonZeroI32> {
-    if vm.await_fast_steps == 0
+    let (await_depth, await_steps) = vm.await_fast();
+    if await_steps == 0
         || !vm.microtasks.is_empty()
         || vm.heap.call_limit() == 0
         || vm.is_terminated()
@@ -260,7 +264,7 @@ pub(crate) fn try_solo_async_throw(vm: &mut Vm, value: Value) -> Option<core::nu
         return None;
     }
     let callee_idx = vm.frames.len().checked_sub(1)?;
-    if callee_idx as u32 != vm.await_fast_depth {
+    if callee_idx as u32 != await_depth {
         return None;
     }
     let caller_idx = callee_idx.checked_sub(1)?;
@@ -318,7 +322,9 @@ pub(crate) fn try_solo_async_throw(vm: &mut Vm, value: Value) -> Option<core::nu
     if vm.fuel != u64::MAX {
         vm.fuel -= 1;
     }
-    vm.await_fast_steps -= 1;
+    if let Some(pools) = vm.async_pools.as_deref_mut() {
+        pools.await_fast_steps -= 1;
+    }
     if can_clear_slot(vm, caller_base_u32, dst) {
         vm.regs[dst] = Value::UNDEFINED;
     }
@@ -397,8 +403,9 @@ fn try_handoff_to_await(
     }
     let in_use = (payload >> 8) as u8;
     if caller_flags & FRAME_IS_INVOKE != 0 {
-        if vm.await_fast_steps != 0
-            && vm.frames.len() as u32 == vm.await_fast_depth
+        let (await_depth, await_steps) = vm.await_fast();
+        if await_steps != 0
+            && vm.frames.len() as u32 == await_depth
             && vm.microtasks.is_empty()
             && vm.heap.call_limit() != 0
             && !vm.is_terminated()
@@ -408,7 +415,9 @@ fn try_handoff_to_await(
             if vm.fuel != u64::MAX {
                 vm.fuel -= 1;
             }
-            vm.await_fast_steps -= 1;
+            if let Some(pools) = vm.async_pools.as_deref_mut() {
+                pools.await_fast_steps -= 1;
+            }
             vm.regs[dst] = Value::UNDEFINED;
             let reg_end = vm.frames.last().map_or(0, |f| f.reg_end() as usize);
             let in_use_usize = usize::from(in_use);
@@ -585,12 +594,17 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
 
 #[inline(never)]
 fn alloc_task(vm: &mut Vm) -> Task {
-    #[cfg(not(feature = "gc_zeal"))]
-    if let Some(record) = vm.async_record_pool.pop() {
-        let promise = new_promise(vm);
-        return Task { record, promise };
+    let mut saved = alloc::vec::Vec::new();
+    if let Some(pools) = vm.async_pools.as_deref_mut() {
+        #[cfg(not(feature = "gc_zeal"))]
+        if let Some(record) = pools.record_pool.pop() {
+            let promise = new_promise(vm);
+            return Task { record, promise };
+        }
+        if let Some(buf) = pools.saved_reg_pool.pop() {
+            saved = buf;
+        }
     }
-    let saved = vm.saved_reg_pool.pop().unwrap_or_default();
     let promise = new_promise(vm);
     vm.root_temp(Value::from_object(promise));
     let index = vm.heap.generators.alloc_raw(GeneratorData {
@@ -616,7 +630,10 @@ fn recycle_or_complete_record(vm: &mut Vm, record: ObjectId) {
     let index = vm.heap.kind_payload_of(record).1;
     #[cfg(not(feature = "gc_zeal"))]
     {
-        let can_pool = vm.async_record_pool.len() < 16;
+        let can_pool = vm
+            .async_pools
+            .as_deref()
+            .is_none_or(|pools| pools.record_pool.len() < 16);
         let mut pooled = false;
         if can_pool
             && let Some(data) = vm.heap.generators.slot_mut(index)
@@ -631,7 +648,7 @@ fn recycle_or_complete_record(vm: &mut Vm, record: ObjectId) {
             pooled = true;
         }
         if pooled {
-            vm.async_record_pool.push(record);
+            vm.async_pools_mut().record_pool.push(record);
             return;
         }
     }
@@ -648,17 +665,24 @@ fn recycle_or_complete_record(vm: &mut Vm, record: ObjectId) {
     if let Some(mut buf) = recycled
         && buf.capacity() > 0
         && buf.capacity() <= 32
-        && vm.saved_reg_pool.len() < 32
+        && vm
+            .async_pools
+            .as_deref()
+            .is_none_or(|pools| pools.saved_reg_pool.len() < 32)
     {
         buf.clear();
-        vm.saved_reg_pool.push(buf);
+        vm.async_pools_mut().saved_reg_pool.push(buf);
     }
 }
 
 /// Releases pooled async records once a drain empties so idle frames hold no arena bytes.
 /// Small saved register buffers move into `saved_reg_pool` for reuse on later awaits.
 pub(crate) fn clear_async_record_pool(vm: &mut Vm) {
-    while let Some(record) = vm.async_record_pool.pop() {
+    while let Some(record) = vm
+        .async_pools
+        .as_deref_mut()
+        .and_then(|pools| pools.record_pool.pop())
+    {
         let index = vm.heap.kind_payload_of(record).1;
         let recycled = if let Some(mut data) = vm.heap.generators.get_raw_mut_removing(index) {
             let buf = core::mem::take(&mut data.saved);
@@ -673,10 +697,13 @@ pub(crate) fn clear_async_record_pool(vm: &mut Vm) {
         if let Some(mut buf) = recycled
             && buf.capacity() > 0
             && buf.capacity() <= 32
-            && vm.saved_reg_pool.len() < 32
+            && vm
+                .async_pools
+                .as_deref()
+                .is_none_or(|pools| pools.saved_reg_pool.len() < 32)
         {
             buf.clear();
-            vm.saved_reg_pool.push(buf);
+            vm.async_pools_mut().saved_reg_pool.push(buf);
         }
     }
 }
@@ -1188,23 +1215,19 @@ pub(crate) fn resume_async_fn(
     }
     // Guarded resumes run inside `with_microtask_drain`, which already holds
     // `with_active_frame_guard`, so skipping `ActiveFrameGuard` here is sound.
-    let prev_depth = vm.await_fast_depth;
-    let prev_steps = vm.await_fast_steps;
+    let (prev_depth, prev_steps) = vm.await_fast();
     if fast_budget != 0 {
-        vm.await_fast_depth = (callers + 1) as u32;
-        vm.await_fast_steps = fast_budget;
+        vm.set_await_fast((callers + 1) as u32, fast_budget);
     } else {
-        vm.await_fast_depth = 0;
-        vm.await_fast_steps = 0;
+        vm.set_await_fast(0, 0);
     }
     let value = loop {
         if let RunStep::Return(v) = vm.run_bytecode_unguarded(host) {
             break v;
         }
     };
-    let extra = fast_budget.saturating_sub(vm.await_fast_steps);
-    vm.await_fast_depth = prev_depth;
-    vm.await_fast_steps = prev_steps;
+    let extra = fast_budget.saturating_sub(vm.await_fast_steps());
+    vm.set_await_fast(prev_depth, prev_steps);
     let packed = core::mem::replace(&mut vm.await_suspend, 0);
     if vm.has_failure() {
         settle_failure(vm, host, Some(task), callers);

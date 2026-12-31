@@ -217,7 +217,7 @@ impl Vm {
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        self.async_record_pool.clear();
+        self.clear_async_records();
         host.before_gc(self);
         self.drop_unused_registers();
         self.mark_frames_for_clear();
@@ -322,8 +322,13 @@ impl Vm {
         for value in self.host_roots.iter() {
             visit(value);
         }
-        for job in self.microtasks.iter().chain(&self.host_microtasks) {
+        for job in self.microtasks.iter() {
             job.visit(visit);
+        }
+        if let Some(host_microtasks) = self.host_microtasks.as_deref() {
+            for job in host_microtasks {
+                job.visit(visit);
+            }
         }
         if let Some(job) = self.active_job {
             job.visit(visit);

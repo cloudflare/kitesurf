@@ -284,18 +284,20 @@ fn find_runs_cached(
     let slot = (raw as usize) & 15;
     let evictions = vm.chunks.evictions();
     let key = (u64::from(evictions) << 32) | u64::from(raw);
-    let cached = vm.async_chunk_cache[slot];
-    if cached.key == key {
-        return target_from_cached(
-            &vm.heap,
-            closure,
-            index,
-            chunk,
-            marks,
-            cached.entry,
-            cached.body,
-            cached.code,
-        );
+    if let Some(pools) = vm.async_pools.as_deref() {
+        let cached = pools.chunk_cache[slot];
+        if cached.key == key {
+            return target_from_cached(
+                &vm.heap,
+                closure,
+                index,
+                chunk,
+                marks,
+                cached.entry,
+                cached.body,
+                cached.code,
+            );
+        }
     }
     let target = find(vm, closure, index, chunk, marks, Entry::RUNS)?;
     if evictions != u32::MAX
@@ -305,7 +307,7 @@ fn find_runs_cached(
             .and_then(|c| c.as_resident())
             .is_some_and(|b| b.lazy_id().is_none())
     {
-        vm.async_chunk_cache[slot] = AsyncChunkEntry {
+        vm.async_pools_mut().chunk_cache[slot] = AsyncChunkEntry {
             key,
             entry: target.entry,
             body: target.body,
