@@ -1025,3 +1025,60 @@ pub(crate) fn replace_text(
     let global = plain.flags.0 & Flags::GLOBAL != 0;
     (global || !all).then(|| replace(vm, host, plain, input, replacement))
 }
+
+/// Runs literal `input.replace(/.../, fn)` in one pass without allocating a `RegExp` object.
+/// Sticky patterns, non-callable replacers, and overridden protocols return `None` to fall back.
+#[inline(never)]
+pub(crate) fn replace_fn_literal_direct(
+    vm: &mut Vm,
+    host: H<'_>,
+    source: Sid,
+    flags_bits: u16,
+    input: Sid,
+    repl: V,
+) -> Option<R<V>> {
+    if flags_bits & Flags::STICKY != 0 || !is_callable(vm, repl) {
+        return None;
+    }
+    let verdict = protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
+        return None;
+    }
+    Some(replace_fn_source(
+        vm,
+        host,
+        source,
+        Flags(flags_bits),
+        input,
+        repl,
+    ))
+}
+
+fn replace_fn_source(
+    vm: &mut Vm,
+    host: H<'_>,
+    source: Sid,
+    flags: Flags,
+    input: Sid,
+    function: V,
+) -> R<V> {
+    if flags.0 & Flags::GLOBAL != 0 {
+        return match engine::with_compiled_source(vm, source, flags, |vm, compiled| {
+            compiled.exec_all_global_fuel(vm, input, false)
+        })? {
+            engine::GlobalMatches::Empty => Ok(sv(input)),
+            engine::GlobalMatches::Ranges(mut ranges) => {
+                call_replacer_ranges(vm, host, function, input, &mut ranges)
+            }
+            engine::GlobalMatches::Full(found) => call_replacer(vm, host, function, input, &found),
+        };
+    }
+    let found = engine::with_compiled_source(vm, source, flags, |vm, compiled| {
+        compiled.exec_heap_fuel(vm, input, 0)
+    })?;
+    let Some(matched) = found else {
+        return Ok(sv(input));
+    };
+    legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
+    call_replacer(vm, host, function, input, &[matched])
+}

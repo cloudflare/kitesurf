@@ -91,6 +91,21 @@ pub(super) fn new_regexp_cold(
             .ok_or_else(|| internal("invalid RegExp source"))?;
         (source, (payload >> 16) as u16)
     };
+    if mode == REGEXP_REPLACE_LIT {
+        let callee = read_reg(vm, base, dst);
+        let recv = read_reg(vm, base, dst + 1);
+        let repl = read_reg(vm, base, dst + 3);
+        if let Some(input) = recv.as_string()
+            && !repl.is_string()
+            && crate::vm::call::is_string_replace(vm, callee)
+            && let Some(result) = crate::builtins::regexp::replace_fn_literal_direct(
+                vm, host, source, flags_bits, input, repl,
+            )
+        {
+            set_reg(vm, base, dst, result?);
+            return Ok(ExtOutcome::Continue);
+        }
+    }
     let id = alloc_regexp(
         vm,
         source,

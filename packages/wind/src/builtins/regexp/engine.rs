@@ -868,7 +868,28 @@ pub(super) fn with_compiled<T>(
     flags: RegExpFlags,
     run: impl FnOnce(&mut Vm, &CompiledPattern) -> R<T>,
 ) -> R<T> {
-    let mut handle = data.compiled;
+    with_compiled_inner(vm, Some(regexp), data.compiled, data.source, flags, run)
+}
+
+/// Borrows the cached pattern of a literal `(source, flags)` without a `RegExp` object.
+/// `run` must not call JS or re-enter `PATTERN_CACHE` while the cache borrow is active.
+pub(super) fn with_compiled_source<T>(
+    vm: &mut Vm,
+    source: StringId,
+    flags: RegExpFlags,
+    run: impl FnOnce(&mut Vm, &CompiledPattern) -> R<T>,
+) -> R<T> {
+    with_compiled_inner(vm, None, CompiledHandle::default(), source, flags, run)
+}
+
+fn with_compiled_inner<T>(
+    vm: &mut Vm,
+    regexp: Option<ObjectId>,
+    mut handle: CompiledHandle,
+    source: StringId,
+    flags: RegExpFlags,
+    run: impl FnOnce(&mut Vm, &CompiledPattern) -> R<T>,
+) -> R<T> {
     let mut cached = handle.stamp != 0;
     let mut source_hash = 0u32;
     let mut hash_error = None;
@@ -881,14 +902,14 @@ pub(super) fn with_compiled<T>(
             return Ok(run(vm, &entry.compiled));
         }
         cached = false;
-        if let Some(found) = cache.lookup_uncached(&mut vm.heap, data.source, flags)
+        if let Some(found) = cache.lookup_uncached(&mut vm.heap, source, flags)
             && let Some(slot) = cache.hit(found)
             && let Some(entry) = &cache.entries[slot]
         {
             handle = found;
             return Ok(run(vm, &entry.compiled));
         }
-        match vm.heap.strings.try_hash_of(data.source) {
+        match vm.heap.strings.try_hash_of(source) {
             Ok(hash) => source_hash = hash,
             Err(error) => hash_error = Some(error),
         }
@@ -896,7 +917,7 @@ pub(super) fn with_compiled<T>(
     });
     let run = match hit {
         Ok(outcome) => {
-            if !cached {
+            if !cached && let Some(regexp) = regexp {
                 remember_handle(vm, regexp, handle);
             }
             return outcome;
@@ -906,16 +927,18 @@ pub(super) fn with_compiled<T>(
     if let Some(error) = hash_error {
         return Err(error);
     }
-    let units = vm.heap.strings.try_code_units(data.source)?;
+    let units = vm.heap.strings.try_code_units(source)?;
     vm.charge_work(units.len() as u64)?;
     let compiled = Rc::new(compile_variants(&units, flags)?);
     let handle = PATTERN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let handle = cache.insert((source_hash, flags.0), &units, Rc::clone(&compiled));
-        cache.record_id(&vm.heap, data.source, flags, handle);
+        cache.record_id(&vm.heap, source, flags, handle);
         handle
     });
-    remember_handle(vm, regexp, handle);
+    if let Some(regexp) = regexp {
+        remember_handle(vm, regexp, handle);
+    }
     run(vm, &compiled)
 }
 

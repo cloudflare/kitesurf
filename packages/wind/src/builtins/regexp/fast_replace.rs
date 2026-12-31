@@ -11,7 +11,6 @@ use smallvec::SmallVec;
 
 use super::ascii_scan::{FastAsciiClass, is_digit, is_space, is_word};
 use super::*;
-use crate::heap::RegExpProtocol;
 use crate::string::{SHORT_ASCII, StringArena, Text};
 
 const FLAT_MAX: usize = 256 * 1024;
@@ -815,134 +814,6 @@ pub(super) fn replace_cached_shortcut(
     )
 }
 
-enum MissOutcome {
-    Fallback,
-    Miss(FuelCharge),
-}
-
-fn replace_fn_miss_cached(
-    vm: &mut Vm,
-    compiled: CompiledHandle,
-    source: Sid,
-    flags_bits: u16,
-    input: Sid,
-    live_rx: Option<(Oid, V)>,
-) -> V {
-    if flags_bits & Flags::STICKY != 0 {
-        return V::EMPTY;
-    }
-    let global = flags_bits & Flags::GLOBAL != 0;
-    let (fuel_val, rem_val) = (vm.fuel, vm.regex_work_remainder);
-    let remaining = crate::vm::regex_budget_of(fuel_val, rem_val);
-    let outcome = engine::with_cached_simple(
-        &mut vm.heap,
-        compiled,
-        source,
-        Flags(flags_bits),
-        |heap, pat, scratch| {
-            let Some((in_bytes, input_ascii)) = flat_latin1_with_ascii(&heap.strings, input) else {
-                return MissOutcome::Fallback;
-            };
-            if let Some(fast) = pat.fast_ascii_ref() {
-                return match *fast {
-                    FastAsciiClass::NonAsciiOnly if input_ascii => {
-                        MissOutcome::Miss(FuelCharge::Native(in_bytes.len().max(1) as u32))
-                    }
-                    FastAsciiClass::NonAsciiOnly
-                    | FastAsciiClass::Thousands
-                    | FastAsciiClass::TrimSpaceStar
-                    | FastAsciiClass::TrimCapture => MissOutcome::Fallback,
-                    _ if !input_ascii && !fast.supports_latin1() => MissOutcome::Fallback,
-                    _ => match fast.find_first(in_bytes, 0) {
-                        None => MissOutcome::Miss(FuelCharge::Native(in_bytes.len().max(1) as u32)),
-                        Some(_) => MissOutcome::Fallback,
-                    },
-                };
-            }
-            if !input_ascii {
-                return MissOutcome::Fallback;
-            }
-            let (found, used, exhausted) = pat
-                .regex()
-                .find_from_ascii_bytes_with_scratch(in_bytes, 0, remaining, scratch);
-            #[cfg(test)]
-            crate::builtins::regexp_cache::add_steps_spent(used);
-            if fuel_val != u64::MAX && (exhausted || used > remaining) {
-                return MissOutcome::Fallback;
-            }
-            if found.is_none() {
-                MissOutcome::Miss(FuelCharge::Regex(used))
-            } else {
-                MissOutcome::Fallback
-            }
-        },
-    );
-    let Some(MissOutcome::Miss(charge)) = outcome else {
-        return V::EMPTY;
-    };
-    if !charge_outcome(vm, charge, fuel_val, rem_val) {
-        return V::EMPTY;
-    }
-    if global && let Some((id, raw_li)) = live_rx {
-        plain::store_inline_li(vm, id, raw_li, 0);
-    }
-    sv(input)
-}
-
-/// Skips `RegExp` allocation on literal `replace(/.../, fn)` when the pattern does not match.
-/// Matches, non-callable replacers, and overridden protocols return `Value::EMPTY` to fall back.
-#[inline(never)]
-pub(crate) fn replace_fn_miss_direct(
-    vm: &mut Vm,
-    source: Sid,
-    flags_bits: u16,
-    input: Sid,
-    repl: V,
-) -> V {
-    if !is_callable(vm, repl) {
-        return V::EMPTY;
-    }
-    let verdict = plain::protocol(vm);
-    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
-        return V::EMPTY;
-    }
-    replace_fn_miss_cached(
-        vm,
-        CompiledHandle::default(),
-        source,
-        flags_bits,
-        input,
-        None,
-    )
-}
-
-/// Shortcuts `String.prototype.replace(rx, fn)` when a plain RegExp finds no match in `input`.
-/// Matches, non-callable replacers, and customized RegExps return `Value::EMPTY` to fall back.
-#[inline(never)]
-pub(crate) fn replace_fn_miss_shortcut(vm: &mut Vm, rx: V, input: Sid, repl: V) -> V {
-    if !is_callable(vm, repl) {
-        return V::EMPTY;
-    }
-    let Some(head) = super::fast_exec::fast_rx_head(vm, rx) else {
-        return V::EMPTY;
-    };
-    if !head.intrinsic_proto || !head.raw_li.is_number() {
-        return V::EMPTY;
-    }
-    let verdict = plain::protocol(vm);
-    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
-        return V::EMPTY;
-    }
-    replace_fn_miss_cached(
-        vm,
-        head.compiled,
-        head.source,
-        head.flags.0,
-        input,
-        Some((head.id, head.raw_li)),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
@@ -1284,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_fn_miss_direct_and_shortcut_guards_and_zero_builtin_calls() {
+    fn replace_fn_literal_direct_single_pass_guards_and_zero_builtin_calls() {
         let script = r##"(() => {
             const MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
             let calls = 0;
@@ -1298,6 +1169,40 @@ mod tests {
             if (hit !== "&lt;a href=&quot;x&quot;&gt;Tom &amp; Ann&lt;/a&gt;" || calls !== 7) {
                 return "lit-hit:" + hit + ":" + calls;
             }
+
+            const camel = "background-color-top".replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+            if (camel !== "backgroundColorTop" || RegExp.$1 !== "t") {
+                return "lit-camel:" + camel + ":" + RegExp.$1;
+            }
+            const data = { name: "Ann", n: 3 };
+            const tmpl = "Hello {name}, you have {n} messages".replace(
+                /\{(\w+)\}/g,
+                (_, k) => data[k],
+            );
+            if (tmpl !== "Hello Ann, you have 3 messages" || RegExp.$1 !== "n") {
+                return "lit-tmpl:" + tmpl + ":" + RegExp.$1;
+            }
+
+            if ("abc".replace(/[&<>"']/, esc) !== "abc" || RegExp.$1 !== "n") {
+                return "lit-ng-miss:" + RegExp.$1;
+            }
+            const ngHit = "a-b-c".replace(/-([a-z])/, (_, c) => c.toUpperCase());
+            if (ngHit !== "aB-c" || RegExp.$1 !== "b") {
+                return "lit-ng-hit:" + ngHit + ":" + RegExp.$1;
+            }
+
+            let caught = null;
+            try {
+                "ab".replace(/a/g, () => { throw "boom"; });
+            } catch (e) {
+                caught = e;
+            }
+            if (caught !== "boom") return "throw:" + caught;
+
+            const nested = "a-b".replace(/[a-z]/g, (c) =>
+                c.replace(/[a-z]/g, (x) => x.toUpperCase()),
+            );
+            if (nested !== "A-B") return "nested:" + nested;
 
             /(q)/.exec("q");
             const re = /[&<>"']/g;
@@ -1314,6 +1219,8 @@ mod tests {
                 return "statics:" + RegExp.$1 + ":" + RegExp.lastMatch;
             }
 
+            if ("xa".replace(/a/y, () => "Z") !== "xa") return "sticky-lit-miss";
+            if ("ax".replace(/a/y, () => "Z") !== "Zx") return "sticky-lit-hit";
             let stickyCalls = 0;
             const sy = /a/y;
             sy.lastIndex = 1;
@@ -1366,24 +1273,53 @@ mod tests {
                 r##"
                 const MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
                 const esc = (c) => MAP[c];
-                const re = /[&<>"']/g;
-                function spinMiss(n) {
+                function spinLit(n) {
                     let t = 0;
                     for (let i = 0; i < n; i++) {
                         t += "Product 0".replace(/[&<>"']/g, esc).length;
-                        t += "cr\u00e8me".replace(re, esc).length;
+                        t += '<a href="x">Tom & Ann</a>'.replace(/[&<>"']/g, esc).length;
+                        t += "background-color-top".replace(/-([a-z])/g, (_, c) => c.toUpperCase()).length;
+                        t += "a-b".replace(/-([a-z])/, (_, c) => c.toUpperCase()).length;
                     }
                     return t;
                 }
-                spinMiss(2);
+                spinLit(2);
                 "##,
             )
             .expect("warm");
         if !cfg!(feature = "gc_zeal") {
             let before = total(Event::BuiltinCall);
-            assert_eq!(engine.eval_script("spinMiss(10)").expect("spin"), "140");
+            assert_eq!(engine.eval_script("spinLit(10)").expect("spin"), "800");
             assert_eq!(total(Event::BuiltinCall) - before, 0);
         }
+
+        engine
+            .eval_script(
+                r##"
+                var reCap = /-([a-z])/g;
+                "background-color-top".replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                "background-color-top".replace(reCap, (_, c) => c.toUpperCase());
+                "##,
+            )
+            .expect("warm steps");
+        crate::builtins::regexp_cache::take_steps_spent();
+        engine
+            .eval_script(r#"reCap.lastIndex = 0; while (reCap.exec("background-color-top")) {}"#)
+            .expect("baseline");
+        let baseline = crate::builtins::regexp_cache::take_steps_spent();
+        engine
+            .eval_script(
+                r#""background-color-top".replace(/-([a-z])/g, (_, c) => c.toUpperCase())"#,
+            )
+            .expect("lit steps");
+        let lit_steps = crate::builtins::regexp_cache::take_steps_spent();
+        engine
+            .eval_script(r#""background-color-top".replace(reCap, (_, c) => c.toUpperCase())"#)
+            .expect("live steps");
+        let live_steps = crate::builtins::regexp_cache::take_steps_spent();
+        assert!(baseline > 0);
+        assert_eq!(lit_steps, baseline);
+        assert_eq!(live_steps, baseline);
 
         engine
             .eval_script(

@@ -130,9 +130,6 @@ pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Valu
         return Value::EMPTY;
     };
     let Some(with_id) = with.as_string() else {
-        if search.is_object() {
-            return regexp::replace_fn_miss_shortcut(vm, search, this, with);
-        }
         return Value::EMPTY;
     };
     if let Some(search) = search.as_string() {
