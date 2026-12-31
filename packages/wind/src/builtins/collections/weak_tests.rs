@@ -243,3 +243,66 @@ fn weak_map_last_key_cache_updates_deletes_and_gc_reuses_ids() {
         hits";
     assert_eq!(engine.eval_script(probe).expect("probe"), "0");
 }
+
+#[test]
+fn weak_map_multi_key_cache_handles_updates_undefined_deletes_and_gc() {
+    let script = r#"
+        const wm = new WeakMap();
+        const keys = Array.from({ length: 20 }, (_, i) => ({ i }));
+        wm.set(keys[0], undefined);
+        for (let i = 1; i < 20; i++) wm.set(keys[i], i * 10);
+        let ok = true;
+        for (let round = 0; round < 4; round++) {
+            for (let i = 0; i < 20; i++) {
+                const expected = i === 0 ? undefined : i * 10;
+                ok = ok && wm.has(keys[i]) === true && wm.get(keys[i]) === expected;
+            }
+        }
+        const missing = {};
+        ok = ok && wm.has(missing) === false && wm.get(missing) === undefined;
+        for (const i of [1, 4, 9, 19]) wm.set(keys[i], i * 100 + 7);
+        for (const i of [0, 1, 4, 9, 19]) {
+            const expected = i === 0 ? undefined : i * 100 + 7;
+            ok = ok && wm.has(keys[i]) === true && wm.get(keys[i]) === expected;
+        }
+        for (const i of [0, 5, 12]) {
+            ok = ok && wm.delete(keys[i]) === true;
+            ok = ok && wm.has(keys[i]) === false && wm.get(keys[i]) === undefined;
+        }
+        for (let i = 1; i < 20; i++) {
+            if (i === 5 || i === 12) continue;
+            const expected = (i === 1 || i === 4 || i === 9 || i === 19) ? i * 100 + 7 : i * 10;
+            ok = ok && wm.has(keys[i]) === true && wm.get(keys[i]) === expected;
+        }
+        ok
+    "#;
+    assert_eq!(run(script), "true");
+
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var wm = new WeakMap();
+        (function () {
+            var keys = Array.from({ length: 20 }, (_, i) => ({ i }));
+            wm.set(keys[0], undefined);
+            for (let i = 1; i < 20; i++) wm.set(keys[i], i * 10);
+            for (let r = 0; r < 2; r++) for (let i = 0; i < 20; i++) {
+                if (!wm.has(keys[i]) || wm.get(keys[i]) !== (i === 0 ? undefined : i * 10)) {
+                    throw new Error('miss');
+                }
+            }
+        })();
+    "#;
+    engine.eval_value(setup).expect("setup");
+    collect(&mut engine);
+    assert_eq!(entry_counts(&engine).0, 0);
+    let probe = r#"
+        var hits = 0, keep = [];
+        for (let i = 0; i < 80; i++) {
+            const o = { i };
+            keep.push(o);
+            hits += wm.has(o) + (wm.get(o) !== undefined);
+        }
+        hits
+    "#;
+    assert_eq!(engine.eval_script(probe).expect("probe"), "0");
+}

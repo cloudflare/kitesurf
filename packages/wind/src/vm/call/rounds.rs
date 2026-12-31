@@ -13,9 +13,8 @@ use crate::heap::{ElementsKind, Heap, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 
-use super::super::frame::{
-    CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
-};
+use super::super::frame::{CallFrame, FRAME_IS_INVOKE, MAX_CALL_DEPTH, PendingCompletion};
+pub(super) use super::super::frame::{FRAME_IS_ROUND, NO_RESULT};
 use super::super::packed::Packed;
 use super::super::{
     CallOutcome, ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, OpResult, ReturnOutcome,
@@ -144,7 +143,7 @@ const POS_MASK: u32 = (1 << 21) - 1;
 const END_SHIFT: u32 = 21;
 const METHOD_SHIFT: u32 = 42;
 const WRITE_ARGC_SHIFT: u32 = 46;
-const FLAG_SLOW_ONLY: u64 = 1 << 49;
+pub(super) const FLAG_SLOW_ONLY: u64 = 1 << 49;
 const FLAG_NEEDS_ELEM: u64 = 1 << 50;
 const FLAG_HAS_ACTION: u64 = 1 << 51;
 const FLAG_CHECK_BOOL: u64 = 1 << 52;
@@ -154,6 +153,13 @@ const FLAG_ANY_BOOL: u64 = 1 << 55;
 const FLAG_ENTRIES: u64 = 1 << 56;
 const FLAG_ARRAY_FROM: u64 = 1 << 57;
 const FLAG_MAP_ENTRY: u64 = 1 << 58;
+pub(super) const FLAG_PROXY: u64 = 1 << 59;
+pub(super) const PHASE_SHIFT: u32 = 60;
+pub(super) const PHASE_MASK: u64 = 3 << PHASE_SHIFT;
+pub(super) const PHASE_CALLBACK: u64 = 0;
+pub(super) const PHASE_HAS: u64 = 1;
+pub(super) const PHASE_GET: u64 = 2;
+const _: () = assert!((FLAG_PROXY | PHASE_MASK) & (3u64 << 62) == 0);
 
 const _: () = assert!(crate::builtins::MAX_DENSE_ARRAY_LEN < POS_MASK);
 const _: () = assert!(FLAG_READS_HOLES >> 50 == ELEMENT_ACCESS_WORK);
@@ -202,11 +208,11 @@ fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> V
     Value::from_bits(bits)
 }
 #[inline(always)]
-fn next_pos_of(packed: u64) -> u32 {
+pub(super) fn next_pos_of(packed: u64) -> u32 {
     (packed as u32) & POS_MASK
 }
 #[inline(always)]
-fn end_of(packed: u64) -> u32 {
+pub(super) fn end_of(packed: u64) -> u32 {
     ((packed >> END_SHIFT) as u32) & POS_MASK
 }
 #[inline(always)]
@@ -218,12 +224,12 @@ fn write_argc_of(packed: u64) -> usize {
 type State = [Value; STATE];
 const METHOD: usize = 0;
 const SOURCE: usize = 1;
-const CALLBACK: usize = 2;
-const THIS: usize = 3;
+pub(super) const CALLBACK: usize = 2;
+pub(super) const THIS: usize = 3;
 /// The index of the current element. For a map or a set it is where to look for the next one,
 /// as entries can move while the function runs.
 const POSITION: usize = 4;
-const END: usize = 5;
+pub(super) const END: usize = 5;
 /// The list that is being filled or the value so far. It is empty while `reduce` has none, and
 /// the first element then takes its place.
 const RESULT: usize = 6;
@@ -298,6 +304,12 @@ pub(super) fn start(
         }
     } else {
         let Some(length) = dense_length(vm, object) else {
+            if vm.heap.kind_of(object) == ObjectKind::Proxy {
+                return extra::start_proxy_array(
+                    vm, host, method, window, object, source, callback, this, extra, write_argc,
+                    params, instr_pc, resume_pc,
+                );
+            }
             return Value::EMPTY.to_bits();
         };
         let result = match method {
@@ -404,7 +416,13 @@ fn charge_round(fuel: &mut u64, remainder: &mut u64, packed: u64) -> bool {
 }
 /// Writes the round callback's arguments at `args` for callbacks that take up to three.
 #[inline(always)]
-fn write_args(args: &mut [Value], write_argc: usize, elem: Value, key: Value, source: Value) {
+pub(super) fn write_args(
+    args: &mut [Value],
+    write_argc: usize,
+    elem: Value,
+    key: Value,
+    source: Value,
+) {
     if write_argc == 1 {
         if let Some([_, a1]) = args.first_chunk_mut::<2>() {
             *a1 = elem;
@@ -429,7 +447,7 @@ fn write_args(args: &mut [Value], write_argc: usize, elem: Value, key: Value, so
     }
 }
 #[inline(always)]
-fn write_reduce_args(
+pub(super) fn write_reduce_args(
     args: &mut [Value],
     write_argc: usize,
     acc: Value,
@@ -587,6 +605,9 @@ fn go_on(
     let window = reg_base as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
+    if packed & FLAG_PROXY != 0 {
+        return extra::proxy_go_on(vm, host, window, value, true);
+    }
     let method = extra::method_of_round(packed);
     let write_argc = write_argc_of(packed);
     let params = regs[END].as_i32_unchecked() as usize;
@@ -636,7 +657,7 @@ fn go_on(
 }
 
 #[inline(always)]
-fn judge_fast(
+pub(super) fn judge_fast(
     vm: &mut Vm,
     method: Method,
     pos: i32,
@@ -683,7 +704,7 @@ fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
 /// Tests truthiness inline for booleans, which predicates return almost every time. Non-boolean
 /// results go to `ops::to_boolean` out of line to keep the hot frame small.
 #[inline(always)]
-fn is_truthy(vm: &Vm, value: Value) -> bool {
+pub(super) fn is_truthy(vm: &Vm, value: Value) -> bool {
     if value.is_bool() {
         value.to_bits() == Value::TRUE.to_bits()
     } else {
@@ -696,7 +717,7 @@ fn is_truthy_slow(vm: &Vm, value: Value) -> bool {
     ops::to_boolean(vm, value)
 }
 #[inline(always)]
-fn charge_work(vm: &mut Vm, units: u64) -> Result<(), JsError> {
+pub(super) fn charge_work(vm: &mut Vm, units: u64) -> Result<(), JsError> {
     let fuel = vm.fuel;
     if fuel == u64::MAX {
         return Ok(());
@@ -725,6 +746,9 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
     let window = frame.reg_base() as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
+    if packed & FLAG_PROXY != 0 {
+        return extra::proxy_go_on(vm, host, window, value, false);
+    }
     let method = extra::method_of_round(packed);
     let pos = (next_pos_of(packed) as i32) - 1;
     let result = regs[RESULT];
@@ -987,7 +1011,7 @@ fn look_up(
 
 /// The result after the last element, when none has ended the built-in before. Only `reduce` can
 /// fail here, if it got no first value and found no element either.
-fn finish(vm: &mut Vm, window: usize, method: Method) -> Result<Value, JsError> {
+pub(super) fn finish(vm: &mut Vm, window: usize, method: Method) -> Result<Value, JsError> {
     let result = state(vm, window)[RESULT];
     Ok(match method {
         Method::MAP | Method::FILTER | Method::ARRAY_FROM => {
@@ -1008,7 +1032,7 @@ fn finish(vm: &mut Vm, window: usize, method: Method) -> Result<Value, JsError> 
 
 /// Leaves the result where the call wants it, in its first register. The others can lie beyond
 /// those that the caller uses itself, and would keep their values alive for as long as it runs.
-fn complete(vm: &mut Vm, window: usize, result: Value) {
+pub(super) fn complete(vm: &mut Vm, window: usize, result: Value) {
     let mut registers = [Value::UNDEFINED; STATE];
     registers[METHOD] = result;
     *state(vm, window) = registers;
@@ -1016,7 +1040,7 @@ fn complete(vm: &mut Vm, window: usize, result: Value) {
 
 /// Throws an error where the built-in was called. The caller goes on right after its call, so
 /// the word before that belongs to it.
-fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
+pub(super) fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
     let resume_pc = vm.frames.last().map_or(0, |caller| caller.pc());
     match exception::raise_error(vm, resume_pc.saturating_sub(1), error) {
         OpResult::Unhandled => ReturnOutcome::Finished(Value::UNDEFINED),
@@ -1027,7 +1051,7 @@ fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
 /// Checks for a due collection on every round and yields every `TIER_UP_BACK_EDGES` rounds so V8
 /// can replace the interpreter loop with optimized code.
 #[inline(always)]
-fn count_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ReturnOutcome {
+pub(super) fn count_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ReturnOutcome {
     const _: () = assert!(TIER_UP_BACK_EDGES.is_power_of_two());
     let rounds = vm.tier_up.rounds.wrapping_add(1);
     vm.tier_up.rounds = rounds;

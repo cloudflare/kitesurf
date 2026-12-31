@@ -12,7 +12,7 @@ use crate::builtins::collections::weak;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::push_array_many;
 use super::super::indexed_ops::Ran;
@@ -769,6 +769,39 @@ fn reflect_shortcut(
     second: Value,
 ) -> Value {
     let id = miss!(first.as_object());
+    if shortcut == Shortcut::REFLECT_HAS
+        && let Some(text) = second.as_string()
+    {
+        let base = (id.raw() as usize) << 1;
+        let flat = vm.heap.cells.as_flattened();
+        if let Some(&[w0, w1, _, w3]) = flat.get(base..).and_then(|s| s.first_chunk::<4>()) {
+            let shape = ShapeId(w0 as u32);
+            let elements = w1 as u32;
+            let w3_lo = w3 as u32;
+            let kind = ((w3_lo >> 16) & 0xFF) as u8;
+            if vm.global_object != Some(id)
+                && kind == ObjectKind::Ordinary as u8
+                && elements == 0
+                && shape.0 >= ShapeId::FIRST_DYNAMIC
+                && shape.0 < crate::string::MAX_CACHED_SHAPE
+                && vm.heap.strings.text_places.find(shape, text).is_some()
+            {
+                return Value::TRUE;
+            }
+            if kind == ObjectKind::Array as u8 && shape == ShapeId::DENSE_ARRAY {
+                if Some(text) == Atom::LENGTH.static_text() {
+                    return Value::TRUE;
+                }
+                if let Some(index) = plain_object::dense_index_of_string(&vm.heap.strings, text)
+                    && ElementsId::from_raw(elements)
+                        .and_then(|elements| vm.heap.elements.get_elem(elements, index))
+                        .is_some_and(|value| !value.is_empty())
+                {
+                    return Value::TRUE;
+                }
+            }
+        }
+    }
     let atom = match second.as_symbol() {
         Some(symbol) => Atom::from_symbol(symbol),
         None => match second.as_string() {

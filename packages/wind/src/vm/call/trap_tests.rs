@@ -828,3 +828,68 @@ fn recursive_in_loop_get_and_set_traps_throw_range_error() {
         assert_range_error(source);
     }
 }
+
+#[test]
+fn reflect_get_has_dense_indices_and_equals_constant_short_long() {
+    check(
+        r#"
+        const a = Array.from({ length: 25 }, (_, i) => i + 1);
+        delete a[15];
+        const g = (k) => Reflect.get(a, k);
+        const h = (k) => Reflect.has(a, k);
+        return g('0') === 1 && h('0') === true &&
+            g('9') === 10 && h('9') === true &&
+            g('10') === 11 && h('10') === true &&
+            g('24') === 25 && h('24') === true &&
+            g('15') === undefined && h('15') === false &&
+            g('00') === undefined && h('00') === false &&
+            g('01') === undefined && h('01') === false &&
+            g('length') === 25 && h('length') === true &&
+            g('25') === undefined && h('25') === false;
+        "#,
+    );
+    check(
+        r#"
+        const o = { a: 1, b: 2 };
+        const first = Reflect.get(o, 'a') === 1 && Reflect.has(o, 'a') === true &&
+            Reflect.get(o, 'missing') === undefined && Reflect.has(o, 'missing') === false;
+        delete o.b;
+        const second = Reflect.get(o, 'b') === undefined && Reflect.has(o, 'b') === false;
+        globalThis.__ks_tmp_prop = 42;
+        const before = Reflect.get(globalThis, '__ks_tmp_prop') === 42 &&
+            Reflect.has(globalThis, '__ks_tmp_prop') === true;
+        delete globalThis.__ks_tmp_prop;
+        const after = Reflect.get(globalThis, '__ks_tmp_prop') === undefined &&
+            Reflect.has(globalThis, '__ks_tmp_prop') === false;
+        return first && second && before && after;
+        "#,
+    );
+    check(
+        r#"
+        const keys = [
+            'a',
+            'length',
+            '__v_raw',
+            '__v_' + 'isReactive',
+            '__v_isReadonly',
+            '__v_isReactive' + '!',
+        ];
+        const expected = [
+            [false, false, false],
+            [false, false, false],
+            [false, false, true],
+            [true, false, false],
+            [false, true, false],
+            [false, false, false],
+        ];
+        let ok = true;
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            ok = ok && (key === '__v_isReactive') === expected[i][0] &&
+                (key === '__v_isReadonly') === expected[i][1] &&
+                (key === '__v_raw') === expected[i][2];
+        }
+        return ok;
+        "#,
+    );
+}

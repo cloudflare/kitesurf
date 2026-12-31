@@ -771,7 +771,7 @@ pub(super) fn create_data_property_or_throw(
 
 /// Computes `ArraySpeciesCreate(original, len)` and constructs the result, rooting a
 /// custom one. `None` means the caller builds a plain Array.
-pub(super) fn species_create(
+pub(crate) fn species_create(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     original: Value,

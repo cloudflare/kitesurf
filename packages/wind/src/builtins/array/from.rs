@@ -225,6 +225,134 @@ pub(crate) fn from_plain_set_mapped(
     })
 }
 
+/// Runs mapped `Array.from` over a custom iterable without the size-optimized generic
+/// loop, reusing cached next callbacks and dense append storage for the common case.
+pub(crate) fn from_plain_iterable_mapped(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    mapfn: Value,
+    this_arg: Value,
+    this_ctor: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(items);
+        vm.root_temp(mapfn);
+        vm.root_temp(this_arg);
+        vm.root_temp(this_ctor);
+        let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+        let method = get_property(vm, host, items, iterator_atom)?;
+        if method.is_nullish() {
+            return from_array_like(vm, host, items, mapfn, this_arg, this_ctor);
+        }
+        if !is_callable(vm, method) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "iterator method is not a function",
+            ));
+        }
+        vm.root_temp(method);
+        let iterator = vm.call_value(method, items, &[], host)?;
+        if !iterator.is_object() {
+            return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+        }
+        vm.root_temp(iterator);
+        let next = get_property(vm, host, iterator, Atom::NEXT)?;
+        if !is_callable(vm, next) {
+            return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+        }
+        vm.root_temp(next);
+        let target = crate::vm::new_array(vm, ElementsKind::PackedValues(Vec::new()));
+        vm.root_temp(target);
+        let target_id = target.as_object().expect("array");
+        let elements_id = vm.heap.elements_of(target_id).expect("packed elements");
+        with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
+            let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 2) else {
+                return Err(err(
+                    ErrorKind::RangeError,
+                    "Maximum call stack size exceeded",
+                ));
+            };
+            with_callback_dyn(
+                &mut *guard.vm,
+                host,
+                next,
+                iterator,
+                &mut |vm, host, next_cb| {
+                    let mut index = 0u64;
+                    let mut fell_back = false;
+                    loop {
+                        let roots = vm.heap.roots.len();
+                        vm.charge_work(NATIVE_WORK_PER_STEP)?;
+                        let value = match advance_builtin(vm, host, iterator, next)? {
+                            Some(Some(value)) => value,
+                            Some(None) => break,
+                            None => {
+                                let step = next_cb.call(vm, host, &[])?;
+                                let Some(step_id) = step.as_object() else {
+                                    return Err(err(
+                                        ErrorKind::TypeError,
+                                        "iterator result is not an object",
+                                    ));
+                                };
+                                if Some(vm.heap.header(step_id).shape)
+                                    == vm.intrinsics.iter_result_shape
+                                {
+                                    let done = vm.heap.inline_value(step_id, 1);
+                                    if to_bool(vm, done) {
+                                        break;
+                                    }
+                                    vm.heap.inline_value(step_id, 0)
+                                } else {
+                                    vm.root_temp(step);
+                                    let done =
+                                        crate::vm::step_property(vm, host, step, Atom::DONE)?;
+                                    if to_bool(vm, done) {
+                                        break;
+                                    }
+                                    crate::vm::step_property(vm, host, step, Atom::VALUE)?
+                                }
+                            }
+                        };
+                        let mapped = match mapper.call(vm, host, &[value, index_key(index)]) {
+                            Ok(mapped) => mapped,
+                            Err(error) => {
+                                close_iterator(vm, host, iterator, &error);
+                                return Err(error);
+                            }
+                        };
+                        let stored = !fell_back
+                            && index < u64::from(MAX_DENSE_ARRAY_LEN)
+                            && vm
+                                .heap
+                                .fill_or_append_element(elements_id, index as u32, mapped)
+                                == Some(true);
+                        if !stored {
+                            fell_back = true;
+                            vm.root_temp(mapped);
+                            if let Err(error) =
+                                create_data_property_or_throw(vm, host, target, index, mapped)
+                            {
+                                close_iterator(vm, host, iterator, &error);
+                                return Err(error);
+                            }
+                        }
+                        vm.heap.roots.truncate(roots);
+                        index = index
+                            .checked_add(1)
+                            .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
+                    }
+                    if fell_back {
+                        set_length(vm, host, target, index)?;
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        Ok(target)
+    })
+}
+
 #[cold]
 #[inline(never)]
 fn close_plain_set_on_error(
@@ -1094,6 +1222,140 @@ mod tests {
         "#,
             "0,1,2,3,4,5,6,7,8,9,10,11|0,1,2,3,4,5,6,7,8,9,10,11|\
              3:true|x,y|TypeError|RangeError:stop|a,b|0:h,i",
+        );
+    }
+
+    #[test]
+    fn array_from_mapped_custom_iterable_and_proxy_set() {
+        check(
+            r#"
+        (() => {
+            let closed = 0;
+            const values = ['a', 'b'];
+            const iterable = {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            return i < values.length
+                                ? { value: values[i++], done: false }
+                                : { done: true };
+                        },
+                        return() { closed++; return { done: true }; },
+                    };
+                },
+            };
+            const result = Array.from(
+                iterable,
+                function (v, i) { return this.p + v + i },
+                { p: '#' },
+            );
+            return result.join(',') + '|' + closed;
+        })()
+        "#,
+            "#a0,#b1|0",
+        );
+        check(
+            r#"
+        (() => {
+            let closed = 0;
+            const err = new Error('mapper');
+            const iterable = {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            return i < 2
+                                ? { value: i++ === 0 ? 'a' : 'b', done: false }
+                                : { done: true };
+                        },
+                        return() { closed++; return { done: true }; },
+                    };
+                },
+            };
+            try {
+                Array.from(iterable, function (v) { if (v === 'b') throw err; return v });
+                return 'no';
+            } catch (e) {
+                return (e === err) + '|' + closed;
+            }
+        })()
+        "#,
+            "true|1",
+        );
+        check(
+            r#"
+        (() => {
+            let closed = 0, calls = 0;
+            const err = new Error('next');
+            const iterable = {
+                [Symbol.iterator]() {
+                    return {
+                        next() {
+                            calls++;
+                            if (calls === 2) throw err;
+                            return { value: calls, done: false };
+                        },
+                        return() { closed++; return { done: true }; },
+                    };
+                },
+            };
+            try {
+                Array.from(iterable, (v) => v);
+                return 'no';
+            } catch (e) {
+                return (e === err) + '|' + closed;
+            }
+        })()
+        "#,
+            "true|0",
+        );
+        check(
+            r#"
+        (() => {
+            const iterable = {
+                [Symbol.iterator]() {
+                    return { next() { return 5; } };
+                },
+            };
+            try {
+                Array.from(iterable, (v) => v);
+                return 'no';
+            } catch (e) {
+                return e.name;
+            }
+        })()
+        "#,
+            "TypeError",
+        );
+        check(
+            r#"
+        (() => {
+            const proxySet = new Proxy(new Set(['x', 'y']), {
+                get(t, k, r) {
+                    const value = Reflect.get(t, k, r);
+                    return typeof value === 'function' ? value.bind(t) : value;
+                },
+            });
+            return Array.from(proxySet, (x) => '#' + x).join(',');
+        })()
+        "#,
+            "#x,#y",
+        );
+        check(
+            r#"
+        (() => {
+            let iterReads = 0;
+            const obj = {
+                get [Symbol.iterator]() { iterReads++; return undefined; },
+                length: 2,
+                0: 'a',
+                1: 'b',
+            };
+            return Array.from(obj, (x) => x.toUpperCase()).join(',') + '|' + iterReads;
+        })()
+        "#,
+            "A,B|1",
         );
     }
 }

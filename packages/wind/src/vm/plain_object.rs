@@ -13,7 +13,7 @@ use crate::heap::{
     FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData,
 };
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
@@ -29,6 +29,29 @@ pub(crate) fn lacks_inherited(vm: &mut Vm, proto: ObjectId, atom: Atom) -> bool 
 
 #[cfg(test)]
 mod tests;
+
+/// Parses canonical dense-array indices 0..99 from static or two-digit ASCII strings
+/// so Reflect fast paths avoid interning a temporary atom on every access.
+#[inline(always)]
+pub(crate) fn dense_index_of_string(
+    strings: &crate::string::StringArena,
+    text: StringId,
+) -> Option<u32> {
+    let digit = text.0.wrapping_sub(u32::from(b'0') + 1);
+    if digit < 10 {
+        return Some(digit);
+    }
+    if text.is_gc_managed()
+        && let Some(crate::string::JsStringData::AsciiShort { hi, bytes, .. }) = strings.get(text)
+        && (*hi >> 4) == 2
+        && bytes[0] > b'0'
+        && bytes[0] <= b'9'
+        && bytes[1].is_ascii_digit()
+    {
+        return Some(u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0'));
+    }
+    None
+}
 
 /// An own property. The value of an accessor is its getter.
 /// It is a snapshot: a call can change the object before the property is used.
@@ -644,15 +667,17 @@ pub(crate) fn target_allows_any_get_set(vm: &Vm, target: Value) -> bool {
         return false;
     }
     let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Ordinary as u8 {
+        return shape == ShapeId::EMPTY
+            || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape));
+    }
     if kind == ObjectKind::Array as u8 {
         return shape == ShapeId::DENSE_ARRAY
             || shape == ShapeId::EMPTY
             || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape));
     }
-    (kind == ObjectKind::Ordinary as u8
-        || kind == ObjectKind::Map as u8
-        || kind == ObjectKind::Set as u8)
-        && (g0[1] as u32 == 0 || kind == ObjectKind::Ordinary as u8)
+    (kind == ObjectKind::Map as u8 || kind == ObjectKind::Set as u8)
+        && g0[1] as u32 == 0
         && (shape == ShapeId::EMPTY
             || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)))
 }

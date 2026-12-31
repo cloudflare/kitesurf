@@ -149,13 +149,13 @@ fn with_elements(
     })
 }
 
-const SEARCH_FOR_EACH: u16 = 0;
-const SEARCH_SOME: u16 = 1;
-const SEARCH_EVERY: u16 = 2;
-const SEARCH_FIND: u16 = 3;
-const SEARCH_FIND_INDEX: u16 = 4;
-const SEARCH_FIND_LAST: u16 = 5;
-const SEARCH_FIND_LAST_INDEX: u16 = 6;
+pub(crate) const SEARCH_FOR_EACH: u16 = 0;
+pub(crate) const SEARCH_SOME: u16 = 1;
+pub(crate) const SEARCH_EVERY: u16 = 2;
+pub(crate) const SEARCH_FIND: u16 = 3;
+pub(crate) const SEARCH_FIND_INDEX: u16 = 4;
+pub(crate) const SEARCH_FIND_LAST: u16 = 5;
+pub(crate) const SEARCH_FIND_LAST_INDEX: u16 = 6;
 
 fn search_elements(
     vm: &mut Vm,
@@ -165,56 +165,62 @@ fn search_elements(
     kind: u16,
 ) -> R<Value> {
     let this_arg = arg(args, 1);
-    with_elements(
-        vm,
-        host,
-        this,
-        args,
-        this_arg,
-        &mut |vm, host, list| match kind {
-            SEARCH_FOR_EACH => {
-                for index in 0..list.len {
-                    if let Some(value) = present_at(vm, host, list.source, index)? {
-                        list.call(vm, host, index, value)?;
-                    }
+    with_elements(vm, host, this, args, this_arg, &mut |vm, host, list| {
+        search_prepared(vm, host, list, kind)
+    })
+}
+
+/// Shares the search callback loop with prepared proxy rounds without rechecking arguments.
+/// Keeps the generic builtin path and the proxy fallback on one implementation.
+fn search_prepared(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    list: Elements<'_>,
+    kind: u16,
+) -> R<Value> {
+    match kind {
+        SEARCH_FOR_EACH => {
+            for index in 0..list.len {
+                if let Some(value) = present_at(vm, host, list.source, index)? {
+                    list.call(vm, host, index, value)?;
                 }
-                Ok(Value::UNDEFINED)
             }
-            SEARCH_SOME | SEARCH_EVERY => {
-                let wanted = kind == SEARCH_SOME;
-                for index in 0..list.len {
-                    let Some(value) = present_at(vm, host, list.source, index)? else {
-                        continue;
-                    };
-                    let result = list.call(vm, host, index, value)?;
-                    if to_bool(vm, result) == wanted {
-                        return Ok(if wanted { TRUE } else { FALSE });
-                    }
+            Ok(Value::UNDEFINED)
+        }
+        SEARCH_SOME | SEARCH_EVERY => {
+            let wanted = kind == SEARCH_SOME;
+            for index in 0..list.len {
+                let Some(value) = present_at(vm, host, list.source, index)? else {
+                    continue;
+                };
+                let result = list.call(vm, host, index, value)?;
+                if to_bool(vm, result) == wanted {
+                    return Ok(if wanted { TRUE } else { FALSE });
                 }
-                Ok(if wanted { FALSE } else { TRUE })
             }
-            _ => {
-                let reverse = matches!(kind, SEARCH_FIND_LAST | SEARCH_FIND_LAST_INDEX);
-                let by_index = matches!(kind, SEARCH_FIND_INDEX | SEARCH_FIND_LAST_INDEX);
-                for step in 0..list.len {
-                    let index = if reverse { list.len - 1 - step } else { step };
-                    let value = value_at(vm, host, list.source, index)?;
-                    let roots = vm.heap.roots.len();
-                    vm.root_temp(value);
-                    let result = list.call(vm, host, index, value)?;
-                    if to_bool(vm, result) {
-                        return Ok(if by_index { index_key(index) } else { value });
-                    }
-                    vm.heap.roots.truncate(roots);
+            Ok(if wanted { FALSE } else { TRUE })
+        }
+        _ => {
+            let reverse = matches!(kind, SEARCH_FIND_LAST | SEARCH_FIND_LAST_INDEX);
+            let by_index = matches!(kind, SEARCH_FIND_INDEX | SEARCH_FIND_LAST_INDEX);
+            for step in 0..list.len {
+                let index = if reverse { list.len - 1 - step } else { step };
+                let value = value_at(vm, host, list.source, index)?;
+                let roots = vm.heap.roots.len();
+                vm.root_temp(value);
+                let result = list.call(vm, host, index, value)?;
+                if to_bool(vm, result) {
+                    return Ok(if by_index { index_key(index) } else { value });
                 }
-                Ok(if by_index {
-                    Value::from_i32(-1)
-                } else {
-                    Value::UNDEFINED
-                })
+                vm.heap.roots.truncate(roots);
             }
-        },
-    )
+            Ok(if by_index {
+                Value::from_i32(-1)
+            } else {
+                Value::UNDEFINED
+            })
+        }
+    }
 }
 
 fn callback_method(
@@ -261,7 +267,21 @@ fn rooted_results(vm: &mut Vm, start: usize) -> R<Value> {
 }
 
 fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
-    let target = species_target(vm, host, list.source, list.len)?;
+    map_elements_prepared(vm, host, list, None)
+}
+
+/// Runs the map loop with an already-resolved species target when a proxy round provides one.
+/// Avoids re-running the observable constructor and species lookups on fallback calls.
+fn map_elements_prepared(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    list: Elements<'_>,
+    prepared_target: Option<Option<Value>>,
+) -> R<Value> {
+    let target = match prepared_target {
+        Some(target) => target,
+        None => species_target(vm, host, list.source, list.len)?,
+    };
     let mut results = Vec::new();
     for index in 0..list.len {
         let iter_roots = vm.heap.roots.len();
@@ -285,7 +305,21 @@ fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -
 }
 
 fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
-    let target = species_target(vm, host, list.source, 0)?;
+    filter_elements_prepared(vm, host, list, None)
+}
+
+/// Runs the filter loop with an already-resolved species target when a proxy round provides one.
+/// Avoids re-running the observable constructor and species lookups on fallback calls.
+fn filter_elements_prepared(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    list: Elements<'_>,
+    prepared_target: Option<Option<Value>>,
+) -> R<Value> {
+    let target = match prepared_target {
+        Some(target) => target,
+        None => species_target(vm, host, list.source, 0)?,
+    };
     let start = vm.heap.roots.len();
     let mut count = 0;
     for index in 0..list.len {
@@ -542,9 +576,9 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
     }
 }
 
-const BUILD_MAP: u16 = 7;
-const BUILD_FILTER: u16 = 8;
-const BUILD_FLAT_MAP: u16 = 9;
+pub(crate) const BUILD_MAP: u16 = 7;
+pub(crate) const BUILD_FILTER: u16 = 8;
+pub(crate) const BUILD_FLAT_MAP: u16 = 9;
 
 fn build_elements(
     vm: &mut Vm,
@@ -568,16 +602,60 @@ fn build_elements(
     )
 }
 
+/// Runs the prepared callback loop for a proxy array method without rechecking `length`,
+/// callability, or species so observable traps are never invoked twice.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn run_callback_prepared(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    magic: u16,
+    source: Value,
+    len: u64,
+    callback: Value,
+    this_arg: Value,
+    reduce_init: Option<Value>,
+    prepared_target: Option<Option<Value>>,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(source);
+        vm.root_temp(callback);
+        vm.root_temp(this_arg);
+        if let Some(init) = reduce_init {
+            vm.root_temp(init);
+        }
+        let mut out = None;
+        with_callback_dyn(vm, host, callback, this_arg, &mut |vm, host, callback| {
+            let list = Elements {
+                source,
+                len,
+                callback,
+            };
+            out = Some(match magic {
+                SEARCH_FOR_EACH..=SEARCH_FIND_LAST_INDEX => search_prepared(vm, host, list, magic)?,
+                BUILD_MAP..=BUILD_FLAT_MAP => match magic {
+                    BUILD_MAP => map_elements_prepared(vm, host, list, prepared_target)?,
+                    BUILD_FILTER => filter_elements_prepared(vm, host, list, prepared_target)?,
+                    _ => flat_map_elements(vm, host, list)?,
+                },
+                _ => reduce_prepared(vm, host, list, magic == REDUCE_BACKWARD, reduce_init)?,
+            });
+            Ok(())
+        })?;
+        out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
+    })
+}
+
 fn reduce_initial(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
     len: u64,
     reverse: bool,
+    initial: Option<Value>,
 ) -> R<(Value, u64)> {
-    if args.len() > 1 {
-        return Ok((args[1], if reverse { len } else { 0 }));
+    if let Some(value) = initial {
+        return Ok((value, if reverse { len } else { 0 }));
     }
     let mut cursor = if reverse { len } else { 0 };
     let end = if reverse { 0 } else { len };
@@ -595,6 +673,32 @@ fn reduce_initial(
     ))
 }
 
+/// Runs the reduce loop from a prepared initial value or the first present element.
+/// Shares the generic and proxy fallback implementations without repeating argument checks.
+fn reduce_prepared(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    list: Elements<'_>,
+    reverse: bool,
+    initial: Option<Value>,
+) -> R<Value> {
+    let (mut acc, start) = reduce_initial(vm, host, list.source, list.len, reverse, initial)?;
+    let roots = vm.heap.roots.len();
+    let end = if reverse { 0 } else { list.len };
+    let mut cursor = start;
+    while cursor != end {
+        let index = if reverse { cursor - 1 } else { cursor };
+        cursor = if reverse { index } else { index + 1 };
+        vm.heap.roots.truncate(roots);
+        vm.root_temp(acc);
+        if let Some(value) = present_at(vm, host, list.source, index)? {
+            let args = [acc, value, index_key(index), list.source];
+            acc = list.callback.call(vm, host, &args)?;
+        }
+    }
+    Ok(acc)
+}
+
 fn reduce_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -604,26 +708,13 @@ fn reduce_impl(
 ) -> R<Value> {
     let this_arg = Value::UNDEFINED;
     with_elements(vm, host, this, args, this_arg, &mut |vm, host, list| {
-        let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len, reverse)?;
-        let roots = vm.heap.roots.len();
-        let end = if reverse { 0 } else { list.len };
-        let mut cursor = start;
-        while cursor != end {
-            let index = if reverse { cursor - 1 } else { cursor };
-            cursor = if reverse { index } else { index + 1 };
-            vm.heap.roots.truncate(roots);
-            vm.root_temp(acc);
-            if let Some(value) = present_at(vm, host, list.source, index)? {
-                let args = [acc, value, index_key(index), list.source];
-                acc = list.callback.call(vm, host, &args)?;
-            }
-        }
-        Ok(acc)
+        let initial = if args.len() > 1 { Some(args[1]) } else { None };
+        reduce_prepared(vm, host, list, reverse, initial)
     })
 }
 
-const REDUCE_FORWARD: u16 = 10;
-const REDUCE_BACKWARD: u16 = 11;
+pub(crate) const REDUCE_FORWARD: u16 = 10;
+pub(crate) const REDUCE_BACKWARD: u16 = 11;
 
 fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
     if value.is_undefined() {

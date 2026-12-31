@@ -5,7 +5,7 @@
 //! ES2025 `Array` constructor and `Array.prototype` builtins.
 
 pub(crate) mod concat;
-mod extra;
+pub(crate) mod extra;
 mod format;
 pub(crate) mod from;
 mod cold_prelude;
@@ -56,12 +56,13 @@ use crate::vm::{
 };
 use from::array_from;
 pub(crate) use generic::{
-    array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at, value_at,
+    array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at,
+    species_create, value_at,
 };
 use generic::{
     array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
     delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at, shiftable,
-    species_create, to_object,
+    to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -357,7 +358,7 @@ pub(super) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u64> {
     }
     Ok(math::floor(number) as u64)
 }
-pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
+pub(crate) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
     // A dense array's length is its element count, which needs no conversion step.
     if let Some(id) = target.as_object() {
         let header = vm.heap.header(id);

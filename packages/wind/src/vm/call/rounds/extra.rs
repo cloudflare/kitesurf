@@ -6,20 +6,28 @@ use crate::atom::Atom;
 use crate::builtins::array_with_len;
 use crate::builtins::collections::keyed;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
+use crate::builtins::{MAX_DENSE_ARRAY_LEN, R};
 use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
+use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, Heap, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, Value};
-use crate::vm::call::callback::constant_receiver;
-use crate::vm::call::start::find_plain;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::call::callback::{constant_receiver, missing_code};
+use crate::vm::call::start::{self, Place, find_plain};
+use crate::vm::call::trap::answers_itself;
 use crate::vm::frame::MAX_CALL_DEPTH;
 use crate::vm::packed::Packed;
-use crate::vm::{CallOutcome, Vm, plain_object};
+use crate::vm::{
+    CallOutcome, ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, ReturnOutcome, Vm, plain_object,
+};
 
 use super::super::fail_call;
 use super::{
-    ELEMENT, METHOD, POSITION, RESULT, SOURCE, STATE, Method, charge_round, complete,
-    finish_step_test, next, pack_state, state, write_argc_of, write_args,
+    CALLBACK, ELEMENT, FLAG_PROXY, FRAME_IS_ROUND, METHOD, NO_RESULT, PHASE_CALLBACK, PHASE_GET,
+    PHASE_HAS, PHASE_MASK, PHASE_SHIFT, POSITION, POS_MASK, RESULT, SOURCE, STATE, THIS, Method,
+    charge_round, charge_work, complete, count_round, end_of, finish, finish_step_test, is_truthy,
+    judge_fast, next, next_pos_of, pack_state, state, throw, write_argc_of, write_args,
+    write_reduce_args,
 };
 
 const ARRAY_FROM_EPOCH_MASK: u64 = (1u64 << 47) - 1;
@@ -77,6 +85,552 @@ pub(super) fn start_entries(
         Value::UNDEFINED,
         Value::from_bits(u64::from(payload)),
     )
+}
+
+/// Reports whether a proxy round step pushed a trap or callback frame or finished.
+/// Lets callers map the result to a call outcome or a resumed interpreter loop.
+enum ProxyAdvance {
+    Pushed,
+    Done(Value),
+}
+
+/// Reports what the `has` probe decided for the current proxy round element.
+/// Keeps the trap push, get transition and hole skip separate from the loop state.
+enum HasStep {
+    Skip,
+    EnterGet,
+    Pushed,
+}
+
+/// Replaces the packed element position and phase while preserving every other round bit.
+/// Keeps packed values finite so GC never treats them as pointers.
+#[inline(always)]
+fn set_pos_phase(packed: u64, pos: u32, phase: u64) -> u64 {
+    (packed & !(u64::from(POS_MASK) | PHASE_MASK)) | u64::from(pos) | (phase << PHASE_SHIFT)
+}
+
+/// Maps a round method to the callback builtin magic used by the prepared fallback loop.
+/// Returns none for methods that never take the proxy array round path.
+fn magic_for(method: Method) -> Option<u16> {
+    use crate::builtins::array::extra::{
+        BUILD_FILTER, BUILD_MAP, REDUCE_FORWARD, SEARCH_EVERY, SEARCH_FIND, SEARCH_FIND_INDEX,
+        SEARCH_FOR_EACH, SEARCH_SOME,
+    };
+    Some(match method {
+        Method::FOR_EACH => SEARCH_FOR_EACH,
+        Method::MAP => BUILD_MAP,
+        Method::FILTER => BUILD_FILTER,
+        Method::FIND => SEARCH_FIND,
+        Method::FIND_INDEX => SEARCH_FIND_INDEX,
+        Method::SOME => SEARCH_SOME,
+        Method::EVERY => SEARCH_EVERY,
+        Method::REDUCE => REDUCE_FORWARD,
+        _ => return None,
+    })
+}
+
+/// Starts a proxy-wrapped array callback method in the round state machine after checking
+/// that the proxy target is a live array and the method has an in-loop implementation.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn start_proxy_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    method: Method,
+    window: usize,
+    object: ObjectId,
+    source: Value,
+    callback: Value,
+    this: Value,
+    extra: Option<Value>,
+    write_argc: usize,
+    params: usize,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> u64 {
+    let (kind, payload) = vm.heap.kind_payload_of(object);
+    if kind != ObjectKind::Proxy {
+        return Value::EMPTY.to_bits();
+    }
+    let Some(data) = vm.heap.proxies.get_raw(payload).copied() else {
+        return Value::EMPTY.to_bits();
+    };
+    if data.revoked
+        || !answers_itself(vm, data.target)
+        || !data
+            .target
+            .as_object()
+            .is_some_and(|target| vm.heap.header(target).kind == ObjectKind::Array)
+    {
+        return Value::EMPTY.to_bits();
+    }
+    let Some(magic) = magic_for(method) else {
+        return Value::EMPTY.to_bits();
+    };
+    let outcome = crate::builtins::with_roots(vm, |vm| {
+        vm.root_temp(source);
+        vm.root_temp(callback);
+        vm.root_temp(this);
+        if let Some(init) = extra {
+            vm.root_temp(init);
+        }
+        start_proxy_rooted(
+            vm, host, method, magic, window, source, callback, this, extra, write_argc, params,
+            resume_pc,
+        )
+    });
+    match outcome {
+        Ok(bits) => bits,
+        Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+    }
+}
+
+/// Runs proxy round setup with inputs rooted and the caller pc synced for trap stack traces.
+/// Splits the fallible trap-visible setup from the outer fail-call conversion.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn start_proxy_rooted(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    method: Method,
+    magic: u16,
+    window: usize,
+    source: Value,
+    callback: Value,
+    this: Value,
+    extra: Option<Value>,
+    write_argc: usize,
+    params: usize,
+    resume_pc: u32,
+) -> R<u64> {
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    let len = crate::builtins::array::length_of(vm, host, source)?;
+    if len > u64::from(MAX_DENSE_ARRAY_LEN) {
+        let value = crate::builtins::array::extra::run_callback_prepared(
+            vm, host, magic, source, len, callback, this, extra, None,
+        )?;
+        return Ok(value.to_bits());
+    }
+    let mut result = Value::UNDEFINED;
+    match method {
+        Method::MAP | Method::FILTER => {
+            let species_len = if method == Method::MAP { len } else { 0 };
+            let custom = crate::builtins::array::species_create(vm, host, source, species_len)?;
+            match custom {
+                Some(custom) => {
+                    let value = crate::builtins::array::extra::run_callback_prepared(
+                        vm,
+                        host,
+                        magic,
+                        source,
+                        len,
+                        callback,
+                        this,
+                        extra,
+                        Some(Some(custom)),
+                    )?;
+                    return Ok(value.to_bits());
+                }
+                None => {
+                    if len == 0 {
+                        let value = array_with_len(vm, 0)?;
+                        return Ok(value.to_bits());
+                    }
+                    result =
+                        array_with_len(vm, if method == Method::MAP { len as u32 } else { 0 })?;
+                }
+            }
+        }
+        _ => {
+            if len == 0 {
+                return match method {
+                    Method::FOR_EACH | Method::FIND => Ok(Value::UNDEFINED.to_bits()),
+                    Method::FIND_INDEX => Ok(Value::from_i32(-1).to_bits()),
+                    Method::SOME => Ok(Value::FALSE.to_bits()),
+                    Method::EVERY => Ok(Value::TRUE.to_bits()),
+                    Method::REDUCE => match extra {
+                        Some(init) => Ok(init.to_bits()),
+                        None => Err(JsError::new(
+                            ErrorKind::TypeError,
+                            "Reduce of empty array with no initial value",
+                        )),
+                    },
+                    _ => Ok(Value::UNDEFINED.to_bits()),
+                };
+            }
+            if method == Method::REDUCE {
+                result = extra.unwrap_or(Value::EMPTY);
+            }
+        }
+    }
+    let packed = pack_state(method, len as u32, write_argc, true).to_bits() | FLAG_PROXY;
+    vm.claim_registers(window + STATE);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    *state(vm, window) = [
+        Value::from_bits(packed),
+        source,
+        callback,
+        this,
+        Value::UNDEFINED,
+        Value::from_i32(params.min(usize::from(u16::MAX)) as i32),
+        result,
+        Value::UNDEFINED,
+    ];
+    match advance_proxy_index(vm, host, window)? {
+        ProxyAdvance::Pushed => Ok(Packed::from_call(CallOutcome::Pushed).to_bits()),
+        ProxyAdvance::Done(value) => {
+            complete(vm, window, value);
+            Ok(Packed::from_call(CallOutcome::Value(value)).to_bits())
+        }
+    }
+}
+
+/// Resumes a proxy array round after a trap or callback returns, validating invariants
+/// and advancing to the next element without leaving the interpreter loop.
+pub(super) fn proxy_go_on(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    value: Value,
+    frame_on_stack: bool,
+) -> ReturnOutcome {
+    if frame_on_stack {
+        vm.frames.pop();
+    }
+    match proxy_go_on_inner(vm, host, window, value) {
+        Ok(ProxyAdvance::Pushed) => match count_round(vm, host) {
+            ReturnOutcome::Rewound => ReturnOutcome::Resumed,
+            other => other,
+        },
+        Ok(ProxyAdvance::Done(done)) => {
+            complete(vm, window, done);
+            ReturnOutcome::Resumed
+        }
+        Err(error) => throw(vm, error),
+    }
+}
+
+/// Processes the value returned by a proxy trap or callback according to the current phase.
+/// Leaves errors to the caller so they can unwind at the builtin call site.
+fn proxy_go_on_inner(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    value: Value,
+) -> Result<ProxyAdvance, JsError> {
+    let packed = state(vm, window)[METHOD].to_bits();
+    let phase = (packed & PHASE_MASK) >> PHASE_SHIFT;
+    let method = method_of_round(packed);
+    if phase == PHASE_HAS {
+        let present = is_truthy(vm, value);
+        let pos = next_pos_of(packed);
+        let target = state(vm, window)[ELEMENT];
+        if !present {
+            let atom = vm.atoms.intern_u64(u64::from(pos));
+            if !plain_object::target_allows_any_has_delete(vm, target, atom) {
+                crate::builtins::with_roots(vm, |vm| {
+                    vm.root_temp(target);
+                    crate::builtins::proxy::checks::has(vm, host, target, atom, false)
+                })?;
+            }
+            state(vm, window)[METHOD] =
+                Value::from_bits(set_pos_phase(packed, pos + 1, PHASE_CALLBACK));
+            return advance_proxy_index(vm, host, window);
+        }
+        let key_value = state(vm, window)[POSITION];
+        return proxy_enter_get(vm, host, window, pos, key_value);
+    }
+    if phase == PHASE_GET {
+        let pos = next_pos_of(packed);
+        let target = state(vm, window)[ELEMENT];
+        state(vm, window)[ELEMENT] = value;
+        if !plain_object::target_allows_any_get_set(vm, target) {
+            let atom = vm.atoms.intern_u64(u64::from(pos));
+            crate::builtins::with_roots(vm, |vm| {
+                vm.root_temp(target);
+                vm.root_temp(value);
+                crate::builtins::proxy::checks::get(vm, host, target, atom, value)
+            })?;
+        }
+        return proxy_after_get(vm, host, window, pos, value);
+    }
+    let pos = (next_pos_of(packed) as i32) - 1;
+    let result = state(vm, window)[RESULT];
+    let element = state(vm, window)[ELEMENT];
+    if method == Method::REDUCE {
+        state(vm, window)[RESULT] = value;
+    }
+    if let Some(done) = judge_fast(vm, method, pos, value, result, element) {
+        return Ok(ProxyAdvance::Done(done));
+    }
+    advance_proxy_index(vm, host, window)
+}
+
+/// Returns the string key for an element index so proxy traps receive a rooted string value.
+/// Keeps key creation before proxy reads so GC safety does not depend on argument order.
+fn key_value_of(vm: &mut Vm, pos: u32) -> Value {
+    let text = vm.heap.strings.primitive_text(Value::from_i32(pos as i32));
+    let text = match text {
+        Some(text) => text,
+        None => {
+            let mut buf = [0u8; 20];
+            let digits = crate::atom::format_u64(u64::from(pos), &mut buf);
+            vm.heap.strings.intern_str(digits)
+        }
+    };
+    Value::from_string(text)
+}
+
+/// Checks target presence for a proxy without a `has` trap using dense storage first.
+/// Falls back to the prototype cache or the general proxy path for exotic targets.
+fn proxy_has_plain_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source_id: ObjectId,
+    target_id: ObjectId,
+    pos: u32,
+) -> Result<bool, JsError> {
+    let header = vm.heap.header(target_id);
+    if header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && super::dense_element(&vm.heap, target_id, pos).is_some_and(|value| !value.is_empty())
+    {
+        return Ok(true);
+    }
+    let atom = vm.atoms.intern_u64(u64::from(pos));
+    match plain_object::has_cached(vm, target_id, atom) {
+        Some(found) => Ok(found),
+        None => crate::builtins::proxy::proxy_has(vm, host, source_id, atom),
+    }
+}
+
+/// Runs the `has` phase for one element, pushing a plain `has` trap frame when possible.
+/// Falls back to the general proxy path for revoked, nested or non-plain handlers.
+fn proxy_has_step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    source_id: ObjectId,
+    packed: u64,
+    pos: u32,
+    key_value: Value,
+) -> Result<HasStep, JsError> {
+    let (kind, payload) = vm.heap.kind_payload_of(source_id);
+    let copied = if kind == ObjectKind::Proxy {
+        vm.heap.proxies.get_raw(payload).copied()
+    } else {
+        None
+    };
+    let data = copied.filter(|data| !data.revoked && answers_itself(vm, data.target));
+    if let Some(data) = data {
+        match plain_object::read_has_trap(vm, payload, data) {
+            Some(Some(has_trap)) => {
+                if let Some(trap_id) = has_trap.as_object()
+                    && let Some(target_fn) = find_plain(vm, trap_id)
+                {
+                    charge_work(vm, ELEMENT_ACCESS_WORK)?;
+                    state(vm, window)[METHOD] =
+                        Value::from_bits(set_pos_phase(packed, pos, PHASE_HAS));
+                    state(vm, window)[ELEMENT] = data.target;
+                    let base = window + STATE;
+                    let place = Place {
+                        ret_dst: NO_RESULT,
+                        flags: FRAME_IS_ROUND,
+                        ..Place::new(base, 2)
+                    };
+                    start::push(vm, &target_fn, place);
+                    start::pass(vm, base, data.handler, &[data.target, key_value]);
+                    return Ok(HasStep::Pushed);
+                }
+            }
+            Some(None) => {
+                if let Some(target_id) = data.target.as_object() {
+                    charge_work(vm, ELEMENT_ACCESS_WORK)?;
+                    let present = proxy_has_plain_target(vm, host, source_id, target_id, pos)?;
+                    return Ok(if present {
+                        HasStep::EnterGet
+                    } else {
+                        HasStep::Skip
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    charge_work(vm, ELEMENT_ACCESS_WORK)?;
+    let atom = vm.atoms.intern_u64(u64::from(pos));
+    let present = crate::builtins::proxy::proxy_has(vm, host, source_id, atom)?;
+    Ok(if present {
+        HasStep::EnterGet
+    } else {
+        HasStep::Skip
+    })
+}
+
+/// Finds the next present proxy element and either enters its get phase or finishes the round.
+/// Re-reads the live handler every step so trap swaps and revocations take effect at once.
+fn advance_proxy_index(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+) -> Result<ProxyAdvance, JsError> {
+    loop {
+        let packed = state(vm, window)[METHOD].to_bits();
+        let pos = next_pos_of(packed);
+        let method = method_of_round(packed);
+        if pos >= end_of(packed) {
+            return finish(vm, window, method).map(ProxyAdvance::Done);
+        }
+        let key_value = key_value_of(vm, pos);
+        state(vm, window)[POSITION] = key_value;
+        let source = state(vm, window)[SOURCE];
+        if method.reads_holes() {
+            return proxy_enter_get(vm, host, window, pos, key_value);
+        }
+        let Some(source_id) = source.as_object() else {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "proxy source is not an object",
+            ));
+        };
+        match proxy_has_step(vm, host, window, source_id, packed, pos, key_value)? {
+            HasStep::Skip => {
+                state(vm, window)[METHOD] =
+                    Value::from_bits(set_pos_phase(packed, pos + 1, PHASE_CALLBACK));
+            }
+            HasStep::EnterGet => return proxy_enter_get(vm, host, window, pos, key_value),
+            HasStep::Pushed => return Ok(ProxyAdvance::Pushed),
+        }
+    }
+}
+
+/// Reads a proxy target element directly when the handler has no `get` trap.
+/// Falls back to the general proxy path when the target needs an accessor lookup.
+fn proxy_get_plain_target(vm: &mut Vm, target_id: ObjectId, pos: u32) -> Option<Value> {
+    let header = vm.heap.header(target_id);
+    if header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && let Some(value) = super::dense_element(&vm.heap, target_id, pos)
+    {
+        return Some(value);
+    }
+    let atom = vm.atoms.intern_u64(u64::from(pos));
+    plain_object::read_cached(vm, target_id, atom)
+}
+
+/// Runs the `get` phase for one element, pushing a plain `get` trap frame when possible.
+/// Falls back to the general proxy path for revoked, nested or non-plain handlers.
+fn proxy_enter_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    pos: u32,
+    key_value: Value,
+) -> Result<ProxyAdvance, JsError> {
+    let packed = state(vm, window)[METHOD].to_bits();
+    let source = state(vm, window)[SOURCE];
+    let source_id = source
+        .as_object()
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "proxy source is not an object"))?;
+    let (kind, payload) = vm.heap.kind_payload_of(source_id);
+    let copied = if kind == ObjectKind::Proxy {
+        vm.heap.proxies.get_raw(payload).copied()
+    } else {
+        None
+    };
+    let data = copied.filter(|data| !data.revoked && answers_itself(vm, data.target));
+    if let Some(data) = data {
+        match plain_object::read_get_trap(vm, payload, data) {
+            Some(Some(get_trap)) => {
+                if let Some(trap_id) = get_trap.as_object()
+                    && let Some(target_fn) = find_plain(vm, trap_id)
+                {
+                    charge_work(vm, ELEMENT_ACCESS_WORK)?;
+                    state(vm, window)[METHOD] =
+                        Value::from_bits(set_pos_phase(packed, pos, PHASE_GET));
+                    state(vm, window)[ELEMENT] = data.target;
+                    let base = window + STATE;
+                    let place = Place {
+                        ret_dst: NO_RESULT,
+                        flags: FRAME_IS_ROUND,
+                        ..Place::new(base, 3)
+                    };
+                    start::push(vm, &target_fn, place);
+                    start::pass(vm, base, data.handler, &[data.target, key_value, source]);
+                    return Ok(ProxyAdvance::Pushed);
+                }
+            }
+            Some(None) => {
+                if let Some(target_id) = data.target.as_object()
+                    && let Some(value) = proxy_get_plain_target(vm, target_id, pos)
+                {
+                    charge_work(vm, ELEMENT_ACCESS_WORK)?;
+                    return proxy_after_get(vm, host, window, pos, value);
+                }
+            }
+            _ => {}
+        }
+    }
+    charge_work(vm, ELEMENT_ACCESS_WORK)?;
+    let atom = vm.atoms.intern_u64(u64::from(pos));
+    let value = crate::builtins::proxy::proxy_get(vm, host, source_id, atom, source)?;
+    proxy_after_get(vm, host, window, pos, value)
+}
+
+/// Consumes an element value, initializing reduce or pushing the mapped callback frame.
+/// Roots the element before callback lookup so GC may run while resolving the target.
+fn proxy_after_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    pos: u32,
+    elem: Value,
+) -> Result<ProxyAdvance, JsError> {
+    let packed = state(vm, window)[METHOD].to_bits();
+    let method = method_of_round(packed);
+    if method == Method::REDUCE && state(vm, window)[RESULT].is_empty() {
+        state(vm, window)[RESULT] = elem;
+        state(vm, window)[METHOD] =
+            Value::from_bits(set_pos_phase(packed, pos + 1, PHASE_CALLBACK));
+        return advance_proxy_index(vm, host, window);
+    }
+    state(vm, window)[ELEMENT] = elem;
+    charge_work(vm, NATIVE_WORK_PER_STEP)?;
+    let callback = state(vm, window)[CALLBACK];
+    let Some(callback_id) = callback.as_object() else {
+        return Err(missing_code(vm, callback));
+    };
+    let Some(cb_target) = find_plain(vm, callback_id) else {
+        return Err(missing_code(vm, callback));
+    };
+    let elem = state(vm, window)[ELEMENT];
+    let source = state(vm, window)[SOURCE];
+    let this = state(vm, window)[THIS];
+    let acc = state(vm, window)[RESULT];
+    let packed = state(vm, window)[METHOD].to_bits();
+    let write_argc = write_argc_of(packed);
+    state(vm, window)[METHOD] = Value::from_bits(set_pos_phase(packed, pos + 1, PHASE_CALLBACK));
+    let base = window + STATE;
+    let place = Place {
+        ret_dst: NO_RESULT,
+        flags: FRAME_IS_ROUND,
+        ..Place::new(base, write_argc)
+    };
+    start::push(vm, &cb_target, place);
+    if let Some(slot) = vm.regs.get_mut(base) {
+        *slot = this;
+    }
+    let args = vm.regs.get_mut(base..).unwrap_or_default();
+    if method == Method::REDUCE {
+        write_reduce_args(args, write_argc, acc, elem, pos, source);
+    } else {
+        write_args(args, write_argc, elem, Value::from_i32(pos as i32), source);
+    }
+    Ok(ProxyAdvance::Pushed)
 }
 
 #[inline(always)]
@@ -298,6 +852,30 @@ fn collect_array_from(
     }
 }
 
+/// Runs the mapped iterable fallback for a proxy or custom array source without rechecking inputs.
+/// Converts setup errors into the same call failure path as the main array shortcut.
+#[allow(clippy::too_many_arguments)]
+fn mapped_array_from_fallback(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    callback: Value,
+    this_arg: Value,
+    this_ctor: Value,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> u64 {
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    match crate::builtins::array::from::from_plain_iterable_mapped(
+        vm, host, items, callback, this_arg, this_ctor,
+    ) {
+        Ok(array) => array.to_bits(),
+        Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn start_array_from(
@@ -365,38 +943,54 @@ pub(super) fn start_array_from(
         || header.elements.is_some()
         || (header.proto != vm.intrinsics.object_proto && header.proto.is_some())
     {
-        return Value::EMPTY.to_bits();
+        return mapped_array_from_fallback(
+            vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+        );
     }
     let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     if let Some(proto) = header.proto
         && (plain_object::has_cached(vm, proto, iter_atom) != Some(false)
             || !crate::vm::inherits_no_index(vm, Some(proto)))
     {
-        return Value::EMPTY.to_bits();
+        return mapped_array_from_fallback(
+            vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+        );
     }
     let Some(shape) = vm.heap.shapes.shape(header.shape) else {
-        return Value::EMPTY.to_bits();
+        return mapped_array_from_fallback(
+            vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+        );
     };
     let len_val = if shape.prop_count() == 1 && shape.last_atom() == Atom::LENGTH {
         let slot = shape.last_slot();
         if slot.flags.is_accessor() {
-            return Value::EMPTY.to_bits();
+            return mapped_array_from_fallback(
+                vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+            );
         }
         vm.heap.inline_value(items_id, slot.offset as u8)
     } else {
         if plain_object::has_cached(vm, items_id, iter_atom) != Some(false) {
-            return Value::EMPTY.to_bits();
+            return mapped_array_from_fallback(
+                vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+            );
         }
         let Some(Some(value)) = plain_object::read(vm, items_id, Atom::LENGTH) else {
-            return Value::EMPTY.to_bits();
+            return mapped_array_from_fallback(
+                vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+            );
         };
         value
     };
     let Some(len_i32) = len_val.as_i32() else {
-        return Value::EMPTY.to_bits();
+        return mapped_array_from_fallback(
+            vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+        );
     };
     if len_i32 < 0 || (len_i32 as u32) > 1_000_000 {
-        return Value::EMPTY.to_bits();
+        return mapped_array_from_fallback(
+            vm, host, items, callback, this_arg, this_ctor, instr_pc, resume_pc,
+        );
     }
     let length = len_i32 as u32;
     if length == 0 {

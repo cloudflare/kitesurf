@@ -200,6 +200,13 @@ pub(crate) struct ProtoCache {
     >,
     pub(crate) key_cache_gc: u64,
     pub(crate) key_cache: [u64; 16],
+    pub(crate) weak_cache_gc: u64,
+    pub(crate) weak_map_cache: Option<
+        Box<
+            [crate::builtins::collections::weak::WeakMapCacheEntry;
+                crate::builtins::collections::weak::WEAK_MAP_CACHE_SLOTS],
+        >,
+    >,
     pub(super) getters: Option<Box<[AccessorEntry; GETTERS]>>,
     getter_misses: u64,
 }
@@ -236,6 +243,8 @@ impl ProtoCache {
             proxy_traps: None,
             key_cache_gc: u64::MAX,
             key_cache: [0; 16],
+            weak_cache_gc: u64::MAX,
+            weak_map_cache: None,
             getters: None,
             getter_misses: 0,
         }
@@ -262,6 +271,11 @@ impl ProtoCache {
         );
         self.key_cache_gc = u64::MAX;
         self.key_cache.fill(0);
+        self.weak_cache_gc = u64::MAX;
+        clear_table(
+            &mut self.weak_map_cache,
+            crate::builtins::collections::weak::WeakMapCacheEntry::EMPTY,
+        );
         clear_table(&mut self.getters, AccessorEntry::EMPTY);
         self.getter_misses = 0;
     }

@@ -1005,3 +1005,301 @@ fn unused_arg_slots_do_not_pin_dead_objects_during_loop() {
     })()"#;
     assert_eq!(run(&mut engine, source), "true");
 }
+
+#[test]
+fn proxy_array_rounds_match_spec_and_invariants() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+        const arr = [10, 20, 30];
+        const h1 = { get(t, k, r) { return Reflect.get(t, k, r) }, has(t, k) { return Reflect.has(t, k) } };
+        const h2 = { get(t, k, r) { return Reflect.get(t, k, r) } };
+        const h3 = {};
+        const proxies = [new Proxy(arr, h1), new Proxy(arr, h2), new Proxy(arr, h3)];
+        function runOnce() {
+            const out = [];
+            for (const p of proxies) {
+                let sum = 0;
+                p.forEach((v) => { sum += v });
+                out.push(sum);
+                out.push(p.map((v) => v * 2).join(','));
+                out.push(p.filter((v) => v >= 20).join(','));
+                out.push(p.find((v) => v > 15));
+                out.push(p.findIndex((v) => v === 30));
+                out.push(p.some((v) => v === 20));
+                out.push(p.every((v) => v >= 10));
+                out.push(p.reduce((a, v) => a + v));
+                out.push(p.reduce((a, v) => a + v, 5));
+            }
+            return out.join('|');
+        }
+        function repeat(n) { let last; for (let i = 0; i < n; i++) last = runOnce(); return last; }
+        0
+        "#,
+        )
+        .expect("setup");
+    let one = "60|20,40,60|20,30|20|2|true|true|60|65";
+    let expected = format!("{one}|{one}|{one}");
+    let before = total(Event::NestedRun);
+    let result = engine.eval_script("repeat(3)").expect("proxy rounds");
+    assert_eq!(result, expected);
+    #[cfg(not(feature = "gc_zeal"))]
+    assert_eq!(total(Event::NestedRun) - before, 1);
+
+    check(&[
+        (
+            r#"(() => {
+                const log = [];
+                const p = new Proxy([1, , 3], {
+                    get(t, k, r) { log.push('get:' + k); return Reflect.get(t, k, r) },
+                    has(t, k) { log.push('has:' + k); return Reflect.has(t, k) },
+                });
+                const out = Array.prototype.map.call(p, (v) => v * 2);
+                return out.length === 3 && out[0] === 2 && out[2] === 6 && !(1 in out) &&
+                    log.join(',') === 'get:length,get:constructor,has:0,get:0,has:1,has:2,get:2';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                const log = [];
+                const p = new Proxy([1, , 3], {
+                    get(t, k, r) { log.push('get:' + k); return Reflect.get(t, k, r) },
+                    has(t, k) { log.push('has:' + k); return Reflect.has(t, k) },
+                });
+                const found = Array.prototype.find.call(p, (v) => v === 99);
+                return found === undefined && log.join(',') === 'get:length,get:0,get:1,get:2';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                const p1 = new Proxy([ , 4, 5], {});
+                if (p1.reduce((a, v) => a + v) !== 9) return false;
+                for (const p of [new Proxy([], {}), new Proxy([ , , ], {})]) {
+                    let name;
+                    try { p.reduce((a, v) => a + v); return false } catch (e) { name = e.name }
+                    if (name !== 'TypeError') return false;
+                }
+                return new Proxy([], {}).reduce((a, v) => a + v, 7) === 7;
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                function check(phase) {
+                    let revoke;
+                    const target = [1, 2];
+                    const h = {
+                        get(t, k, r) {
+                            if (phase === 'get' && k === '0') revoke();
+                            return Reflect.get(t, k, r);
+                        },
+                        has(t, k) {
+                            if (phase === 'has' && k === '0') { revoke(); return true; }
+                            return Reflect.has(t, k);
+                        },
+                    };
+                    const { proxy, revoke: r } = Proxy.revocable(target, h);
+                    revoke = r;
+                    try {
+                        proxy.forEach((v, i) => { if (phase === 'cb' && i === 0) revoke(); });
+                        return 'no';
+                    } catch (e) { return e.name; }
+                }
+                return check('has') === 'TypeError' && check('get') === 'TypeError' &&
+                    check('cb') === 'TypeError';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                const h = { get(t, k, r) { return k === '0' ? 10 : Reflect.get(t, k, r) }, has(t, k) { return true } };
+                const p = new Proxy([1, 2, 3], h);
+                const seen = [];
+                p.forEach((v, i) => { seen.push(v); if (i === 0) h.get = () => 99; });
+                if (seen.join(',') !== '10,99,99') return false;
+                const h2 = { get(t, k, r) { return k === '0' || k === '1' ? 100 : Reflect.get(t, k, r) } };
+                const p2 = new Proxy([1, 2], h2);
+                const seen2 = [];
+                p2.forEach((v, i) => { seen2.push(v); if (i === 0) delete h2.get; });
+                if (seen2.join(',') !== '100,2') return false;
+                const h3 = { has() { return true }, get(t, k, r) { return Reflect.get(t, k, r) } };
+                const p3 = new Proxy([1, 2, 3], h3);
+                const seen3 = [];
+                p3.forEach((v, i) => { seen3.push(v); if (i === 0) h3.has = () => false; });
+                if (seen3.join(',') !== '1') return false;
+                const h4 = { has(t, k) { return k === '0' }, get(t, k, r) { return Reflect.get(t, k, r) } };
+                const p4 = new Proxy([1, 2, 3], h4);
+                const seen4 = [];
+                p4.forEach((v, i) => { seen4.push(v); if (i === 0) delete h4.has; });
+                return seen4.join(',') === '1,2,3';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                function errName(f) { try { f(); return 'none' } catch (e) { return e.name } }
+                const t1 = [1];
+                const p1 = new Proxy(t1, {
+                    has() { return true },
+                    get(t, k, r) {
+                        if (k === '0') {
+                            Object.defineProperty(t1, '0', { value: 1, writable: false, configurable: false });
+                            return 2;
+                        }
+                        return Reflect.get(t, k, r);
+                    },
+                });
+                if (errName(() => p1.forEach(() => {})) !== 'TypeError') return false;
+                const t2 = [1];
+                const p2 = new Proxy(t2, {
+                    has() { return true },
+                    get(t, k, r) {
+                        if (k === '0') { Object.freeze(t2); return 2 }
+                        return Reflect.get(t, k, r);
+                    },
+                });
+                if (errName(() => p2.forEach(() => {})) !== 'TypeError') return false;
+                const t3 = [1];
+                let rev3;
+                const pr3 = Proxy.revocable(t3, {
+                    has() { return true },
+                    get(t, k, r) {
+                        if (k === '0') {
+                            Object.defineProperty(t3, '0', { value: 1, writable: false, configurable: false });
+                            rev3();
+                            return 2;
+                        }
+                        return Reflect.get(t, k, r);
+                    },
+                });
+                rev3 = pr3.revoke;
+                if (errName(() => pr3.proxy.forEach(() => {})) !== 'TypeError') return false;
+                const t4 = [1];
+                Object.defineProperty(t4, '0', { value: 1, writable: true, configurable: false });
+                const p4 = new Proxy(t4, {
+                    has() { return false },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                if (errName(() => p4.forEach(() => {})) !== 'TypeError') return false;
+                const t5 = [1];
+                const p5 = new Proxy(t5, {
+                    has(t, k) { if (k === '0') { Object.freeze(t5); return false } return true },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                if (errName(() => p5.forEach(() => {})) !== 'TypeError') return false;
+                const t6 = [1];
+                let rev6;
+                const pr6 = Proxy.revocable(t6, {
+                    has(t, k) {
+                        if (k === '0') {
+                            Object.defineProperty(t6, '0', { value: 1, writable: true, configurable: false });
+                            rev6();
+                            return false;
+                        }
+                        return true;
+                    },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                rev6 = pr6.revoke;
+                return errName(() => pr6.proxy.forEach(() => {})) === 'TypeError';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                const p1 = new Proxy([1], {
+                    has() { try { return false } finally { return true } },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                if (p1.map((v) => v * 2).join(',') !== '2') return false;
+                const p2 = new Proxy([1], {
+                    has() { return true },
+                    get(t, k, r) {
+                        if (k === '0') { try { return 999 } finally { return 5 } }
+                        return Reflect.get(t, k, r);
+                    },
+                });
+                if (p2.map((v) => v * 2).join(',') !== '10') return false;
+                const p3 = new Proxy([1], {
+                    has() { return true },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                return p3.map((v) => { try { return 0 } finally { return v * 2 } }).join(',') === '2';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                function caught(f) { try { f(); return 'none' } catch (e) { return e.message } }
+                const p1 = new Proxy([1, 2], {
+                    has(t, k) { if (k === '1') throw new Error('has'); return true },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                if (caught(() => p1.forEach(() => {})) !== 'has') return false;
+                const p2 = new Proxy([1, 2], {
+                    has() { return true },
+                    get(t, k, r) { if (k === '1') throw new Error('get'); return Reflect.get(t, k, r) },
+                });
+                if (caught(() => p2.forEach(() => {})) !== 'get') return false;
+                const p3 = new Proxy([1, 2], {
+                    has() { return true },
+                    get(t, k, r) { return Reflect.get(t, k, r) },
+                });
+                if (caught(() => p3.forEach((v) => { if (v === 2) throw new Error('cb') })) !== 'cb') {
+                    return false;
+                }
+                return [3, 4].map((v) => v * 2).join(',') === '6,8';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                let lenCalls = 0, ctorCalls = 0;
+                class Custom extends Array {}
+                const p = new Proxy([1, 2, 3], {
+                    get(t, k, r) {
+                        if (k === 'length') { lenCalls++; return Reflect.get(t, k, r) }
+                        if (k === 'constructor') { ctorCalls++; return Custom }
+                        return Reflect.get(t, k, r);
+                    },
+                    has(t, k) { return Reflect.has(t, k) },
+                });
+                const out = [];
+                for (const name of ['map', 'filter']) {
+                    lenCalls = 0;
+                    ctorCalls = 0;
+                    const result = p[name](name === 'map' ? (v) => v * 2 : (v) => v > 1);
+                    out.push(result instanceof Custom, result.join(','), lenCalls, ctorCalls);
+                }
+                return out.join('|') === 'true|2,4,6|1|1|true|2,3|1|1';
+            })()"#,
+            "true",
+        ),
+        (
+            r#"(() => {
+                let lenCalls = 0;
+                const p = new Proxy([], {
+                    get(t, k, r) {
+                        if (k === 'length') { lenCalls++; return 4294967295 }
+                        return Reflect.get(t, k, r);
+                    },
+                    has() { throw new Error('stop') },
+                });
+                let message = 'none';
+                try { p.forEach(() => {}) } catch (e) { message = e.message }
+                return message + '|' + lenCalls;
+            })()"#,
+            "stop|1",
+        ),
+        (
+            r#"(() => {
+                const p = new Proxy([1], { has: 42 });
+                try { p.forEach(() => {}); return 'none' } catch (e) { return e.name }
+            })()"#,
+            "TypeError",
+        ),
+    ]);
+}

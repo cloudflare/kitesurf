@@ -129,6 +129,68 @@ impl StringArena {
         }
     }
 
+    /// Compares two strings like `same_text_with_work`, rejecting different-length ASCII pairs
+    /// inline before any long-string helper call.
+    #[inline(always)]
+    pub(crate) fn same_text_with_work_fast(
+        &self,
+        left: StringId,
+        right: StringId,
+    ) -> (Option<bool>, u32) {
+        if left == right {
+            return (Some(true), 0);
+        }
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            return (Some(false), 1);
+        }
+        if !left.is_gc_managed() || !right.is_gc_managed() {
+            return (Some(self.same_text(left, right)), 1);
+        }
+        let (Some(a), Some(b)) = (self.get(left), self.get(right)) else {
+            return (
+                Some(self.get(left).is_none() && self.get(right).is_none()),
+                0,
+            );
+        };
+        match (a, b) {
+            (
+                JsStringData::AsciiShort {
+                    hi: ah, bytes: ab, ..
+                },
+                JsStringData::AsciiShort {
+                    hi: bh, bytes: bb, ..
+                },
+            ) => {
+                let alen = u32::from(ah >> 4);
+                let blen = u32::from(bh >> 4);
+                return (
+                    Some(super::ascii::short_eq(*ah, ab, *bh, bb)),
+                    alen.min(blen),
+                );
+            }
+            (JsStringData::AsciiShort { hi, .. }, JsStringData::AsciiLong { text, .. })
+            | (JsStringData::AsciiLong { text, .. }, JsStringData::AsciiShort { hi, .. })
+                if usize::from(hi >> 4) != text.len() =>
+            {
+                return (Some(false), u32::from(hi >> 4).min(text.len() as u32));
+            }
+            (
+                JsStringData::AsciiLong { text: at, .. },
+                JsStringData::AsciiLong { text: bt, .. },
+            ) if at.len() != bt.len() && at.len().min(bt.len()) <= 256 => {
+                return (Some(false), at.len().min(bt.len()) as u32);
+            }
+            _ => {}
+        }
+        let packed = self.same_text_with_work_other(left, right, a, b);
+        let min_len = (packed >> 2) as u32;
+        match packed & 3 {
+            0 => (Some(false), min_len),
+            1 => (Some(true), min_len),
+            _ => (None, min_len),
+        }
+    }
+
     /// Out-of-line comparison for non-`AsciiShort` GC strings packed into one `u64` register
     /// (`(min_len << 2) | tag`: 0 = false, 1 = true, 2 = long) to avoid shadow-stack sret.
     #[inline(never)]

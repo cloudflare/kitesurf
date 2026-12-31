@@ -8,7 +8,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{Entry, IcKind};
 use crate::heap::ObjectKind;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 
 use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
@@ -538,6 +538,48 @@ fn resolve_accessor_miss(vm: &mut Vm, id: ObjectId, atom: Atom, is_setter: bool)
     Some(target)
 }
 
+/// Probes text_places or dense storage directly for Reflect.get before atom interning.
+/// Keeps ordinary property and dense index reads off the general atom lookup path.
+#[inline(always)]
+fn reflect_get_fast(vm: &Vm, id: ObjectId, text: StringId) -> Option<Value> {
+    let base = (id.raw() as usize) << 1;
+    let flat = vm.heap.cells.as_flattened();
+    let &[w0, w1, _, w3] = flat.get(base..).and_then(|s| s.first_chunk::<4>())?;
+    let shape = ShapeId(w0 as u32);
+    let elements = w1 as u32;
+    let w3_lo = w3 as u32;
+    let kind = ((w3_lo >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Ordinary as u8 && elements == 0 {
+        if shape.0 < ShapeId::FIRST_DYNAMIC || shape.0 >= crate::string::MAX_CACHED_SHAPE {
+            return None;
+        }
+        let offset = vm.heap.strings.text_places.find(shape, text)?;
+        let inline_cap = (w3_lo >> 24) as u16;
+        let value = if offset < inline_cap {
+            flat.get(base + 4 + usize::from(offset))
+                .copied()
+                .map_or(Value::EMPTY, Value::from_bits)
+        } else {
+            vm.heap
+                .outside_value(id, u32::from(offset) - u32::from(inline_cap))
+                .unwrap_or(Value::EMPTY)
+        };
+        return (!value.is_empty()).then_some(value);
+    }
+    if kind == ObjectKind::Array as u8 && shape == ShapeId::DENSE_ARRAY {
+        if Some(text) == Atom::LENGTH.static_text() {
+            let len =
+                ElementsId::from_raw(elements).map_or(0, |elements| vm.heap.elements.len(elements));
+            return Some(Value::from_u32(len));
+        }
+        let index = plain_object::dense_index_of_string(&vm.heap.strings, text)?;
+        let elements = ElementsId::from_raw(elements)?;
+        let value = vm.heap.elements.get_elem(elements, index)?;
+        return (!value.is_empty()).then_some(value);
+    }
+    None
+}
+
 #[inline(never)]
 pub(crate) fn reflect_get_packed(
     vm: &mut Vm,
@@ -551,14 +593,35 @@ pub(crate) fn reflect_get_packed(
     let Some(id) = first.as_object() else {
         return Value::EMPTY.to_bits();
     };
+    let text = second.as_string();
+    if let Some(text) = text
+        && let Some(value) = reflect_get_fast(vm, id, text)
+    {
+        return value.to_bits();
+    }
     let atom = match second.as_symbol() {
         Some(symbol) => Atom::from_symbol(symbol),
-        None => match second.as_string() {
+        None => match text {
             Some(text) => super::super::super::ops::string_to_atom(vm, text),
             None => return Value::EMPTY.to_bits(),
         },
     };
     if let Some(value) = plain_object::read_cached(vm, id, atom) {
+        if let Some(text) = text {
+            let header = vm.heap.header(id);
+            if header.kind == ObjectKind::Ordinary
+                && header.elements.is_none()
+                && header.shape.0 >= ShapeId::FIRST_DYNAMIC
+                && header.shape.0 < crate::string::MAX_CACHED_SHAPE
+                && let Some(slot) = place(vm, header.shape, atom)
+                && !slot.flags.is_accessor()
+            {
+                vm.heap
+                    .strings
+                    .text_places
+                    .insert(header.shape, text, slot.offset);
+            }
+        }
         return value.to_bits();
     }
     let receiver = if argc >= 3 {

@@ -121,7 +121,7 @@ pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
         };
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return match vm.heap.strings.same_text_with_work(a, b) {
+        return match vm.heap.strings.same_text_with_work_fast(a, b) {
             (Some(true), _) => PureEq::True,
             (Some(false), _) => PureEq::False,
             (None, min_len) => compare_long_strings(vm, a, b, min_len),
@@ -202,7 +202,7 @@ fn unsigned_slow(
 #[inline(never)]
 pub(super) fn equals_constant(vm: &mut Vm, value: Value, constant: Value) -> PureEq {
     if let (Some(left), Some(right)) = (value.as_string(), constant.as_string()) {
-        return match vm.heap.strings.same_text_with_work(left, right) {
+        return match vm.heap.strings.same_text_with_work_fast(left, right) {
             (Some(true), _) => PureEq::True,
             (Some(false), _) => PureEq::False,
             (None, min_len) => compare_long_strings(vm, left, right, min_len),
