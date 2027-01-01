@@ -608,6 +608,14 @@ class ParsedElement {
     } catch {}
     return child;
   }
+  remove(): void {
+    const handle = requireParsedHandle(this);
+    if (handle.parentId(this._id) < 0) return;
+    if (!this.ownerDocument?._mutable) {
+      throw notSupported("remove on DOMParser result (read-only)");
+    }
+    handle.removeNode(this._id);
+  }
   // Node wrappers stay dynamic; a non-null reference remains unsupported.
   insertBefore<T extends AdoptableNode | null | undefined>(
     newChild: T,
